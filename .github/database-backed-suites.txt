@@ -2477,6 +2477,14 @@ tests/integration/create-table-no-auto-provision.spec.ts
 # one History entry, and the console changes it too. Real routes, executor,
 # History and migration SQL; local storage driver.
 tests/integration/bucket-uploads-follow-the-bucket.spec.ts
+# A bucket's uploads can name the table that lists who may:
+# listed:<table>.<column>. The rule is refused when it is set if the project
+# has no such table or column; a user with a row uploads by every path and one
+# without is answered 403; the user is looked up at every step of an upload; a
+# service-role key always uploads; a list that is gone refuses every user in
+# words that say so; History and the console carry the same value. Real routes,
+# executor, History and catalog; local storage driver.
+tests/integration/bucket-uploads-listed-in-a-table.spec.ts
 # Every API keys response names the key by its kind and never by keyType
 # ("public" for every project key); the list says the window that decides each
 # key's requests. Real key rows through the create, list, read, change and
