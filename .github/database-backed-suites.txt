@@ -1858,6 +1858,13 @@ tests/integration/migrations-drop-index-and-constraint.spec.ts
 # expression calls built-ins only, and a drop runs without CASCADE. Real
 # provisioned project, branch schemas, governed changes and catalog reads.
 tests/integration/migrations-drop-column-and-retype.spec.ts
+# DROP TABLE <name> sent to apply_migration on its own is queued for a person
+# by the MCP route, as the exact call drop_table { tableName }, with no model
+# called (the provider fails if one is): approving drops it as a governed change
+# that keeps its rows and restoring brings them back; a missing table is
+# answered at once; a drop among other statements, CASCADE or a qualified name
+# is refused; protected production queues it too. Real route, key, approval.
+tests/integration/drop-table-waits-without-a-model.spec.ts
 # Names Backenly makes from a column follow it on a rename (its idx_/uniq_
 # indexes and fk_ keys), a name it would choose that another index holds gives
 # the next free one, and an index identical to one that exists is not built

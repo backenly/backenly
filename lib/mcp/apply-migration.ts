@@ -25,7 +25,7 @@
  */
 
 import { workspaceRawClient } from '@/lib/data-plane/regional'
-import { MigrationParseError, parseMigration, type PlannedAction } from '@/lib/mcp/migration-parser'
+import { loneTableDrop, MigrationParseError, parseMigration, type PlannedAction } from '@/lib/mcp/migration-parser'
 
 export interface MigrationRefusal {
   ok: false
@@ -117,6 +117,30 @@ export function planMigration(sql: string): { ok: true; planned: PlannedAction[]
   }
   try {
     return { ok: true, planned: parseMigration(sql) }
+  } catch (err) {
+    if (!(err instanceof MigrationParseError)) throw err
+    return {
+      ok: false,
+      code: err.code,
+      error: err.message,
+      ...(err.hint ? { hint: err.hint } : {}),
+      ...(err.statement ? { statement: err.statement } : {}),
+      applied: [],
+    }
+  }
+}
+
+/**
+ * The table a migration asks to drop, when it is one DROP TABLE and nothing
+ * else (lib/mcp/migration-parser.ts, loneTableDrop); `drop: null` for any
+ * other migration. A drop written wrongly is refused like any other statement
+ * that cannot be read: nothing applied, nothing queued.
+ */
+export function tableDropRequest(
+  sql: string,
+): { ok: true; drop: { tableName: string; ifExists: boolean } | null } | MigrationRefusal {
+  try {
+    return { ok: true, drop: loneTableDrop(sql) }
   } catch (err) {
     if (!(err instanceof MigrationParseError)) throw err
     return {

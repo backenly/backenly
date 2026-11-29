@@ -555,10 +555,13 @@ describe('refusals route somewhere', () => {
     expect(expectRefusal('DROP INDEX public.orders_total_idx').code).toBe('QUALIFIED_NAME')
   })
 
-  it('refuses DROP TABLE via the approval path', () => {
+  it('refuses DROP TABLE in a migration, and says how a drop is asked for', () => {
+    // A migration never drops a table. Sent on its own, the MCP route queues the
+    // drop for a person with no model in between (drop-table-waits-without-a-model.spec.ts).
     const err = expectRefusal('DROP TABLE posts')
     expect(err.code).toBe('DESTRUCTIVE_REFUSED')
-    expect(err.hint).toMatch(/Review Queue/)
+    expect(err.hint).toMatch(/Send DROP TABLE <name> to apply_migration on its own/)
+    expect(err.hint).toMatch(/approval/)
   })
 
   it('refuses an unsupported type but lists the supported ones', () => {
