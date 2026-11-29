@@ -1924,6 +1924,13 @@ tests/integration/change-restore-dependents.spec.ts
 # fails verification is recovered whole, and a later change to the same item
 # blocks the restore and is named. Real platform database and catalog.
 tests/integration/change-history-everything.spec.ts
+# History says who made a change, what was asked for and where it belongs: a
+# bucket setting changed in the console is the person's and not Backenly's
+# (the route resolves them through withTenantIsolation); a table drop's title
+# reads in words where it is shown and stays the executor's where it is
+# stored; turning on sign-in is filed under Auth as well as Database, and the
+# Auth filter finds it. Real console route and session, executor and ledger.
+tests/integration/history-says-who-and-what.spec.ts
 
 # Restore to a point: everything made after one change undone, newest first,
 # each step an ordinary restore held to its own rules. A restore made after the
