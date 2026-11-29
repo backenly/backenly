@@ -745,7 +745,9 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
       },
       role: {
         type: 'string',
-        description: 'Database role the policy is recorded against. Defaults to `authenticated`.',
+        description:
+          'Who the rule is written for, recorded with it: `authenticated` (default) or `anon`. With `anon` only ' +
+          '`select` is accepted: a signed-out caller never writes, so use a function for that.',
       },
     },
     ['tableName']),
@@ -990,7 +992,7 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     '(`import { db, verifyToken } from \'@backenly/functions\'`, `export async function POST(request) { … return Response.json(body) }`) served at /api/v1/{projectId}/fn/{name}. ' +
     'Every other trigger takes a sandbox body: statements using ctx.db, ctx.http, ctx.log, ctx.integrations.<provider>, ctx.env.KEY and ctx.auth.createSession(userId), ' +
     'receiving `event`, optionally returning a value. The code is checked by the runtime that will run it and refused with the reason if it cannot run; ' +
-    'keys written into it are refused. Deploying a name that exists replaces its code (no version history is kept). ' +
+    'keys written into it are refused. Deploying a name that exists replaces its code (History keeps the code it replaced). ' +
     `Source is limited to 64 KB. Test it with invoke_ai_function and read runs with list_ai_function_logs.`,
     {
       name: { type: 'string', description: 'The function\'s name, as requested or as deployed (lowercase kebab-case).' },
@@ -3771,7 +3773,17 @@ export async function dispatchTool(
                   'ask the person to rotate it in Connect → Postgres, which gives it a password that does.',
               ]
             : []),
-          ...(typeof status.connectionLimit === 'number' ? [`Each login may hold ${status.connectionLimit} connections at once on this project's plan.`] : []),
+          ...(typeof status.connectionLimit === 'number'
+            ? [
+                `Each login may hold ${status.connectionLimit} connections at once on this project's plan.` +
+                  // What the number covers through the pooler: each port has its own share of it.
+                  (status.connectionShares &&
+                  status.pooler &&
+                  status.connectionShares.session + status.connectionShares.transaction === status.connectionLimit
+                    ? ` ${status.connectionShares.session} of them on port ${status.pooler.sessionPort} (sessions) and ${status.connectionShares.transaction} on port ${status.pooler.transactionPort} (transactions): using one port never takes from the other, and a second session on port ${status.pooler.sessionPort} beyond its share waits for one to close.`
+                    : ''),
+              ]
+            : []),
           mode === 'READ_ONLY'
             ? 'SELECT-only — safe for inspection, EXPLAIN, BI, and pg_dump (run pg_dump with --enable-row-security; the returned pgDumpCommand includes it). It cannot mutate anything.'
             : c.schemaChanges === 'allowed'
