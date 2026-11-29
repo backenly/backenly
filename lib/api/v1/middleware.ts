@@ -14,7 +14,7 @@ import { recordUsageMetrics } from '@/lib/platform-signals'
 import { noteEndUserActivity } from '@/lib/quota/kernel'
 import { isPlatformProbe } from '@/lib/security/platform-probe'
 import { getPlatformControls, recordSecurityEvent } from '@/lib/platform-controls'
-import { PAUSED_CODE, pausedDetails, pausedMessage } from '@/lib/projects/serving-state'
+import { pausedAnswer, pausedDetails, pausedMessage } from '@/lib/projects/serving-state'
 import { touchProjectActivity } from '@/lib/projects/activity'
 import jwt from 'jsonwebtoken'
 import { resolveJwtSecret } from '@/lib/services/jwtSecretManager'
@@ -283,12 +283,13 @@ export async function v1ApiMiddleware(
   // from the row this middleware already loaded. Reached directly only when a
   // request bypasses the runtime; in production the gate refuses it first.
   if (project.pausedAt) {
+    const paused = pausedAnswer(project.pauseReason)
     return {
       context: {} as V1ApiContext,
       response: createErrorResponse(
-        PAUSED_CODE,
+        paused.code,
         pausedMessage(project.pauseReason),
-        503,
+        paused.status,
         pausedDetails(projectId, { pausedAt: project.pausedAt, reason: project.pauseReason }),
       ),
     }

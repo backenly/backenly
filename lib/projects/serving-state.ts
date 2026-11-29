@@ -232,8 +232,8 @@ export function invalidateProjectServingState(projectId: string): void {
 // ── The paused answer, one contract for every door ───────────────────────────
 //
 // The runtime gate, the Next-owned v1 middleware, MCP and the storage download
-// route all refuse a paused project, and a client must see the same body from
-// each. The message says the API is paused and nothing more: a public file
+// route all refuse a paused project, and a client must see the same body, code
+// and status from each (pausedAnswer). The message says the API is paused and nothing more: a public file
 // served straight from a CDN is not stopped by a pause, so this must not
 // suggest the project's files went offline or became private.
 
@@ -245,19 +245,40 @@ export const PAUSED_MESSAGE =
 
 /**
  * The pause a deletion sets (lib/projects/deletion.ts): the project is kept for
- * seven days and then removed for good. Every door answers it with the same
- * PROJECT_PAUSED code, so a client that stops on a pause stops here too; only
- * the words, and where its owner goes, differ.
+ * seven days and then removed for good. Every door refuses it as it refuses any
+ * paused project, with its own code and status (pausedAnswer below).
  */
 export const DELETED_PAUSE_REASON = 'deleted'
+
+/**
+ * What a deleted project's API answers with: PROJECT_DELETED and 410 Gone.
+ *
+ * It answered as any pause does, 503 PROJECT_PAUSED, with words saying it was
+ * deleted (production QA, 2026-11-27). A 503 says "try again later", so a
+ * client kept retrying a project that no retry brings back, and the code named
+ * a pause the owner could not resume. The console already calls this
+ * PROJECT_DELETED (app/api/projects/[id]/route.ts). An inactivity pause stays
+ * 503 PROJECT_PAUSED: that one ends when its owner resumes it.
+ */
+export const DELETED_CODE = 'PROJECT_DELETED'
+export const DELETED_STATUS = 410
+export const PAUSED_STATUS = 503
+
+/** The code and HTTP status a paused project is refused with, by why it is paused. */
+export function pausedAnswer(reason: string | null | undefined): { code: string; status: number } {
+  return reason === DELETED_PAUSE_REASON
+    ? { code: DELETED_CODE, status: DELETED_STATUS }
+    : { code: PAUSED_CODE, status: PAUSED_STATUS }
+}
 
 export const DELETED_MESSAGE =
   'This project was deleted. Its owner can restore it from the dashboard until it is removed for good, 7 days after it was deleted.'
 
 /**
  * The pause a move to a database of its own sets for its few minutes
- * (lib/data-plane/tenancy-migration.ts): every door answers PROJECT_PAUSED,
- * as for any pause, and the project serves again by itself when the move ends.
+ * (lib/data-plane/tenancy-migration.ts): every door answers 503 PROJECT_PAUSED,
+ * as for an inactivity pause, and the project serves again by itself when the
+ * move ends.
  */
 export const MIGRATING_PAUSE_REASON = 'migrating'
 
