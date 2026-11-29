@@ -32,7 +32,8 @@ jest.mock('jose', () => ({ jwtVerify: jest.fn(async () => ({ payload: {} })) }))
 import type { Metadata } from 'next'
 import { NextRequest } from 'next/server'
 import { middleware } from '@/middleware'
-import robots from '@/app/robots'
+import { GET as robotsTxt } from '@/app/robots.txt/route'
+import { AI_CRAWLERS, CONTENT_SIGNAL, DISALLOWED, renderRobotsTxt, robotsGroups } from '@/lib/seo/robots'
 import sitemap from '@/app/sitemap'
 import { COMPARISON_SLUGS } from '@/app/comparisons/data'
 import { DOC_SLUGS, DOCS_UPDATED } from '@/app/docs/content'
@@ -126,8 +127,9 @@ describe('pages that are not for search results', () => {
 // ── robots.txt ────────────────────────────────────────────────────────────────
 
 describe('robots.txt', () => {
-  const rules = robots().rules as { userAgent: string; allow: string; disallow: string[] }[]
-  const disallowed = rules.flatMap((r) => r.disallow)
+  const groups = robotsGroups()
+  const disallowed = groups.flatMap((g) => g.disallow)
+  const text = renderRobotsTxt()
 
   it('lets crawlers fetch what a page needs to render', () => {
     expect(disallowed).not.toContain('/_next/')
@@ -138,12 +140,41 @@ describe('robots.txt', () => {
     expect(disallowed).not.toContain('/report/')
   })
 
-  it('keeps the console and the API out', () => {
-    expect(disallowed).toEqual(expect.arrayContaining(['/app/', '/api/', '/admin/']))
+  it('keeps the console and the API out, for every crawler', () => {
+    // A crawler that matches a named group ignores `*` (RFC 9309), so a named
+    // group without the disallows would open the console to it.
+    for (const g of groups) expect(g.disallow).toEqual(expect.arrayContaining(['/app/', '/api/', '/admin/']))
+  })
+
+  it('names the AI search, assistant and training crawlers, and allows them', () => {
+    const named = groups.filter((g) => !g.userAgents.includes('*')).flatMap((g) => g.userAgents)
+    for (const token of ['OAI-SearchBot', 'ChatGPT-User', 'GPTBot', 'Claude-SearchBot', 'Claude-User', 'ClaudeBot', 'PerplexityBot', 'Google-Extended', 'Applebot-Extended', 'Bingbot', 'CCBot']) {
+      expect(named).toContain(token)
+    }
+    expect(named).toEqual(AI_CRAWLERS.flatMap((c) => c.tokens))
+    for (const g of groups) expect(g.allow).toEqual(['/'])
+  })
+
+  it('names each crawler once', () => {
+    const all = groups.flatMap((g) => g.userAgents)
+    expect(new Set(all.map((t) => t.toLowerCase())).size).toBe(all.length)
+  })
+
+  it('renders RFC 9309 groups: user-agent lines, then their rules', () => {
+    expect(text).toContain('User-agent: *\nAllow: /\n' + DISALLOWED.map((p) => `Disallow: ${p}`).join('\n'))
+    expect(text).toContain('User-agent: OAI-SearchBot\nUser-agent: ChatGPT-User\n')
+    expect(text.match(/^Content-Signal: (.*)$/gm)).toEqual(groups.map(() => `Content-Signal: ${CONTENT_SIGNAL}`))
+    expect(CONTENT_SIGNAL).toBe('search=yes, ai-input=yes, ai-train=yes')
   })
 
   it('points at the sitemap', () => {
-    expect(robots().sitemap).toBe(`${SITE_URL}/sitemap.xml`)
+    expect(text.trimEnd().split('\n').pop()).toBe(`Sitemap: ${SITE_URL}/sitemap.xml`)
+  })
+
+  it('is served as plain text', async () => {
+    const res = robotsTxt()
+    expect(res.headers.get('content-type')).toBe('text/plain; charset=utf-8')
+    expect(await res.text()).toBe(text)
   })
 })
 
