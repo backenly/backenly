@@ -819,12 +819,12 @@ export function buildDispatchable(): McpToolDescriptor[] {
       'on it can use it, and never removed. Bare table names. Anything else is refused with the tool to use. All ' +
       'statements are checked before any runs; one that fails while running stops it, and the answer lists ' +
       '`applied` (in effect: do not replay) and `remaining`. Every table gets id, "createdAt", "updatedAt" and ' +
-      '"deleted_at"; a declared id, created_at or updated_at gives way to them. On production, dropping a column, a ' +
-      'constraint or a unique index, or changing a type, waits for a person (status "awaiting_approval"; poll ' +
+      '"deleted_at"; a declared id, created_at or updated_at gives way to them. On production, dropping a table (a ' +
+      'lone DROP TABLE), a column, a constraint or a unique index, or changing a type, waits for a person (status ' +
+      '"awaiting_approval"; poll ' +
       'check_approval). With branchId it changes that preview branch only, an extension excepted; protected ' +
       'production refuses a migration without a branchId (BRANCH_REQUIRED). Rows: db_insert / db_update / ' +
-      'db_delete. Dropping a table: send DROP TABLE <name> on its own, on production; it waits for a person ' +
-      `("awaiting_approval") and uses no AI credits. ${docsPointer('database')}`,
+      `db_delete. ${docsPointer('database')}`,
     inputSchema: {
       type: 'object',
       properties: {
