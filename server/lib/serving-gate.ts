@@ -14,7 +14,7 @@
 import type { NextFunction, Request, Response } from 'express'
 import {
   getProjectServingState,
-  PAUSED_CODE,
+  pausedAnswer,
   pausedMessage,
   pausedDetails,
 } from '@/lib/projects/serving-state'
@@ -59,11 +59,14 @@ export async function refuseUnlessServing(res: Response, projectId: string): Pro
       sendError(res, ErrorCodes.FORBIDDEN, LOCKED_MESSAGE, 503)
       return true
 
-    case 'paused':
+    case 'paused': {
       // No Retry-After: nothing changes until the owner resumes it, and a
-      // client that backs off and retries would only keep asking.
-      sendError(res, PAUSED_CODE, pausedMessage(state.reason), 503, pausedDetails(projectId, state))
+      // client that backs off and retries would only keep asking. A deleted
+      // project is 410 PROJECT_DELETED, which no client reads as "try again".
+      const { code, status } = pausedAnswer(state.reason)
+      sendError(res, code, pausedMessage(state.reason), status, pausedDetails(projectId, state))
       return true
+    }
 
     case 'unavailable':
       res.setHeader('Retry-After', '5')

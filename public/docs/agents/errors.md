@@ -16,7 +16,8 @@ Every tool and route answers failures as JSON: `{ ok: false, error, code }`, oft
 | `SERVICE_KEY_REQUIRES_HUMAN` | `create_api_key` was asked for a service-role key, which bypasses row-level security | Ask your human to create an Admin key in Settings → API keys and put it in the server's environment, not this conversation |
 | `DESTRUCTIVE_NEEDS_APPROVAL` | A destructive tool was called directly | Use the section tool's action, which parks it for approval (`autonomy`) |
 | `INVALID_KEY` / `NO_AUTH` | The key is missing, wrong or revoked | Ask your human for a new key from Connect → Agents |
-| `PROJECT_PAUSED` | The project is paused | Your human resumes it in the dashboard |
+| `PROJECT_PAUSED` | The project is paused (503) | Your human resumes it in the dashboard |
+| `PROJECT_DELETED` | The project was deleted (410). It is kept for 7 days, then removed for good | Do not retry. Your human can restore it from the Projects page until then |
 | `PRESENCE_METADATA_TOO_LARGE` | Presence metadata is over 4 KB as JSON (413) | Keep it to small display fields, such as a name or an avatar URL, and send it again |
 | `UNKNOWN_ACTION` | A section tool got an action it does not have | The response lists `supported` |
 | `UNKNOWN_PARAMS` | An argument the tool does not take | The response lists `unsupported` and `supported` |
