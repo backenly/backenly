@@ -152,7 +152,7 @@ async function handleInitiate(request: NextRequest, context: { projectId: string
     })
   }
   // The bucket says who may upload into it, before anything is started.
-  const uploadRuleCheck = requireUploadRule(context, bucketRecord)
+  const uploadRuleCheck = await requireUploadRule(context, bucketRecord)
   if (uploadRuleCheck) return uploadRuleCheck
   // The file follows its bucket unless the upload says otherwise, and never past
   // it (lib/storage/access-policy.ts).
@@ -312,7 +312,7 @@ async function handleUploadChunk(request: NextRequest, uploadId: string, partNum
   if (notYours) return notYours
   // The bucket's rule as it is now: one changed to server_only since the
   // upload started takes no more parts from an end user.
-  const uploadRuleCheck = requireUploadRule(caller, fileRecord.bucket)
+  const uploadRuleCheck = await requireUploadRule(caller, fileRecord.bucket)
   if (uploadRuleCheck) return uploadRuleCheck
 
   const chunkBuffer = Buffer.from(await request.arrayBuffer())
@@ -379,7 +379,7 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
   if (notYours) return notYours
   // Completing puts the file in its bucket, so the bucket's rule as it is now
   // decides, as it did for each part.
-  const uploadRuleCheck = requireUploadRule(caller, fileRecord.bucket)
+  const uploadRuleCheck = await requireUploadRule(caller, fileRecord.bucket)
   if (uploadRuleCheck) return uploadRuleCheck
 
   const meta: any = fileRecord.metadata || {}

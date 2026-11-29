@@ -7,7 +7,8 @@ import { validateProjectOwnership } from '@/lib/tenant/isolation'
 import { canAdministerProject, canWriteProject } from '@/lib/edition/guard'
 import { prisma } from '@/lib/db'
 import { runMutation, mutationHttpStatus } from '@/lib/ai/build-runtime/mutate'
-import { UPLOAD_RULES, isUploadRule, uploadRuleOf } from '@/lib/storage/upload-access'
+import { isUploadRule, unknownRuleWords, uploadListOf, uploadRuleOf } from '@/lib/storage/upload-access'
+import { checkUploadList, listCheckRefusal } from '@/lib/storage/upload-list'
 
 // GET /api/storage/buckets/[bucketId] — Get bucket info + stats
 export async function GET(request: NextRequest, props: { params: Promise<{ bucketId: string }> }) {
@@ -137,12 +138,21 @@ export async function PATCH(request: NextRequest, props: { params: Promise<{ buc
           { status: 400 },
         )
       }
-      // Who may upload into it (lib/storage/upload-access.ts).
+      // Who may upload into it (lib/storage/upload-access.ts). A rule that
+      // names a list is refused here when the project has no such table or
+      // column, instead of refusing every upload afterwards.
       if (uploads !== undefined && !isUploadRule(uploads)) {
-        return NextResponse.json(
-          { error: `Invalid uploads. Must be one of: ${UPLOAD_RULES.join(', ')}` },
-          { status: 400 },
-        )
+        return NextResponse.json({ error: unknownRuleWords(uploads), code: 'UNKNOWN_UPLOADS_RULE' }, { status: 400 })
+      }
+      const uploadList = uploadListOf(uploads)
+      if (uploadList) {
+        const check = await checkUploadList(projectId, uploadList)
+        if (check.ok === false) {
+          return NextResponse.json(
+            { error: listCheckRefusal(uploadList, check.reason), code: 'UPLOAD_LIST_NOT_FOUND' },
+            { status: 422 },
+          )
+        }
       }
 
       const derivedIsPublic =
