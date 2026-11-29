@@ -280,13 +280,16 @@ describe('the pooler entrypoint renders', () => {
   })
 
   it('without printing any secret, and keeps no file', () => {
-    const before = fs.readdirSync(os.tmpdir()).length
-    const result = check(valid())
+    // The check makes its files with mktemp, under TMPDIR. Give it a directory of its own: the shared temporary
+    // directory also holds whatever other test files, running at the same time in other workers, create there.
+    const tmp = fs.mkdtempSync(path.join(work, 'tmpdir-'))
+    const result = check({ ...valid(), TMPDIR: tmp })
+    expect(result.status).toBe(0)
     for (const secret of SECRETS()) {
       expect(result.stdout).not.toContain(secret)
       expect(result.stderr).not.toContain(secret)
     }
-    expect(fs.readdirSync(os.tmpdir()).length).toBeLessThanOrEqual(before)
+    expect(fs.readdirSync(tmp)).toEqual([])
   })
 })
 
