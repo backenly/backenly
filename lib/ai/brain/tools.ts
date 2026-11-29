@@ -605,15 +605,18 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     ['provider']),
   fn('create_bucket',
     'Create a storage bucket for file uploads. Only the app\'s server (a service-role key) can upload into it unless ' +
-    'uploads is signed_in: pass that for files the app\'s users upload, such as profile photos or attachments.',
+    'uploads is signed_in: pass that for files the app\'s users upload, such as profile photos or attachments. ' +
+    'When only some users upload from the app, such as admins adding product photos, pass listed:<table>.<column> ' +
+    'naming the table that lists them, such as listed:admins.user_id.',
     {
       bucketName: { type: 'string' },
       isPublic: { type: 'boolean' },
       uploads: {
         type: 'string',
-        enum: ['signed_in', 'server_only'],
         description:
           'Who may upload. signed_in: any signed-in user of the app (each changes only their own files). ' +
+          'listed:<table>.<column>: only signed-in users with a row in that table of this project, their id in that ' +
+          'column, such as listed:admins.user_id; the table and column must exist. ' +
           'server_only: only your server, with a service-role key. Default server_only.',
       },
     },
@@ -742,7 +745,9 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
       },
       role: {
         type: 'string',
-        description: 'Database role the policy is recorded against. Defaults to `authenticated`.',
+        description:
+          'Who the rule is written for, recorded with it: `authenticated` (default) or `anon`. With `anon` only ' +
+          '`select` is accepted: a signed-out caller never writes, so use a function for that.',
       },
     },
     ['tableName']),
@@ -987,7 +992,7 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     '(`import { db, verifyToken } from \'@backenly/functions\'`, `export async function POST(request) { … return Response.json(body) }`) served at /api/v1/{projectId}/fn/{name}. ' +
     'Every other trigger takes a sandbox body: statements using ctx.db, ctx.http, ctx.log, ctx.integrations.<provider>, ctx.env.KEY and ctx.auth.createSession(userId), ' +
     'receiving `event`, optionally returning a value. The code is checked by the runtime that will run it and refused with the reason if it cannot run; ' +
-    'keys written into it are refused. Deploying a name that exists replaces its code (no version history is kept). ' +
+    'keys written into it are refused. Deploying a name that exists replaces its code (History keeps the code it replaced). ' +
     `Source is limited to 64 KB. Test it with invoke_ai_function and read runs with list_ai_function_logs.`,
     {
       name: { type: 'string', description: 'The function\'s name, as requested or as deployed (lowercase kebab-case).' },
@@ -1366,12 +1371,15 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     ['bucketName', 'policy']),
   fn('set_bucket_uploads',
     'Set who may upload into a bucket. signed_in: any signed-in user of the app may upload, and each changes only ' +
-    'their own files (profile photos, attachments). server_only: only your server, with a service-role key; the ' +
+    'their own files (profile photos, attachments). listed:<table>.<column>: only the signed-in users with a row in ' +
+    'that table of this project, their id in that column, such as listed:admins.user_id (admins adding product ' +
+    'photos from the app); the table and column must exist, and the user is looked up at every upload. ' +
+    'server_only: only your server, with a service-role key; the ' +
     'project\'s team can still upload from the console (product photos, downloads). Applies from the next upload. ' +
     'Who may READ the files is the access policy (set_bucket_policy).',
     {
       bucketName: { type: 'string' },
-      uploads: { type: 'string', enum: ['signed_in', 'server_only'] },
+      uploads: { type: 'string', description: 'signed_in, listed:<table>.<column> (such as listed:admins.user_id) or server_only.' },
     },
     ['bucketName', 'uploads']),
   fn('delete_bucket',
@@ -2469,7 +2477,7 @@ export async function dispatchTool(
         // is what several other platforms use, and guessing it produced four
         // straight 404s that read as "storage has no runtime". A bucket is a
         // PARAMETER here, never a path segment.
-        '- **Storage — buckets are a parameter, not a path segment.** There is no `/storage/<bucket>/…` route. The real endpoints: `POST /storage/upload` (multipart: `file`, `bucket`, `path`, `isPublic`) · `POST /storage/signed-upload` `{ bucket, path, contentType }` for direct-to-S3 · `POST /storage/confirm-upload` after a signed upload · `POST /storage/upload-multipart` for large files · `GET /storage/files?bucket=&prefix=` · `GET|DELETE /storage/files/<fileId>`. Works on an unpublished project. A signed-in user uploads only into a bucket whose uploads are signed_in (otherwise UPLOADS_SERVER_ONLY); a service-role key uploads into any bucket. Create each bucket before the app uploads into it: an upload creates only the default bucket, or, from your server, the bucket it names.',
+        '- **Storage — buckets are a parameter, not a path segment.** There is no `/storage/<bucket>/…` route. The real endpoints: `POST /storage/upload` (multipart: `file`, `bucket`, `path`, `isPublic`) · `POST /storage/signed-upload` `{ bucket, path, contentType }` for direct-to-S3 · `POST /storage/confirm-upload` after a signed upload · `POST /storage/upload-multipart` for large files · `GET /storage/files?bucket=&prefix=` · `GET|DELETE /storage/files/<fileId>`. Works on an unpublished project. A signed-in user uploads only into a bucket whose uploads are signed_in, or listed:<table>.<column> when that table has a row for them (otherwise UPLOADS_SERVER_ONLY or UPLOADS_LISTED_ONLY); a service-role key uploads into any bucket. Create each bucket before the app uploads into it: an upload creates only the default bucket, or, from your server, the bucket it names.',
         '- Any /api/v1 path with no handler answers with JSON `{ error, code: "ROUTE_NOT_FOUND", availableRoutes }` — if you get one, the response names the routes that do exist. Never retry the same shape.',
         '',
         '## 5. Operations that need a human (and how to get them done)',
@@ -3765,7 +3773,17 @@ export async function dispatchTool(
                   'ask the person to rotate it in Connect → Postgres, which gives it a password that does.',
               ]
             : []),
-          ...(typeof status.connectionLimit === 'number' ? [`Each login may hold ${status.connectionLimit} connections at once on this project's plan.`] : []),
+          ...(typeof status.connectionLimit === 'number'
+            ? [
+                `Each login may hold ${status.connectionLimit} connections at once on this project's plan.` +
+                  // What the number covers through the pooler: each port has its own share of it.
+                  (status.connectionShares &&
+                  status.pooler &&
+                  status.connectionShares.session + status.connectionShares.transaction === status.connectionLimit
+                    ? ` ${status.connectionShares.session} of them on port ${status.pooler.sessionPort} (sessions) and ${status.connectionShares.transaction} on port ${status.pooler.transactionPort} (transactions): using one port never takes from the other, and a second session on port ${status.pooler.sessionPort} beyond its share waits for one to close.`
+                    : ''),
+              ]
+            : []),
           mode === 'READ_ONLY'
             ? 'SELECT-only — safe for inspection, EXPLAIN, BI, and pg_dump (run pg_dump with --enable-row-security; the returned pgDumpCommand includes it). It cannot mutate anything.'
             : c.schemaChanges === 'allowed'

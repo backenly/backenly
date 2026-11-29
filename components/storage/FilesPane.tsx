@@ -21,7 +21,6 @@ import type { StorageBucket, StorageFile } from '@/lib/api/storage'
 import { FileTypeIcon } from './parts'
 import {
   POLICY_WORDS,
-  UPLOAD_WORDS,
   absoluteUrl,
   downloadFile,
   filesWord,
@@ -31,6 +30,7 @@ import {
   uploaderLabel,
   uploaderTitle,
   uploadsOf,
+  uploadsShort,
 } from './format'
 
 export interface FilesPaneProps {
@@ -191,10 +191,10 @@ export function FilesPane(props: FilesPaneProps) {
               onClick={onEditUploads}
               className={`rounded-[4px] text-zinc-300 underline decoration-white/20 underline-offset-[3px] transition-colors duration-150 hover:text-white hover:decoration-white/50 ${FOCUS}`}
             >
-              Upload access: {UPLOAD_WORDS[uploadRule].short}
+              Upload access: {uploadsShort(uploadRule)}
             </button>
           ) : (
-            <>Upload access: {UPLOAD_WORDS[uploadRule].short}</>
+            <>Upload access: {uploadsShort(uploadRule)}</>
           )}
         </span>
       )}
