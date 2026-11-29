@@ -222,7 +222,7 @@ const MCP_TEXT: Record<string, { description: string; args: Record<string, strin
       'Commands you do not name stay as they are; naming a subset while a FOR ALL policy exists is refused. A ' +
       'predicate may use this table\'s columns, backenly_jwt_claim(\'sub\') (the end-user\'s id), comparisons, ' +
       'AND/OR/NOT, IN, IS NULL, casts and pure functions, and reach a parent row only via EXISTS (SELECT 1 FROM parent ' +
-      'p WHERE p.id = this_table.parent_id AND …). USING: rows a command may target; CHECK: rows it may produce. Give ' +
+      'p WHERE p.id = this_table.parent_id AND …), whose WHERE may hold another EXISTS of the same form. USING: rows a command may target; CHECK: rows it may produce. Give ' +
       `CHECK whenever writing is narrower than reading. ${docsPointer('database')}`,
     args: {
       tableName: 'The table.',

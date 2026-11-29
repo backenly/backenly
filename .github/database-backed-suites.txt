@@ -2401,6 +2401,12 @@ tests/integration/grant-tables-on-every-path.spec.ts
 # looks like the old self-join is listed in both modes and never removed. A
 # provisioned project, the real executor, route and change ledger.
 tests/integration/teams-tables-access.spec.ts
+# A custom rule may nest one EXISTS inside another. The text the validator
+# emits is installed as a real policy and PostgreSQL is asked who sees which
+# rows: an order's owner or an admin, and a member of the order's team (the
+# nested clause reads the row the outer one found). A role row-level security
+# binds, a real schema and policy.
+tests/integration/rls-nested-exists-in-postgres.spec.ts
 
 # A rule Backenly guessed from a name, which the request did not ask for, is
 # found on a table made before #654 (UNIQUE on an email column, a CHECK list on
