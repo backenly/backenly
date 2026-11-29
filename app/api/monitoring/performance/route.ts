@@ -6,6 +6,9 @@ import { getPerformanceBreakdown } from '@/lib/services/metrics'
 import { z } from 'zod'
 import { canAccessProject } from '@/lib/edition/guard'
 
+/** The name the console reads a row's subject by, for each source. */
+const SUBJECT_FIELD = { api: 'endpoint', function: 'function', database: 'database' } as const
+
 const querySchema = z.object({
   timeRange: z.enum(['1h', '24h', '7d', '30d']).default('24h'),
   source: z.enum(['api', 'function', 'database']).default('api'),
@@ -38,27 +41,16 @@ export const GET = withAuth(async (request: NextRequest, { user }) => {
       parsed.projectId
     )
 
-    // Format response to match UI expectations
-    const formatted = breakdown.map((item) => {
-      const result: any = {
-        requests: item.requests,
-        avgResponseTime: item.avgResponseTime,
-        errorRate: item.errorRate,
-        p95: item.p95,
-        p99: item.p99,
-      }
-
-      // Add source-specific field
-      if (parsed.source === 'api') {
-        result.endpoint = item.id
-      } else if (parsed.source === 'function') {
-        result.function = item.id
-      } else if (parsed.source === 'database') {
-        result.database = item.id
-      }
-
-      return result
-    })
+    // Every measure the breakdown has, with its subject under the name the
+    // console reads it by. Copied field by field, this left out
+    // clientErrorRate when the breakdown gained it, so the endpoint table read
+    // 0% client errors for routes that had answered nothing but 401 and 404
+    // (production QA, 2026-11-21). A measure added to the breakdown now
+    // reaches the console without this route being told.
+    const formatted = breakdown.map(({ id, ...measures }) => ({
+      ...measures,
+      [SUBJECT_FIELD[parsed.source]]: id,
+    }))
 
     return NextResponse.json({
       success: true,
