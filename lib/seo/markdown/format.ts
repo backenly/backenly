@@ -59,11 +59,16 @@ export function code(language: string, body: string): string {
   return `${fence}${language}\n${body.replace(/\n+$/, '')}\n${fence}`
 }
 
+/**
+ * One table cell. Backslashes are escaped before pipes: otherwise a cell that
+ * already holds `\|` becomes `\\|`, an escaped backslash followed by a column
+ * break, and the row splits.
+ */
 function cell(text: string): string {
-  return absolute(text).replace(/\|/g, '\\|').replace(/\r?\n/g, ' ')
+  return absolute(text).replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ')
 }
 
-/** A GitHub-flavoured table. Pipes and newlines inside cells are escaped. */
+/** A GitHub-flavoured table. Backslashes, pipes and newlines inside cells are escaped. */
 export function table(columns: readonly string[], rows: readonly (readonly string[])[]): string {
   const head = `| ${columns.map(cell).join(' | ')} |`
   const rule = `| ${columns.map(() => '---').join(' | ')} |`

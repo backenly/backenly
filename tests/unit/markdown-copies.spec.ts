@@ -135,6 +135,18 @@ describe('which pages have a copy', () => {
   })
 })
 
+describe('table cells', () => {
+  it('keep a row whole whatever the cell holds: pipes, backslashes before pipes, newlines', () => {
+    const md = table(['a', 'b'], [['x | y', 'ends in \\|'], ['two\nlines', 'C:\\path']])
+    const rows = md.split('\n')
+    expect(rows).toHaveLength(4)
+    // Every unescaped pipe is a column edge: three per row of two columns.
+    for (const row of rows) expect(row.match(/(?<!\\)(?:\\\\)*\|/g)).toHaveLength(3)
+    expect(rows[2]).toBe('| x \\| y | ends in \\\\\\| |')
+    expect(rows[3]).toBe('| two lines | C:\\\\path |')
+  })
+})
+
 describe('what counts as asking for Markdown', () => {
   it.each([
     ['text/markdown', true],
