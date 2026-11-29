@@ -95,6 +95,12 @@ export interface EvolutionReport {
   serviceExtractionCandidates: ServiceCandidate[]
   techDebt: TechDebtItem[]
   scalingRecommendations: string[]
+  /**
+   * Proposal types this scan could neither support nor rule out, because what
+   * they rest on could not be read. An open proposal of one of these types is
+   * left as it stands: not refreshed, and not withdrawn.
+   */
+  undecidedTypes?: string[]
 }
 
 // ── Stage classifier ──────────────────────────────────────────────────────────
@@ -237,12 +243,103 @@ function computeNextStageRequirements(
   }
 }
 
+// ── What the catalog says about the tables a proposal names ───────────────────
+//
+// A proposal's statement is handed to the project's owner to run through
+// apply_migration (lib/core/fix-actions.ts, getManualRemediationHint), so it
+// has to be a statement that runs. The composite-index proposal was a fixed
+// template instead: (user_id, created_at DESC) for the project's first five
+// tables, whatever columns they had, on a table name written with a literal
+// "${schemaName}" in front of it. Backenly's own tables call the column
+// "createdAt", most tables have no user_id, and apply_migration takes neither
+// a schema-qualified name nor CONCURRENTLY inside its transaction, so the
+// statement could not run on any project (production QA, 2026-11-21).
+
+/** A table with an owner column and a creation time, and no index over the two. */
+export interface OwnedTimeline {
+  table: string
+  /** The owner column, as the table names it. */
+  owner: string
+  /** The creation-time column, as the table names it. */
+  created: string
+}
+
+/** The names an owner column goes by, likeliest first, compared in lower case. */
+const OWNER_COLUMNS = ['user_id', 'userid', 'owner_id', 'ownerid', 'author_id', 'authorid', 'created_by', 'createdby']
+/** The names a creation time goes by. */
+const CREATED_COLUMNS = ['created_at', 'createdat']
+/** Statements one proposal carries; more tables than this are counted, not listed. */
+const MAX_TIMELINE_INDEXES = 10
+/** The proposal those tables get. Its finding type is made from this title. */
+const TIMELINE_INDEX_TITLE = 'Add composite indexes on high-traffic query patterns'
+
+/** An identifier as apply_migration reads it: bare when plain and lower-case, quoted otherwise. */
+const migrationIdent = (name: string) => (/^[a-z_][a-z0-9_]*$/.test(name) ? name : `"${name.replace(/"/g, '""')}"`)
+
+/**
+ * The project's tables (those in `tableNames`) that have an owner column and a
+ * creation time and no valid index leading with the two, read from the live
+ * catalog of the project's database.
+ */
+export async function ownedTablesWithoutTimelineIndex(projectId: string, tableNames: string[]): Promise<OwnedTimeline[]> {
+  if (tableNames.length === 0) return []
+  const projectDbUrl = await projectDatabaseUrl(projectId)
+  const pool = new Pool({ connectionString: projectDbUrl, max: 2 })
+  try {
+    const found = await pool.query<{ table_name: string; owner: string; created: string }>(
+      `WITH named AS (
+         SELECT c.oid AS relid, c.relname::text AS table_name,
+                (SELECT a.attname::text FROM pg_attribute a
+                  WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped AND lower(a.attname) = ANY($2::text[])
+                  ORDER BY array_position($2::text[], lower(a.attname)), a.attnum LIMIT 1) AS owner,
+                (SELECT a.attname::text FROM pg_attribute a
+                  WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped AND lower(a.attname) = ANY($3::text[])
+                  ORDER BY array_position($3::text[], lower(a.attname)), a.attnum LIMIT 1) AS created
+           FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = $1 AND c.relkind = 'r' AND c.relname = ANY($4::text[])
+       )
+       SELECT table_name, owner, created
+         FROM named
+        WHERE owner IS NOT NULL AND created IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1
+              FROM pg_index i
+              JOIN pg_attribute first ON first.attrelid = i.indrelid AND first.attnum = i.indkey[0]
+              JOIN pg_attribute second ON second.attrelid = i.indrelid AND second.attnum = i.indkey[1]
+             WHERE i.indrelid = named.relid AND i.indisvalid
+               AND first.attname = named.owner AND second.attname = named.created)
+        ORDER BY table_name`,
+      [`workspace_${projectId}`, OWNER_COLUMNS, CREATED_COLUMNS, tableNames],
+    )
+    return found.rows.map((r) => ({ table: r.table_name, owner: r.owner, created: r.created }))
+  } finally {
+    await pool.end().catch(() => {})
+  }
+}
+
+/**
+ * The statements that give each of those tables its index, in the form
+ * apply_migration takes: the table by its bare name (a migration runs in the
+ * project's own schema), the columns as the table names them, and no
+ * CONCURRENTLY, which cannot run inside a migration's transaction.
+ */
+export function timelineIndexSql(timelines: OwnedTimeline[]): string {
+  return timelines
+    .slice(0, MAX_TIMELINE_INDEXES)
+    .map((t) => {
+      const name = `idx_${t.table}_${t.owner}_${t.created}`.toLowerCase().replace(/[^a-z0-9_]/g, '_').slice(0, 63)
+      return `CREATE INDEX IF NOT EXISTS ${name} ON ${migrationIdent(t.table)} (${migrationIdent(t.owner)}, ${migrationIdent(t.created)});`
+    })
+    .join('\n')
+}
+
 // ── Migration plan ────────────────────────────────────────────────────────────
 
-function buildMigrationPlan(
+export function buildMigrationPlan(
   stage: ArchStage,
   evidence: StageEvidence,
-  tableNames: string[],
+  timelines: OwnedTimeline[],
 ): MigrationStep[] {
   const steps: MigrationStep[] = []
 
@@ -251,13 +348,16 @@ function buildMigrationPlan(
     steps.push({
       priority: stage === 'mvp' ? 'soon' : 'immediate',
       title: 'Enable row-level security on user-owned tables',
-      description: 'Every table that stores per-user data should have RLS policies. Without them, any user can read all rows via the public API.',
+      // No statement: turning row-level security on with no rule hides every
+      // row from everyone, and a rule is not something a template can write.
+      // It came with ALTER TABLE … ENABLE ROW LEVEL SECURITY, which
+      // apply_migration refuses and which would have done exactly that.
+      description:
+        'Every table that stores per-user data should have RLS policies. Without them, any user can read all rows via the public API. ' +
+        'Ask your coding agent to add the rules with add_rls or set_rls.',
       category: 'security',
       effort: 'small',
       requiresApproval: false,
-      sqlFix: tableNames.slice(0, 3).map(t =>
-        `ALTER TABLE "\${schemaName}"."${t}" ENABLE ROW LEVEL SECURITY;`
-      ).join('\n'),
     })
   }
 
@@ -285,17 +385,26 @@ function buildMigrationPlan(
 
   // Growth → Scale: performance hardening
   if (stage === 'growth') {
-    steps.push({
-      priority: 'immediate',
-      title: 'Add composite indexes on high-traffic query patterns',
-      description: 'As row counts grow, queries without indexes will cause full table scans. Add (user_id, created_at DESC) on every user-owned table.',
-      category: 'performance',
-      effort: 'small',
-      requiresApproval: false,
-      sqlFix: tableNames.slice(0, 5).map(t =>
-        `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_${t}_user_created ON "\${schemaName}"."${t}" (user_id, created_at DESC) WHERE user_id IS NOT NULL;`
-      ).join('\n'),
-    })
+    // Proposed only for tables the catalog shows it fits: an owner column, a
+    // creation time, and no index over the two already. With none, there is
+    // nothing to propose.
+    if (timelines.length > 0) {
+      const listed = timelines.slice(0, MAX_TIMELINE_INDEXES)
+      const more = timelines.length - listed.length
+      steps.push({
+        priority: 'immediate',
+        title: TIMELINE_INDEX_TITLE,
+        description:
+          `As row counts grow, reading one user's rows in time order scans the whole table unless an index covers the owner and the creation time together. ` +
+          `${listed.length === 1 ? 'This table has' : 'These tables have'} both columns and no such index: ` +
+          `${listed.map((t) => `${t.table} (${t.owner}, ${t.created})`).join(', ')}` +
+          (more > 0 ? `, and ${more} more.` : '.'),
+        category: 'performance',
+        effort: 'small',
+        requiresApproval: false,
+        sqlFix: timelineIndexSql(timelines),
+      })
+    }
     steps.push({
       priority: 'soon',
       title: 'Add soft-delete pattern to core tables',
@@ -426,6 +535,11 @@ function detectServiceCandidates(tableNames: string[]): ServiceCandidate[] {
 
 // ── Tech debt detection ───────────────────────────────────────────────────────
 
+/** What a table with no row-level security rule is told to do about it. */
+export function noRlsFix(table: string): string {
+  return `No row-level security rule covers "${table}". Ask your coding agent to add the rules with add_rls or set_rls.`
+}
+
 async function detectTechDebt(
   projectId: string,
   tableNames: string[],
@@ -444,9 +558,11 @@ async function detectTechDebt(
         kind: 'no_rls',
         location: t,
         impact: 'high',
-        fix: `Enable RLS: ALTER TABLE "${schemaName}"."${t}" ENABLE ROW LEVEL SECURITY;`,
+        // Words, not a statement. It read ALTER TABLE "<schema>"."<table>"
+        // ENABLE ROW LEVEL SECURITY, which nothing the owner has can run and
+        // which, with no rule, would hide every row of the table.
+        fix: noRlsFix(t),
         autoFixable: false,
-        sqlFix: `ALTER TABLE "${schemaName}"."${t}" ENABLE ROW LEVEL SECURITY;`,
       })
     }
   }
@@ -505,8 +621,24 @@ export async function runArchitectureEvolution(projectId: string): Promise<Evolu
     }).catch(() => [] as Array<{ name: string }>)
     const tableNames = tableRows.map(t => t.name)
 
+    // Read only at the stage whose proposal needs it. A catalog that could not
+    // be read is not a catalog with no such table: the proposal is then neither
+    // made nor withdrawn, and one already open stays as it stands. Reading the
+    // failure as "none" would withdraw it now and file it again, with a new
+    // notification, on the next scan that could read.
+    let timelines: OwnedTimeline[] = []
+    const undecidedTypes: string[] = []
+    if (currentStage === 'growth') {
+      try {
+        timelines = await ownedTablesWithoutTimelineIndex(projectId, tableNames)
+      } catch (err: any) {
+        console.warn(`[ArchEvolution] Could not read the catalog for ${projectId}:`, err?.message)
+        undecidedTypes.push(archMigrationType(TIMELINE_INDEX_TITLE))
+      }
+    }
+
     const [migrationPlan, techDebt] = await Promise.all([
-      Promise.resolve(buildMigrationPlan(currentStage, evidence, tableNames)),
+      Promise.resolve(buildMigrationPlan(currentStage, evidence, timelines)),
       detectTechDebt(projectId, tableNames, evidence),
     ])
 
@@ -535,6 +667,7 @@ export async function runArchitectureEvolution(projectId: string): Promise<Evolu
       serviceExtractionCandidates,
       techDebt,
       scalingRecommendations,
+      undecidedTypes,
     }
   } catch (err: any) {
     console.warn(`[ArchEvolution] Failed for ${projectId}:`, err?.message)
@@ -565,11 +698,10 @@ export function archDebtType(kind: string, location: string): string {
 }
 
 /**
- * The arch finding types the CURRENT evidence supports — a deterministic
- * re-run of the evolution engine's evidence pass (cheap SQL, no LLM).
+ * The arch finding types a scan leaves standing: those its evidence supports,
+ * and those it could not decide (EvolutionReport.undecidedTypes).
  */
-export async function computeValidArchTypes(projectId: string): Promise<Set<string>> {
-  const report = await runArchitectureEvolution(projectId)
+function standingArchTypes(report: EvolutionReport): Set<string> {
   return new Set<string>([
     ...report.migrationPlan
       .filter(s => s.priority === 'immediate')
@@ -577,7 +709,16 @@ export async function computeValidArchTypes(projectId: string): Promise<Set<stri
     ...report.techDebt
       .filter(d => d.impact === 'high')
       .map(d => archDebtType(d.kind, d.location)),
+    ...(report.undecidedTypes ?? []),
   ])
+}
+
+/**
+ * The arch finding types the CURRENT evidence supports — a deterministic
+ * re-run of the evolution engine's evidence pass (cheap SQL, no LLM).
+ */
+export async function computeValidArchTypes(projectId: string): Promise<Set<string>> {
+  return standingArchTypes(await runArchitectureEvolution(projectId))
 }
 
 /**
@@ -631,112 +772,139 @@ export async function runAndStoreArchitectureEvolution(
   userId: string,
 ): Promise<void> {
   try {
-    const report = await runArchitectureEvolution(projectId)
-
-    const immediateSteps = report.migrationPlan.filter(s => s.priority === 'immediate')
-    const highDebt = report.techDebt.filter(d => d.impact === 'high')
-
-    const validTypes = new Set<string>([
-      ...immediateSteps.map(s => archMigrationType(s.title)),
-      ...highDebt.map(d => archDebtType(d.kind, d.location)),
-    ])
-
-    // Withdraw stale proposals before the "nothing new" return so they clear
-    // even when this scan produces none.
-    await withdrawUnsupportedArchFindings(projectId, validTypes)
-
-    if (immediateSteps.length === 0 && highDebt.length === 0) return
-
-    // Dedup is one-shot per type across EVERY status — dedup against 'open'
-    // alone duplicated any proposal that had moved to pending_approval, and
-    // re-created proposals the user had already dismissed or applied.
-    // Reaper-withdrawn rows are the exception (see withdrawUnsupportedArchFindings).
-    const existing = await prisma.healthFinding.findMany({
-      where: { projectId, type: { startsWith: ARCH_TYPE_PREFIX } },
-      select: { type: true, status: true, details: true },
-    }).catch(() => [])
-    const existingTypes = new Set(
-      existing
-        .filter(e => !(
-          e.status === 'dismissed' &&
-          (e.details as { withdrawnBy?: unknown } | null)?.withdrawnBy === 'evolution_reaper'
-        ))
-        .map(e => e.type),
-    )
-
-    const toCreate: any[] = []
-
-    for (const step of immediateSteps) {
-      const type = archMigrationType(step.title)
-      if (!existingTypes.has(type)) {
-        toCreate.push({
-          projectId,
-          type,
-          severity: 'warning',
-          details: {
-            title: step.title,
-            description: step.description,
-            source: 'architecture_evolution',
-            stage: report.currentStage,
-            category: step.category,
-            effort: step.effort,
-            requiresApproval: step.requiresApproval,
-            sqlFix: step.sqlFix ?? null,
-            detectedAt: report.scannedAt,
-          },
-          status: 'open',
-          autoFixed: false,
-        })
-      }
-    }
-
-    for (const debt of highDebt) {
-      const type = archDebtType(debt.kind, debt.location)
-      if (!existingTypes.has(type)) {
-        toCreate.push({
-          projectId,
-          type,
-          severity: 'warning',
-          details: {
-            title: `Tech debt: ${debt.kind} on ${debt.location}`,
-            description: debt.fix,
-            source: 'architecture_evolution',
-            kind: debt.kind,
-            location: debt.location,
-            autoFixable: debt.autoFixable,
-            sqlFix: debt.sqlFix ?? null,
-            detectedAt: report.scannedAt,
-          },
-          status: 'open',
-          autoFixed: false,
-        })
-      }
-    }
-
-    if (toCreate.length > 0) {
-      await prisma.healthFinding.createMany({ data: toCreate, skipDuplicates: true }).catch(() => {})
-
-      await prisma.platformNotification.create({
-        data: {
-          userId,
-          projectId,
-          type: 'architecture_evolution',
-          title: `Architecture evolution: ${report.stageLabel}`,
-          body: immediateSteps[0]?.title ?? `Your backend is at ${report.stageLabel} stage`,
-          metadata: {
-            currentStage: report.currentStage,
-            nextStage: report.nextStage,
-            immediateActions: immediateSteps.length,
-            techDebtItems: highDebt.length,
-            source: 'architecture_evolution',
-          },
-          read: false,
-        } as any,
-      }).catch(() => {})
-    }
-
-    console.log(`[ArchEvolution] project=${projectId} stage=${report.currentStage} immediate=${immediateSteps.length} debt=${highDebt.length}`)
+    await recordArchitectureEvolution(projectId, userId, await runArchitectureEvolution(projectId))
   } catch (err: any) {
     console.warn(`[ArchEvolution] Store failed for ${projectId}:`, err?.message)
   }
+}
+
+/**
+ * Record what one scan found: withdraw the proposals it no longer supports,
+ * bring the ones still open up to date with it, and file the new ones with one
+ * notification. Separate from the scan so that what is recorded can be pinned
+ * against real rows without a project that has grown to the stage in question.
+ */
+export async function recordArchitectureEvolution(
+  projectId: string,
+  userId: string,
+  report: EvolutionReport,
+): Promise<void> {
+  const immediateSteps = report.migrationPlan.filter(s => s.priority === 'immediate')
+  const highDebt = report.techDebt.filter(d => d.impact === 'high')
+
+  // Withdraw stale proposals before the "nothing new" return so they clear
+  // even when this scan produces none.
+  await withdrawUnsupportedArchFindings(projectId, standingArchTypes(report))
+
+  if (immediateSteps.length === 0 && highDebt.length === 0) return
+
+  // Dedup is one-shot per type across EVERY status — dedup against 'open'
+  // alone duplicated any proposal that had moved to pending_approval, and
+  // re-created proposals the user had already dismissed or applied.
+  // Reaper-withdrawn rows are the exception (see withdrawUnsupportedArchFindings).
+  const existing = await prisma.healthFinding.findMany({
+    where: { projectId, type: { startsWith: ARCH_TYPE_PREFIX } },
+    select: { id: true, type: true, status: true, details: true },
+  }).catch(() => [])
+
+  // A proposal still open keeps its row and takes this scan's words and
+  // statement. What it names changes as the schema does (which tables still
+  // lack the index), and a row written before the statement was read from the
+  // catalog carries one that cannot run.
+  const current = [
+    ...immediateSteps.map(s => ({ type: archMigrationType(s.title), description: s.description, sqlFix: s.sqlFix ?? null })),
+    ...highDebt.map(d => ({ type: archDebtType(d.kind, d.location), description: d.fix, sqlFix: d.sqlFix ?? null })),
+  ]
+  for (const now of current) {
+    for (const row of existing) {
+      if (row.type !== now.type || (row.status !== 'open' && row.status !== 'pending_approval')) continue
+      const details = (row.details ?? {}) as Record<string, unknown>
+      if (details.description === now.description && (details.sqlFix ?? null) === now.sqlFix) continue
+      await prisma.healthFinding
+        .update({ where: { id: row.id }, data: { details: { ...details, description: now.description, sqlFix: now.sqlFix } as any } })
+        .catch(() => {})
+    }
+  }
+
+  const existingTypes = new Set(
+    existing
+      .filter(e => !(
+        e.status === 'dismissed' &&
+        (e.details as { withdrawnBy?: unknown } | null)?.withdrawnBy === 'evolution_reaper'
+      ))
+      .map(e => e.type),
+  )
+
+  const toCreate: any[] = []
+
+  for (const step of immediateSteps) {
+    const type = archMigrationType(step.title)
+    if (!existingTypes.has(type)) {
+      toCreate.push({
+        projectId,
+        type,
+        severity: 'warning',
+        details: {
+          title: step.title,
+          description: step.description,
+          source: 'architecture_evolution',
+          stage: report.currentStage,
+          category: step.category,
+          effort: step.effort,
+          requiresApproval: step.requiresApproval,
+          sqlFix: step.sqlFix ?? null,
+          detectedAt: report.scannedAt,
+        },
+        status: 'open',
+        autoFixed: false,
+      })
+    }
+  }
+
+  for (const debt of highDebt) {
+    const type = archDebtType(debt.kind, debt.location)
+    if (!existingTypes.has(type)) {
+      toCreate.push({
+        projectId,
+        type,
+        severity: 'warning',
+        details: {
+          title: `Tech debt: ${debt.kind} on ${debt.location}`,
+          description: debt.fix,
+          source: 'architecture_evolution',
+          kind: debt.kind,
+          location: debt.location,
+          autoFixable: debt.autoFixable,
+          sqlFix: debt.sqlFix ?? null,
+          detectedAt: report.scannedAt,
+        },
+        status: 'open',
+        autoFixed: false,
+      })
+    }
+  }
+
+  if (toCreate.length > 0) {
+    await prisma.healthFinding.createMany({ data: toCreate, skipDuplicates: true }).catch(() => {})
+
+    await prisma.platformNotification.create({
+      data: {
+        userId,
+        projectId,
+        type: 'architecture_evolution',
+        title: `Architecture evolution: ${report.stageLabel}`,
+        body: immediateSteps[0]?.title ?? `Your backend is at ${report.stageLabel} stage`,
+        metadata: {
+          currentStage: report.currentStage,
+          nextStage: report.nextStage,
+          immediateActions: immediateSteps.length,
+          techDebtItems: highDebt.length,
+          source: 'architecture_evolution',
+        },
+        read: false,
+      } as any,
+    }).catch(() => {})
+  }
+
+  console.log(`[ArchEvolution] project=${projectId} stage=${report.currentStage} immediate=${immediateSteps.length} debt=${highDebt.length}`)
 }

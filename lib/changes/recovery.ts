@@ -86,6 +86,7 @@ import { rollbackWindowDays, windowEndsAt } from './policy'
 import { IN_EFFECT, RECOVERY_OWED, restoreRequestChangeId, type ChangePreservation, type ChangeStatus, type ChangeStep, type PreservedEntry, type TableChange } from './types'
 import { catalogStructure, definitionsFromRegion, keptText, quotesKeptHere } from './residency'
 import type { ChangeVerification, VerificationCheck } from './verify'
+import { changeLabel } from './words'
 import { rlsSessionParams, rlsSessionSql, type RlsIdentity } from '@/lib/services/rls-session'
 
 /** Who a restore runs as inside the workspace: Backenly, which every policy's service-role clause admits. */
@@ -739,7 +740,7 @@ async function laterOverlapping(projectId: string, change: LoadedChange, also: s
       .some((k) => items.has(k))
   return later
     .filter((l) => ((l.footprint as unknown as TableChange[] | null) ?? []).some((c) => names.has(c.before ?? '') || names.has(c.after ?? '')) || touchesItems(l))
-    .map((l) => ({ id: l.id, seq: l.seq, summary: l.summary ?? l.title }))
+    .map((l) => ({ id: l.id, seq: l.seq, summary: changeLabel(l) }))
 }
 
 /** The rest of the backend's part of a restore, as approval items: what does not come back. */
@@ -1726,7 +1727,7 @@ export async function keepChange(
     from: change.status,
     authorizedBy: { kind: 'user', userId: actorUserId, source: opts.via === 'approval' ? 'explicit_approval' : 'dashboard' },
   })
-  const summary = change.summary ?? change.title
+  const summary = changeLabel(change)
   await audit(projectId, actorUserId, 'CHANGE_KEPT', { changeId: change.id, seq: change.seq, summary: `Kept change #${change.seq} as it is after it failed its checks: ${summary}` })
 
   // Its pending restore requests are answered: the person decided.

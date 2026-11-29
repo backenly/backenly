@@ -10,6 +10,8 @@
  * (lib/mcp/approval-title.ts).
  */
 
+import { changeLabel } from '@/lib/changes/words'
+
 /**
  * Describe a call the approval gate stopped, for the Review Queue request the
  * caller files from it (BlockedCall). Best-effort row count via the
@@ -90,7 +92,7 @@ export async function describeApproval(
         .catch(() => null)
       return {
         tool,
-        target: change ? `the state before change #${change.seq} (${change.summary ?? change.title})` : 'the state before a change',
+        target: change ? `the state before change #${change.seq} (${changeLabel(change)})` : 'the state before a change',
         rowCount: null,
         // A restore keeps what it removes and is itself recorded: it can be reapplied.
         reversible: true,

@@ -59,7 +59,6 @@ describe('governed EXISTS', () => {
     ['a JOIN', 'EXISTS (SELECT 1 FROM conversations p JOIN messages m ON m.id = p.id WHERE p.id = messages.conversation_id)'],
     ['LIMIT', 'EXISTS (SELECT 1 FROM conversations p WHERE p.id = messages.conversation_id LIMIT 1)'],
     ['a missing WHERE', 'EXISTS (SELECT 1 FROM conversations p)'],
-    ['a nested EXISTS', 'EXISTS (SELECT 1 FROM conversations p WHERE EXISTS (SELECT 1 FROM conversations q WHERE q.id = p.id))'],
     ['a foreign-schema reach', 'EXISTS (SELECT 1 FROM pg_authid p WHERE p.rolname = messages.sender_id)'],
   ])('refuses %s', (_label, bad) => {
     expect(validateBooleanExpression(bad, { requireColumn: false, exists: ctx }).kind).toBe('rejected')

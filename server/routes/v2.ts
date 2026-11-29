@@ -270,7 +270,7 @@ router.all('/:projectId/*', asyncRoute(async (req: Request, res: Response) => {
       console.error(`[v2] upstream ${upstream.status} for ${table}:`, text.slice(0, 500))
       let parsed: unknown = null
       try { parsed = JSON.parse(text) } catch { parsed = null }
-      const safe = stripUpstreamError(upstream.status, parsed)
+      const safe = stripUpstreamError(upstream.status, parsed, table)
       // Still refused after the retries above: tell the caller when to try again.
       if (isSchemaCacheRefusal({ upstream, text })) {
         res.setHeader('Retry-After', String(SCHEMA_CACHE_RETRY_AFTER_SECONDS))

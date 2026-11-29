@@ -94,6 +94,8 @@ export interface OpenChange extends ChangeContext {
   statements: string[]
   /** What each step said it would do, for protected verification. */
   expectations: Expectation[]
+  /** Parts of the backend a step said this change is about, beyond what its checkpoint shows (notePart). */
+  parts: Set<string>
   /** Set by a recovery: its own verification, stored with its record. */
   verification?: ChangeVerification
   vaultCreated: boolean
@@ -130,6 +132,19 @@ export function recordStatement(change: OpenChange, sql: string): void {
 /** What a step reported it did, for protected verification to check. */
 export function expectEffect(projectId: string, expectation: Expectation): void {
   currentChange(projectId)?.expectations.push(expectation)
+}
+
+/**
+ * Say which part of the backend the change in progress is about, where the
+ * checkpoint alone would not show it. Turning on sign-in creates a users
+ * table, which is all the checkpoint sees, so History filed "Turned on email
+ * and password sign-in" under Database and the Auth filter did not find it
+ * (production QA, 2026-11-27, report 78). The part is added to the change's
+ * `resources`, which History files and filters by; nothing is restored from
+ * it.
+ */
+export function notePart(projectId: string, part: string): void {
+  currentChange(projectId)?.parts.add(part)
 }
 
 // ── Recording ────────────────────────────────────────────────────────────────
@@ -416,6 +431,7 @@ export async function withGovernedChange<T>(
       preserved: [],
       statements: [],
       expectations: [],
+      parts: new Set<string>(),
       vaultCreated: false,
       finished: false,
     }
@@ -509,7 +525,7 @@ export async function withGovernedChange<T>(
       preserved: preserved ? (preserved as unknown as Prisma.InputJsonValue) : Prisma.DbNull,
       summary: summary.slice(0, 300),
       risk: highestRisk(touchedDatabase ? classifyRisk(footprint, change.preserved) : null, resourceOps),
-      resources: [...(touchedDatabase ? ['database'] : []), ...resourcesTouched(resourceOps)],
+      resources: [...new Set<string>([...(touchedDatabase ? ['database'] : []), ...resourcesTouched(resourceOps), ...change.parts])],
     }
     const hash = checkpointHash({ checkpoint, resultState, footprint: keptFootprint })
     const principals = {

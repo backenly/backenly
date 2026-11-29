@@ -31,6 +31,8 @@ import { DB_TOOL_FAILURE_CODE, DB_TOOL_REQUESTS, isDbTool, type DbToolName } fro
 import {
   applyMigrationToMain,
   countStatements,
+  existingTables,
+  tableDropRequest,
   type MigrationFailure,
   type MigrationNeedsReview,
   type MigrationRefusal,
@@ -529,6 +531,19 @@ async function handleCall(request: NextRequest, auth: McpGuardAuth, startedAt: n
       const { applyBranchMigration } = await import('@/lib/branches/migrate')
       outcome = await applyBranchMigration(auth.projectId, branchId, sql, auth.userId)
     } else {
+      // One DROP TABLE and nothing else is not a migration to run: it is a
+      // drop to ask a person for, and is queued for them here with no model
+      // in between (parkTableDrop). Written wrongly, it is refused as any
+      // unreadable statement is. Before the protection check, because a drop
+      // that waits for a person is what protected production asks for
+      // (lib/branches/protection.ts).
+      const asked = tableDropRequest(sql)
+      if (asked.ok === false) {
+        const refusal = asked as MigrationRefusal
+        recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 400, tool, error: refusal.code })
+        return withCors(NextResponse.json(jsonSafe(refusal), { status: 400 }))
+      }
+      if (asked.drop) return withCors(await parkTableDrop(auth, asked.drop, startedAt))
       const { isProductionProtected, branchRequired } = await import('@/lib/branches/protection')
       if (await isProductionProtected(auth.projectId)) {
         const refusal = branchRequired('This migration')
@@ -1165,6 +1180,88 @@ async function parkMigration(auth: McpGuardAuth, sql: string, review: MigrationN
         note:
           'Tell your human it is waiting, then poll check_approval every 15-30s until it is executed, rejected, ' +
           'failed or expired (24h). Do not send the migration again meanwhile.',
+      },
+      needsUser: true,
+      timing: { ms: Date.now() - startedAt, heavy: false },
+    })
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Could not create the approval request.'
+    recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 500, tool: callLabel, error: 'APPROVAL_FAILED' })
+    return NextResponse.json({ ok: false, code: 'APPROVAL_FAILED', error: message, retryable: true, hint: 'Nothing was changed. Retry the call.' }, { status: 500 })
+  }
+}
+
+/**
+ * `DROP TABLE <name>` sent to apply_migration on production, on its own: the
+ * drop is queued for a person's approval as the exact call `drop_table
+ * { tableName }`, the call backend_chat queues when it is asked to drop a
+ * table. Approving runs it verbatim, as one governed change that keeps the
+ * table's rows, so restoring the change brings it back.
+ *
+ * No model reads the request, so it uses no AI credits: asked through
+ * backend_chat, queueing one drop cost about 60 (production QA, 2026-11-27,
+ * report 98). A table that is not there is answered now and nothing is queued:
+ * a person should not be asked to approve what cannot run.
+ */
+async function parkTableDrop(
+  auth: McpGuardAuth,
+  drop: { tableName: string; ifExists: boolean },
+  startedAt: number,
+): Promise<NextResponse> {
+  const callLabel = 'apply_migration'
+  const { tableName } = drop
+  try {
+    const there = await existingTables(auth.projectId, workspaceSchemaName(auth.projectId), [tableName])
+    if (!there.has(tableName)) {
+      if (drop.ifExists) {
+        recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 200, tool: callLabel, mutation: false, summary: 'nothing to drop' })
+        return NextResponse.json({
+          ok: true,
+          summary: `There is no table "${tableName}", so there is nothing to drop. Nothing changed, and nothing waits for approval.`,
+          applied: [],
+          timing: { ms: Date.now() - startedAt, heavy: false },
+        })
+      }
+      recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 400, tool: callLabel, error: 'TABLE_NOT_FOUND' })
+      return NextResponse.json(
+        {
+          ok: false,
+          code: 'TABLE_NOT_FOUND',
+          error: `There is no table "${tableName}" in this project. Nothing was changed, and nothing waits for approval.`,
+          hint: 'read_backend_state { "section": "tables" } lists the tables.',
+          applied: [],
+        },
+        { status: 400 },
+      )
+    }
+
+    const { describeApproval } = await import('@/lib/mcp/approval-describe')
+    const danger = await describeApproval(auth.projectId, 'drop_table', { tableName })
+    const rows = typeof danger.rowCount === 'number' ? ` It holds ${danger.rowCount} row${danger.rowCount === 1 ? '' : 's'}.` : ''
+    const { createApprovalRequest } = await import('@/lib/mcp/approvals')
+    const row = await createApprovalRequest({
+      projectId: auth.projectId,
+      userId: auth.userId,
+      apiKeyId: auth.keyId,
+      message: `Requested by an agent over MCP: drop ${danger.target}.${rows}`,
+      danger: { tool: 'drop_table', target: danger.target, rowCount: danger.rowCount, reversible: danger.reversible },
+      toolArgs: { tableName },
+    })
+    recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 200, tool: callLabel, mutation: false, summary: `awaiting approval ${row.id}` })
+    return NextResponse.json({
+      ok: true,
+      status: 'awaiting_approval',
+      summary:
+        `Dropping ${danger.target} needs a person's approval and is waiting on the project's Autonomy page.${rows} ` +
+        `Nothing has changed yet. No AI credits were used.`,
+      data: { tableName, rowCount: danger.rowCount, reversible: danger.reversible },
+      approval: {
+        id: row.id,
+        status: 'pending',
+        poll: `check_approval with { "id": "${row.id}" }`,
+        note:
+          'The drop runs once a person approves it, and not before. Tell your human it is waiting, then poll ' +
+          'check_approval every 15-30s until it is executed, rejected, failed or expired (24h). Do not send it again meanwhile.',
       },
       needsUser: true,
       timing: { ms: Date.now() - startedAt, heavy: false },

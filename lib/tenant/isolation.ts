@@ -36,6 +36,7 @@ import {
   type ProjectFloor,
 } from '@/lib/auth/project-floor'
 import { recordSecurityEvent } from '@/lib/platform-controls'
+import { withChangeAttribution } from '@/lib/changes/attribution'
 import {
   getProjectResolver,
   ProjectContextRequiredError,
@@ -90,11 +91,12 @@ export async function getCurrentProjectId(request: NextRequest): Promise<string>
 }
 
 /**
- * The request's project with the caller's role in it, from one resolver call.
+ * The request's project with the caller's role in it, from one resolver call,
+ * and who the caller is.
  */
 async function resolveCurrentProject(
   request: NextRequest
-): Promise<{ projectId: string; callerRole: ProjectRole }> {
+): Promise<{ projectId: string; callerRole: ProjectRole; userId: string }> {
   const headerProjectId = request.headers.get('x-project-id')
   const url = new URL(request.url)
   const queryProjectId = url.searchParams.get('projectId')
@@ -107,7 +109,7 @@ async function resolveCurrentProject(
 
   try {
     const project = await getProjectResolver().resolveForUser(auth.userId, requested)
-    return { projectId: project.id, callerRole: project.callerRole }
+    return { projectId: project.id, callerRole: project.callerRole, userId: auth.userId }
   } catch (err) {
     if (err instanceof ProjectResolutionError) {
       // A caller asking for a project they may not have is a high-value signal
@@ -226,17 +228,24 @@ export async function requireProjectCapability(
  * PROJECT_ROLE_INSUFFICIENT) and the handler does not run: every route here
  * returns its handler's response as it is, so the refusal reaches the client
  * with its code whatever the route's own catch block does.
+ *
+ * And it says whose changes these are. This path is a person's session only
+ * (resolveCurrentProject), so anything the handler changes is theirs in the
+ * change history, as on the routes lib/auth/route-protection.ts wraps. Without
+ * it the ledger had nobody to name, and a bucket setting changed in the
+ * console was recorded as made by Backenly (production QA, 2026-11-27, report
+ * 78).
  */
 export async function withTenantIsolation<T>(
   request: NextRequest,
   handler: (projectId: string, request: NextRequest) => Promise<T>,
   opts?: { floor?: ProjectFloor }
 ): Promise<T | NextResponse<{ error: string; code: string }>> {
-  const { projectId, callerRole } = await resolveCurrentProject(request)
+  const { projectId, callerRole, userId } = await resolveCurrentProject(request)
   if (!roleMeetsFloor(callerRole, floorFor(request.method, opts?.floor))) {
     return roleRefusal(request.method)
   }
-  return handler(projectId, request)
+  return withChangeAttribution({ source: 'dashboard', actorUserId: userId }, () => handler(projectId, request))
 }
 
 /**

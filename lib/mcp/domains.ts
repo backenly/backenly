@@ -77,7 +77,7 @@ export const DOMAIN_TOOLS: DomainTool[] = [
       unblock_user: { tool: 'unblock_end_user', gloss: 'let a blocked user sign in again' },
       enable_teams: { tool: 'enable_teams', gloss: 'organizations with members and roles' },
       email_settings: { tool: 'get_auth_email_settings', gloss: 'how verification and password-reset emails are sent, whether the last test worked, the templates, and the sign-in email policy' },
-      set_email_policy: { tool: 'set_auth_email_policy', gloss: 'the app name and URL auth emails link to, whether sign-in requires a verified email (needs a working sender first), and whether magic links are on' },
+      set_email_policy: { tool: 'set_auth_email_policy', gloss: 'the app name and URL auth emails link to, whether sign-in requires a verified email (needs a working sender first), and whether magic links are on (off until turned on; needs the app URL)' },
       set_smtp: { tool: 'set_auth_smtp', gloss: 'the SMTP server auth emails are sent through (the password is stored encrypted and never returned)' },
       test_smtp: { tool: 'test_auth_smtp', gloss: 'send one real test email and record whether it arrived at the server' },
       remove_smtp: { tool: 'remove_auth_smtp', gloss: 'remove the SMTP settings' },
@@ -98,12 +98,12 @@ export const DOMAIN_TOOLS: DomainTool[] = [
     actions: {
       create_bucket: {
         tool: 'create_bucket',
-        gloss: 'a new bucket, private unless isPublic; only your server uploads into it unless uploads is signed_in',
+        gloss: 'a new bucket, private unless isPublic; only your server uploads into it unless uploads is signed_in or listed:<table>.<column>',
         brief: 'private unless isPublic; uploads default to server_only',
       },
       set_public: { tool: 'set_bucket_public', gloss: 'make a bucket public or private (shorthand for the public_read / private policies)' },
       set_policy: { tool: 'set_bucket_policy', gloss: 'set the enforced access policy: public_read, cdn_cacheable, private or owner_only' },
-      set_uploads: { tool: 'set_bucket_uploads', gloss: 'who may upload into a bucket: signed_in (any signed-in user of the app) or server_only (only your server, with a service-role key)' },
+      set_uploads: { tool: 'set_bucket_uploads', gloss: 'who may upload into a bucket: signed_in (any signed-in user of the app), listed:<table>.<column> (only the users with a row in that table, such as listed:admins.user_id) or server_only (only your server, with a service-role key)' },
       list_buckets: { tool: 'list_buckets', gloss: 'every bucket with its visibility and who may upload' },
       list_files: { tool: 'list_files', gloss: 'the files in one bucket' },
       signed_url: { tool: 'generate_signed_url', gloss: 'a time-limited download link for one file' },
@@ -112,7 +112,7 @@ export const DOMAIN_TOOLS: DomainTool[] = [
     },
     argText: {
       bucketName: 'The bucket.', path: 'The file\'s path in the bucket.',
-      uploads: 'signed_in: any signed-in app user. server_only: your server only (service-role key).',
+      uploads: 'signed_in: any signed-in app user. listed:<table>.<column>: only signed-in users with a row in that table, their id in that column (listed:admins.user_id). server_only: your server only (service-role key).',
     },
   },
   {
