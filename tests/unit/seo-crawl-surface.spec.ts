@@ -42,6 +42,8 @@ import * as safeChangesGuide from '@/app/guides/safe-ai-database-changes/content
 import * as bestBackendGuide from '@/app/guides/best-backend-for-claude-code/content'
 import { OG_IMAGE, SITE_URL } from '@/lib/seo/metadata'
 import { LOGO_URL, graph, organizationNode, softwareNode, websiteNode } from '@/lib/seo/schema'
+import { pricingStructuredData } from '@/app/pricing/structured-data'
+import { pricingFaq } from '@/app/pricing/data'
 
 // ── Metadata, page by page ────────────────────────────────────────────────────
 
@@ -235,6 +237,25 @@ describe('structured data', () => {
   it('ties the site and the product to the one organization', () => {
     expect(websiteNode.publisher).toEqual({ '@id': organizationNode['@id'] })
     expect(softwareNode.publisher).toEqual({ '@id': organizationNode['@id'] })
+  })
+
+  it('publishes on /pricing the questions the page shows, the priced plans and the trail', () => {
+    for (const published of [false, true]) {
+      const nodes = pricingStructuredData(published)['@graph'] as Record<string, any>[]
+      const faq = nodes.find((n) => n['@type'] === 'FAQPage')!
+      expect(faq.mainEntity.map((q: { name: string }) => q.name)).toEqual(pricingFaq(published).map((q) => q.q))
+      expect(faq.mainEntity.map((q: { acceptedAnswer: { text: string } }) => q.acceptedAnswer.text)).toEqual(pricingFaq(published).map((q) => q.a))
+      const product = nodes.find((n) => n['@type'] === 'SoftwareApplication')!
+      expect(product['@id']).toBe(softwareNode['@id'])
+      expect(product.offers.map((o: { name: string; price: string }) => [o.name, o.price])).toEqual([['Free', '0'], ['Pro', '25']])
+      const trail = nodes.find((n) => n['@type'] === 'BreadcrumbList')!
+      expect(trail.itemListElement.map((i: { item: string }) => i.item)).toEqual([SITE_URL, `${SITE_URL}/pricing`])
+    }
+  })
+
+  it('renders the /pricing structured data from the layout, since the page is a client component', () => {
+    const layout = readFileSync(join(process.cwd(), 'app/pricing/layout.tsx'), 'utf8')
+    expect(layout).toMatch(/pricingStructuredData\(usagePricingPublished\(\)\)/)
   })
 
   it('serializes as one graph', () => {
