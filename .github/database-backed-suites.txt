@@ -2391,6 +2391,12 @@ __tests__/database/grant-tables-are-not-self-writable.test.ts
 # opened by a later migration, the chat blueprint's steps and REGISTER_TABLE.
 tests/integration/grant-tables-on-every-path.spec.ts
 
+# set_rls does not say it opened a write to signed-out callers: a write rule
+# for role anon is refused with why and what does work, and installs nothing; a
+# read rule for anon is installed; a write rule that never reads the signed-in
+# user says whom it covers. Real schema, through the tool an agent calls.
+tests/integration/set-rls-signed-out-cannot-write.spec.ts
+
 # The teams tables enable_teams creates hold to membership, written as the REST
 # API's roles with production's grants: an owner creates an organization with
 # its first membership and invites; another signed-in user can neither join it
@@ -2524,6 +2530,12 @@ tests/integration/row-event-check-writes-nothing.spec.ts
 # them (an audit row, a profile). Real provisioned project, users table,
 # capture triggers, customer triggers and verifier.
 tests/integration/verifier-database-checks-write-nothing.spec.ts
+# A test row carries values PostgreSQL says the column's CHECK rules accept: a
+# store whose rating must be 1 to 5 is not failed by Backenly's own row, a
+# table the test cannot build a row for is passed over and named, tables are
+# tried in name order, and a table no row at all can be written to still
+# fails. Real provisioned project, users table and verifier.
+tests/integration/verifier-meets-check-rules.spec.ts
 # Every error an app can get carries a top-level code and message, and /api/v2
 # answers in PostgREST's shape: the errors Next writes itself (the body-size
 # limit in middleware.ts, the v2 route's own refusals, a stored file's public
