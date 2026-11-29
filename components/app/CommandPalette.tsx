@@ -44,6 +44,8 @@ import { motion, AnimatePresence } from 'motion/react'
 import { useRouter, usePathname } from 'next/navigation'
 import { useAssistantStore } from '@/lib/stores/use-assistant-store'
 import { CLOUD_CONTROL_PLANE } from '@cloud/control-plane'
+import { track } from '@/lib/product-analytics/client'
+import { whereNow } from '@/lib/product-analytics/surface'
 
 interface Command {
   id: string
@@ -158,9 +160,15 @@ export function CommandPalette() {
   }
 
   const run = (cmd: Command) => {
+    // The command's id only: what was searched for stays in the browser.
+    track('Command Run', { command: cmd.id })
     cmd.action()
     close()
   }
+
+  useEffect(() => {
+    if (isOpen) track('Command Palette Opened', whereNow())
+  }, [isOpen])
 
   useEffect(() => {
     const onOpen = () => setIsOpen(true)

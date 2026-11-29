@@ -28,6 +28,7 @@ import { Faq } from '@/components/site/Faq'
 import { StartButton } from '@/components/site/StartButton'
 import { CONTAINER, DISPLAY, HEADING, LEDE, PRIMARY_CTA, SECONDARY_CTA, TEXT_LINK } from '@/components/site/tokens'
 import { useUserSession } from '@/lib/hooks/useUserSession'
+import { track } from '@/lib/product-analytics/client'
 import {
   PRO_INCLUDED,
   proUsagePriceRows,
@@ -333,7 +334,12 @@ export default function PricingPage() {
   const [cadence, setCadence] = useState<Cadence>('monthly')
   const plans = plansFor(published)
 
-  function handleCta() {
+  function handleCta(plan: PlanName) {
+    track('Plan Selected', {
+      plan: plan === 'Pro' ? 'pro' : plan === 'Free' ? 'free' : 'enterprise',
+      placement: 'pricing',
+      billing_period: cadence === 'yearly' ? 'annual' : 'monthly',
+    })
     if (!isLoggedIn) {
       router.push(ROUTES.signup)
       return
@@ -528,7 +534,7 @@ function PlanColumn({
 }: {
   plan: Plan
   cadence: Cadence
-  onCta: () => void
+  onCta: (plan: PlanName) => void
   divided: boolean
 }) {
   const yearly = cadence === 'yearly'
@@ -582,11 +588,11 @@ function PlanColumn({
 
       <div className="mt-[24px]">
         {plan.ctaHref ? (
-          <a href={plan.ctaHref} className={ctaClass}>
+          <a href={plan.ctaHref} onClick={() => track('Plan Selected', { plan: 'enterprise', placement: 'pricing' })} className={ctaClass}>
             {plan.cta}
           </a>
         ) : (
-          <button type="button" onClick={onCta} className={ctaClass}>
+          <button type="button" onClick={() => onCta(plan.name)} className={ctaClass}>
             {plan.cta}
             <ArrowRight aria-hidden className="h-4 w-4 transition-transform duration-200 group-hover:translate-x-0.5" />
           </button>
@@ -630,10 +636,14 @@ const PLAN_BUTTON =
 const PLAN_BUTTON_QUIET = `${PLAN_BUTTON} border border-white/[0.12] bg-white/[0.03] text-zinc-200 hover:border-white/25 hover:bg-white/[0.07] hover:text-white`
 
 /** A plan's button, the same in the table and on a phone: Enterprise is an email, the others start checkout or sign-up. */
-function PlanCta({ head, onCta, className = '' }: { head: PlanHead; onCta: () => void; className?: string }) {
+function PlanCta({ head, onCta, className = '' }: { head: PlanHead; onCta: (plan: PlanName) => void; className?: string }) {
   if (head.name === 'Enterprise') {
     return (
-      <a href={ENTERPRISE_MAIL} className={`${PLAN_BUTTON_QUIET} ${className}`}>
+      <a
+        href={ENTERPRISE_MAIL}
+        onClick={() => track('Plan Selected', { plan: 'enterprise', placement: 'pricing-compare' })}
+        className={`${PLAN_BUTTON_QUIET} ${className}`}
+      >
         {head.cta}
       </a>
     )
@@ -641,7 +651,7 @@ function PlanCta({ head, onCta, className = '' }: { head: PlanHead; onCta: () =>
   return (
     <button
       type="button"
-      onClick={onCta}
+      onClick={() => onCta(head.name)}
       className={`${head.name === 'Pro' ? `${PLAN_BUTTON} bg-white text-black hover:bg-zinc-200` : PLAN_BUTTON_QUIET} ${className}`}
     >
       {head.cta}
@@ -649,7 +659,7 @@ function PlanCta({ head, onCta, className = '' }: { head: PlanHead; onCta: () =>
   )
 }
 
-function ComparisonSection({ published, cadence, onCta }: { published: boolean; cadence: Cadence; onCta: () => void }) {
+function ComparisonSection({ published, cadence, onCta }: { published: boolean; cadence: Cadence; onCta: (plan: PlanName) => void }) {
   const groups = comparisonGroups(published)
   const [pick, setPick] = useState<PlanName>('Pro')
   const yearly = cadence === 'yearly'

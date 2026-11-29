@@ -48,6 +48,8 @@ import { CLOUD_CONTROL_PLANE } from '@cloud/control-plane'
 import { FREE_INCLUDED, PRO_PRICE } from '@/lib/pricing/plan-rows'
 import type { CloudRegionId } from '@/lib/regions'
 import { sharedRead } from '@/lib/client/shared-read'
+import { track } from '@/lib/product-analytics/client'
+import { failureOf } from '@/lib/product-analytics/failure'
 import { MovedNotice } from '@/components/migrate/MovedNotice'
 import { WelcomeDialog } from '@/components/onboarding/WelcomeDialog'
 import { useOrgImports } from '@/components/onboarding/useOrgImports'
@@ -318,14 +320,17 @@ export function ProjectsHome({
   const createAndOpen = async (name: string, chosen: CloudRegionId | null, done: () => void) => {
     setCreating(true)
     setCreateError(null)
+    track('Project Create Started', { placement: firstRun.ask ? 'first-run' : 'projects' })
     try {
       const id = await createProject(name, chosen)
       if (id) {
+        track('Project Created', { project_id: id, ...(chosen ? { region: chosen } : {}) })
         cachedProjects.delete(cacheKey)
         done()
         router.push(`/app/projects/${id}`)
       }
     } catch (err) {
+      track('Project Create Failed', failureOf(err))
       const message = err instanceof Error && err.message !== 'Failed to create project' ? err.message : null
       setCreateError(message ?? 'The project could not be created. Try again in a moment.')
     } finally {
@@ -336,6 +341,7 @@ export function ProjectsHome({
   const openNew = () => {
     // A plan limit is said before the form, not after it is filled in.
     if (atLimit) {
+      track('Project Create Failed', { reason: 'limit_reached', code: 'PLAN_LIMIT_EXCEEDED' })
       setShowLimit(true)
       return
     }
@@ -396,18 +402,26 @@ export function ProjectsHome({
       const refusal = await response.json().catch(() => ({}))
       if (!refusal.code || refusal.code === 'PLAN_LIMIT_EXCEEDED') {
         // The plan filled up since the page asked: say so the same way.
+        track('Project Create Failed', { reason: 'limit_reached', code: 'PLAN_LIMIT_EXCEEDED' })
         setCreation({ allowed: false, code: 'PLAN_LIMIT_EXCEEDED', error: refusal.error, currentPlan: refusal.currentPlan })
         setCreationAsked((n) => n + 1)
         setShowNew(false)
         setShowLimit(true)
         return null
       }
-      throw new Error(refusal.error || 'You cannot create projects here.')
+      // status and code ride along for analytics (lib/product-analytics/failure.ts); the message is unchanged.
+      throw Object.assign(new Error(refusal.error || 'You cannot create projects here.'), {
+        status: response.status,
+        code: refusal.code,
+      })
     }
     if (!response.ok) {
       // A region that is not open is refused with a sentence worth showing.
       const failure = await response.json().catch(() => ({}))
-      throw new Error(response.status === 400 && failure.code && failure.error ? failure.error : 'Failed to create project')
+      throw Object.assign(
+        new Error(response.status === 400 && failure.code && failure.error ? failure.error : 'Failed to create project'),
+        { status: response.status, code: failure.code },
+      )
     }
     const data = await response.json()
     return data.project?.id || data.data?.id || data.id || null

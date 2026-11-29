@@ -1595,11 +1595,14 @@ export function CopyButton({
   label = 'Copy',
   className = '',
   showLabel = false,
+  onCopied,
 }: {
   value: string
   label?: string
   className?: string
   showLabel?: boolean
+  /** After the value is on the clipboard: never handed the value itself. */
+  onCopied?: () => void
 }) {
   const [copied, setCopied] = useState(false)
   const timer = useRef<ReturnType<typeof setTimeout>>()
@@ -1610,10 +1613,11 @@ export function CopyButton({
         setCopied(true)
         clearTimeout(timer.current)
         timer.current = setTimeout(() => setCopied(false), 1600)
+        onCopied?.()
       },
       () => {},
     )
-  }, [value])
+  }, [value, onCopied])
   return (
     <button
       type="button"

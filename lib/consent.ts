@@ -6,23 +6,37 @@
  *   essential   the session that keeps you signed in, security cookies, and
  *               this record of your choice. Always on; the site cannot work
  *               without them.
- *   analytics   Amplitude (the Cloud overlay's components/app/AmplitudeAnalytics),
- *               which keeps a browser identifier in its own cookies and local
- *               storage. Off until you allow it.
+ *   analytics   Amplitude and Mixpanel (the Cloud overlay's analytics mount),
+ *               which keep a browser identifier in their own cookies and local
+ *               storage, and the product events lib/product-analytics sends to
+ *               Mixpanel. Off until you allow it.
  *
  * Nothing else is set: no advertising or marketing cookies, so there is no
  * category for them. The root layout mounts the analytics initializer only
  * inside <ConsentGate> (components/site/ConsentGate.tsx), so before a choice,
  * after "Reject all", and under a browser's Global Privacy Control signal,
- * Amplitude's code is never loaded at all.
+ * neither provider's code is loaded at all, and lib/product-analytics/client.ts
+ * checks analyticsAllowed() again on every event it is asked to send.
+ *
+ * A "no" here is final for analytics. There is no fallback that sends the
+ * same events another way (server-side, "anonymously", or as "essential"):
+ * the card promises "Analytics only if you agree", and the Privacy Policy
+ * says the same.
  *
  * Browser-only: every function here is safe to call during render on the
  * server, where it answers "no choice yet".
  */
 
 export const CONSENT_COOKIE = 'backenly_consent'
-/** Bump to ask everyone again, for example when a new kind of storage is added. */
-export const CONSENT_VERSION = 1
+/**
+ * Bump to ask everyone again, for example when a new kind of storage is added.
+ *
+ * 2: Mixpanel joined analytics, tied to the signed-in account's id and
+ * recording what is done in the dashboard. A yes given under version 1 agreed
+ * to Amplitude's page views alone, so it does not carry over: everyone is asked
+ * again, and until they answer, neither provider runs.
+ */
+export const CONSENT_VERSION = 2
 const ONE_YEAR = 60 * 60 * 24 * 365
 
 /** Fired on window whenever the choice changes, with the new Consent as detail. */
@@ -83,13 +97,25 @@ export function openCookiePreferences(): void {
   if (isBrowser()) window.dispatchEvent(new Event(PREFERENCES_EVENT))
 }
 
-/** Amplitude's storage keys and cookie names all start with AMP (AMP_<key>, AMP_MKTG_<key>, AMP_unsent_<key>). */
-const ANALYTICS_KEY = /^amp_/i
+/**
+ * What the analytics providers name their storage:
+ *
+ *   Amplitude   AMP_<key>, AMP_MKTG_<key>, AMP_unsent_<key>
+ *   Mixpanel    mp_<token>_mixpanel (its profile), __mpq_<token>_* (unsent
+ *               batches), __mp_opt_in_out_<token>, __mplss_* (its cross-tab
+ *               locks), mp_optout, and mp_tab_id_* / mp_gen_new_tab_id_* in
+ *               session storage (mixpanel-browser 2.86.0 source:
+ *               mixpanel-persistence.js, mixpanel-core.js, opt-out-flag.js,
+ *               shared-lock.js)
+ *
+ * No Backenly key starts with either prefix.
+ */
+const ANALYTICS_KEY = /^(amp_|mp_|__mp)/i
 
 /**
- * Remove what analytics stored, after consent is withdrawn: Amplitude's cookies
- * (on this host and on the parent domain it may have chosen) and its local
- * storage keys.
+ * Remove what analytics stored, after consent is withdrawn: the providers'
+ * cookies (on this host and on the parent domain they may have chosen), and
+ * their local and session storage keys.
  */
 export function clearAnalyticsStorage(): void {
   if (!isBrowser()) return
@@ -103,11 +129,14 @@ export function clearAnalyticsStorage(): void {
       document.cookie = `${name}=; Max-Age=0; Path=/${domain ? `; Domain=${domain}` : ''}`
     }
   }
-  try {
-    for (const key of Object.keys(window.localStorage)) {
-      if (ANALYTICS_KEY.test(key)) window.localStorage.removeItem(key)
+  for (const storage of ['localStorage', 'sessionStorage'] as const) {
+    try {
+      const store = window[storage]
+      for (const key of Object.keys(store)) {
+        if (ANALYTICS_KEY.test(key)) store.removeItem(key)
+      }
+    } catch {
+      // Storage can be unavailable (private windows, blocked site data); there is then nothing to clear.
     }
-  } catch {
-    // Storage can be unavailable (private windows, blocked site data); there is then nothing to clear.
   }
 }
