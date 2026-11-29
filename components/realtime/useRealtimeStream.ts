@@ -38,7 +38,7 @@ export type ConnectionState = 'idle' | 'connecting' | 'connected' | 'reconnectin
 export const FEED_LIMIT = 100
 
 /** Error codes no retry can fix. */
-const FATAL_CODES = new Set(['PLAN_LIMIT_EXCEEDED', 'INVALID_PROJECT', 'PROJECT_PAUSED', 'PROJECT_LOCKED'])
+const FATAL_CODES = new Set(['PLAN_LIMIT_EXCEEDED', 'INVALID_PROJECT', 'PROJECT_PAUSED', 'PROJECT_DELETED', 'PROJECT_LOCKED'])
 /** Server messages no retry can fix: the concurrency cap, a 401-shaped refusal, a bad key. */
 const FATAL_PATTERNS = [/reached its limit/i, /unauthor/i, /api key/i]
 

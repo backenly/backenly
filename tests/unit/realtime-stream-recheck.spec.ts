@@ -93,6 +93,18 @@ it('ends a stream whose project is paused after it opened, with the paused code'
   expect(after.done).toBe(true)
 })
 
+it('ends a stream whose project is deleted after it opened, with the deleted code', async () => {
+  const stream = await open()
+  await stream.drain()
+
+  mockStates.push({ kind: 'paused', reason: 'deleted', pausedAt: new Date() })
+  jest.advanceTimersByTime(25_000)
+  const after = await stream.drain()
+  expect(after.text).toContain('"code":"PROJECT_DELETED"')
+  expect(after.text).toContain('This project was deleted.')
+  expect(after.done).toBe(true)
+})
+
 it('keeps a stream whose project still serves, or whose state cannot be read', async () => {
   const stream = await open()
   await stream.drain()
