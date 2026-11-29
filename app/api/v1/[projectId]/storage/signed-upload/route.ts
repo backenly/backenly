@@ -156,7 +156,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       })
     }
     // The bucket says who may upload into it, before anything is signed.
-    const uploadRuleCheck = requireUploadRule(context, bucketRecord)
+    const uploadRuleCheck = await requireUploadRule(context, bucketRecord)
     if (uploadRuleCheck) return uploadRuleCheck
     // The file follows its bucket unless the upload says otherwise, and never
     // past it (lib/storage/access-policy.ts).

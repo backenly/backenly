@@ -5,6 +5,7 @@ All notable changes to `@backenly/mcp-server` are documented here. Follows [Sema
 ## [Unreleased]
 
 ### Changed
+- **A deleted project's refusal says where its owner restores it.** A deleted project answers `410 PROJECT_DELETED` (it was `503 PROJECT_PAUSED`), and the error now ends with the Projects page its owner restores it from, as a paused project's ends with where to resume it. Neither is retried.
 - **A failure that names `next` says to make that call.** A request Backenly stopped with work still waiting (a build out of steps, for one) carries `next`: the call that carries it on, usually `backend_chat { "message": "continue" }`. The guidance block told the agent the identical request would fail and to change it, so it rephrased or gave up; it now says to make the `next` call. The body carries `next` on every version of this package.
 
 ## [0.4.0] — 2026-09-26

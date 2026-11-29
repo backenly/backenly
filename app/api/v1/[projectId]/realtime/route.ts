@@ -26,7 +26,7 @@ import { v1ApiMiddleware } from '@/lib/api/v1/middleware'
 import { listenerHub } from '@/lib/realtime/listener-hub'
 import { redeemRealtimeTicketParam } from '@/lib/realtime/ticket-auth'
 import { createVisibleEventQueue, type RealtimeChange, type RealtimeSubscriber } from '@/lib/realtime/visibility'
-import { getProjectServingState, PAUSED_CODE, pausedMessage } from '@/lib/projects/serving-state'
+import { getProjectServingState, pausedAnswer, pausedMessage } from '@/lib/projects/serving-state'
 import { LOCKED_MESSAGE } from '@/lib/projects/serving-response'
 
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
@@ -151,7 +151,7 @@ async function handleGET(request: NextRequest, props: { params: Promise<{ projec
               if (state.kind === 'paused' || state.kind === 'locked') {
                 send({
                   type: 'error',
-                  code: state.kind === 'paused' ? PAUSED_CODE : 'PROJECT_LOCKED',
+                  code: state.kind === 'paused' ? pausedAnswer(state.reason).code : 'PROJECT_LOCKED',
                   message: state.kind === 'paused' ? pausedMessage(state.reason) : LOCKED_MESSAGE,
                 })
                 cleanup()

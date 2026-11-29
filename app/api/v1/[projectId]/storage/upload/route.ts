@@ -164,7 +164,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     // The bucket says who may upload into it: a signed-in end user only where
     // its uploads are signed_in, a service-role key anywhere. Asked before the
     // file is read, so a refused upload reads and stores nothing.
-    const uploadRuleCheck = requireUploadRule(context, bucketRecord)
+    const uploadRuleCheck = await requireUploadRule(context, bucketRecord)
     if (uploadRuleCheck) return uploadRuleCheck
 
     // ── Read file into buffer ─────────────────────────────────────────────
