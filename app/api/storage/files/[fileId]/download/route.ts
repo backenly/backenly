@@ -12,7 +12,7 @@ import { isExportToken, verifyExportToken } from '@/lib/storage/export-token'
 import { isStorageUnavailable } from '@/lib/storage/errors'
 import {
   getProjectServingState,
-  PAUSED_CODE,
+  pausedAnswer,
   pausedMessage,
   pausedDetails,
 } from '@/lib/projects/serving-state'
@@ -138,11 +138,12 @@ async function serve(request: NextRequest, props: { params: Promise<{ fileId: st
     if (reader.kind !== 'operator' && !exporting) {
       const serving = await getProjectServingState(record.projectId)
       if (serving.kind === 'paused') {
+        const paused = pausedAnswer(serving.reason)
         return NextResponse.json(
           {
-            error: { code: PAUSED_CODE, message: pausedMessage(serving.reason), details: pausedDetails(record.projectId, serving) },
+            error: { code: paused.code, message: pausedMessage(serving.reason), details: pausedDetails(record.projectId, serving) },
           },
-          { status: 503 },
+          { status: paused.status },
         )
       }
 

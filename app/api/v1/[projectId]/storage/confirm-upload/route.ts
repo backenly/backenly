@@ -95,7 +95,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     // decides who may: a bucket changed to server_only since the upload began
     // takes it only from a service-role key. One already confirmed is answered
     // above, as it was.
-    const uploadRuleCheck = requireUploadRule(context, fileRecord.bucket)
+    const uploadRuleCheck = await requireUploadRule(context, fileRecord.bucket)
     if (uploadRuleCheck) return uploadRuleCheck
 
     // Mark as complete

@@ -77,14 +77,20 @@ test('technical detail is in the change\'s drawer, and the SQL behind one more c
   await page.goto(`/app/projects/${projectId()}/changes`)
   const row = page.getByRole('button', { name: new RegExp(`Created table ${table}`) }).first()
   await expect(row).toBeVisible({ timeout: 60_000 })
-  await expect(page.getByText('CREATE TABLE')).toHaveCount(0)
+  // The statement itself, in SQL's own capitals. A plain string would also
+  // match the words a change is asked for in ("Create table …"), which are
+  // shown and are not SQL.
+  await expect(page.getByText(/CREATE TABLE/)).toHaveCount(0)
 
   await row.click()
   const dialog = page.getByRole('dialog')
   await expect(dialog.getByText('What changed', { exact: true })).toBeVisible({ timeout: 30_000 })
   await expect(dialog.getByText('Checks', { exact: true })).toBeVisible()
   await expect(dialog.getByText('Timeline', { exact: true })).toBeVisible()
-  await expect(dialog.getByText('CREATE TABLE')).toHaveCount(0)
+  // What was asked for is in words, not in the executor's name for it.
+  await expect(dialog.getByText(`Create table ${table}`, { exact: true })).toBeVisible()
+  await expect(dialog.getByText(/CREATE_TABLE/)).toHaveCount(0)
+  await expect(dialog.getByText(/CREATE TABLE/)).toHaveCount(0)
   await dialog.getByRole('button', { name: /statement/ }).click()
   await expect(dialog.getByText(/CREATE TABLE/)).toBeVisible()
 })

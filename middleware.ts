@@ -382,14 +382,17 @@ export async function middleware(request: NextRequest) {
     const message = upload
       ? `An upload through the server carries at most ${MAX_BUFFERED_UPLOAD_FILE_BYTES / (1024 * 1024)} MB. Use a multipart upload for larger files.`
       : `Request body is larger than the ${exceeded / (1024 * 1024)} MB this endpoint accepts.`
-    // Each door's own error shape: v1's keeps the nested error its clients
-    // read and adds the top-level code and message every v1 error carries;
-    // v2's is PostgREST's { code, message, details, hint }.
-    const refusal = { error: { code, message } }
+    // Each door's own error shape. v2's is PostgREST's { code, message,
+    // details, hint }. On v1 every error carries a top-level code and message,
+    // and `error` is what the runtime sends for this same refusal
+    // (server/app.ts), the words: the web tier sent an object there, so a body
+    // over the limit was the one refusal of a request body whose `error` was
+    // not a string (production QA, 2026-11-27). An upload keeps the nested
+    // error its own routes answer with, which the SDK's upload reads.
     const body = pathname.startsWith('/api/v2/')
-      ? postgrestErrorBody(413, refusal)
+      ? postgrestErrorBody(413, { error: { code, message } })
       : pathname.startsWith('/api/v1/')
-        ? v1ErrorBody(413, refusal)
+        ? v1ErrorBody(413, upload ? { error: { code, message } } : { error: message, code })
         : { success: false, code, message }
     // A /db route answered here says it is deprecated, as every /db response
     // does (lib/api/v1/deprecation.ts).

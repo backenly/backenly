@@ -549,12 +549,51 @@ function describesTheRequest(pgCode: string): boolean {
   return /^PGRST1\d\d$/.test(pgCode) || pgCode === 'PGRST204' || pgCode === 'P0001'
 }
 
+/**
+ * PGRST205: the table is not in the data plane's schema cache, which is how
+ * PostgREST says there is no such table.
+ *
+ * It fell through to "Request could not be completed" (production QA,
+ * 2026-11-27), so a caller with a typo in a table's name was told nothing.
+ * PostgREST's own words are not passed on: the message names the schema, and
+ * the hint names another table of the project ("Perhaps you meant the table
+ * …"), which a caller holding only the publishable key has not been shown.
+ * The table's name is the caller's own, from the request's path.
+ */
+export const MISSING_TABLE_HINT =
+  'Check the name: it is written exactly as the table was created. If the table was created a moment ago, send the request again.'
+
+/** The table PostgREST's own PGRST205 message names, without its schema; null when it names none. */
+function tableInMessage(message: unknown): string | null {
+  const m = typeof message === 'string' ? /^Could not find the table '(?:[^'.]*\.)?([^']+)' in the schema cache$/.exec(message) : null
+  return m ? m[1] : null
+}
+
+export function missingTableMessage(table: string | null | undefined): string {
+  const name = typeof table === 'string' ? table.trim().slice(0, 100) : ''
+  return name ? `Could not find the table "${name}" in this project.` : 'Could not find the table this request names in this project.'
+}
+
 export function stripUpstreamError(
   status: number,
   body: unknown,
+  /** The table the request named, when the caller of this knows it. */
+  table?: string | null,
 ): { status: number; body: Record<string, unknown> } {
   const b = (body ?? {}) as Record<string, unknown>
   const pgCode = typeof b.code === 'string' ? b.code : undefined
+
+  if (pgCode === 'PGRST205') {
+    return {
+      status: 404,
+      body: {
+        code: 'PGRST205',
+        message: missingTableMessage(table ?? tableInMessage(b.message)),
+        details: null,
+        hint: MISSING_TABLE_HINT,
+      },
+    }
+  }
 
   if (pgCode === 'PGRST106' || pgCode === 'PGRST002') {
     return {

@@ -35,6 +35,7 @@ import { DOMAIN_TOOLS } from '@/lib/mcp/domains'
 // renamed or removed makes a stale mention fail instead of passing silently.
 const DOMAIN_ACTIONS = new Set(DOMAIN_TOOLS.flatMap((d) => Object.keys(d.actions)))
 import { BRAIN_TOOLS } from '@/lib/ai/brain/tools'
+import { UPLOAD_KINDS } from '@/lib/storage/upload-access'
 
 // The docs are an index (llms.txt) and one file per topic (public/docs/agents,
 // see lib/mcp/agent-docs.ts), plus the agent skill. Claims about the advertised
@@ -127,12 +128,17 @@ describe('the agent docs describe the real MCP surface', () => {
     const accessPolicies = new Set<string>(
       ((setBucketPolicy?.function?.parameters as any)?.properties?.policy?.enum ?? []) as string[],
     )
-    // Who may upload into a bucket (signed_in, server_only), from the set_bucket_uploads enum.
-    const setBucketUploads = BRAIN_TOOLS.find((t) => t.function?.name === 'set_bucket_uploads')
-    const uploadRules = new Set<string>(
-      ((setBucketUploads?.function?.parameters as any)?.properties?.uploads?.enum ?? []) as string[],
-    )
+    // Who may upload into a bucket, from the rule's own module: signed_in and
+    // server_only are words the docs name. The third rule, listed:<table>.<column>,
+    // names a table of the project, so the tool's argument is no longer an enum
+    // and there is no one word of it to look for.
+    const uploadRules = new Set<string>(UPLOAD_KINDS.filter((kind) => kind !== 'listed'))
     expect([...uploadRules].sort()).toEqual(['server_only', 'signed_in'])
+    // The tool still says all three, where an agent reads what the argument takes.
+    const setBucketUploads = BRAIN_TOOLS.find((t) => t.function?.name === 'set_bucket_uploads')
+    const uploadsArg = (setBucketUploads?.function?.parameters as any)?.properties?.uploads
+    expect(uploadsArg?.enum).toBeUndefined()
+    for (const rule of ['signed_in', 'listed:<table>.<column>', 'server_only']) expect(uploadsArg?.description).toContain(rule)
     const suspicious = [...mentionedTools()].filter(
       (name) =>
         name.includes('_') &&

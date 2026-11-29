@@ -143,6 +143,13 @@ export interface StatementVerdict {
    */
   calls: string[]
   operators: string[]
+  /**
+   * Every word the statement uses as a name (a column, a table, an alias, a
+   * CTE, a window), lower-cased. The text check reads it to tell a column
+   * called `comment` from the statement COMMENT (read-query.ts,
+   * assertReadOnlySql). Empty when the statement is refused.
+   */
+  names: string[]
 }
 
 export const PARSER_UNAVAILABLE =
@@ -469,7 +476,7 @@ export async function inspectReadQuery(sql: string, ownSchema: string): Promise<
 }
 
 function refuse(refusal: StatementRefusal): StatementVerdict {
-  return { refusal, kind: 'select', calls: [], operators: [] }
+  return { refusal, kind: 'select', calls: [], operators: [], names: [] }
 }
 
 // ── The tree ─────────────────────────────────────────────────────────────────
@@ -544,7 +551,7 @@ export function inspectParseTree(tree: unknown, ownSchema: string): StatementVer
         hint: 'setting',
       })
     }
-    return { refusal: null, kind: 'show', calls: [], operators: [] }
+    return { refusal: null, kind: 'show', calls: [], operators: [], names: [] }
   } else {
     return refuse(NOT_A_READ)
   }
@@ -552,7 +559,45 @@ export function inspectParseTree(tree: unknown, ownSchema: string): StatementVer
   const uses: Uses = { calls: new Set<string>(), operators: new Set<string>(COMPARISONS) }
   const refusal = walk(body, ownSchema, collectFromItems(body), uses)
   if (refusal) return refuse(refusal)
-  return { refusal: null, kind, calls: Array.from(uses.calls), operators: Array.from(uses.operators) }
+  return { refusal: null, kind, calls: Array.from(uses.calls), operators: Array.from(uses.operators), names: namesIn(body) }
+}
+
+/** The fields that hold a name as a plain string, where the parser does not wrap it in a String node. */
+const NAME_FIELDS = new Set(['relname', 'aliasname', 'ctename', 'name', 'refname', 'colname'])
+
+/**
+ * Every word a parse tree uses as a name, lower-cased as PostgreSQL folds an
+ * unquoted one: the String nodes (a column reference's parts, a function's and
+ * a type's name, an alias's column list) and the plain strings that name a
+ * table, an alias, a result column, a CTE or a window. Never a literal: those
+ * are A_Const nodes. A walk of its own, apart from the check above, so that
+ * what the check skips is still read here.
+ */
+export function namesIn(root: unknown): string[] {
+  const names = new Set<string>()
+  const stack: unknown[] = [root]
+  while (stack.length > 0) {
+    const node = stack.pop()
+    if (Array.isArray(node)) {
+      for (const element of node) stack.push(element)
+      continue
+    }
+    if (!isObject(node)) continue
+    const name = stringNode(node)
+    if (name !== null) {
+      names.add(name.toLowerCase())
+      continue
+    }
+    for (const field of Object.keys(node)) {
+      const value = node[field]
+      if (typeof value === 'string') {
+        if (NAME_FIELDS.has(field)) names.add(value.toLowerCase())
+      } else {
+        stack.push(value)
+      }
+    }
+  }
+  return Array.from(names)
 }
 
 /**

@@ -3326,11 +3326,14 @@ export async function executeAction(
   // recovery if it fails (lib/changes/ledger.ts). Inside an apply_migration or
   // a merge this joins that change instead of opening its own (one migration,
   // one checkpoint), and reports what it did for that change's verification.
-  const { withGovernedChange, expectEffect } = await import('@/lib/changes/ledger')
+  const { withGovernedChange, expectEffect, notePart } = await import('@/lib/changes/ledger')
   const { ChangeInProgressError } = await import('@/lib/changes/lock')
   const recorded = async () => {
     const r = await run()
-    if (r.success) for (const e of expectationsFor(action)) expectEffect(projectId, e)
+    if (r.success) {
+      for (const e of expectationsFor(action)) expectEffect(projectId, e)
+      for (const part of partsFor(action)) notePart(projectId, part)
+    }
     return r
   }
   try {
@@ -3366,6 +3369,15 @@ export async function executeAction(
     }
     throw err
   }
+}
+
+/**
+ * The part of the backend an action is about, where its effect on the database
+ * would file it somewhere else in History: turning on sign-in, or repairing
+ * it, creates or alters the users table, and is an Auth change.
+ */
+function partsFor(action: AIAction): string[] {
+  return action.action === 'ENABLE_AUTH' || action.action === 'FIX_AUTH' ? ['auth'] : []
 }
 
 /** What a successful action promised, for protected verification to check against the catalog. */
@@ -7021,13 +7033,18 @@ async function executeCreateBucket(params: any, projectId: string): Promise<Exec
   if (!bucketName) return { success: false, message: 'Bucket name is required' }
 
   // Who may upload into it (lib/storage/upload-access.ts): only the app's
-  // server, unless the call asks for signed-in users. A value it does not know
-  // is refused before anything is made, rather than read as either.
+  // server, unless the call asks for signed-in users or names the table that
+  // lists who may. A value it does not know, and a list the project does not
+  // have, are refused before anything is made, rather than read as any of them.
   const uploadAccess = await import('@/lib/storage/upload-access')
   const requestedUploads: unknown = params.uploads
   const askedForUploads = requestedUploads !== undefined && requestedUploads !== null
-  if (askedForUploads && !uploadAccess.isUploadRule(requestedUploads)) return unknownUploadsRule(requestedUploads)
+  if (askedForUploads && !uploadAccess.isUploadRule(requestedUploads)) {
+    return unknownUploadsRule(uploadAccess.unknownRuleWords(requestedUploads))
+  }
   const uploads = uploadAccess.isUploadRule(requestedUploads) ? requestedUploads : uploadAccess.NEW_BUCKET_UPLOADS
+  const listRefusal = await uploadListRefusal(uploads, projectId)
+  if (listRefusal) return listRefusal
 
   try {
     const { storageService } = await import('@/lib/services/storage')
@@ -7095,9 +7112,7 @@ async function executeCreateBucket(params: any, projectId: string): Promise<Exec
       bucketList,
       '',
       'Next:',
-      verifiedUploads === 'signed_in'
-        ? 'Upload from the app as a signed-in user (the SDK, or the storage API with X-User-Token).'
-        : 'Upload from your server with a service-role key, through the storage API or the signed-upload endpoint.',
+      uploadAccess.howToUpload(verifiedUploads),
     ].join('\n')
 
     return {
@@ -7260,33 +7275,56 @@ async function executeSetBucketPolicy(params: any, projectId: string): Promise<E
   }
 }
 
-/** The answer to an uploads value that is neither rule. */
-function unknownUploadsRule(value: unknown): ExecutionResult {
-  return {
-    success: false,
-    message:
-      `Unknown uploads value "${String(value)}". A bucket takes uploads from signed_in (any signed-in user of the app; ` +
-      "each changes only their own files) or server_only (only the app's server, with a service-role key).",
-    error: 'UNKNOWN_UPLOADS_RULE',
+/** The answer to an uploads value that is none of the rules, in upload-access's words (unknownRuleWords). */
+function unknownUploadsRule(words: string): ExecutionResult {
+  return { success: false, message: words, error: 'UNKNOWN_UPLOADS_RULE' }
+}
+
+/**
+ * The answer to a `listed:<table>.<column>` rule whose table or column the
+ * project does not have (lib/storage/upload-list.ts), so that it is refused
+ * when it is set instead of refusing every upload afterwards. Null for a rule
+ * that names no list, and for one whose list is there.
+ */
+async function uploadListRefusal(uploads: unknown, projectId: string): Promise<ExecutionResult | null> {
+  const { uploadListOf } = await import('@/lib/storage/upload-access')
+  const list = uploadListOf(uploads)
+  if (!list) return null
+  const { checkUploadList, listCheckRefusal } = await import('@/lib/storage/upload-list')
+  try {
+    const check = await checkUploadList(projectId, list)
+    if (check.ok === false) {
+      return { success: false, message: `${listCheckRefusal(list, check.reason)} Nothing changed.`, error: 'UPLOAD_LIST_NOT_FOUND' }
+    }
+    return null
+  } catch (error: any) {
+    console.warn(`[storage] Could not read the catalog for ${list.table}.${list.column}:`, error?.message)
+    return {
+      success: false,
+      message: `Could not check that ${list.table}.${list.column} exists just now, so nothing changed. Try again.`,
+      error: 'UPLOAD_LIST_UNREADABLE',
+    }
   }
 }
 
 /**
  * STORAGE: Set who may upload into a bucket (lib/storage/upload-access.ts):
- * signed_in or server_only. A change in History like the bucket's other
- * settings, restored with them (lib/changes/resources/storage.ts).
+ * signed_in, listed:<table>.<column> or server_only. A change in History like
+ * the bucket's other settings, restored with them (lib/changes/resources/storage.ts).
  */
 async function executeSetBucketUploads(params: any, projectId: string): Promise<ExecutionResult> {
   const { bucketName, uploads } = params
   if (!bucketName) return { success: false, message: 'Bucket name is required' }
 
-  const { isUploadRule, uploadRuleOf } = await import('@/lib/storage/upload-access')
-  if (!isUploadRule(uploads)) return unknownUploadsRule(uploads)
+  const { isUploadRule, uploadRuleOf, uploadsNowWords, unknownRuleWords } = await import('@/lib/storage/upload-access')
+  if (!isUploadRule(uploads)) return unknownUploadsRule(unknownRuleWords(uploads))
 
   try {
     const { prisma } = await import('@/lib/db')
     const bucket = await prisma.storageBucket.findFirst({ where: { name: bucketName, projectId } })
     if (!bucket) return { success: false, message: `Bucket "${bucketName}" not found. Run LIST_BUCKETS to see the buckets in this project.` }
+    const listRefusal = await uploadListRefusal(uploads, projectId)
+    if (listRefusal) return listRefusal
 
     // Read back, so the answer reports what uploads will meet, not the request.
     // history: GOVERNED_ACTIONS (SET_BUCKET_UPLOADS)
@@ -7298,11 +7336,7 @@ async function executeSetBucketUploads(params: any, projectId: string): Promise<
     const now = uploadRuleOf(updated.uploadPolicy)
     return {
       success: true,
-      message:
-        now === 'signed_in'
-          ? `Bucket "${bucketName}" uploads are now signed_in: any signed-in user of your app can upload into it, and each changes only their own files.`
-          : `Bucket "${bucketName}" uploads are now server_only: only your app's server can upload into it, with a service-role key. ` +
-            'Uploads from signed-in users are refused from the next request, including ones already under way.',
+      message: uploadsNowWords(bucketName, now),
       data: { bucketName, uploads: now },
     }
   } catch (error: any) {
@@ -11624,6 +11658,9 @@ async function executeRemoveSyncColumn(params: any, projectId: string): Promise<
 // PERMISSION / RLS ACTIONS
 // ============================================================================
 
+/** What a caller may name the role of someone who is not signed in. */
+const SIGNED_OUT_ROLES = new Set(['anon', 'anonymous', 'public'])
+
 /**
  * SET_PERMISSION: Apply a Row-Level Security policy to a workspace table
  */
@@ -11690,6 +11727,36 @@ async function executeSetPermission(params: any, projectId: string): Promise<Exe
     }
   }
 
+  // ── A rule cannot let a signed-out caller write ────────────────────────────
+  //
+  // A publishable key writes nothing without a signed-in end user's
+  // X-User-Token: signed-out callers hold SELECT on a project's tables and no
+  // more, so no policy can open a write to them. set_rls took `role: "anon"`
+  // with an insert rule, answered "Permission policy applied", and the next
+  // insert without a signed-in user was refused 401 42501 (production QA,
+  // 2026-11-21). The rule it had installed let every SIGNED-IN user insert
+  // instead, which nobody had asked for. Refused, with what does work.
+  const WRITE_COMMANDS = ['insert', 'update', 'delete']
+  const namedWrites: string[] = hasCommands
+    ? Object.keys(params.commands).map((c) => c.toLowerCase()).filter((c) => WRITE_COMMANDS.includes(c))
+    : []
+  const role = typeof params.role === 'string' ? params.role.trim().toLowerCase() : ''
+  if (SIGNED_OUT_ROLES.has(role) && namedWrites.length > 0) {
+    const verbs = namedWrites.join(', ')
+    return {
+      success: false,
+      message:
+        `No policy was applied to "${tableName}". A rule for signed-out callers (role "${role}") can cover select only: ` +
+        `${verbs} cannot be opened to them. A publishable key writes nothing without a signed-in end user's ` +
+        `X-User-Token, whatever a table's rules say.\n` +
+        `To take a write from someone who is not signed in (a page view, a contact form), deploy a function that ` +
+        `does the write and call it from the app: deploy_function_code or generate_function with trigger "http".\n` +
+        `To let every signed-in user ${verbs}, send the same rule without role "${role}".`,
+      error: 'Signed-out callers cannot write',
+      code: 'SIGNED_OUT_CANNOT_WRITE',
+    }
+  }
+
   try {
     const { applyPermissionPolicy } = await import('@/lib/services/workspace-rls')
 
@@ -11716,6 +11783,10 @@ async function executeSetPermission(params: any, projectId: string): Promise<Exe
       ...(params.using ? { using: params.using } : {}),
       ...(params.withCheck ? { withCheck: params.withCheck } : {}),
       ...(hasCommands ? { commands: params.commands } : {}),
+      // Who the rule was written for, recorded with it (it changes nothing in
+      // the policy, which names no role). The argument used to be accepted and
+      // dropped here.
+      ...(SIGNED_OUT_ROLES.has(role) ? { role: 'anon' } : role === 'authenticated' ? { role } : {}),
     })
 
     if (!result.success) {
@@ -11736,7 +11807,9 @@ async function executeSetPermission(params: any, projectId: string): Promise<Exe
     // and the reason for it, would have been invisible in the response.
     //
     // `result.message` is built from the policy that landed. It is the only
-    // honest thing to print.
+    // honest thing to print. For a write rule that never reads who is calling
+    // it says whom the rule covers, signed-in callers and no signed-out one
+    // (lib/services/workspace-rls.ts, the widening guard).
     return {
       success: true,
       message:

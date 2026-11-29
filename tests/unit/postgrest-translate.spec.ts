@@ -491,6 +491,43 @@ describe('stripUpstreamError — errors about the request the caller made', () =
     expect(out.body).toMatchObject({ code: 'P0001', message: 'Orders over 500 need approval' })
   })
 
+  // Production QA, 2026-11-27: a table that does not exist answered 404
+  // "Request could not be completed" on v2.
+  it('says which table does not exist, in PostgREST’s shape and under its code', () => {
+    const upstream = {
+      code: 'PGRST205',
+      details: null,
+      hint: "Perhaps you meant the table 'workspace_9f2c.admins'",
+      message: "Could not find the table 'workspace_9f2c.prodcuts' in the schema cache",
+    }
+    // The handler passes the table the request named.
+    expect(stripUpstreamError(404, upstream, 'prodcuts')).toEqual({
+      status: 404,
+      body: {
+        code: 'PGRST205',
+        message: 'Could not find the table "prodcuts" in this project.',
+        details: null,
+        hint: 'Check the name: it is written exactly as the table was created. If the table was created a moment ago, send the request again.',
+      },
+    })
+    // Without it, the name is read back out of PostgREST's message, without the schema.
+    expect(forwarded(404, upstream).body.message).toBe('Could not find the table "prodcuts" in this project.')
+    expect(forwarded(404, { code: 'PGRST205' }).body.message).toBe('Could not find the table this request names in this project.')
+  })
+
+  it('passes on neither the schema’s name nor the other table PostgREST suggests', () => {
+    const out = JSON.stringify(
+      stripUpstreamError(404, {
+        code: 'PGRST205',
+        hint: "Perhaps you meant the table 'workspace_9f2c.admins'",
+        message: "Could not find the table 'workspace_9f2c.prodcuts' in the schema cache",
+      }, 'prodcuts'),
+    )
+    expect(out).not.toMatch(/workspace_/)
+    expect(out).not.toMatch(/admins/)
+    expect(out).not.toMatch(/Perhaps you meant/)
+  })
+
   it('still hides the schema list and anything it does not recognise', () => {
     expect(JSON.stringify(forwarded(406, { code: 'PGRST106', message: 'Only the following schemas are exposed: workspace_b' }).body)).not.toMatch(/workspace_/)
     expect(forwarded(400, { code: 'XX000', message: 'internal error at 10.0.0.4' }).body).toEqual({
