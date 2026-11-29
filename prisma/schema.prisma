@@ -3915,10 +3915,6 @@ model ProjectAuthConfig {
   appName                  String? // Shown in end-user auth emails; falls back to project.name
   appUrl                   String? // Base URL auth links point back to (the developer's app)
   requireEmailVerification Boolean  @default(false)
-  // The switch as saved. Magic links are offered only while it is on AND
-  // appUrl is set (magicLinksOffered, lib/services/end-user-auth-email.ts), and
-  // every save states it, so the column's default decides nothing: a row made
-  // before saves stated it holds true whether or not anyone chose that.
   magicLinksEnabled        Boolean  @default(true)
   createdAt                DateTime @default(now())
   updatedAt                DateTime @updatedAt
