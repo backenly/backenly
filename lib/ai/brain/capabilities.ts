@@ -207,7 +207,7 @@ export const TOOL_CAPABILITIES: Capability[] = [
   {
     id: 'set_bucket_uploads',
     name: 'Set who may upload into a bucket',
-    what: 'Set who may upload into a bucket: signed_in (any signed-in end-user of the app, each changing only their own files) or server_only (only the app\'s server, with a service-role key). A new bucket is server_only unless created with uploads signed_in.',
+    what: 'Set who may upload into a bucket: signed_in (any signed-in end-user of the app, each changing only their own files), listed:<table>.<column> (only the end-users with a row in that table, such as listed:admins.user_id) or server_only (only the app\'s server, with a service-role key). A new bucket is server_only unless created with another rule.',
     tool: 'set_bucket_uploads',
   },
   {

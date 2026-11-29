@@ -168,7 +168,8 @@ export class DirectAccessUnavailableError extends Error {
  * so none is created or re-keyed: that would let one connect again.
  */
 export class DirectAccessPausedError extends Error {
-  readonly code = 'PROJECT_PAUSED'
+  /** PROJECT_DELETED for a deleted project, as every other door calls it (lib/projects/serving-state.ts). */
+  readonly code: 'PROJECT_PAUSED' | 'PROJECT_DELETED'
   constructor(readonly deleted: boolean) {
     super(
       deleted
@@ -176,6 +177,7 @@ export class DirectAccessPausedError extends Error {
         : "This project is paused, so its Postgres logins don't connect and no new one is made. Resume it first.",
     )
     this.name = 'DirectAccessPausedError'
+    this.code = deleted ? 'PROJECT_DELETED' : 'PROJECT_PAUSED'
   }
 }
 

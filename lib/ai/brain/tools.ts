@@ -605,15 +605,18 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     ['provider']),
   fn('create_bucket',
     'Create a storage bucket for file uploads. Only the app\'s server (a service-role key) can upload into it unless ' +
-    'uploads is signed_in: pass that for files the app\'s users upload, such as profile photos or attachments.',
+    'uploads is signed_in: pass that for files the app\'s users upload, such as profile photos or attachments. ' +
+    'When only some users upload from the app, such as admins adding product photos, pass listed:<table>.<column> ' +
+    'naming the table that lists them, such as listed:admins.user_id.',
     {
       bucketName: { type: 'string' },
       isPublic: { type: 'boolean' },
       uploads: {
         type: 'string',
-        enum: ['signed_in', 'server_only'],
         description:
           'Who may upload. signed_in: any signed-in user of the app (each changes only their own files). ' +
+          'listed:<table>.<column>: only signed-in users with a row in that table of this project, their id in that ' +
+          'column, such as listed:admins.user_id; the table and column must exist. ' +
           'server_only: only your server, with a service-role key. Default server_only.',
       },
     },
@@ -711,7 +714,8 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     'PREDICATE GRAMMAR: this table\'s columns, `backenly_jwt_claim(\'sub\')` for the end-user\'s id, ' +
     'comparisons, AND/OR/NOT, IN, BETWEEN, IS NULL, casts and pure functions; a PARENT row through ' +
     '`EXISTS (SELECT 1 FROM parent p WHERE p.id = this_table.parent_id AND …)`, checked against the live ' +
-    'schema. Nothing else may read another table.\n' +
+    'schema; its WHERE may hold another EXISTS of the same form, three deep, which may read the rows of ' +
+    'the ones around it. Nothing else may read another table.\n' +
     'USING = rows the command may TARGET (select/update/delete); CHECK = rows it may PRODUCE (insert/update). ' +
     'Without `check`, an insert or update may produce anything the caller may target: state it whenever ' +
     'writing is narrower than reading.',
@@ -1102,7 +1106,7 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
       appName: { type: 'string', description: 'The name auth emails are branded with; empty falls back to the project name.' },
       appUrl: { type: 'string', description: 'The app\'s base URL; password reset links land on it. Empty falls back to the published URL.' },
       requireEmailVerification: { type: 'boolean', description: 'Refuse sign-in until the address is verified.' },
-      magicLinksEnabled: { type: 'boolean', description: 'Offer passwordless sign-in by emailed link.' },
+      magicLinksEnabled: { type: 'boolean', description: 'Offer passwordless sign-in by emailed link. Off until turned on, and turning it on needs appUrl: the link signs the user in by sending them to the app there.' },
     },
     []),
   fn('fix_backend',
@@ -1368,12 +1372,15 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     ['bucketName', 'policy']),
   fn('set_bucket_uploads',
     'Set who may upload into a bucket. signed_in: any signed-in user of the app may upload, and each changes only ' +
-    'their own files (profile photos, attachments). server_only: only your server, with a service-role key; the ' +
+    'their own files (profile photos, attachments). listed:<table>.<column>: only the signed-in users with a row in ' +
+    'that table of this project, their id in that column, such as listed:admins.user_id (admins adding product ' +
+    'photos from the app); the table and column must exist, and the user is looked up at every upload. ' +
+    'server_only: only your server, with a service-role key; the ' +
     'project\'s team can still upload from the console (product photos, downloads). Applies from the next upload. ' +
     'Who may READ the files is the access policy (set_bucket_policy).',
     {
       bucketName: { type: 'string' },
-      uploads: { type: 'string', enum: ['signed_in', 'server_only'] },
+      uploads: { type: 'string', description: 'signed_in, listed:<table>.<column> (such as listed:admins.user_id) or server_only.' },
     },
     ['bucketName', 'uploads']),
   fn('delete_bucket',
@@ -2471,7 +2478,7 @@ export async function dispatchTool(
         // is what several other platforms use, and guessing it produced four
         // straight 404s that read as "storage has no runtime". A bucket is a
         // PARAMETER here, never a path segment.
-        '- **Storage — buckets are a parameter, not a path segment.** There is no `/storage/<bucket>/…` route. The real endpoints: `POST /storage/upload` (multipart: `file`, `bucket`, `path`, `isPublic`) · `POST /storage/signed-upload` `{ bucket, path, contentType }` for direct-to-S3 · `POST /storage/confirm-upload` after a signed upload · `POST /storage/upload-multipart` for large files · `GET /storage/files?bucket=&prefix=` · `GET|DELETE /storage/files/<fileId>`. Works on an unpublished project. A signed-in user uploads only into a bucket whose uploads are signed_in (otherwise UPLOADS_SERVER_ONLY); a service-role key uploads into any bucket. Create each bucket before the app uploads into it: an upload creates only the default bucket, or, from your server, the bucket it names.',
+        '- **Storage — buckets are a parameter, not a path segment.** There is no `/storage/<bucket>/…` route. The real endpoints: `POST /storage/upload` (multipart: `file`, `bucket`, `path`, `isPublic`) · `POST /storage/signed-upload` `{ bucket, path, contentType }` for direct-to-S3 · `POST /storage/confirm-upload` after a signed upload · `POST /storage/upload-multipart` for large files · `GET /storage/files?bucket=&prefix=` · `GET|DELETE /storage/files/<fileId>`. Works on an unpublished project. A signed-in user uploads only into a bucket whose uploads are signed_in, or listed:<table>.<column> when that table has a row for them (otherwise UPLOADS_SERVER_ONLY or UPLOADS_LISTED_ONLY); a service-role key uploads into any bucket. Create each bucket before the app uploads into it: an upload creates only the default bucket, or, from your server, the bucket it names.',
         '- Any /api/v1 path with no handler answers with JSON `{ error, code: "ROUTE_NOT_FOUND", availableRoutes }` — if you get one, the response names the routes that do exist. Never retry the same shape.',
         '',
         '## 5. Operations that need a human (and how to get them done)',

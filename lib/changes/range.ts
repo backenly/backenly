@@ -47,6 +47,7 @@
 
 import { prisma } from '@/lib/db/prisma'
 import { IN_EFFECT } from './types'
+import { changeLabel } from './words'
 import {
   ARCHITECTURE_CHANGE_GROUP,
   ARCHITECTURE_UNDO_SUFFIX,
@@ -99,7 +100,7 @@ export interface RangeOutcome {
 
 type Row = { id: string; seq: number; kind: string; status: string; summary: string | null; title: string; recoversId: string | null; groupId: string | null }
 
-const label = (r: Row) => r.summary ?? r.title
+const label = (r: Row) => changeLabel(r)
 const STILL_RUNNING = new Set(['applying', 'verifying', 'recovering', 'restoring'])
 const ROW = { id: true, seq: true, kind: true, status: true, summary: true, title: true, recoversId: true, groupId: true } as const
 

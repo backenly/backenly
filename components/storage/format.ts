@@ -7,7 +7,7 @@
 
 import type { StorageFile } from '@/lib/api/storage'
 import { ACCESS_POLICIES, type AccessPolicy } from '@/lib/storage/access-policy'
-import { uploadRuleOf, type UploadRule } from '@/lib/storage/upload-access'
+import { uploadKindOf, uploadListOf, uploadRuleOf, type UploadKind, type UploadRule } from '@/lib/storage/upload-access'
 
 /** A number from the API: sizes arrive as BigInt strings from the files route. */
 export function toNum(v: number | string | bigint | null | undefined): number {
@@ -101,11 +101,16 @@ export function narrowerAccess(file: StorageFile, bucketPolicy: string | null | 
 // ── Upload rules ────────────────────────────────────────────────────────────
 
 /** Who may upload into a bucket, in plain words (the upload dialog's options, and the pane's fact). */
-export const UPLOAD_WORDS: Record<UploadRule, { title: string; short: string; means: string }> = {
+export const UPLOAD_WORDS: Record<UploadKind, { title: string; short: string; means: string }> = {
   signed_in: {
     title: 'Signed-in users of your app',
     short: 'Signed-in users',
     means: 'Anyone signed in to your app. Each person can change only their own files.',
+  },
+  listed: {
+    title: 'Only users listed in a table',
+    short: 'Listed users',
+    means: 'Signed-in users who have a row in a table you name, such as admins. Each person can change only their own files.',
   },
   server_only: {
     title: 'Only your server',
@@ -117,6 +122,12 @@ export const UPLOAD_WORDS: Record<UploadRule, { title: string; short: string; me
 /** A bucket's upload rule as stored, read safely: anything unknown is server-only (the server's own fallback). */
 export function uploadsOf(value: string | null | undefined): UploadRule {
   return uploadRuleOf(value)
+}
+
+/** The rule in a few words for the pane: its kind, and for a list, the table it names. */
+export function uploadsShort(value: string | null | undefined): string {
+  const list = uploadListOf(uploadRuleOf(value))
+  return list ? `Users listed in ${list.table}` : UPLOAD_WORDS[uploadKindOf(value)].short
 }
 
 // ── Links ───────────────────────────────────────────────────────────────────

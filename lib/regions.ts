@@ -169,7 +169,7 @@ export function checkRequestedRegion(
     return {
       ok: false,
       code: 'REGION_NOT_OPEN',
-      message: `${region.city} (${region.id}) is not open yet. Create the project in an open region.`,
+      message: `${region.city} (${region.id}) is not available right now. Create the project in another region.`,
     }
   }
   return { ok: true, region: region.id }
