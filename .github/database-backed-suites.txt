@@ -1575,6 +1575,14 @@ tests/integration/architecture-requests-not-broken-guarantees.spec.ts
 # the next pass instead of being skipped as "already awaiting approval".
 tests/integration/evolution-request-survives-cleanups.spec.ts
 
+# The architecture review's index proposal names only tables the live catalog
+# shows it fits (an owner column and a creation time, by the names they use,
+# and no index over the two), and a scan brings an open row the old fixed
+# template wrote up to date, withdraws it when no table fits, and leaves it as
+# it stands when the catalog could not be read. The statements are then run in
+# the schema. The catalog and the finding rows are the property.
+tests/integration/architecture-review-reads-the-catalog.spec.ts
+
 # Whether a user's coding agent is connected: an MCP key or OAuth connection
 # their agent authenticated with (authenticateMcp's stamp), unexpired, for this
 # user and this project only, and the console status route built on it: owner
