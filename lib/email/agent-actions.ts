@@ -79,7 +79,7 @@ function policyLine(policy: AuthEmailPolicyView): string {
     `Emails are branded "${policy.effectiveAppName}" and ` +
     (policy.effectiveAppUrl
       ? `link back to ${policy.effectiveAppUrl}. `
-      : 'have no app URL to link back to: password reset links open a page Backenly hosts, and magic links cannot sign anyone in until appUrl is set. ') +
+      : 'have no app URL to link back to: password reset links open a page Backenly hosts, and magic links can be turned on once appUrl is set. ') +
     `Sign-in ${policy.requireEmailVerification ? 'requires' : 'does not require'} a verified email; ` +
     `magic links are ${policy.magicLinksEnabled ? 'on' : 'off'}.`
   )
@@ -131,7 +131,11 @@ export async function setEmailPolicy(
       ...('problems' in result ? { data: { problems: result.problems } } : {}),
     }
   }
-  return { ok: true, summary: `Saved. ${policyLine(result.policy)}`, data: { policy: result.policy } }
+  // Taking the App URL away takes magic links with it; said, since the call did not ask for that.
+  const wentOff = 'magicLinksWentOff' in result && result.magicLinksWentOff === true
+    ? ' Magic links were on and went off with the App URL: without it a link has nowhere to sign anyone in.'
+    : ''
+  return { ok: true, summary: `Saved. ${policyLine(result.policy)}${wentOff}`, data: { policy: result.policy } }
 }
 
 export async function setSmtp(

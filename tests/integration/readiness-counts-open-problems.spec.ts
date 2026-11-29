@@ -96,15 +96,27 @@ describe('open problems', () => {
 })
 
 describe('links in auth emails', () => {
-  it('warns while magic links are on and no App URL is set', async () => {
+  // Production QA, 2026-11-27: a project whose agent had only turned sign-in
+  // on was warned here, because magic links read as on from that moment.
+  it('does not warn a project with sign-in on and no App URL: magic links are off there', async () => {
     const { check: c } = await check('email_links')
-    expect(c).toMatchObject({ status: 'fail', severity: 'warning' })
-    expect(c.message).toBe('No App URL is set, so magic links can’t sign anyone in. Set the App URL under Auth → Email, or turn magic links off.')
+    expect(c).toMatchObject({ status: 'pass', severity: 'warning' })
+    expect(c.message).toBe('Reset links open the page Backenly hosts; magic links are off')
+  })
+
+  it('does not warn for a row left on by the column’s default either', async () => {
+    await prisma.projectAuthConfig.create({ data: { projectId } })
+    expect((await prisma.projectAuthConfig.findUnique({ where: { projectId } }))?.magicLinksEnabled).toBe(true)
+    expect((await check('email_links')).check).toMatchObject({ status: 'pass', message: 'Reset links open the page Backenly hosts; magic links are off' })
+    await prisma.projectAuthConfig.delete({ where: { projectId } })
   })
 
   it('passes once the App URL is set, or magic links are off', async () => {
     await prisma.projectAuthConfig.create({ data: { projectId, appUrl: 'https://shop.example.com' } })
     expect((await check('email_links')).check).toMatchObject({ status: 'pass', message: 'Reset and magic links open https://shop.example.com' })
+
+    await prisma.projectAuthConfig.update({ where: { projectId }, data: { magicLinksEnabled: false } })
+    expect((await check('email_links')).check).toMatchObject({ status: 'pass', message: 'Reset links open https://shop.example.com; magic links are off' })
 
     await prisma.projectAuthConfig.update({ where: { projectId }, data: { appUrl: null, magicLinksEnabled: false } })
     expect((await check('email_links')).check).toMatchObject({ status: 'pass' })
