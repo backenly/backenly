@@ -12416,6 +12416,13 @@ async function executeCreateAiFunction(params: any, projectId: string): Promise<
       },
     }))
 
+    // A new row-event function changes what the database-level capture must
+    // record, and nothing else here would install its trigger. Not for code that
+    // does not parse: capture counts an 'error' row as deployed, and the reply
+    // says this one will not run until corrected.
+    const { syncCaptureForFunctionChange } = await import('@/lib/webhooks/capture')
+    if (syntaxCheck.valid) await syncCaptureForFunctionChange(projectId, triggerType)
+
     const triggerLabel: Record<string, string> = {
       on_signup: 'every time a user signs up',
       on_db_insert: `every time a row is inserted into \`${triggerTable}\``,
@@ -12460,6 +12467,8 @@ async function executeCreateAiFunction(params: any, projectId: string): Promise<
             { generatedCode: fixedCode, lastError: recheckSyntax.valid ? null : `Syntax error: ${recheckSyntax.error}` },
             recheckSyntax.valid ? 'active' : 'error',
           )))
+          // Repaired code is the first that can run, so its trigger goes in now.
+          if (recheckSyntax.valid) await syncCaptureForFunctionChange(projectId, triggerType)
         })
         .catch(() => {/* non-fatal */ })
     }
