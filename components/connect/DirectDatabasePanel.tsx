@@ -13,7 +13,8 @@
  *   Read-write                                                    [Create login]
  *   Reads and writes rows. Schema changes are refused unless you allow them.
  *   Each login reaches only this project's schema, over TLS, with up to 2
- *   connections at once. …
+ *   connections at once: 1 on port 5432 and 1 on port 6543, so using one port
+ *   never takes from the other. …
  *   Port 5432 is session pooling … Prisma: … (the pooler's guidance)
  *
  *   A project with a database of its own is reached through its region's
@@ -56,6 +57,7 @@ import { EDGE, FOCUS, R_CONTROL, WELL } from '@/components/console/tokens'
 import { formatTime } from '@/components/console/format'
 import { useProjectRole } from '@/lib/hooks/useProjectRole'
 import { findRegion, HOME_REGION } from '@/lib/regions'
+import { EXPORT_COMPLETE_TAIL_BYTES, endsWithCompleteExport } from '@/lib/services/export-completion'
 
 type Mode = 'READ_ONLY' | 'READ_WRITE'
 
@@ -98,6 +100,8 @@ interface Status {
   logins?: Array<{ mode: Mode; roleName: string; createdAt: string; rotatedAt: string | null }>
   /** Connections each login may hold at once, by the plan. */
   connectionLimit?: number | null
+  /** Through the pooler: how many of them each of its two ports gets. */
+  connectionShares?: { session: number; transaction: number }
   pendingDriftEvents: number
 }
 
@@ -121,6 +125,16 @@ type BackupMode = 'full' | 'schema' | 'data'
 function savedName(disposition: string | null): string | null {
   const m = /filename="?([^";]+)"?/i.exec(disposition ?? '')
   return m ? m[1] : null
+}
+
+/** The last bytes of a downloaded file, as text. */
+function tailOf(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result ?? ''))
+    reader.onerror = () => reject(reader.error ?? new Error('The downloaded file could not be read.'))
+    reader.readAsText(blob.slice(Math.max(0, blob.size - EXPORT_COMPLETE_TAIL_BYTES)))
+  })
 }
 
 /** Hand the browser a file to save, the way a download link does. */
@@ -490,6 +504,11 @@ export function DirectDatabasePanel({ projectId, region }: { projectId: string; 
    * `download` saved whatever came back, so a failed export arrived as a file
    * named database.json holding the error, and the page said nothing
    * (production QA re-test, 2026-11-16, N5).
+   *
+   * A large backup starts arriving while pg_dump is still running, and the
+   * server cuts the connection if pg_dump then fails. The body is therefore
+   * read to its end here, and saved only if it ends with the line the server
+   * writes after pg_dump has finished (lib/services/export-completion.ts).
    */
   async function backup(mode: BackupMode) {
     setExporting(mode)
@@ -510,7 +529,15 @@ export function DirectDatabasePanel({ projectId, region }: { projectId: string; 
         )
       }
       const name = savedName(res.headers.get('Content-Disposition')) ?? `backup-${mode}.sql`
-      saveFile(await res.blob(), name)
+      const stoppedShort = 'The backup stopped before it was complete. Nothing was saved. Try again.'
+      let file: Blob
+      try {
+        file = await res.blob()
+      } catch {
+        throw new Error(stoppedShort)
+      }
+      if (!endsWithCompleteExport(await tailOf(file))) throw new Error(stoppedShort)
+      saveFile(file, name)
       setBackupNote({ text: `Downloaded ${name}.`, refused: false })
     } catch (err) {
       setBackupNote({ text: err instanceof Error ? err.message : 'The backup did not finish. Nothing was downloaded. Try again.', refused: true })
@@ -559,6 +586,15 @@ export function DirectDatabasePanel({ projectId, region }: { projectId: string; 
             Each login reaches only this project&apos;s schema, over TLS
             {typeof status?.connectionLimit === 'number' &&
               `, with up to ${status.connectionLimit} ${status.connectionLimit === 1 ? 'connection' : 'connections'} at once`}
+            {/* What the number covers: the pooler's two ports each have a
+                share of it, so a migration on one cannot lock the app out of
+                the other (lib/data-plane/pooler-shares.ts). */}
+            {typeof status?.connectionLimit === 'number' &&
+              status.connectionShares &&
+              status.pooler &&
+              // A limit of 1 cannot be shared, and nothing is promised for it.
+              status.connectionShares.session + status.connectionShares.transaction === status.connectionLimit &&
+              `: ${status.connectionShares.session} on port ${status.pooler.sessionPort} and ${status.connectionShares.transaction} on port ${status.pooler.transactionPort}, so using one port never takes from the other`}
             . Every change to a login is recorded; rotate at once if a connection string leaks.
           </p>
         )}
