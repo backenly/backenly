@@ -13,7 +13,7 @@ import { ConsentGate } from '@/components/site/ConsentGate'
 import { CookieConsent } from '@/components/site/CookieConsent'
 import { ErrorBoundaryWrapper } from './error-boundary-wrapper'
 import { safeJsonLd } from '@/lib/security/safe-jsonld'
-import { OG_IMAGE, SITE_NAME, SITE_URL, X_HANDLE } from '@/lib/seo/metadata'
+import { OG_IMAGE, SITE_NAME, SITE_URL } from '@/lib/seo/metadata'
 import { graph, organizationNode, websiteNode } from '@/lib/seo/schema'
 
 export const viewport: Viewport = {
@@ -71,8 +71,6 @@ export const metadata: Metadata = {
     title: 'Backenly | The Autonomous Backend Platform',
     description: 'Your coding agent builds it. Backenly keeps it running.',
     images: [OG_IMAGE.url],
-    creator: X_HANDLE,
-    site: X_HANDLE,
   },
   icons: {
     icon: [

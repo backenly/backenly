@@ -1,5 +1,5 @@
 import type { Metadata } from 'next'
-import { ArrowUpRight, Rss } from 'lucide-react'
+import { Rss } from 'lucide-react'
 import { pageMetadata } from '@/lib/seo/metadata'
 import { SiteShell } from '@/components/site/SiteShell'
 import { Page, PageHero } from '@/components/site/kit'
@@ -241,11 +241,6 @@ export default function ChangelogPage() {
               <a href="/changelog/rss.xml" className={SECONDARY_CTA}>
                 <Rss aria-hidden className="h-[16px] w-[16px]" />
                 RSS feed
-              </a>
-              <a href="https://x.com/Backenly" target="_blank" rel="noopener noreferrer" className={SECONDARY_CTA}>
-                Follow on X
-                <ArrowUpRight aria-hidden className="h-[16px] w-[16px]" />
-                <span className="sr-only"> (opens in a new tab)</span>
               </a>
             </>
           }

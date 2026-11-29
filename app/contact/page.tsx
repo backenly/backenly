@@ -8,7 +8,7 @@ import { SiteShell } from '@/components/site/SiteShell'
 import { CloseBox, JsonLd, Page } from '@/components/site/kit'
 import { Light } from '@/components/landing-v8/Box'
 import { ContactForm } from '@/components/site/ContactForm'
-import { DiscordMark, GithubMark, LinkedinMark, XMark } from '@/components/site/BrandIcons'
+import { DiscordMark, GithubMark, LinkedinMark } from '@/components/site/BrandIcons'
 import { StartButton } from '@/components/site/StartButton'
 import { CONTAINER, PRIMARY_CTA } from '@/components/site/tokens'
 
@@ -18,7 +18,6 @@ const SUPPORT_EMAIL = 'support@backenly.com'
 const FOUNDER_URL = 'https://calendly.com/adarsh-c-jose/30min'
 const DISCORD_URL = 'https://discord.gg/6cHeYXDAu3'
 const GITHUB_URL = 'https://github.com/backenly/backenly'
-const X_URL = 'https://x.com/Backenly'
 const LINKEDIN_URL = 'https://www.linkedin.com/company/117034579'
 
 export const metadata: Metadata = pageMetadata({
@@ -90,7 +89,6 @@ function Way({ icon: WayIcon, label, children, note }: { icon: LucideIcon; label
 const SOCIAL = [
   { href: GITHUB_URL, label: 'GitHub', Mark: GithubMark },
   { href: DISCORD_URL, label: 'Discord', Mark: DiscordMark },
-  { href: X_URL, label: 'X', Mark: XMark },
   { href: LINKEDIN_URL, label: 'LinkedIn', Mark: LinkedinMark },
 ]
 

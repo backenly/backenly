@@ -19,7 +19,9 @@ export const SITE_URL = 'https://backenly.com'
 
 export const SITE_NAME = 'Backenly'
 
-export const X_HANDLE = '@Backenly'
+// No twitter:site / twitter:creator: x.com/Backenly no longer exists (checked
+// 2026-11-30), and a handle there names an account the card cannot link to.
+// The summary_large_image card renders without them.
 
 /** The share card (public/og.png, 1200×630). Bump `v` when the image changes, so previews refetch it. */
 export const OG_IMAGE = {
@@ -81,8 +83,6 @@ export function pageMetadata(page: PageSeo): Metadata {
         : { ...shared, type: 'website' },
     twitter: {
       card: 'summary_large_image',
-      site: X_HANDLE,
-      creator: X_HANDLE,
       title: socialTitle,
       description: socialDescription,
       images: [OG_IMAGE.url],
