@@ -19,7 +19,7 @@ import { Faq } from '@/components/site/Faq'
 import { StartButton } from '@/components/site/StartButton'
 import { TEXT_LINK, TITLE } from '@/components/site/tokens'
 import { COMPARISON_LIST } from '../comparisons/data'
-import { CRITERIA, DO_NOT_SWITCH, FAQ, NOT_FOR, SWITCHING_COSTS } from './data'
+import { ALTERNATIVES_PAGE as P, CRITERIA, DO_NOT_SWITCH, FAQ, NOT_FOR, SWITCHING_COSTS } from './data'
 
 export const metadata: Metadata = pageMetadata({
   title: 'How to choose a backend platform and when to stay',
@@ -84,8 +84,8 @@ export default function AlternativesPage() {
         <PageHero
           readableTrail
           trail={[{ label: 'Home', href: '/' }, { label: 'Alternatives' }]}
-          title="Choosing a backend platform"
-          lede="Six questions to ask any platform, this one included, and when to stay where you are."
+          title={P.title}
+          lede={P.lede}
           rule={false}
         />
 
@@ -95,8 +95,8 @@ export default function AlternativesPage() {
             id="criteria"
             layout="stacked"
             tag={{ icon: ListChecks, label: 'Six questions' }}
-            title="Six questions to ask any platform"
-            body="Each one with Backenly's own answer, so you can hold it to the same standard."
+            title={P.criteria.title}
+            body={P.criteria.body}
           />
           <Cells
             cols={3}
@@ -119,14 +119,14 @@ export default function AlternativesPage() {
             id="not-a-fit"
             layout="stacked"
             tag={{ icon: Ban, label: 'Limits' }}
-            title="Where Backenly does not fit"
-            body="If one of these applies, that settles it."
+            title={P.notFit.title}
+            body={P.notFit.body}
           />
           <Panes>
-            <Pane title="Not built for">
+            <Pane title={P.notFit.notFor}>
               <Limits items={NOT_FOR} />
             </Pane>
-            <Pane title="Do not switch if">
+            <Pane title={P.notFit.doNotSwitch}>
               <Limits items={DO_NOT_SWITCH} />
             </Pane>
           </Panes>
@@ -138,9 +138,9 @@ export default function AlternativesPage() {
             id="switching-costs"
             layout="stacked"
             tag={{ icon: ArrowRightLeft, label: 'Switching' }}
-            title="What switching costs"
-            body="Most of it is your work."
-            extra={<BoxLink href="/comparisons/backenly-vs-supabase">Moving from Supabase, in detail</BoxLink>}
+            title={P.switching.title}
+            body={P.switching.body}
+            extra={<BoxLink href={P.switching.link.href}>{P.switching.link.label}</BoxLink>}
           />
           <Cells
             cols={3}
@@ -151,10 +151,10 @@ export default function AlternativesPage() {
         <Section aria-labelledby="switching-faq">
           <div className="grid gap-[40px] lg:grid-cols-[minmax(0,4fr)_minmax(0,7fr)] lg:gap-[64px]">
             <div className="lg:sticky lg:top-[112px] lg:self-start">
-              <SectionHead id="switching-faq" title="Questions about switching" />
+              <SectionHead id="switching-faq" title={P.faq.title} />
               {/* The landing FAQ's own close to the header. */}
               <p className="mt-5 max-w-[36ch] text-[15px] leading-[1.7] text-zinc-400">
-                Anything else, ask the people who built it.
+                {P.faq.close}
               </p>
               <div className="mt-7 flex flex-wrap gap-x-6 gap-y-3">
                 <Link href={DOCS_HREF} className={TEXT_LINK}>
@@ -173,7 +173,7 @@ export default function AlternativesPage() {
 
         <Section aria-labelledby="detailed-comparisons">
           <h2 id="detailed-comparisons" className={`text-[22px] text-white md:text-[26px] ${TITLE}`}>
-            Compare against a specific platform
+            {P.compare}
           </h2>
           <NextLinks
             className="mt-[28px]"

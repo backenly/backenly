@@ -57,11 +57,7 @@ export default function ClaudeCodePage() {
         <Section flush aria-labelledby="install">
           <SectionHead
             id="install"
-            title={
-              <>
-                Add it in one command. Then start a new session.
-              </>
-            }
+            title={page.headings.install}
           />
           <ul className={`${BODY_GAP} grid gap-3 lg:grid-cols-3`}>
             {page.installs.map((install) => (
@@ -81,11 +77,7 @@ export default function ClaudeCodePage() {
         <Section aria-labelledby="conversation">
           <SectionHead
             id="conversation"
-            title={
-              <>
-                Tools arrive next session. The CLI works until then.
-              </>
-            }
+            title={page.headings.conversation}
           />
           <div className={`${BODY_GAP} grid gap-3 lg:grid-cols-2`}>
             <BentoCell className="h-full">
@@ -110,11 +102,7 @@ export default function ClaudeCodePage() {
         <Section aria-labelledby="context">
           <SectionHead
             id="context"
-            title={
-              <>
-                What Claude Code is told. By the server and the repo.
-              </>
-            }
+            title={page.headings.context}
           />
           {/* Two cells of words, then the skill wide, its command beside it. */}
           <ul className={`${BODY_GAP} grid gap-3 md:grid-cols-2`}>
@@ -138,11 +126,7 @@ export default function ClaudeCodePage() {
         <Section aria-labelledby="access">
           <SectionHead
             id="access"
-            title={
-              <>
-                What the key reaches. Only what you allow.
-              </>
-            }
+            title={page.headings.access}
           />
           <ul className={`${BODY_GAP} grid gap-3 md:grid-cols-2`}>
             {page.access.map((cell) => (
@@ -156,7 +140,7 @@ export default function ClaudeCodePage() {
           </ul>
         </Section>
 
-        <AgentFaq id="claude-code-faq" title="Questions about Claude Code" items={page.faq} />
+        <AgentFaq id="claude-code-faq" title={page.headings.faq} items={page.faq} />
 
         <AgentNext items={page.next} />
 

@@ -25,7 +25,7 @@ import { Box, BoxHead, BoxLink, Cells, type CellItem } from '@/components/landin
 import { CommandBlock } from '@/components/landing-v8/CommandBlock'
 import { ButtonLink, HorizonClose, JsonLd, Page, PageHero } from '@/components/site/kit'
 import { StartButton } from '@/components/site/StartButton'
-import { ATLAS, type AtlasGroup, type Capability } from './data'
+import { ATLAS, FEATURES_INDEX, type AtlasGroup, type Capability } from './data'
 
 export const metadata: Metadata = pageMetadata({
   title: 'Features: Postgres, APIs, auth, storage, realtime',
@@ -123,8 +123,8 @@ export default function FeaturesPage() {
       <Page>
         <PageHero
           trail={[{ label: 'Home', href: '/' }, { label: 'Features' }]}
-          title="Features"
-          lede="Everything your backend needs, built by your coding agent and kept running by Backenly."
+          title={FEATURES_INDEX.title}
+          lede={FEATURES_INDEX.lede}
           rule={false}
         />
 

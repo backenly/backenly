@@ -63,7 +63,7 @@ const databaseFacts = ['Standard PostgreSQL', 'pgvector', 'Direct connections', 
  *     through some of them and not others
  *   - every figure is the page's one example project, movie reviews, in
  *     Backenly's real request shapes (./diagrams); the copy says only what is
- *     true on Cloud (event triggers and webhooks are Pro, app/pricing/page.tsx)
+ *     true on Cloud (event triggers and webhooks are Pro, app/pricing/data.ts)
  *   - the database's chips sit under its sentence; Functions sits beside its
  *     words where it spans the box; "Also built in" meets its row's floor with
  *     zinc icons like every other cell; the one link moves under the head's

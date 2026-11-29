@@ -70,6 +70,8 @@ export type ClaudeCodePage = AgentPageBase & {
   }
   context: Cell[]
   access: Cell[]
+  /** The section headings, in page order; the page and its Markdown copy both read them. */
+  headings: { install: string; conversation: string; context: string; access: string; faq: string }
 }
 
 const CLAUDE_KEY_FREE = 'claude mcp add backenly -- npx -y @backenly/mcp-server'
@@ -82,6 +84,14 @@ export const CLAUDE_CODE: ClaudeCodePage = {
     'Add Backenly to Claude Code with a key, a browser sign-in or the local package, and keep working before its MCP tools load. Destructive changes wait for you.',
   title: 'A Postgres backend for Claude Code',
   lede: 'Claude Code builds and runs a Backenly project over MCP: tables, row-level security, auth, storage and functions. One command connects it, and anything destructive waits for you.',
+
+  headings: {
+    install: 'Add it in one command. Then start a new session.',
+    conversation: 'Tools arrive next session. The CLI works until then.',
+    context: 'What Claude Code is told. By the server and the repo.',
+    access: 'What the key reaches. Only what you allow.',
+    faq: 'Questions about Claude Code',
+  },
 
   installs: [
     {
@@ -224,6 +234,8 @@ export type CursorPage = AgentPageBase & {
   placement: Cell[]
   rules: Cell & { code: string }
   fallback: Cell & { code: string; note: string }
+  /** The section headings, in page order; the page and its Markdown copy both read them. */
+  headings: { config: string; placement: string; context: string; faq: string }
 }
 
 /** The remote block, exactly as /mcp shows it. */
@@ -265,6 +277,13 @@ export const CURSOR: CursorPage = {
     'The mcp.json block that connects Cursor to a Backenly project over MCP, why it belongs in your user config, and the rule file that teaches the agent Backenly.',
   title: 'Connect Cursor to Backenly',
   lede: 'Cursor’s agent reaches Backenly through one block in mcp.json. It then builds and runs a Backenly project: tables, auth, storage and functions, with anything destructive held for you.',
+
+  headings: {
+    config: 'One block in mcp.json. In your user config.',
+    placement: 'Where the key lives. Out of the repository.',
+    context: 'Teach the agent Backenly. Even before the tools load.',
+    faq: 'Questions about Cursor',
+  },
 
   configs: [
     {

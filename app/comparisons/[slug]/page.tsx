@@ -21,7 +21,7 @@ import {
 import { Faq } from '@/components/site/Faq'
 import { StartButton } from '@/components/site/StartButton'
 import { TEXT_LINK, TITLE } from '@/components/site/tokens'
-import { COMPARISONS, COMPARISON_LIST, type ComparisonData, type ExternalFact } from '../data'
+import { COMPARISON_LABELS, COMPARISONS, COMPARISON_LIST, type ComparisonData, type ExternalFact } from '../data'
 
 const APP_URL = 'https://backenly.com'
 
@@ -164,7 +164,7 @@ export default async function ComparisonSlugPage(props: { params: Promise<{ slug
         </Section>
 
         <Section aria-labelledby="side-by-side">
-          <SectionHead id="side-by-side" title="Side by side" lede="What changes in practice, capability by capability." />
+          <SectionHead id="side-by-side" title={COMPARISON_LABELS.sideBySide} lede={COMPARISON_LABELS.sideBySideLede} />
           <div className={BODY_GAP}>
             <ComparisonTable
               caption={`Backenly compared with ${name}, by capability`}
@@ -177,12 +177,12 @@ export default async function ComparisonSlugPage(props: { params: Promise<{ slug
 
         {/* The choice, even-handed: the other option first, both sides set alike. */}
         <Box id="which-to-pick" light={{ art: 'c' }}>
-          <BoxHead id="which-to-pick" layout="stacked" tag={{ icon: Signpost, label: 'Choosing' }} title="Which one to pick" body={c.summary} />
+          <BoxHead id="which-to-pick" layout="stacked" tag={{ icon: Signpost, label: 'Choosing' }} title={COMPARISON_LABELS.pick} body={c.summary} />
           <Panes>
-            <Pane title={`Choose ${name} when`}>
+            <Pane title={COMPARISON_LABELS.chooseCompetitor(name)}>
               <GlyphList items={c.chooseCompetitorWhen} />
             </Pane>
-            <Pane title="Choose Backenly when">
+            <Pane title={COMPARISON_LABELS.chooseBackenly}>
               <GlyphList items={c.chooseBackenlyWhen} />
             </Pane>
           </Panes>
@@ -201,7 +201,7 @@ export default async function ComparisonSlugPage(props: { params: Promise<{ slug
                 <div className="min-w-0 rounded-[8px] border border-white/[0.07] bg-[#0a0a0d] p-[20px] sm:p-[28px]">
                   {c.migration.carries && (
                     <div className="mb-[24px] border-b border-white/[0.07] pb-[24px]">
-                      <h3 className="text-[15px] font-medium text-white">What carries over</h3>
+                      <h3 className="text-[15px] font-medium text-white">{COMPARISON_LABELS.carries}</h3>
                       <ul className="mt-[14px] flex flex-wrap gap-[6px]">
                         {c.migration.carries.map((item) => (
                           <li key={item} className={CHIP}>
@@ -211,7 +211,7 @@ export default async function ComparisonSlugPage(props: { params: Promise<{ slug
                       </ul>
                     </div>
                   )}
-                  <h3 className="text-[15px] font-medium text-white">What stays your work</h3>
+                  <h3 className="text-[15px] font-medium text-white">{COMPARISON_LABELS.limits}</h3>
                   <GlyphList glyph="dash" items={c.migration.limits} className="mt-[14px]" />
                 </div>
               }
@@ -222,7 +222,7 @@ export default async function ComparisonSlugPage(props: { params: Promise<{ slug
         <Section aria-labelledby="comparison-faq">
           <div className="grid gap-[40px] lg:grid-cols-[minmax(0,4fr)_minmax(0,7fr)] lg:gap-[64px]">
             <div className="lg:sticky lg:top-[112px] lg:self-start">
-              <SectionHead id="comparison-faq" title="Common questions" />
+              <SectionHead id="comparison-faq" title={COMPARISON_LABELS.faq} />
               {/* The landing FAQ's own close to the header. */}
               <p className="mt-5 max-w-[36ch] text-[15px] leading-[1.7] text-zinc-400">
                 Anything else, ask the people who built it.
@@ -289,7 +289,7 @@ function Sources({ competitor, facts }: { competitor: string; facts: ExternalFac
           aria-hidden
           className="h-[14px] w-[14px] transition-transform duration-200 group-open/sources:rotate-90"
         />
-        Where the {competitor} facts on this page come from
+        {COMPARISON_LABELS.sources(competitor)}
       </summary>
       <ul className="mt-[14px] flex max-w-[84ch] flex-col gap-[10px] pl-[20px]">
         {facts.map((fact) => (

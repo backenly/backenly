@@ -86,7 +86,8 @@ export const SITEMAP_URL = `${SITE_URL}/sitemap.xml`
 export function renderRobotsTxt(): string {
   const lines: string[] = [
     '# backenly.com crawl policy. Everything public may be crawled, cited and',
-    '# learned from. Agents: https://backenly.com/llms.txt indexes the docs.',
+    '# learned from. Agents: https://backenly.com/llms.txt indexes the docs, and',
+    '# https://backenly.com/index.md links the Markdown copy of each page.',
     '',
   ]
   for (const group of robotsGroups()) {

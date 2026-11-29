@@ -57,11 +57,7 @@ export default function CursorPage() {
         <Section flush aria-labelledby="config">
           <SectionHead
             id="config"
-            title={
-              <>
-                One block in mcp.json. In your user config.
-              </>
-            }
+            title={page.headings.config}
           />
           <ul className={`${BODY_GAP} grid gap-3 lg:grid-cols-2`}>
             {page.configs.map((config) => (
@@ -81,11 +77,7 @@ export default function CursorPage() {
         <Section aria-labelledby="placement">
           <SectionHead
             id="placement"
-            title={
-              <>
-                Where the key lives. Out of the repository.
-              </>
-            }
+            title={page.headings.placement}
           />
           {/* The two files side by side, then the way to keep the key out of both, wide, its block beside it. */}
           <ul className={`${BODY_GAP} grid gap-3 md:grid-cols-2`}>
@@ -109,11 +101,7 @@ export default function CursorPage() {
         <Section aria-labelledby="agent-context">
           <SectionHead
             id="agent-context"
-            title={
-              <>
-                Teach the agent Backenly. Even before the tools load.
-              </>
-            }
+            title={page.headings.context}
           />
           <div className={`${BODY_GAP} grid gap-3 lg:grid-cols-2`}>
             <BentoCell className="h-full">
@@ -133,7 +121,7 @@ export default function CursorPage() {
           </div>
         </Section>
 
-        <AgentFaq id="cursor-faq" title="Questions about Cursor" items={page.faq} />
+        <AgentFaq id="cursor-faq" title={page.headings.faq} items={page.faq} />
 
         <AgentNext items={page.next} />
 

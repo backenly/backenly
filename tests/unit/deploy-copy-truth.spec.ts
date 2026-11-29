@@ -112,7 +112,8 @@ describe('every surface states the true model', () => {
   })
 
   it('the pricing page sells rollback on every plan, since no restore asks for the plan', () => {
-    const pricing = read('app/pricing/page.tsx')
+    // The page renders the plans and the comparison from app/pricing/data.ts.
+    const pricing = read('app/pricing/page.tsx') + read('app/pricing/data.ts')
     expect(pricing).toContain("label: 'Deployment history and rollback', cells: ['Full history', 'Full history', 'Full history']")
     // Pro's list is "Everything in Free, plus": rollback there says Free has none.
     expect(pricing).not.toContain('Full deployment history and rollback')

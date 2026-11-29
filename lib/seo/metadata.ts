@@ -1,4 +1,5 @@
 import type { Metadata } from 'next'
+import { hasMarkdownTwin, markdownPathFor } from './markdown/paths'
 
 /**
  * Page metadata for the marketing site, built in one place.
@@ -70,7 +71,10 @@ export function pageMetadata(page: PageSeo): Metadata {
   return {
     title: page.brandInTitle ? { absolute: page.title } : page.title,
     description: page.description,
-    alternates: { canonical: url },
+    // The page's Markdown copy, for agents (lib/seo/markdown/paths.ts).
+    alternates: hasMarkdownTwin(page.path)
+      ? { canonical: url, types: { 'text/markdown': absoluteUrl(markdownPathFor(page.path)) } }
+      : { canonical: url },
     openGraph:
       page.type === 'article'
         ? { ...shared, type: 'article', ...(page.modifiedTime ? { modifiedTime: page.modifiedTime } : {}) }

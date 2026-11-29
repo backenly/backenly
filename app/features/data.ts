@@ -469,6 +469,55 @@ const FEATURE_LIST: FeatureData[] = [
 export const FEATURES: Record<string, FeatureData> = Object.fromEntries(FEATURE_LIST.map((f) => [f.slug, f]))
 export const FEATURE_SLUGS = FEATURE_LIST.map((f) => f.slug)
 
+/**
+ * The title and caption of the landing figure that opens each deep-dive page.
+ * The drawings themselves are resolved in the page (FIGURE_ART); the words are
+ * here so the page and its Markdown copy (./markdown.ts) share them.
+ */
+export const FEATURE_FIGURES: Record<string, { title: string; body: string }> = {
+  'deployment-ready-backends': {
+    title: 'A slow lookup, found and fixed',
+    body: 'Backenly checks every project every minute. Here it adds a missing index at 03:07, then holds your agent’s risky request for a person at 03:12.',
+  },
+  'self-restructuring-schema': {
+    title: 'A restructure you approve',
+    body: 'Rehearsed on a copy of the real rows, run in stages while apps keep working, then judged on what it changed.',
+  },
+  'undo-and-rollback': {
+    title: 'One project’s day, on the record',
+    body: 'One change is restored, and the change made after it stays.',
+  },
+  'database-setup': {
+    title: 'One schema per project',
+    body: 'Each project is its own Postgres schema. Isolation is a Postgres grant, not a WHERE clause.',
+  },
+  'api-generation': {
+    title: 'A table becomes an endpoint',
+    body: 'Every table is served by PostgREST the moment it exists, with filters, related rows and counts.',
+  },
+  authentication: {
+    title: 'A signing secret per project',
+    body: 'Passwords, Google sign-in and magic links, with tokens signed by a secret no other project shares.',
+  },
+  'ai-backend-generation': {
+    title: 'Your agent, over MCP',
+    body: 'It reads the backend, changes it with typed tools, and sends anything destructive to a person.',
+  },
+}
+
+/** The header of /features, shared with its Markdown copy. */
+export const FEATURES_INDEX = {
+  title: 'Features',
+  lede: 'Everything your backend needs, built by your coding agent and kept running by Backenly.',
+} as const
+
+/** Headings every deep-dive page uses, shared with its Markdown copy. */
+export const FEATURE_PAGE_LABELS = {
+  whatYouGet: 'What you get',
+  faq: 'Questions',
+  related: 'Related features',
+} as const
+
 /* ── The catalog on /features ────────────────────────────────────────────── */
 
 /**
