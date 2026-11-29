@@ -20,6 +20,7 @@ import { restoreRequestChangeId, type ChangePreservation, type ChangeStep, type 
 import { describeOp, opsOf, type ResourceOp, type ResourceSnapshot } from './resources'
 import type { ChangeVerification } from './verify'
 import { quotesKeptHere } from './residency'
+import { changeLabel, titleInWords } from './words'
 
 export interface ChangeActor {
   /** agent: a coding agent's key. person: someone in the console or approving. system: Backenly itself. */
@@ -253,7 +254,7 @@ async function summarize(projectId: string, rows: Row[], windowDays: number): Pr
       id: r.id,
       seq: r.seq,
       summary: r.summary ?? describeChange(footprint),
-      title: r.title,
+      title: titleInWords(r.title),
       source: r.source,
       risk: r.risk,
       status: r.status,
@@ -336,7 +337,7 @@ export async function getChange(projectId: string, changeId: string): Promise<Ch
       id: x.id,
       seq: x.seq,
       status: x.status,
-      summary: x.summary ?? x.title,
+      summary: changeLabel(x),
       createdAt: x.createdAt.toISOString(),
       actor: actors.get(x.id)!,
       verification: (x.verification as unknown as ChangeVerification | null) ?? null,

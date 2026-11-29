@@ -78,6 +78,7 @@ import {
   type PoolerLogin,
 } from '@/lib/data-plane/pooler'
 import { isScramVerifier, SCRAM_SALT_BYTES, scramSha256Verifier } from '@/lib/data-plane/scram'
+import { poolerPortShares, type PoolerPortShares } from '@/lib/data-plane/pooler-shares'
 import { CLOUD_REGIONS, HOME_REGION, type CloudRegionId } from '@/lib/regions'
 import { DELETED_PAUSE_REASON } from '@/lib/projects/serving-state'
 import { resolveWorkspaceSchema } from '@/lib/services/workspace-pool'
@@ -167,7 +168,8 @@ export class DirectAccessUnavailableError extends Error {
  * so none is created or re-keyed: that would let one connect again.
  */
 export class DirectAccessPausedError extends Error {
-  readonly code = 'PROJECT_PAUSED'
+  /** PROJECT_DELETED for a deleted project, as every other door calls it (lib/projects/serving-state.ts). */
+  readonly code: 'PROJECT_PAUSED' | 'PROJECT_DELETED'
   constructor(readonly deleted: boolean) {
     super(
       deleted
@@ -175,6 +177,7 @@ export class DirectAccessPausedError extends Error {
         : "This project is paused, so its Postgres logins don't connect and no new one is made. Resume it first.",
     )
     this.name = 'DirectAccessPausedError'
+    this.code = deleted ? 'PROJECT_DELETED' : 'PROJECT_PAUSED'
   }
 }
 
@@ -250,6 +253,14 @@ export interface DirectAccessStatus {
    * cannot set it yet (helpers from before section 3b).
    */
   connectionLimit?: number | null
+  /**
+   * Through the pooler only: how that number is shared by its two ports, the
+   * sessions a login may have open on the session port and the server
+   * connections its transactions share on the transaction port
+   * (lib/data-plane/pooler-shares.ts). Using one port never takes from the
+   * other.
+   */
+  connectionShares?: PoolerPortShares
   pendingDriftEvents: number
 }
 
@@ -1178,6 +1189,9 @@ export async function getDirectAccessStatus(projectId: string): Promise<DirectAc
       : {}),
     credentials,
     connectionLimit,
+    ...(target.kind === 'pooler' && typeof connectionLimit === 'number'
+      ? { connectionShares: poolerPortShares(connectionLimit) }
+      : {}),
     pendingDriftEvents,
   }
 }

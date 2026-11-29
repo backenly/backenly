@@ -10,6 +10,13 @@
  * verification is required, so turning it on with no sender would leave every
  * new user waiting for an email that is never sent.
  *
+ * Magic links need the App URL in the same way (production QA, 2026-11-27):
+ * the link signs someone in by sending them to the app, so without one it
+ * signs nobody in. They read as on for every project from the moment sign-in
+ * was enabled, so Auth said "Needs an App URL" and Deploy warned about a
+ * method nobody had asked for. They are now off until turned on, turning them
+ * on needs an App URL, and they go off with it.
+ *
  * Every call is real: the MCP route with real keys for the agent door, the
  * console route with a real session cookie for the other, and the runtime's own
  * reader (getAuthEmailContext) for what sign-in will actually do.
@@ -33,6 +40,7 @@ import { POST as mcpPost } from '@/app/api/mcp/tool/route'
 import { PUT as consolePut } from '@/app/api/projects/[id]/auth-email-settings/route'
 import { getSmtpConfigView, saveSmtpConfig } from '@/lib/email/project-smtp'
 import { getAuthEmailContext } from '@/lib/services/end-user-auth-email'
+import { requestMagicLink } from '@/lib/services/end-user-auth-flows'
 import { removeSmtp } from '@/lib/email/agent-actions'
 
 const ROOT = process.cwd()
@@ -126,9 +134,12 @@ describe('AUTH-F11: the agent can read and set the policy', () => {
     const r = await agent(RO_KEY, { action: 'email_settings' })
     expect(r.body.ok).toBe(true)
     expect(r.body.data.policy).toMatchObject({
-      appName: null, requireEmailVerification: false, magicLinksEnabled: true, effectiveAppName: 'auth-policy-app',
+      appName: null, requireEmailVerification: false, magicLinksEnabled: false, effectiveAppName: 'auth-policy-app',
     })
     expect(r.body.summary).toContain('does not require a verified email')
+    // A project nobody has set up: magic links are off, and the summary says what they need.
+    expect(r.body.summary).toContain('magic links can be turned on once appUrl is set')
+    expect(r.body.summary).toContain('magic links are off')
   }, 60_000)
 
   it('a read-only key cannot change it', async () => {
@@ -226,4 +237,79 @@ describe('AUTH-F11: the console renders and saves the policy', () => {
     expect(panel).toContain('/auth-email-settings')
     expect(panel).toMatch(/method: 'PUT'[\s\S]*requireEmailVerification/)
   })
+})
+
+// Last: each case starts from a project with no settings row.
+describe('magic links cannot be on with no app to sign anyone in to', () => {
+  const reset = () => prisma.projectAuthConfig.deleteMany({ where: { projectId } })
+  beforeAll(async () => {
+    // The request for a link is answered only for a project whose sign-in is set up.
+    await prisma.project.update({ where: { id: projectId }, data: { jwtSecret: `magic-links-${'m'.repeat(40)}` } })
+  })
+  beforeEach(reset)
+  afterAll(reset)
+
+  it('are off for a project with no settings, and a request for one is refused', async () => {
+    await expect(getAuthEmailContext(projectId)).resolves.toMatchObject({ magicLinksEnabled: false, appUrl: null })
+    const asked = await requestMagicLink(projectId, 'someone@example.test')
+    expect(asked.status).toBe(403)
+    expect(asked.body.error.message).toBe('Magic-link sign-in is disabled for this project.')
+  }, 60_000)
+
+  it('the agent door refuses to turn them on without an App URL, and saves nothing', async () => {
+    const r = await agent(RW_KEY, { action: 'set_email_policy', magicLinksEnabled: true })
+    expect(r.body).toMatchObject({ ok: false, code: 'NO_APP_URL' })
+    expect(r.body.summary).toContain('Magic links were not turned on: no App URL is set')
+    expect(await storedPolicy()).toBeNull()
+  }, 60_000)
+
+  it('the console door refuses the same way, with a 409 in the same words', async () => {
+    const r = await console_({ appName: null, appUrl: null, requireEmailVerification: false, magicLinksEnabled: true })
+    expect(r.status).toBe(409)
+    expect(r.body.code).toBe('NO_APP_URL')
+    expect(r.body.error).toContain('Set the App URL first, or in the same change.')
+    expect(await storedPolicy()).toBeNull()
+  }, 60_000)
+
+  it('turn on with the App URL, in the same change or after it, and sign-in reads them as on', async () => {
+    const together = await agent(RW_KEY, { action: 'set_email_policy', appUrl: 'https://acme.example.test', magicLinksEnabled: true })
+    expect(together.body.ok).toBe(true)
+    expect(together.body.summary).toContain('magic links are on')
+    await expect(getAuthEmailContext(projectId)).resolves.toMatchObject({ magicLinksEnabled: true, appUrl: 'https://acme.example.test' })
+
+    await reset()
+    expect((await agent(RW_KEY, { action: 'set_email_policy', appUrl: 'https://acme.example.test' })).body.ok).toBe(true)
+    // An App URL alone turns nothing on.
+    await expect(getAuthEmailContext(projectId)).resolves.toMatchObject({ magicLinksEnabled: false })
+    expect((await console_({ appName: null, appUrl: 'https://acme.example.test', requireEmailVerification: false, magicLinksEnabled: true })).status).toBe(200)
+    expect(await storedPolicy()).toMatchObject({ magicLinksEnabled: true })
+  }, 60_000)
+
+  it('go off with the App URL, as the console sends it (the switch re-sent as it was), and the agent is told', async () => {
+    await agent(RW_KEY, { action: 'set_email_policy', appUrl: 'https://acme.example.test', magicLinksEnabled: true })
+
+    const cleared = await console_({ appName: null, appUrl: null, requireEmailVerification: false, magicLinksEnabled: true })
+    expect(cleared.status).toBe(200)
+    expect(cleared.body.settings).toMatchObject({ appUrl: null, magicLinksEnabled: false })
+    expect(await storedPolicy()).toMatchObject({ appUrl: null, magicLinksEnabled: false })
+
+    await agent(RW_KEY, { action: 'set_email_policy', appUrl: 'https://acme.example.test', magicLinksEnabled: true })
+    const byAgent = await agent(RW_KEY, { action: 'set_email_policy', appUrl: '' })
+    expect(byAgent.body.ok).toBe(true)
+    expect(byAgent.body.summary).toContain('Magic links were on and went off with the App URL')
+    expect(byAgent.body.data.policy.magicLinksEnabled).toBe(false)
+  }, 60_000)
+
+  it('a row from before this, on by the column’s default with no App URL, reads as off and stays off when an App URL is added', async () => {
+    // What enabling sign-in left behind: a row nobody chose magic links on.
+    await prisma.projectAuthConfig.create({ data: { projectId, appName: 'Old' } })
+    expect(await storedPolicy()).toMatchObject({ magicLinksEnabled: true, appUrl: null })
+    await expect(getAuthEmailContext(projectId)).resolves.toMatchObject({ magicLinksEnabled: false })
+    expect((await agent(RO_KEY, { action: 'email_settings' })).body.data.policy.magicLinksEnabled).toBe(false)
+
+    const added = await agent(RW_KEY, { action: 'set_email_policy', appUrl: 'https://acme.example.test' })
+    expect(added.body.ok).toBe(true)
+    expect(added.body.data.policy.magicLinksEnabled).toBe(false)
+    expect(await storedPolicy()).toMatchObject({ magicLinksEnabled: false, appUrl: 'https://acme.example.test' })
+  }, 60_000)
 })

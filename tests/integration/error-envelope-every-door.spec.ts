@@ -10,6 +10,10 @@
  * writes itself, before or around the runtime, whose own errors were already
  * shaped.
  *
+ * Production QA, 2026-11-27: that v1 413 still sent `error` as an object, where
+ * the runtime answers the same refusal, and every other refusal of a request
+ * body, with `error` as the words. Both tiers now send the same body.
+ *
  * One error per door, from the code that answers it: Next's middleware, the
  * Next v1 and v2 routes, a stored file's address, and the runtime (served in
  * this process) for v1, v2, end-user auth and functions.
@@ -76,15 +80,24 @@ function inPostgrestShape(answer: Answer): void {
 }
 
 describe("Next's middleware", () => {
-  it('a v1 body over the limit: 413 with a top-level code and message, and the nested error kept', async () => {
+  it('a v1 body over the limit: 413 with a top-level code and message, and `error` as the words', async () => {
     const answer = await read(await middleware(new NextRequest(`https://backenly.test/api/v1/${projectId}/db/products`, { method: 'POST', headers: tooLarge })))
     expect(answer.status).toBe(413)
     inV1Shape(answer)
-    expect(answer.body).toMatchObject({
+    expect(answer.body).toEqual({
+      error: 'Request body is larger than the 10 MB this endpoint accepts.',
       code: 'PAYLOAD_TOO_LARGE',
       message: 'Request body is larger than the 10 MB this endpoint accepts.',
-      error: { code: 'PAYLOAD_TOO_LARGE', message: 'Request body is larger than the 10 MB this endpoint accepts.' },
     })
+  })
+
+  it('an upload over its limit: 413 with the nested error its own routes answer with', async () => {
+    const headers = { 'content-type': 'multipart/form-data; boundary=x', 'content-length': String(10 * 1024 * 1024 * 1024) }
+    const answer = await read(await middleware(new NextRequest(`https://backenly.test/api/v1/${projectId}/storage/upload`, { method: 'POST', headers })))
+    expect(answer.status).toBe(413)
+    inV1Shape(answer)
+    expect(answer.body.code).toBe('FILE_TOO_LARGE')
+    expect(answer.body.error).toEqual({ code: 'FILE_TOO_LARGE', message: answer.body.message })
   })
 
   it("a v2 body over the limit: 413 in PostgREST's shape", async () => {
@@ -133,10 +146,14 @@ describe('CONTROL: the runtime', () => {
   const post = (path: string) =>
     fetch(`${runtime}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'not-checked-before-the-body' }, body: big })
 
-  it('a v1 body over the limit', async () => {
+  it('a v1 body over the limit, in the very body the web tier sends', async () => {
     const answer = await read(await post(`/api/v1/${projectId}/db/products`))
     expect(answer.status).toBe(413)
     inV1Shape(answer)
+    const fromWebTier = await read(
+      await middleware(new NextRequest(`https://backenly.test/api/v1/${projectId}/db/products`, { method: 'POST', headers: tooLarge })),
+    )
+    expect(answer.body).toEqual(fromWebTier.body)
   }, 60_000)
 
   it('a v2 body over the limit', async () => {

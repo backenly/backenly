@@ -921,11 +921,13 @@ async function checkOpenFindings(projectId: string): Promise<ReadinessCheck> {
 /**
  * email_links — where the links in end users' auth emails go.
  *
- * Password reset links open a page the runtime hosts when no App URL is set,
- * but a magic link can only sign someone in to the app, so with magic links on
- * and no App URL they sign nobody in (lib/services/auth-email-policy.ts). Magic
- * links are on unless turned off, so this warns until the App URL is set or
- * magic links are switched off. Skipped while end-user auth is off.
+ * Password reset links open a page the runtime hosts when no App URL is set.
+ * A magic link can only sign someone in to the app, so magic links are offered
+ * only with an App URL and are off without one
+ * (lib/services/end-user-auth-email.ts, magicLinksOffered). This used to warn
+ * on every project from the moment sign-in was enabled, because magic links
+ * read as on by default (production QA, 2026-11-27); it now says where the
+ * links open. Skipped while end-user auth is off.
  */
 async function checkEmailLinks(projectId: string, project: { authManifest: any }): Promise<ReadinessCheck> {
   const base: Omit<ReadinessCheck, 'status' | 'message' | 'details' | 'fixApplied'> = {
@@ -941,12 +943,18 @@ async function checkEmailLinks(projectId: string, project: { authManifest: any }
     }
     const { getAuthEmailPolicy } = await import('@/lib/services/auth-email-policy')
     const policy = await getAuthEmailPolicy(projectId)
+    // Magic links are offered only with an App URL (magicLinksOffered,
+    // lib/services/end-user-auth-email.ts), so with none set they are off and
+    // there is nothing to warn about. The branch below is what a project would
+    // get if that ever stopped holding.
     if (!policy || policy.effectiveAppUrl || !policy.magicLinksEnabled) {
       return {
         ...base,
         status: 'pass',
         message: policy?.effectiveAppUrl
-          ? `Reset and magic links open ${policy.effectiveAppUrl}`
+          ? policy.magicLinksEnabled
+            ? `Reset and magic links open ${policy.effectiveAppUrl}`
+            : `Reset links open ${policy.effectiveAppUrl}; magic links are off`
           : 'Reset links open the page Backenly hosts; magic links are off',
         details: [],
         fixApplied: false,
