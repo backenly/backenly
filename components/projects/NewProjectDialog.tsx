@@ -15,15 +15,16 @@
  *
  * Region lists the Backenly Cloud regions from lib/regions.ts as this
  * deployment serves them (GET /api/regions): the open ones as choices, the
- * rest once, below, as "Not open yet", so nobody picks a place their project
- * would not actually run. The server refuses a region that is not open as well.
+ * rest in place but faded and not selectable, so nobody picks a place their
+ * project would not actually run. The server refuses a region that is not open
+ * as well.
  */
 
 import { useEffect, useId, useRef, useState } from 'react'
 import Link from 'next/link'
 import { AlertTriangle } from 'lucide-react'
 import { KitButton, KitInput, KitModal, KitNote } from '@/components/inspector/kit'
-import { EDGE, FOCUS, RULE, R_CONTROL, WELL } from '@/components/console/tokens'
+import { EDGE, FOCUS, R_CONTROL, WELL } from '@/components/console/tokens'
 import { CLOUD_CONTROL_PLANE } from '@cloud/control-plane'
 import { CLOUD_REGIONS, HOME_REGION, type CloudRegion, type CloudRegionId } from '@/lib/regions'
 import { SourceMark } from '@/components/migrate/sources'
@@ -214,13 +215,20 @@ export function useRegionsAsServed(): readonly CloudRegion[] {
   return regions
 }
 
+/** What a region that cannot be chosen now says to a pointer that rests on it and to a screen reader. */
+const REGION_CLOSED = 'Not available right now'
+
 /** City, area and id in fixed columns, so the list reads down as well as across. */
 const REGION_LINE = 'grid grid-cols-[16px_minmax(0,1fr)_auto] items-center gap-x-3 sm:grid-cols-[16px_minmax(0,1fr)_96px_104px]'
 
 /**
- * The open regions as one radio list. Native radio inputs underneath: Tab
- * reaches the group and the arrow keys move between regions. The regions not
- * open yet follow once, as plain text: nothing to choose, nothing to skip.
+ * Every region as one radio list, in the order lib/regions.ts lists them.
+ * Native radio inputs underneath: Tab reaches the group and the arrow keys move
+ * between the regions that can be chosen. A region this deployment does not
+ * serve now keeps its place in the list, faded and not selectable, with no
+ * label of its own: a region can be closed for a while and come back, and the
+ * list should not have to say which. Its radio is disabled, so the keyboard
+ * skips it, and assistive technology hears why.
  */
 export function RegionPicker({
   value,
@@ -236,27 +244,31 @@ export function RegionPicker({
   describedBy: string
 }) {
   const regions = useRegionsAsServed()
-  const open = regions.filter((r) => r.open)
-  const closed = regions.filter((r) => !r.open)
   return (
     <div className={`overflow-hidden ${R_CONTROL} border ${EDGE} ${WELL}`}>
       <div role="radiogroup" aria-labelledby={labelledBy} aria-describedby={describedBy} className="divide-y divide-white/[0.06]">
-        {open.map((r) => {
-          const selected = r.id === value
+        {regions.map((r) => {
+          const selected = r.open && r.id === value
           return (
             <label
               key={r.id}
-              className={`${REGION_LINE} min-h-[40px] cursor-pointer px-3 py-2 transition-colors duration-150 hover:bg-white/[0.03] has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-inset has-[:focus-visible]:ring-white/70 ${
-                selected ? 'bg-white/[0.04]' : ''
-              }`}
+              title={r.open ? undefined : REGION_CLOSED}
+              className={`${REGION_LINE} min-h-[40px] px-3 py-2 ${
+                r.open
+                  ? 'cursor-pointer transition-colors duration-150 hover:bg-white/[0.03] has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-inset has-[:focus-visible]:ring-white/70'
+                  : 'cursor-not-allowed opacity-40'
+              } ${selected ? 'bg-white/[0.04]' : ''}`}
             >
               <input
                 type="radio"
                 name="project-region"
                 value={r.id}
                 checked={selected}
-                disabled={disabled}
-                onChange={() => onChange(r.id)}
+                disabled={disabled || !r.open}
+                aria-label={r.open ? undefined : `${r.city}, ${REGION_CLOSED.toLowerCase()}`}
+                onChange={() => {
+                  if (r.open) onChange(r.id)
+                }}
                 className="sr-only"
               />
               <span
@@ -274,21 +286,6 @@ export function RegionPicker({
           )
         })}
       </div>
-      {closed.length > 0 && (
-        <div className={`border-t ${RULE} px-3 pb-2 pt-[10px]`}>
-          <p className="text-[12px] leading-[16px] text-faint">Not open yet</p>
-          <ul className="mt-1">
-            {closed.map((r) => (
-              <li key={r.id} className={`${REGION_LINE} min-h-[30px]`}>
-                <span aria-hidden />
-                <span className="truncate text-[13px] leading-[20px] text-zinc-400">{r.city}</span>
-                <span className="hidden truncate text-[12px] leading-[16px] text-faint sm:block">{r.area}</span>
-                <code className="truncate text-right font-mono text-[11.5px] leading-[16px] text-faint">{r.id}</code>
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
     </div>
   )
 }
