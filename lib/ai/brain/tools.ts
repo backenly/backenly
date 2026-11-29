@@ -714,7 +714,8 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     'PREDICATE GRAMMAR: this table\'s columns, `backenly_jwt_claim(\'sub\')` for the end-user\'s id, ' +
     'comparisons, AND/OR/NOT, IN, BETWEEN, IS NULL, casts and pure functions; a PARENT row through ' +
     '`EXISTS (SELECT 1 FROM parent p WHERE p.id = this_table.parent_id AND …)`, checked against the live ' +
-    'schema. Nothing else may read another table.\n' +
+    'schema; its WHERE may hold another EXISTS of the same form, three deep, which may read the rows of ' +
+    'the ones around it. Nothing else may read another table.\n' +
     'USING = rows the command may TARGET (select/update/delete); CHECK = rows it may PRODUCE (insert/update). ' +
     'Without `check`, an insert or update may produce anything the caller may target: state it whenever ' +
     'writing is narrower than reading.',

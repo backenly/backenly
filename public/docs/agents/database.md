@@ -24,7 +24,7 @@ Every table lives in the project's own PostgreSQL schema. Structure changes only
 
 ## Row-level security
 
-`set_rls` takes the policy as **exact SQL**, one rule per command. Predicates are installed verbatim and read back from `pg_policies` before it reports success. It is idempotent, and commands you do not name are left as they were. Predicates may reach a parent row through `EXISTS (SELECT 1 FROM parent p WHERE p.id = child.parent_id AND …)`; the end-user is `backenly_jwt_claim('sub')`.
+`set_rls` takes the policy as **exact SQL**, one rule per command. Predicates are installed verbatim and read back from `pg_policies` before it reports success. It is idempotent, and commands you do not name are left as they were. Predicates may reach a parent row through `EXISTS (SELECT 1 FROM parent p WHERE p.id = child.parent_id AND …)`; the end-user is `backenly_jwt_claim('sub')`. That WHERE may hold another `EXISTS` of the same form, up to three deep, and a nested one may read the rows of those around it: `EXISTS (SELECT 1 FROM orders o WHERE o.id = order_items.order_id AND EXISTS (SELECT 1 FROM team_members m WHERE m.team_id = o.team_id AND m.user_id::text = backenly_jwt_claim('sub')))`. No other subquery, and no join, is accepted.
 
 No rule lets a signed-out caller write. A publishable key writes nothing without an end-user's `X-User-Token`, whatever the table's rules say, so an insert rule of `true` lets every signed-in user insert and nobody else. `set_rls` with `role: "anon"` therefore takes `select` only and refuses the rest. For a write from someone who is not signed in (a page view, a contact form), deploy a function that does the write and call it from the app.
 

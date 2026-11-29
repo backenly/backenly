@@ -640,7 +640,8 @@ async function installPermissionPolicy(
               `backenly_jwt_claim('sub') for the calling end-user's id — e.g. ` +
               `"owner_id::text = backenly_jwt_claim('sub') OR is_public". ` +
               `To depend on a parent row, use ` +
-              `"EXISTS (SELECT 1 FROM parent p WHERE p.id = ${tableName}.parent_id AND …)".`,
+              `"EXISTS (SELECT 1 FROM parent p WHERE p.id = ${tableName}.parent_id AND …)", ` +
+              `whose WHERE may hold another EXISTS of the same form.`,
           } as const)
     }
 
