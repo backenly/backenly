@@ -43,12 +43,13 @@ export const storageAdapter: ResourceAdapter = {
           blockExecutables: b.blockExecutables,
           maxFileSizeBytes: b.maxFileSizeBytes.toString(),
           overwriteStrategy: b.overwriteStrategy,
-          // Who may upload (lib/storage/upload-access.ts), recorded only for a
-          // bucket that takes uploads from the server alone. A bucket that takes
-          // them from signed-in users, as every bucket did before buckets said
-          // this, reads as it always has, so a change recorded before then still
-          // matches it, and restoring one puts that back (uploadsOf below).
-          ...(uploadRuleOf(b.uploadPolicy) === 'server_only' ? { uploadPolicy: 'server_only' } : {}),
+          // Who may upload (lib/storage/upload-access.ts), recorded for every
+          // rule but one: the server alone, or the list a `listed` rule names.
+          // A bucket that takes uploads from signed-in users, as every bucket
+          // did before buckets said this, reads as it always has, so a change
+          // recorded before then still matches it, and restoring one puts that
+          // back (uploadsOf below).
+          ...(uploadRuleOf(b.uploadPolicy) === 'signed_in' ? {} : { uploadPolicy: uploadRuleOf(b.uploadPolicy) }),
         },
         meta: { files: b._count.files + b._count.multipartUploads },
       }

@@ -7,7 +7,9 @@
  * later (lib/projects/deletion.ts), as Neon does:
  *
  *   • the project stays, with deletedAt and purgeAfter seven days on;
- *   • every door refuses it (the deletion pause), saying it was deleted;
+ *   • every door refuses it (the deletion pause), saying it was deleted, as
+ *     410 PROJECT_DELETED: it answered 503 PROJECT_PAUSED, which a client
+ *     reads as "try again later" (production QA, 2026-11-27);
  *   • it is not listed, not readable from the console, does not count toward
  *     the plan's project limit, and background passes leave it alone;
  *   • the daily purge removes it for good once purgeAfter has passed, and not
@@ -39,6 +41,7 @@ import { GET as listProjectsRoute } from '@/app/api/projects/route'
 import { projectCreationVerdict } from '@/lib/projects/creation-verdict'
 import { getProjectServingState, invalidateProjectServingState } from '@/lib/projects/serving-state'
 import { refusalForState } from '@/lib/projects/serving-response'
+import { refuseUnlessServing } from '@/server/lib/serving-gate'
 import { maintenanceTargets } from '@/lib/edition/oss/fleet-scheduler'
 import { activeProjectsWhere } from '@/lib/autonomy/activity-gate'
 import { IMPORT_JOB_TYPE } from '@/lib/import/jobs'
@@ -119,12 +122,34 @@ describe('deleting a project', () => {
     const state = await getProjectServingState(p.id)
     expect(state).toMatchObject({ kind: 'paused', reason: 'deleted' })
     const refusal = refusalForState(p.id, state)!
-    expect(refusal.status).toBe(503)
+    expect(refusal.status).toBe(410)
+    expect(refusal.headers.get('Retry-After')).toBeNull()
     const body = await refusal.json()
     expect(body.error).toMatchObject({
-      code: 'PROJECT_PAUSED',
+      code: 'PROJECT_DELETED',
       message: 'This project was deleted. Its owner can restore it from the dashboard until it is removed for good, 7 days after it was deleted.',
     })
+    expect(body.error.details).toMatchObject({ reason: 'deleted', resumePath: '/app' })
+
+    // The runtime's own gate, in front of every /api/v1 and /api/v2 route: the same answer.
+    const sent: { status?: number; body?: any; headers: Record<string, string> } = { headers: {} }
+    const res: any = {
+      status(code: number) {
+        sent.status = code
+        return this
+      },
+      json(payload: unknown) {
+        sent.body = payload
+        return this
+      },
+      setHeader(name: string, value: string) {
+        sent.headers[name] = value
+      },
+    }
+    expect(await refuseUnlessServing(res, p.id)).toBe(true)
+    expect(sent.status).toBe(410)
+    expect(sent.headers['Retry-After']).toBeUndefined()
+    expect(sent.body.error).toMatchObject({ code: 'PROJECT_DELETED', details: { reason: 'deleted' } })
   })
 
   it('leaves it out of the list, and the console reads it as deleted', async () => {
