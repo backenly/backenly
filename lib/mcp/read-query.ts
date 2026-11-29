@@ -221,6 +221,12 @@ const READ_VERBS = /^(select|with|explain|show|table|values)\b/i
  * Write verbs. Checked across the WHOLE statement, not just the start, because
  * `WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x` begins with WITH and
  * is a data-modifying statement.
+ *
+ * Most of these are also words PostgreSQL lets a column, a table or an alias
+ * be called without quotes: comment, update, delete, lock, copy, call, reset
+ * and the rest are not reserved (only CREATE, GRANT and DO are). So a match is
+ * a verb only where the statement's own parse tree does not use the word as a
+ * name (assertReadOnlySql).
  */
 const WRITE_VERBS =
   /\b(insert|update|delete|merge|truncate|drop|alter|create|grant|revoke|comment|reindex|vacuum|refresh|call|do|copy|import|lock|listen|notify|prepare|execute|reset|discard|security\s+label)\b/i
@@ -292,6 +298,9 @@ export interface AdmittedStatement {
   operators: string[]
 }
 
+/** The words a statement uses as names, for the text check (StatementVerdict.names). */
+export type NamesUsed = ReadonlySet<string> | readonly string[]
+
 /**
  * Everything a statement must pass before it runs, in order:
  *
@@ -321,7 +330,7 @@ export async function admitReadQuery(sqlRaw: string, projectId: string): Promise
   }
   const verdict = await checkReadQuery(sql, workspaceSchemaName(projectId))
   if (verdict.refusal) throw refusalError(verdict.refusal)
-  assertReadOnlySql(sql)
+  assertReadOnlySql(sql, verdict.names)
   return { kind: verdict.kind, calls: verdict.calls, operators: verdict.operators }
 }
 
@@ -337,8 +346,15 @@ function refusalError(refusal: StatementRefusal): ReadQueryError {
 /**
  * The text checks: the second layer behind the parser (see admitReadQuery),
  * and the shape and keyword refusals agents have always been given.
+ *
+ * `names` are the words the statement's parse tree uses as names
+ * (StatementVerdict.names). A write verb among them is a column, a table or an
+ * alias, not a verb: `SELECT comment FROM reviews` was refused for "the keyword
+ * COMMENT" until this read them, and an agent had to leave the column out
+ * (production QA, 2026-11-27). Without them every match is refused, as before,
+ * so a caller with no parse tree gets the stricter answer.
  */
-export function assertReadOnlySql(sqlRaw: string): void {
+export function assertReadOnlySql(sqlRaw: string, names: NamesUsed = []): void {
   const sql = sqlRaw.trim()
   if (!sql) {
     throw new ReadQueryError('Empty query.', 'EMPTY_QUERY')
@@ -362,10 +378,14 @@ export function assertReadOnlySql(sqlRaw: string): void {
     )
   }
 
-  const write = WRITE_VERBS.exec(bare)
-  if (write) {
+  const named = new Set<string>(names)
+  for (const write of bare.matchAll(new RegExp(WRITE_VERBS.source, 'gi'))) {
+    const word = write[1].toLowerCase().replace(/\s+/g, ' ')
+    // The word as a name the statement uses, which the parser has already read
+    // as one. Anything else is the verb, and is refused whatever layer one said.
+    if (named.has(word)) continue
     throw new ReadQueryError(
-      `run_query is read-only and rejected the keyword "${write[1].toUpperCase()}".`,
+      `run_query is read-only and rejected the keyword "${word.toUpperCase()}".`,
       'NOT_READ_ONLY',
       HINTS.write,
     )
