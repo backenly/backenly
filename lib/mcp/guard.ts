@@ -35,7 +35,7 @@ import {
 } from './auth'
 import {
   getProjectServingState,
-  PAUSED_CODE,
+  pausedAnswer,
   pausedMessage,
   pausedDetails,
 } from '@/lib/projects/serving-state'
@@ -75,16 +75,17 @@ export async function mcpGuard(request: NextRequest): Promise<McpGuardResult> {
   // own request.
   const serving = await getProjectServingState(auth.projectId!)
   if (serving.kind === 'paused') {
+    const paused = pausedAnswer(serving.reason)
     return {
       auth: null,
       response: NextResponse.json(
         {
           ok: false,
           error: pausedMessage(serving.reason),
-          code: PAUSED_CODE,
+          code: paused.code,
           ...pausedDetails(auth.projectId!, serving),
         },
-        { status: 503 },
+        { status: paused.status },
       ),
     }
   }

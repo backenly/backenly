@@ -164,8 +164,10 @@ export class BackenlyClient {
       // still be executing (the brain runs up to 90 s), so a resend
       // double-executes the mutation.
       // A paused project answers 503 but will keep answering it until a person
-      // resumes the project, so retrying only delays telling the agent why.
+      // resumes the project, so retrying only delays telling the agent why. A
+      // deleted one answers 410 PROJECT_DELETED, which is not retried either.
       const paused = parsed?.code === 'PROJECT_PAUSED'
+      const deleted = parsed?.code === 'PROJECT_DELETED'
       const retryable =
         !paused &&
         attempt < MAX_ATTEMPTS - 1 &&
@@ -181,9 +183,13 @@ export class BackenlyClient {
       const codeSuffix = parsed?.code ? ` (${parsed.code})` : ''
       // Where to send the user, so the agent can say it rather than guess.
       const resumeSuffix =
-        paused && typeof parsed?.resumeUrl === 'string'
-          ? ` The project owner can resume it at ${parsed.resumeUrl}.`
-          : ''
+        typeof parsed?.resumeUrl !== 'string'
+          ? ''
+          : paused
+            ? ` The project owner can resume it at ${parsed.resumeUrl}.`
+            : deleted
+              ? ` The project owner can restore it at ${parsed.resumeUrl}.`
+              : ''
       // Carry the server's own account of the failure through instead of
       // reducing it to one sentence — see BackenlyHttpError.detail.
       const trail = parsed?.partialEvents ?? parsed?.events ?? parsed?.applied ?? null
