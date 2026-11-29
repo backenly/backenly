@@ -246,6 +246,11 @@ describe('a deletion', () => {
     await requestProjectDeletion(projectId, SYSTEM, now)
     expect(await canLogIn(ro)).toBe(false)
     expect(await canLogIn(rw)).toBe(false)
+    // No login is made for it either, and the refusal calls it deleted, as its API does.
+    await expect(provisionDirectAccess(projectId, 'READ_ONLY')).rejects.toMatchObject({
+      code: 'PROJECT_DELETED',
+      message: 'This project was deleted, so it gets no Postgres login. Restore it first.',
+    })
 
     expect(await restoreDeletedProject(projectId, SYSTEM, now)).toEqual({ restored: true })
     expect(await canLogIn(ro)).toBe(true)

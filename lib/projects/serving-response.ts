@@ -16,7 +16,7 @@ import { NextResponse } from 'next/server'
 import { createErrorResponse, ErrorCodes } from '@/lib/api/v1/errors'
 import {
   getProjectServingState,
-  PAUSED_CODE,
+  pausedAnswer,
   pausedMessage,
   pausedDetails,
   type ProjectServingState,
@@ -39,8 +39,10 @@ export function refusalForState(projectId: string, state: ProjectServingState): 
       return null
     case 'locked':
       return createErrorResponse(ErrorCodes.FORBIDDEN, LOCKED_MESSAGE, 503)
-    case 'paused':
-      return createErrorResponse(PAUSED_CODE, pausedMessage(state.reason), 503, pausedDetails(projectId, state))
+    case 'paused': {
+      const { code, status } = pausedAnswer(state.reason)
+      return createErrorResponse(code, pausedMessage(state.reason), status, pausedDetails(projectId, state))
+    }
     case 'unavailable': {
       const response = createErrorResponse(
         STATE_UNAVAILABLE_CODE,

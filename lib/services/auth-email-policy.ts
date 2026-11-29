@@ -13,6 +13,12 @@
  * verification email that is never sent. Turning it ON therefore needs an
  * active sender. Saving it while it is already on does not re-check, so a
  * project that predates this guard can still edit its app name.
+ *
+ * Magic links need the App URL the same way: the link signs someone in by
+ * sending them to the app, so without one it signs nobody in
+ * (magicLinksOffered, lib/services/end-user-auth-email.ts). They are off until
+ * someone turns them on, turning them ON needs an App URL, and taking the App
+ * URL away turns them off with it.
  */
 
 import { z } from 'zod'
@@ -20,12 +26,13 @@ import { prisma } from '@/lib/db'
 import { getSmtpConfigView } from '@/lib/email/project-smtp'
 import { workspaceSchemaName } from '@/lib/security/workspace-schema'
 import { ensureEmailVerifiedColumn } from '@/lib/services/end-user-auth-flows'
-import { linkableAppUrl } from '@/lib/services/end-user-auth-email'
+import { linkableAppUrl, magicLinksOffered } from '@/lib/services/end-user-auth-email'
 
 export interface AuthEmailPolicyView {
   appName: string | null
   appUrl: string | null
   requireEmailVerification: boolean
+  /** Whether magic links are offered: switched on, and with an App URL to sign people in to. */
   magicLinksEnabled: boolean
   /** What emails actually show, after falling back to the project's own name. */
   effectiveAppName: string
@@ -54,14 +61,20 @@ export const AUTH_EMAIL_POLICY_INPUT = z.object({
 })
 
 export type SaveAuthEmailPolicyResult =
-  | { ok: true; policy: AuthEmailPolicyView }
+  /** `magicLinksWentOff`: this save took the App URL away, and magic links, which were on, went off with it. */
+  | { ok: true; policy: AuthEmailPolicyView; magicLinksWentOff?: boolean }
   | { ok: false; code: 'INVALID_ARGUMENT'; message: string; problems: Record<string, string[] | undefined> }
   | { ok: false; code: 'NO_EMAIL_SENDER'; message: string }
+  | { ok: false; code: 'NO_APP_URL'; message: string }
   | { ok: false; code: 'PROJECT_NOT_FOUND'; message: string }
 
 export const NO_SENDER_MESSAGE =
   'Verification was not turned on: no email sender is configured, so a new user would be refused at sign-in ' +
   'waiting for a verification email that is never sent. Save outgoing mail settings and send a successful test first.'
+
+export const NO_APP_URL_MESSAGE =
+  'Magic links were not turned on: no App URL is set, and a magic link signs someone in by sending them to the app at ' +
+  'that address. Set the App URL first, or in the same change.'
 
 export async function getAuthEmailPolicy(projectId: string): Promise<AuthEmailPolicyView | null> {
   const project = await prisma.project.findUnique({
@@ -74,7 +87,7 @@ export async function getAuthEmailPolicy(projectId: string): Promise<AuthEmailPo
     appName: cfg?.appName ?? null,
     appUrl: cfg?.appUrl ?? null,
     requireEmailVerification: cfg?.requireEmailVerification ?? false,
-    magicLinksEnabled: cfg?.magicLinksEnabled ?? true,
+    magicLinksEnabled: magicLinksOffered(cfg),
     effectiveAppName: cfg?.appName || project.name,
     effectiveAppUrl: linkableAppUrl(cfg?.appUrl),
   }
@@ -112,11 +125,25 @@ async function writeAuthEmailPolicy(projectId: string, raw: unknown): Promise<Sa
     await ensureEmailVerifiedColumn(projectId, workspaceSchemaName(projectId))
   }
 
+  // The App URL as this save leaves it, and with it whether magic links can
+  // be on. Turned ON without one, nothing is saved. Already on while the App
+  // URL is taken away (the console re-sends the switch with every save), they
+  // go off with it. The switch is written on every save, so what is stored is
+  // what is offered: a row from before this, on by the column's default with
+  // no App URL, does not come on by itself the day an App URL is added.
+  const nextAppUrl = appUrl !== undefined ? linkableAppUrl(appUrl) : current.effectiveAppUrl
+  const turningMagicLinksOn = magicLinksEnabled === true && !current.magicLinksEnabled
+  if (turningMagicLinksOn && nextAppUrl === null) {
+    return { ok: false, code: 'NO_APP_URL', message: NO_APP_URL_MESSAGE }
+  }
+  const nextMagicLinks = (magicLinksEnabled ?? current.magicLinksEnabled) && nextAppUrl !== null
+  const magicLinksWentOff = current.magicLinksEnabled && !nextMagicLinks && magicLinksEnabled !== false
+
   const data = {
     ...(appName !== undefined && { appName: appName || null }),
     ...(appUrl !== undefined && { appUrl: appUrl || null }),
     ...(requireEmailVerification !== undefined && { requireEmailVerification }),
-    ...(magicLinksEnabled !== undefined && { magicLinksEnabled }),
+    magicLinksEnabled: nextMagicLinks,
   }
   // history: governed by saveAuthEmailPolicy
   await prisma.projectAuthConfig.upsert({
@@ -124,5 +151,5 @@ async function writeAuthEmailPolicy(projectId: string, raw: unknown): Promise<Sa
     create: { projectId, ...data },
     update: data,
   })
-  return { ok: true, policy: (await getAuthEmailPolicy(projectId))! }
+  return { ok: true, policy: (await getAuthEmailPolicy(projectId))!, ...(magicLinksWentOff ? { magicLinksWentOff: true } : {}) }
 }

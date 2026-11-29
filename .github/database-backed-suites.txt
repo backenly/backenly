@@ -1575,6 +1575,14 @@ tests/integration/architecture-requests-not-broken-guarantees.spec.ts
 # the next pass instead of being skipped as "already awaiting approval".
 tests/integration/evolution-request-survives-cleanups.spec.ts
 
+# The architecture review's index proposal names only tables the live catalog
+# shows it fits (an owner column and a creation time, by the names they use,
+# and no index over the two), and a scan brings an open row the old fixed
+# template wrote up to date, withdraws it when no table fits, and leaves it as
+# it stands when the catalog could not be read. The statements are then run in
+# the schema. The catalog and the finding rows are the property.
+tests/integration/architecture-review-reads-the-catalog.spec.ts
+
 # Whether a user's coding agent is connected: an MCP key or OAuth connection
 # their agent authenticated with (authenticateMcp's stamp), unexpired, for this
 # user and this project only, and the console status route built on it: owner
@@ -2390,6 +2398,12 @@ __tests__/database/grant-tables-are-not-self-writable.test.ts
 # opened by a later migration, the chat blueprint's steps and REGISTER_TABLE.
 tests/integration/grant-tables-on-every-path.spec.ts
 
+# set_rls does not say it opened a write to signed-out callers: a write rule
+# for role anon is refused with why and what does work, and installs nothing; a
+# read rule for anon is installed; a write rule that never reads the signed-in
+# user says whom it covers. Real schema, through the tool an agent calls.
+tests/integration/set-rls-signed-out-cannot-write.spec.ts
+
 # The teams tables enable_teams creates hold to membership, written as the REST
 # API's roles with production's grants: an owner creates an organization with
 # its first membership and invites; another signed-in user can neither join it
@@ -2484,6 +2498,14 @@ tests/integration/create-table-no-auto-provision.spec.ts
 # one History entry, and the console changes it too. Real routes, executor,
 # History and migration SQL; local storage driver.
 tests/integration/bucket-uploads-follow-the-bucket.spec.ts
+# A bucket's uploads can name the table that lists who may:
+# listed:<table>.<column>. The rule is refused when it is set if the project
+# has no such table or column; a user with a row uploads by every path and one
+# without is answered 403; the user is looked up at every step of an upload; a
+# service-role key always uploads; a list that is gone refuses every user in
+# words that say so; History and the console carry the same value. Real routes,
+# executor, History and catalog; local storage driver.
+tests/integration/bucket-uploads-listed-in-a-table.spec.ts
 # Every API keys response names the key by its kind and never by keyType
 # ("public" for every project key); the list says the window that decides each
 # key's requests. Real key rows through the create, list, read, change and
@@ -2523,6 +2545,12 @@ tests/integration/row-event-check-writes-nothing.spec.ts
 # them (an audit row, a profile). Real provisioned project, users table,
 # capture triggers, customer triggers and verifier.
 tests/integration/verifier-database-checks-write-nothing.spec.ts
+# A test row carries values PostgreSQL says the column's CHECK rules accept: a
+# store whose rating must be 1 to 5 is not failed by Backenly's own row, a
+# table the test cannot build a row for is passed over and named, tables are
+# tried in name order, and a table no row at all can be written to still
+# fails. Real provisioned project, users table and verifier.
+tests/integration/verifier-meets-check-rules.spec.ts
 # Every error an app can get carries a top-level code and message, and /api/v2
 # answers in PostgREST's shape: the errors Next writes itself (the body-size
 # limit in middleware.ts, the v2 route's own refusals, a stored file's public

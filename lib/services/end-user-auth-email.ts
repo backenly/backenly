@@ -49,8 +49,30 @@ export async function getAuthEmailContext(projectId: string): Promise<AuthEmailC
     appName: cfg?.appName || project?.name || 'your app',
     appUrl: linkableAppUrl(cfg?.appUrl),
     requireEmailVerification: cfg?.requireEmailVerification ?? false,
-    magicLinksEnabled: cfg?.magicLinksEnabled ?? true,
+    magicLinksEnabled: magicLinksOffered(cfg),
   }
+}
+
+/**
+ * Whether a project offers magic links: switched on, and with an App URL.
+ *
+ * A magic link signs someone in by sending them to the app with their session
+ * (server/routes/auth.ts, handleMagicPage). With no App URL it can only show a
+ * page saying the app has none, and nobody is signed in to anything. The
+ * setting used to read as on for every project from the moment sign-in was
+ * enabled, App URL or not, so a project whose agent had only turned on email
+ * sign-in showed "Needs an App URL" on Auth and a warning on Deploy for a
+ * method nobody had asked for (production QA, 2026-11-27).
+ *
+ * So the stored switch alone is not the answer: it is on only together with an
+ * App URL, a project with no settings row has it off, and saving it on without
+ * an App URL is refused (lib/services/auth-email-policy.ts). Every reader asks
+ * here: the runtime, the console and the agent's tool.
+ */
+export function magicLinksOffered(
+  cfg: { magicLinksEnabled?: boolean | null; appUrl?: string | null } | null | undefined,
+): boolean {
+  return cfg?.magicLinksEnabled === true && linkableAppUrl(cfg.appUrl) !== null
 }
 
 /**
