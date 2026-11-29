@@ -3326,11 +3326,14 @@ export async function executeAction(
   // recovery if it fails (lib/changes/ledger.ts). Inside an apply_migration or
   // a merge this joins that change instead of opening its own (one migration,
   // one checkpoint), and reports what it did for that change's verification.
-  const { withGovernedChange, expectEffect } = await import('@/lib/changes/ledger')
+  const { withGovernedChange, expectEffect, notePart } = await import('@/lib/changes/ledger')
   const { ChangeInProgressError } = await import('@/lib/changes/lock')
   const recorded = async () => {
     const r = await run()
-    if (r.success) for (const e of expectationsFor(action)) expectEffect(projectId, e)
+    if (r.success) {
+      for (const e of expectationsFor(action)) expectEffect(projectId, e)
+      for (const part of partsFor(action)) notePart(projectId, part)
+    }
     return r
   }
   try {
@@ -3366,6 +3369,15 @@ export async function executeAction(
     }
     throw err
   }
+}
+
+/**
+ * The part of the backend an action is about, where its effect on the database
+ * would file it somewhere else in History: turning on sign-in, or repairing
+ * it, creates or alters the users table, and is an Auth change.
+ */
+function partsFor(action: AIAction): string[] {
+  return action.action === 'ENABLE_AUTH' || action.action === 'FIX_AUTH' ? ['auth'] : []
 }
 
 /** What a successful action promised, for protected verification to check against the catalog. */
