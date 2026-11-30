@@ -124,7 +124,7 @@ export const PAGE_METAS: Metas = {
   '/': {
     title: 'Backenly: the autonomous backend for AI coding agents',
     description:
-      'Claude Code, Cursor or Codex builds your Postgres backend over MCP. Backenly checks each change, can undo any one, holds risky ones for you and repairs itself.',
+      'Claude Code, Cursor or Codex builds your Postgres backend over MCP. Backenly checks each change, records it for rollback, holds risky ones and repairs itself.',
   },
   '/pricing': {
     title: 'Pricing: Free, Pro and Enterprise plans | Backenly',
@@ -150,7 +150,7 @@ export const PAGE_METAS: Metas = {
   '/features': {
     title: 'Features: Postgres, APIs, auth, storage, realtime | Backenly',
     description:
-      'Everything in Backenly: PostgreSQL with pgvector, PostgREST APIs, auth, storage, realtime, functions, undo for any change, self-healing and restructuring.',
+      'Everything in Backenly: PostgreSQL with pgvector, PostgREST APIs, auth, storage, realtime, functions, rollback from one History, self-healing and restructuring.',
   },
   '/mcp': {
     title: 'MCP server for a production Postgres backend | Backenly',
