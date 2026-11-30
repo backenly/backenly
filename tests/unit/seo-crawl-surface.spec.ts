@@ -42,6 +42,8 @@ import * as safeChangesGuide from '@/app/guides/safe-ai-database-changes/content
 import * as bestBackendGuide from '@/app/guides/best-backend-for-claude-code/content'
 import * as rollbackGuide from '@/app/guides/roll-back-ai-agent-database-changes/content'
 import { OG_IMAGE, SITE_URL } from '@/lib/seo/metadata'
+import { hasOgCard } from '@/lib/seo/og/paths'
+import { ogCardFor } from '@/lib/seo/og/cards'
 import { LOGO_URL, graph, organizationNode, softwareNode, websiteNode } from '@/lib/seo/schema'
 import { pricingStructuredData } from '@/app/pricing/structured-data'
 import { pricingFaq } from '@/app/pricing/data'
@@ -89,10 +91,18 @@ describe.each(pages)('%s', (path, url) => {
     expect(meta.openGraph?.url).toBe(url)
   })
 
-  it('carries a share image for link previews', () => {
-    expect(meta.openGraph?.images).toEqual([OG_IMAGE])
-    expect(meta.twitter?.images).toEqual([OG_IMAGE.url])
+  it('carries a share image for link previews: its own card, or the site card', () => {
     expect(meta.twitter?.card).toBe('summary_large_image')
+    if (hasOgCard(path)) {
+      // The opengraph-image route in its segment supplies og:image (tests/unit/share-cards.spec.ts),
+      // and X falls back to og:image when twitter:image is absent.
+      expect(ogCardFor(path)).not.toBeNull()
+      expect(meta.openGraph?.images).toBeUndefined()
+      expect(meta.twitter?.images).toBeUndefined()
+    } else {
+      expect(meta.openGraph?.images).toEqual([OG_IMAGE])
+      expect(meta.twitter?.images).toEqual([OG_IMAGE.url])
+    }
   })
 
   it('has a title that names the brand once', () => {
