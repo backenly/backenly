@@ -20,6 +20,22 @@ const enforcedScriptSrc = [
   .filter(Boolean)
   .join(' ')
 
+// Mixpanel's ingestion host, for the Cloud overlay's analytics (connect-src
+// only: the SDK is bundled, and session replay, whose recorder would load from
+// Mixpanel's CDN, is off). NEXT_PUBLIC_MIXPANEL_API_HOST names the project's
+// data-residency host and is read by the initializer too, so the two cannot
+// disagree; unset, it is the SDK's own default. Only an https origin is
+// accepted, so a malformed value cannot widen the policy.
+const MIXPANEL_DEFAULT_HOST = 'https://api-js.mixpanel.com'
+const mixpanelApiOrigin = (() => {
+  try {
+    const url = new URL(process.env.NEXT_PUBLIC_MIXPANEL_API_HOST || MIXPANEL_DEFAULT_HOST)
+    return url.protocol === 'https:' ? url.origin : MIXPANEL_DEFAULT_HOST
+  } catch {
+    return MIXPANEL_DEFAULT_HOST
+  }
+})()
+
 const nextConfig = {
   reactStrictMode: true,
   allowedDevOrigins: [
@@ -416,7 +432,7 @@ const nextConfig = {
               "img-src 'self' data: https: blob:",
               // Tighten connect-src — we explicitly allow Sentry, Paddle, and
               // the project's own backend. Wildcard `https:` / `wss:` removed.
-              `connect-src 'self' ${isDevelopment ? 'ws: wss:' : ''} https://api.backenly.com https://*.backenly.com https://*.ingest.sentry.io https://*.sentry.io https://api.paddle.com https://sandbox-api.paddle.com https://buy.paddle.com https://sandbox-buy.paddle.com https://api.openai.com https://*.amplitude.com wss://*.backenly.com https://challenges.cloudflare.com https://accounts.google.com/gsi/`,
+              `connect-src 'self' ${isDevelopment ? 'ws: wss:' : ''} https://api.backenly.com https://*.backenly.com https://*.ingest.sentry.io https://*.sentry.io https://api.paddle.com https://sandbox-api.paddle.com https://buy.paddle.com https://sandbox-buy.paddle.com https://api.openai.com https://*.amplitude.com ${mixpanelApiOrigin} wss://*.backenly.com https://challenges.cloudflare.com https://accounts.google.com/gsi/`,
               "frame-src 'self' https://buy.paddle.com https://sandbox-buy.paddle.com https://app.supademo.com https://challenges.cloudflare.com https://accounts.google.com/gsi/",
               "frame-ancestors 'self'",
               "base-uri 'self'",

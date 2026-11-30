@@ -18,14 +18,15 @@ import {
    A small card at the bottom left until a choice is made, and a preferences
    dialog that the card's "Customize" and the footer's "Cookie preferences"
    open. It is real: lib/consent.ts stores the choice, and ConsentGate keeps
-   Amplitude from loading until analytics are allowed. Reject is as easy as
-   accept (the same button, side by side). A browser that sends Global Privacy
-   Control is treated as a no, and no card is shown to it.
+   Amplitude and Mixpanel from loading until analytics are allowed. Reject is
+   as easy as accept (the same button, side by side). A browser that sends
+   Global Privacy Control is treated as a no, and no card is shown to it.
 
    The words say only what is true: essential cookies keep you signed in;
-   analytics is Amplitude, described the way the Privacy Policy's Analytics
-   section describes it. There are no advertising cookies, so there is no such
-   category.
+   analytics is Amplitude and Mixpanel, described the way the Privacy Policy's
+   Analytics section describes them. There are no advertising cookies, so there
+   is no such category. A no is honoured everywhere: nothing sends analytics
+   another way after it.
 ───────────────────────────────────────────────────────────── */
 
 type Choice = 'server' | 'unset' | 'yes' | 'no'
@@ -219,9 +220,11 @@ export function CookieConsent() {
                   </button>
                 </div>
                 <p className="mt-[6px] text-[13.5px] leading-[1.6] text-zinc-400">
-                  Amplitude records page views and sessions, and clicks on the public website, tied to a browser identifier rather
-                  than to your account. It receives the page that linked you here and your IP address, which it uses to estimate
-                  your country and city. It never records what you type or your screen.
+                  Amplitude records page views and sessions, and clicks on the public website, tied to a browser identifier.
+                  Mixpanel records the pages you visit and the steps you take in the dashboard, such as creating a project or
+                  connecting an agent, and errors you were shown, tied to your account&rsquo;s ID but never your name or email. Both
+                  receive where you came from and your IP address, which they use to estimate your country and city. Neither
+                  records what you type, your screen or the data in your projects.
                 </p>
               </li>
             </ul>

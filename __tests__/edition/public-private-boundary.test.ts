@@ -76,6 +76,13 @@ describe('public source does not import the private back office', () => {
     expect(importersOf('@/components/app/AmplitudeAnalytics', allowed)).toEqual([])
   })
 
+  it('nothing public imports the Mixpanel component directly', () => {
+    // Product code reports through lib/product-analytics, which checks consent
+    // on every event; only the Cloud mount names the provider.
+    const allowed = ['components/app/MixpanelAnalytics.tsx', 'lib/cloud/', '__tests__/', 'tests/', 'scripts/']
+    expect(importersOf('@/components/app/MixpanelAnalytics', allowed)).toEqual([])
+  })
+
   it('nothing public imports the founder control writer', () => {
     // Reading and enforcing a kill switch is public. Backenly's admin mutation
     // surface is not, and its only caller is the admin console.

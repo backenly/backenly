@@ -32,6 +32,8 @@ import {
 } from '@/components/site/AuthShell'
 import { GoogleOneTap } from '@/components/auth/GoogleOneTap'
 import { TurnstileWidget, isTurnstileEnabled, resetTurnstile } from '@/components/site/TurnstileWidget'
+import { track } from '@/lib/product-analytics/client'
+import { failureOf } from '@/lib/product-analytics/failure'
 
 registerSiteIcons()
 
@@ -157,6 +159,13 @@ function SignupForm() {
         password: passwordError || undefined,
         setupToken: setupTokenError || undefined,
       })
+      // Which check stopped them, never what they typed.
+      track('Signup Failed', {
+        method: 'email',
+        step: 'form',
+        reason: 'invalid_input',
+        code: emailError ? 'invalid_email' : passwordError ? 'weak_password' : 'missing_setup_token',
+      })
       return
     }
     // Turnstile issues single-use tokens, so a failed submit must not be
@@ -166,10 +175,12 @@ function SignupForm() {
     // a check further down (production QA, 2026-11-09).
     if (isTurnstileEnabled && !turnstileToken) {
       setErrors({ form: 'Complete the verification check above to create your account.' })
+      track('Signup Failed', { method: 'email', step: 'form', reason: 'challenge_failed', code: 'challenge_incomplete' })
       return
     }
     setErrors({})
     setIsSubmitting(true)
+    track('Signup Started', { method: 'email' })
     try {
       const result = await register({
         email,
@@ -185,10 +196,13 @@ function SignupForm() {
         setCodeNotice(null)
         setResendIn(result.resendAfterSec)
         setIsSubmitting(false)
+        track('Signup Code Sent', { resend: false })
         return
       }
+      track('Signup Completed', { method: 'email' })
       router.push(redirectUrl)
     } catch (error) {
+      track('Signup Failed', { method: 'email', step: 'form', ...failureOf(error) })
       if (error instanceof AuthRequestError && error.code === 'SETUP_TOKEN_REJECTED') {
         // Also the fallback when the requirements could not be read up front.
         setSetupTokenRequired(true)
@@ -209,14 +223,17 @@ function SignupForm() {
     if (!pendingEmail) return
     if (code.length !== CODE_LENGTH) {
       setCodeError(`Enter the ${CODE_LENGTH}-digit code from the email.`)
+      track('Signup Failed', { method: 'email', step: 'code', reason: 'invalid_input', code: 'code_length' })
       return
     }
     setCodeError(null)
     setIsVerifying(true)
     try {
       await verifySignupCode(pendingEmail, code)
+      track('Signup Completed', { method: 'email' })
       router.push(redirectUrl)
     } catch (error) {
+      track('Signup Failed', { method: 'email', step: 'code', ...failureOf(error) })
       setCodeError(error instanceof Error ? error.message : 'Verification failed')
       setIsVerifying(false)
     }
@@ -229,6 +246,7 @@ function SignupForm() {
     setCodeNotice(null)
     try {
       const r = await resendSignupCode(pendingEmail)
+      track('Signup Code Sent', { resend: true })
       setResendIn(r.resendAfterSec)
       setCode('')
       setCodeNotice(`A new code is on its way to ${pendingEmail}.`)
@@ -329,7 +347,10 @@ function SignupForm() {
               <div className={`grid gap-3 ${oauthProviders?.google && oauthProviders?.github ? 'grid-cols-2' : 'grid-cols-1'}`}>
                 {oauthProviders?.google && (
                   <OAuthButton
-                    onClick={() => (window.location.href = `/api/auth/platform-google?redirect=${encodeURIComponent(redirectUrl)}`)}
+                    onClick={() => {
+                      track('Signup Started', { method: 'google' })
+                      window.location.href = `/api/auth/platform-google?redirect=${encodeURIComponent(redirectUrl)}`
+                    }}
                     variant="light"
                   >
                     <GoogleSvg />
@@ -338,7 +359,10 @@ function SignupForm() {
                 )}
                 {oauthProviders?.github && (
                   <OAuthButton
-                    onClick={() => (window.location.href = `/api/auth/platform-github?redirect=${encodeURIComponent(redirectUrl)}`)}
+                    onClick={() => {
+                      track('Signup Started', { method: 'github' })
+                      window.location.href = `/api/auth/platform-github?redirect=${encodeURIComponent(redirectUrl)}`
+                    }}
                     variant="dark"
                   >
                     <Icon icon="ri:github-fill" width={18} className="text-zinc-100" />

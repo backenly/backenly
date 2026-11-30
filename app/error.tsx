@@ -1,6 +1,7 @@
 'use client'
 
 import { useEffect } from 'react'
+import { trackErrorShown } from '@/lib/product-analytics/client'
 
 export default function Error({
   error,
@@ -11,6 +12,7 @@ export default function Error({
 }) {
   useEffect(() => {
     console.error(error)
+    trackErrorShown('boundary', error.message, error.digest)
   }, [error])
 
   return (
