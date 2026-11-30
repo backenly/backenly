@@ -48,6 +48,7 @@ import { INSTALLS, MCP_PAGE, TOOL_GROUPS } from '@/app/mcp/data'
 import { PRO_MONTHLY, SUPPORT_EMAIL, comparisonGroups, plansFor, pricingFaq } from '@/app/pricing/data'
 import { HOME_FAQ } from '@/components/landing-v8/faq-data'
 import * as rollbackGuide from '@/app/guides/roll-back-ai-agent-database-changes/content'
+import * as bestBackendGuide from '@/app/guides/best-backend-for-claude-code/content'
 import { ROUTES } from '@/components/site/SiteShell'
 import { softwareNode } from '@/lib/seo/schema'
 import { usagePricingPublished } from '@/lib/pricing/catalog'
@@ -310,6 +311,32 @@ describe('each copy says what its page says', () => {
     }
     for (const s of [...g.SCHEMA_STEPS, ...g.SELECTIVE_STEPS]) expect(doc).toContain(absolute(s.body))
     for (const url of Object.values(g.SOURCES)) expect(doc).toContain(url)
+  })
+
+  it('the best-backend guide: every backend’s row for every question, with its sources, and every alternative', async () => {
+    const doc = await copyOf(bestBackendGuide.GUIDE_PATH)
+    const g = bestBackendGuide
+    for (const c of g.CRITERIA) expect(doc).toContain(`### ${c.title}`)
+    for (const option of g.OPTIONS) {
+      for (const c of g.CRITERIA) {
+        const claims = g.COMPARISON[option.id][c.id]
+        const row = claims.map((x) => x.text).join(' ')
+        expect([option.id, c.id, doc.includes(row)]).toEqual([option.id, c.id, true])
+        for (const claim of claims) expect([option.id, c.id, doc.includes(claim.source)]).toEqual([option.id, c.id, true])
+      }
+    }
+    const words = [
+      g.SUMMARY,
+      ...Object.values(g.INTROS),
+      g.PRODUCTION_ADVICE_LEAD,
+      g.CLIENT_PROMPT_AFTER,
+      g.PRICES_NOTE,
+      ...g.ALTERNATIVES.map((a) => a.when),
+      // The first paragraph carries the date the vendor pages were read.
+      ...g.method('').slice(1),
+    ]
+    for (const text of words) expect([text.slice(0, 40), doc.includes(absolute(text))]).toEqual([text.slice(0, 40), true])
+    for (const claim of g.ALTERNATIVES.flatMap((a) => a.claims)) expect(doc).toContain(claim.text.replace(/\.$/, ''))
   })
 
   it('home: the overview agents get from llms.txt, every copy, and the questions', async () => {

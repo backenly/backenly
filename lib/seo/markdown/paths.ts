@@ -29,8 +29,9 @@ export const MARKDOWN_PAGES = [
   '/comparisons',
   '/features',
   '/mcp',
-  // The guides whose words all live in data; the other two keep prose in JSX.
+  // The guides whose words all live in data; the safe-changes guide still keeps prose in JSX.
   '/guides/roll-back-ai-agent-database-changes',
+  '/guides/best-backend-for-claude-code',
 ] as const
 
 /** Sections whose every page (`/<section>/<slug>`) has a Markdown copy. */
