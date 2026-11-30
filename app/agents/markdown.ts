@@ -1,5 +1,5 @@
 import { absolute, blocks, code, faq, heading, link, type CopyMeta } from '@/lib/seo/markdown/format'
-import { CLAUDE_CODE, CURSOR, type AgentPageBase, type Cell } from './data'
+import { CLAUDE_CODE, CONFIG_AGENTS, CURSOR, type AgentPageBase, type Cell, type ConfigAgentPage } from './data'
 
 /** The Markdown copies of /agents/<slug>, from ./data.ts, in each page's order. */
 
@@ -54,9 +54,27 @@ function cursor(): string {
   )
 }
 
+/** Codex, Cline and Antigravity: the order app/agents/config-agent.tsx renders. */
+function configAgent(p: ConfigAgentPage): string {
+  return blocks(
+    heading(1, p.title),
+    absolute(p.lede),
+    heading(2, p.headings.config),
+    ...p.configs.map((config) =>
+      blocks(heading(3, config.title), absolute(config.body), config.file && `\`${config.file}\`:`, code(config.language, config.code)),
+    ),
+    absolute(p.configNote),
+    heading(2, p.headings.context),
+    ...p.teach.map((cell) => cellMarkdown(cell)),
+    blocks(heading(3, p.fallback.title), absolute(p.fallback.body), code('bash', p.fallback.code), absolute(p.fallback.note)),
+    tail(p, p.headings.faq),
+  )
+}
+
 const RENDER: Record<string, { page: AgentPageBase; body: () => string }> = {
   'claude-code': { page: CLAUDE_CODE, body: claudeCode },
   cursor: { page: CURSOR, body: cursor },
+  ...Object.fromEntries(Object.values(CONFIG_AGENTS).map((p) => [p.slug, { page: p, body: () => configAgent(p) }])),
 }
 
 export function agentMarkdown(slug: string, updated: string): { meta: CopyMeta; body: string } | null {
