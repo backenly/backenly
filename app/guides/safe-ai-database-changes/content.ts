@@ -56,7 +56,7 @@ export const AUTHORITIES = [
 export const CHANGE_STEPS = [
   {
     title: 'The agent sends SQL',
-    body: '`apply_migration` parses the whole migration before anything runs, and refuses all of it if one statement cannot be mapped to a governed action. Each statement is then checked against the tables that exist. A `DROP` is refused with `DESTRUCTIVE_REFUSED` and a pointer to `backend_chat`, which parks the request for a person.',
+    body: '`apply_migration` parses the whole migration before anything runs, and refuses all of it if one statement cannot be mapped to a governed action. Each statement is then checked against the tables that exist. A `DROP TABLE` sent on its own is parked for a person instead of run, and a dropped column waits for one before production runs it; `TRUNCATE`, or a `DROP TABLE` inside a larger migration, is refused with `DESTRUCTIVE_REFUSED`.',
   },
   {
     title: 'Backenly takes a checkpoint',

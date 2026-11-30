@@ -187,7 +187,7 @@ export const CLAUDE_CODE: ClaudeCodePage = {
     },
     {
       title: 'Destructive actions wait for you',
-      body: '`apply_migration` refuses DROP with `DESTRUCTIVE_REFUSED`. Dropping a table, deploying, rolling back and revoking a key are parked on the project’s Autonomy page until a person approves them.',
+      body: 'A `DROP TABLE` sent to `apply_migration` on its own is parked on the project’s Autonomy page until a person approves it, and so are deploying, rolling back and revoking a key. `TRUNCATE`, or a `DROP TABLE` inside a larger migration, is refused with `DESTRUCTIVE_REFUSED`.',
     },
   ],
 
@@ -206,7 +206,7 @@ export const CLAUDE_CODE: ClaudeCodePage = {
     },
     {
       q: 'Can Claude Code drop a table or delete my data?',
-      a: 'Not on its own. apply_migration refuses DROP statements, and a request to drop or empty a table through backend_chat is parked until a person approves it on the Autonomy page. Row inserts, updates and deletes run as normal, and an update or delete needs a non-empty filter.',
+      a: 'Not on its own. A DROP TABLE sent to apply_migration on its own, or a request to drop or empty a table through backend_chat, is parked until a person approves it on the Autonomy page, and apply_migration refuses TRUNCATE or a DROP TABLE inside a larger migration. Row inserts, updates and deletes run as normal, and an update or delete needs a non-empty filter.',
     },
     {
       q: 'Claude Code changed something I did not want. Can I undo it?',
@@ -350,7 +350,7 @@ export const CURSOR: CursorPage = {
     },
     {
       q: 'What can the agent not do without me?',
-      a: 'Anything destructive or irreversible. apply_migration refuses DROP statements. Dropping or emptying a table, deleting files or functions, deploying, rolling back and revoking keys are parked on the project’s Autonomy page until a person approves them. The agent can request and poll with check_approval; it cannot approve.',
+      a: 'Anything destructive or irreversible. Dropping or emptying a table, dropping a column, deleting files or functions, deploying, rolling back and revoking keys are parked on the project’s Autonomy page until a person approves them, even when the agent sends the drop as SQL. The agent can request and poll with check_approval; it cannot approve.',
     },
     {
       q: 'Can I undo something the agent changed?',
