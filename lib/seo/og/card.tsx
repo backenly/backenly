@@ -5,9 +5,9 @@ import { ogCardFor, type OgCard } from './cards'
 
 /**
  * The share card a page shows when its link is posted: 1200×630, in the site
- * card's look (public/og.png): black, the mark and the wordmark, a violet
- * kicker, the page's title in white, one grey line, and the footer the site
- * card carries.
+ * card's look (public/og.png): black with a violet glow, the mark and the
+ * wordmark, a violet kicker, the page's title in white, one grey line, and the
+ * footer the site card carries.
  *
  * Every card is prerendered at build: each `opengraph-image` route exports
  * generateStaticParams where its segment is dynamic. Geist is read from
@@ -37,10 +37,16 @@ function loadFonts(): Promise<Font[]> {
   return fonts
 }
 
-/** Cut `text` at a word before `max` characters, so a long line ends cleanly instead of running off the card. */
+/**
+ * Shorten `text` to fit `max` characters: after its last whole sentence when
+ * that sentence leaves at least 40 characters, otherwise at a word, with an
+ * ellipsis. A long line then ends cleanly instead of running off the card.
+ */
 export function clip(text: string, max: number): string {
   if (text.length <= max) return text
   const cut = text.slice(0, max)
+  const sentence = cut.lastIndexOf('. ')
+  if (sentence >= 40) return cut.slice(0, sentence + 1)
   return `${cut.slice(0, cut.lastIndexOf(' ')).replace(/[,;:.]$/, '')}…`
 }
 
@@ -50,6 +56,18 @@ export function titleSize(title: string): number {
   if (title.length <= 48) return 66
   if (title.length <= 72) return 56
   return 48
+}
+
+/**
+ * Card text with its spaces set as three-per-em spaces, each followed by a
+ * zero-width break so lines still wrap between words. The renderer measures
+ * some words wider than it draws them when they are separated by ordinary
+ * spaces (seen with Geist and with its own bundled font), which leaves a gap
+ * about twice a space after them. A three-per-em space draws at the width a
+ * word space should have, and a line of them measures as it draws.
+ */
+export function typeset(text: string): string {
+  return text.replace(/ /g, '\u2004\u200b')
 }
 
 /** The Backenly mark, as public/favicon.svg draws it. */
@@ -72,6 +90,7 @@ function Mark() {
 }
 
 function Card({ kicker, title, line }: OgCard) {
+  const size = titleSize(title)
   return (
     <div
       style={{
@@ -82,22 +101,13 @@ function Card({ kicker, title, line }: OgCard) {
         justifyContent: 'space-between',
         position: 'relative',
         padding: '60px 72px 56px',
-        background: '#000000',
+        backgroundColor: '#000000',
+        backgroundImage:
+          'radial-gradient(circle at 16% 118%, rgba(139,92,246,0.30) 0%, rgba(139,92,246,0.10) 32%, rgba(0,0,0,0) 62%)',
         color: '#FFFFFF',
         fontFamily: 'Geist',
       }}
     >
-      <div
-        style={{
-          position: 'absolute',
-          left: -260,
-          bottom: -420,
-          width: 1100,
-          height: 820,
-          display: 'flex',
-          background: 'radial-gradient(closest-side, rgba(139,92,246,0.20), rgba(0,0,0,0))',
-        }}
-      />
       <div
         style={{
           position: 'absolute',
@@ -109,31 +119,34 @@ function Card({ kicker, title, line }: OgCard) {
           background: 'linear-gradient(90deg, rgba(139,92,246,0), #8B5CF6 50%, rgba(167,139,250,0))',
         }}
       />
-      <div style={{ display: 'flex', alignItems: 'center', gap: 18 }}>
+      <div style={{ display: 'flex', alignItems: 'center' }}>
         <Mark />
-        <div style={{ display: 'flex', fontSize: 36, fontWeight: 600, letterSpacing: -0.5 }}>Backenly</div>
+        <div style={{ display: 'flex', marginLeft: 18, fontSize: 36, fontWeight: 600, letterSpacing: -0.5 }}>Backenly</div>
       </div>
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 18, maxWidth: 1056 }}>
-        <div style={{ display: 'flex', fontSize: 28, fontWeight: 600, color: '#A78BFA' }}>{kicker}</div>
+      <div style={{ display: 'flex', flexDirection: 'column', maxWidth: 1056 }}>
+        <div style={{ display: 'flex', fontSize: 28, fontWeight: 600, color: '#A78BFA' }}>{typeset(kicker)}</div>
         <div
           style={{
             display: 'flex',
-            fontSize: titleSize(title),
+            marginTop: 16,
+            fontSize: size,
             fontWeight: 600,
             lineHeight: 1.06,
             letterSpacing: -1.5,
+            // Even lines, so a title never ends on one stranded word.
+            textWrap: 'balance',
           }}
         >
-          {clip(title, 96)}
+          {typeset(clip(title, 96))}
         </div>
         {line ? (
-          <div style={{ display: 'flex', fontSize: 28, fontWeight: 400, lineHeight: 1.38, color: '#A1A1AA' }}>
-            {clip(line, 150)}
+          <div style={{ display: 'flex', marginTop: 20, fontSize: 28, fontWeight: 400, lineHeight: 1.38, color: '#A1A1AA' }}>
+            {typeset(clip(line, 180))}
           </div>
         ) : null}
       </div>
       <div style={{ display: 'flex', fontFamily: 'Geist Mono', fontSize: 20, letterSpacing: 4, color: '#71717A' }}>
-        AUTONOMOUS BACKEND PLATFORM • BACKENLY.COM
+        {typeset('AUTONOMOUS BACKEND PLATFORM • BACKENLY.COM')}
       </div>
     </div>
   )

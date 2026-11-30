@@ -18,7 +18,7 @@ import sitemap from '@/app/sitemap'
 import { SITE_URL } from '@/lib/seo/metadata'
 import { hasOgCard, OG_CARD_PREFIXES } from '@/lib/seo/og/paths'
 import { ogCardFor } from '@/lib/seo/og/cards'
-import { clip, titleSize } from '@/lib/seo/og/card'
+import { clip, titleSize, typeset } from '@/lib/seo/og/card'
 import { COMPARISONS } from '@/app/comparisons/data'
 import { AGENTS, AGENT_SLUGS } from '@/app/agents/data'
 
@@ -102,6 +102,16 @@ describe('how the card fits its text', () => {
   it('clips a long line at a word, without a dangling comma', () => {
     expect(clip('short', 150)).toBe('short')
     expect(clip('one two, three four', 12)).toBe('one two…')
+  })
+
+  it('ends a long line after a whole sentence when one fits', () => {
+    const line = 'Every change to your backend is one entry in History. Restore the state before one change.'
+    expect(clip(line, 60)).toBe('Every change to your backend is one entry in History.')
+  })
+
+  it('sets word spaces the renderer measures as it draws, with a break after each', () => {
+    // Ordinary spaces leave a double-width gap after some words in the renderer (lib/seo/og/card.tsx).
+    expect(typeset('Backenly vs. Neon')).toBe('Backenly ​vs. ​Neon')
   })
 
   it('sets shorter titles larger', () => {
