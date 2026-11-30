@@ -34,10 +34,10 @@ export const DESCRIPTION =
   'What to check before Claude Code changes your production backend, and what Supabase, Neon, Convex, Appwrite, Firebase, InsForge and Backenly each document.'
 
 /** The last real edit of this guide. Sitemap lastmod and the article's dateModified. */
-export const GUIDE_UPDATED = '2026-10-24'
+export const GUIDE_UPDATED = '2026-11-30'
 
 /** The day every vendor page below was read. Re-read them, and move this, when the guide is next revised. */
-export const ACCESSED = '2026-10-24'
+export const ACCESSED = '2026-11-30'
 
 /** One statement, and the page it restates. */
 export type Claim = { text: string; source: string; accessed: string }
@@ -79,6 +79,7 @@ export const SOURCES = {
   neonPricing: { url: 'https://neon.com/pricing', label: 'Pricing' },
   neonRepo: { url: 'https://github.com/neondatabase/neon', label: 'Repository' },
   neonMonitoring: { url: 'https://neon.com/docs/introduction/monitoring', label: 'Monitoring docs' },
+  neonAdvisors: { url: 'https://neon.com/docs/data-api/database-advisor', label: 'Data API Advisors docs' },
 
   convexMcp: { url: 'https://docs.convex.dev/ai/convex-mcp-server', label: 'MCP server docs' },
   convexSchemas: { url: 'https://docs.convex.dev/database/schemas', label: 'Schemas docs' },
@@ -212,7 +213,7 @@ export const CRITERIA: Criterion[] = [
     id: 'model',
     group: 'platform',
     title: 'The data model',
-    why: 'Tables or documents decide how the agent models your data, and it is the choice that is hardest to undo later.',
+    why: 'Tables or documents decide how the agent models your data, and it is the choice that is hardest to change later.',
   },
   {
     id: 'selfHost',
@@ -307,14 +308,15 @@ export const COMPARISON: Record<OptionId, Record<CriterionId, Claim[]>> = {
     restore: [
       claim(
         'neonRestore',
-        'Instant restore returns a root branch to any point in its history window, and keeps the state before the restore as a backup branch.',
+        'Instant restore returns a branch, root or child, to any point in its history window, and keeps the state before the restore as a backup branch.',
       ),
-      claim('neonPricing', 'On Free the window is up to 6 hours or 1 GB of changes, with 10 branches per project and 1 snapshot.'),
+      claim('neonPricing', 'On Free the history window is up to 6 hours or 1 GB of data changes, with 10 branches per project and 1 snapshot.'),
     ],
     afterLaunch: [
+      claim('neonMonitoring', 'Monitoring and query performance in the console.'),
       claim(
-        'neonMonitoring',
-        'Monitoring, query performance and logs, plus Data API Advisors that detect security and performance issues. Fixes it applies itself: Not documented.',
+        'neonAdvisors',
+        'Data API Advisors detect security and performance issues and give each a recommended fix. Fixes it applies itself: Not documented.',
       ),
     ],
     model: [claim('neonMcp', 'PostgreSQL, organized in projects and branches.')],
@@ -336,7 +338,7 @@ export const COMPARISON: Record<OptionId, Record<CriterionId, Claim[]>> = {
     connect: [
       claim(
         'convexMcp',
-        'Official MCP server, run locally with `npx convex mcp start`. It connects to your development deployment by default.',
+        'Official MCP server, run locally with `npx -y convex@latest mcp start`. It connects to your development deployment by default.',
       ),
     ],
     readOnly: [
@@ -360,7 +362,7 @@ export const COMPARISON: Record<OptionId, Record<CriterionId, Claim[]>> = {
     restore: [
       claim(
         'convexBackups',
-        'Backups of table data: up to two per deployment on Free, scheduled daily or weekly on Pro. A restore wipes the existing data and replaces it with the backup’s.',
+        'Backups of table data, with file storage if you choose: up to two per deployment on the Free/Starter plan, scheduled daily or weekly on Pro. A restore wipes the existing data and replaces it with the backup’s.',
       ),
     ],
     afterLaunch: [
@@ -391,7 +393,12 @@ export const COMPARISON: Record<OptionId, Record<CriterionId, Claim[]>> = {
         'The local server for self-hosted Appwrite connects with an API key you create with the scopes it needs.',
       ),
     ],
-    destructive: [claim('appwriteMcp', 'Not documented.')],
+    destructive: [
+      claim(
+        'appwriteMcp',
+        'Changes run through `appwrite_call_write_tool`, which needs `confirm_write: true` and a reason from the model; the reason appears beside the change in the project’s Activity tab. Clients that read the tools’ annotations ask you before any change. A step on the server that waits for a person: Not documented.',
+      ),
+    ],
     verify: [claim('appwriteDatabases', 'Not documented.')],
     restore: [
       claim('appwriteBackups', 'Backups on Pro and Enterprise, with a daily backup policy on Pro. A restore creates a new database.'),
@@ -400,7 +407,7 @@ export const COMPARISON: Record<OptionId, Record<CriterionId, Claim[]>> = {
     model: [
       claim(
         'appwriteDatabases',
-        'TablesDB (typed columns, rows and relationships), DocumentsDB (schemaless documents), or managed PostgreSQL and MySQL on dedicated infrastructure.',
+        'TablesDB (typed columns, rows and relationships), DocumentsDB (schemaless documents) or VectorsDB, or, on paid plans, managed PostgreSQL and MySQL with direct SQL access.',
       ),
     ],
     selfHost: [claim('appwriteRepo', 'BSD-3-Clause. Self-hosting with Docker is documented.')],
@@ -434,12 +441,12 @@ export const COMPARISON: Record<OptionId, Record<CriterionId, Claim[]>> = {
     afterLaunch: [
       claim(
         'firebaseQueryInsights',
-        'Query insights, in the Enterprise edition, shows query latency and reads for tuning. Fixes it applies itself: Not documented.',
+        'Query insights shows query latency and reads for tuning. On Enterprise edition databases it also recommends indexes, which you create yourself: the docs say automatic index creation isn’t supported.',
       ),
     ],
     model: [
       claim('firebaseDataModel', 'Cloud Firestore: documents in collections, with no tables or rows.'),
-      claim('firebaseSqlConnect', 'SQL Connect, formerly Data Connect, is a separate PostgreSQL service on Cloud SQL.'),
+      claim('firebaseSqlConnect', 'Firebase SQL Connect is a relational database service on a fully managed PostgreSQL database powered by Cloud SQL.'),
     ],
     selfHost: [
       claim(
@@ -451,7 +458,7 @@ export const COMPARISON: Record<OptionId, Record<CriterionId, Claim[]>> = {
     free: [
       claim(
         'firebasePricing',
-        'The Spark plan needs no payment method. Firestore is free up to 1 GiB stored, 50,000 reads and 20,000 writes a day.',
+        'The Spark plan needs no payment method. Firestore (Standard edition) is free up to 1 GiB stored, 50,000 reads and 20,000 writes a day.',
       ),
     ],
   },
@@ -460,7 +467,7 @@ export const COMPARISON: Record<OptionId, Record<CriterionId, Claim[]>> = {
     connect: [
       claim(
         'insforgeMcp',
-        'Official MCP server for Claude Code, Cursor, Codex and other clients. Write and admin actions need your admin API key.',
+        'Official MCP server, hosted at `mcp.insforge.dev/mcp`, for Claude Code, Cursor, Codex and other clients. Write and admin actions need your admin API key.',
       ),
       claim('insforgeCli', 'A CLI, `@insforge/cli`, gives the agent the schema, config, deploys and diagnostics as JSON.'),
     ],
@@ -474,13 +481,14 @@ export const COMPARISON: Record<OptionId, Record<CriterionId, Claim[]>> = {
     verify: [
       claim(
         'insforgeMigrations',
-        'Not documented as a check after a change. Migrations are forward-only SQL files the CLI applies in a transaction and records only on success.',
+        'Migrations are forward-only SQL files the CLI applies in a transaction and records only on success. A check that runs on its own after a change: Not documented.',
       ),
+      claim('insforgeCli', 'After a change, the agent can run `diagnose` and read back what broke.'),
     ],
     restore: [
       claim(
         'insforgeBackups',
-        'Daily backups on paid plans, kept 7 days, and manual backups: 1 slot on Free, 5 on paid plans. A restore replaces the database: the project goes offline, data created after the backup is lost, and the restore cannot be undone.',
+        'Daily backups on paid plans, kept 7 days, and manual backups: 1 slot on Free, 5 on paid plans. A restore replaces the database: the project goes offline, data created after the backup is lost, and the restore cannot be reversed.',
       ),
       claim(
         'insforgeBranching',
@@ -521,7 +529,7 @@ export const COMPARISON: Record<OptionId, Record<CriterionId, Claim[]>> = {
     destructive: [
       claim(
         'backenlyMcp',
-        '`apply_migration` refuses DROP with `DESTRUCTIVE_REFUSED`. Dropping a table or column, deleting files and revoking keys wait for a person to approve. Row inserts, updates and deletes run as normal.',
+        '`apply_migration` never drops anything on the agent’s word: a `DROP TABLE` sent on its own, or a dropped column, waits for a person, and `TRUNCATE` or a `DROP TABLE` inside a larger migration is refused with `DESTRUCTIVE_REFUSED`. Deleting files and revoking keys wait for a person to approve. Row inserts, updates and deletes run as normal.',
       ),
     ],
     verify: [
@@ -631,12 +639,9 @@ export const ALTERNATIVES: Alternative[] = [
     claims: [
       claim(
         'insforgeProducts',
-        'InsForge ships ten products behind one MCP server and SDK, among them sites, a model gateway, analytics and payments.',
+        'InsForge ships ten products behind one MCP server and SDK, among them sites, a model gateway, messaging and payments.',
       ),
-      claim(
-        'insforgeBranching',
-        'Its branches copy the whole backend, auth, storage and functions included.',
-      ),
+      claim('insforgeBranching', 'Its branches are child projects with their own Postgres, auth config, storage and edge functions.'),
       claim('backenlyComparisons', 'Backenly’s branches cover data and the REST API; auth, functions and storage stay on main.'),
     ],
   },
@@ -664,7 +669,7 @@ export const READ_NEXT = [
     href: '/guides/safe-ai-database-changes',
     meta: 'Guide',
     title: 'Safe database changes with AI coding agents',
-    body: 'How Backenly checkpoints, verifies and recovers an agent’s schema changes, and why some undos need a person.',
+    body: 'How Backenly checkpoints, verifies and recovers an agent’s schema changes, and why some rollbacks need a person.',
   },
   {
     href: '/comparisons/backenly-vs-supabase',
