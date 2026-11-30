@@ -35,9 +35,21 @@ import { buildCatalog } from '@/lib/mcp/catalog'
 import { DOMAIN_TOOLS, needsApproval } from '@/lib/mcp/domains'
 import { buildMcpInstructions } from '@/lib/mcp/protocol/shared'
 import { DOCS_MAX_CHARS } from '@/lib/mcp/docs-limit'
-import { NPX_ARGS, remoteUrl } from '@/components/connect/AgentInstallGuide'
+import { resolveDocTopic } from '@/lib/mcp/agent-docs'
+import { AGENTS as GUIDE_AGENTS, NPX_ARGS, remoteUrl } from '@/components/connect/AgentInstallGuide'
 import { ADVERTISED_TOOL_COUNT, INSTALLS, MCP_ENDPOINT, READ_ONLY_TOOL_COUNT } from '@/app/mcp/data'
-import { AGENTS, AGENT_SLUGS, CLAUDE_CODE, CLI_FALLBACK, CURSOR } from '@/app/agents/data'
+import {
+  AGENTS,
+  AGENT_SLUGS,
+  ANTIGRAVITY,
+  CLAUDE_CODE,
+  CLI_FALLBACK,
+  CLINE,
+  CODEX,
+  CONFIG_AGENTS,
+  CURSOR,
+  type ConfigAgentPage,
+} from '@/app/agents/data'
 import { agentStructuredData, agentTrail } from '@/app/agents/shared'
 import { NextRequest } from 'next/server'
 import { middleware } from '@/middleware'
@@ -209,6 +221,97 @@ describe('the Cursor page gives the blocks the Connect page prints', () => {
   })
 })
 
+// ── Codex, Cline and Antigravity ──────────────────────────────────────────────
+
+describe('the Codex, Cline and Antigravity pages give the setups the Connect page, /mcp and client-setup.md give', () => {
+  const ORIGINAL_ENV = process.env.NEXT_PUBLIC_APP_URL
+  const guide = (id: string) => GUIDE_AGENTS.find((a) => a.id === id)!
+  const block = (page: ConfigAgentPage, id: 'local' | 'remote') => page.configs.find((c) => c.id === id)!
+
+  beforeEach(() => {
+    ;(global as any).window = { location: { origin: 'https://backenly.com' } }
+  })
+  afterEach(() => {
+    delete (global as any).window
+    if (ORIGINAL_ENV === undefined) delete process.env.NEXT_PUBLIC_APP_URL
+    else process.env.NEXT_PUBLIC_APP_URL = ORIGINAL_ENV
+  })
+
+  it('Codex local: the command /mcp shows and the Connect page prints', () => {
+    const local = block(CODEX, 'local').code
+    expect(local).toBe(INSTALLS.find((i) => i.id === 'codex')!.code)
+    expect(local).toBe(guide('codex').local.build('<id>', '<scoped-key>'))
+    expect(CLIENT_SETUP).toContain(local)
+  })
+
+  it('Codex remote: the config.toml table the Connect page prints, since codex mcp add takes no header', () => {
+    expect(block(CODEX, 'remote').code).toBe(guide('codex').remote.build('<id>', '<scoped-key>'))
+    expect(block(CODEX, 'remote').file).toBe('~/.codex/config.toml')
+    expect(CLIENT_SETUP).toContain('Codex remote takes the key only through `~/.codex/config.toml`')
+    expect(INSTALL_GUIDE).toContain('the CLI (`codex mcp add --url`) exposes NO header flag')
+    expect(INSTALL_GUIDE).toContain('add <code>[beta] rmcp = true</code>')
+    expect(block(CODEX, 'remote').body).toContain('add `[beta] rmcp = true`')
+  })
+
+  it('Codex key-free: the command `init` prints once the key is saved', () => {
+    expect(INIT).toContain("write('    codex mcp add backenly -- npx -y @backenly/mcp-server\\n')")
+    expect(CODEX.configNote).toContain('`codex mcp add backenly -- npx -y @backenly/mcp-server`')
+  })
+
+  it('Cline remote: the block /mcp shows, with the type field client-setup.md says it needs', () => {
+    const remote = block(CLINE, 'remote').code
+    expect(remote).toBe(INSTALLS.find((i) => i.id === 'cline')!.code)
+    expect(backenlyEntry(remote)).toEqual({ type: 'streamableHttp', url: MCP_ENDPOINT, headers: { 'x-api-key': '<scoped-key>' } })
+    expect(CLIENT_SETUP).toContain('Cline takes the same `mcpServers` block as Cursor, in `cline_mcp_settings.json`')
+    expect(CLINE.faq.find((f) => /streamableHttp/.test(f.q))!.a).toContain('405')
+  })
+
+  it('Cline and Antigravity local: the stdio block the Connect page prints', () => {
+    expect(INSTALL_GUIDE).toMatch(/id: 'antigravity', name: 'Antigravity',\s+local: \{ kind: 'json', next: ANTIGRAVITY_NEXT, build: stdioJson \}/)
+    for (const page of [CLINE, ANTIGRAVITY]) {
+      expect([page.slug, backenlyEntry(block(page, 'local').code)]).toEqual([page.slug, { command: 'npx', args: NPX_ARGS('<id>', '<scoped-key>') }])
+      expect([page.slug, backenlyEntry(block(page, 'local').code)]).toEqual([page.slug, backenlyEntry(guide('antigravity').local.build('<id>', '<scoped-key>'))])
+    }
+  })
+
+  it('Antigravity remote: serverUrl, not url, exactly as the Connect page prints it', () => {
+    expect(block(ANTIGRAVITY, 'remote').code).toBe(guide('antigravity').remote.build('<id>', '<scoped-key>'))
+    expect(backenlyEntry(block(ANTIGRAVITY, 'remote').code)).toEqual({ serverUrl: MCP_ENDPOINT, headers: { 'x-api-key': '<scoped-key>' } })
+    expect(CLIENT_SETUP).toContain("Antigravity's remote entry names the endpoint `serverUrl`, not `url`; restart Antigravity after editing the file.")
+  })
+
+  it('Antigravity: the file is opened the way client-setup.md says, then Antigravity restarts', () => {
+    expect(CLIENT_SETUP).toContain('Agent panel ⋯ → MCP Servers → Manage MCP Servers → View raw config')
+    expect(ANTIGRAVITY.configNote).toContain('⋯ → MCP Servers → Manage MCP Servers → View raw config')
+    expect(ANTIGRAVITY.configNote).toContain('restart Antigravity')
+  })
+
+  it('point every config at the live endpoint', () => {
+    expect(remoteUrl()).toBe(MCP_ENDPOINT)
+    for (const page of Object.values(CONFIG_AGENTS)) {
+      expect([page.slug, block(page, 'remote').code.includes(MCP_ENDPOINT)]).toEqual([page.slug, true])
+    }
+  })
+
+  it('tell the agent only what the server, fetch_docs and the skill really give', () => {
+    const brief = buildMcpInstructions('demo', ADVERTISED_TOOL_COUNT)
+    expect(brief).toMatch(/call read_backend_state before\s+proposing or making changes/)
+    expect(brief).toContain('the runtime API refuses it. Never\n  put it in app code')
+    expect(DOCS_MAX_CHARS).toBe(40_000)
+    // fetch_docs routes a topic word to one topic file (lib/mcp/agent-docs.ts).
+    expect(resolveDocTopic('database')?.id).toBe('database')
+    expect(SKILL.length).toBeGreaterThan(0)
+    for (const page of Object.values(CONFIG_AGENTS)) {
+      expect(page.teach.map((c) => c.title)).toEqual(['Instructions on connect', 'The docs in one call', 'The agent guide'])
+      expect(page.teach[1].body).toContain('40,000 characters')
+      expect(page.fallback.code).toBe(CLI_FALLBACK)
+      // No install-skill command: the CLI writes skills for Claude Code and Cursor only.
+      expect(text(page)).not.toContain('install-skill')
+    }
+    expect(read('packages/cli/bin/backenly.mjs')).toContain("use claude, cursor, or all")
+  })
+})
+
 // ── The CLI both pages use ────────────────────────────────────────────────────
 
 describe('the CLI does what the pages say', () => {
@@ -326,6 +429,7 @@ describe('the facts both pages state', () => {
     const phrase = `${READ_ONLY_TOOL_COUNT} tools instead of ${ADVERTISED_TOOL_COUNT}`
     expect(CLAUDE_CODE.access.some((c) => c.body.includes(phrase))).toBe(true)
     expect(CURSOR.faq.some((f) => f.a.includes(phrase))).toBe(true)
+    for (const page of Object.values(CONFIG_AGENTS)) expect([page.slug, page.faq.some((f) => f.a.includes(phrase))]).toEqual([page.slug, true])
   })
 
   it('name error codes the code really returns', () => {
@@ -427,7 +531,7 @@ describe('the agent pages are public', () => {
     for (const slug of AGENT_SLUGS) expect(urls).toContain(`https://backenly.com/agents/${slug}`)
   })
 
-  it.each(['claude-code', 'cursor'] as const)('%s: the undo answer names every part the one History records', (slug) => {
+  it.each([...AGENT_SLUGS])('%s: the undo answer names every part the one History records', (slug) => {
     const words: Record<string, string> = { env: 'environment variables', frontends: 'allowed origins', addresses: 'allowed database addresses' }
     const answer = AGENTS[slug].faq.find((f) => /undo/i.test(f.q))!.a
     expect(answer).toMatch(/the schema/)
