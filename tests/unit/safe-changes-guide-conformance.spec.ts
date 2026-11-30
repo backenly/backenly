@@ -20,6 +20,7 @@ import path from 'path'
 import { EXECUTOR_CAPABILITY } from '@/lib/autonomy/maintenance/step'
 import { buildMaintenancePlan } from '@/lib/autonomy/maintenance/plan'
 import { canRollback } from '@/lib/autonomy/maintenance/rollback-capability'
+import * as guide from '@/app/guides/safe-ai-database-changes/content'
 import { CHANGE_STEPS, LADDER_RUN, READER_HASHES, RECOVERY_SAFETY } from '@/app/guides/safe-ai-database-changes/content'
 
 const read = (file: string) => fs.readFileSync(path.join(process.cwd(), file), 'utf8')
@@ -44,6 +45,15 @@ describe('the safe-changes guide matches the engine', () => {
   it('names the refusal code apply_migration really returns for a DROP', () => {
     expect(CHANGE_STEPS.some((s) => s.body.includes('DESTRUCTIVE_REFUSED'))).toBe(true)
     expect(PARSER).toContain("'DESTRUCTIVE_REFUSED'")
+  })
+})
+
+describe('the guide’s wording', () => {
+  it('says “roll back”, not “undo”, in every word it prints', () => {
+    // The `undo` section id stays as the page's anchor, so links to #undo keep working; nothing printed says it.
+    const printed = JSON.stringify(guide).replace(/"id":"undo"|"undo":/g, '')
+    expect(printed).not.toMatch(/\bundo(ne|ing|es|s)?\b/i)
+    expect(guide.TOC.map((t) => t.id)).toContain('undo')
   })
 })
 

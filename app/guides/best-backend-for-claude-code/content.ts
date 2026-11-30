@@ -39,6 +39,81 @@ export const GUIDE_UPDATED = '2026-11-30'
 /** The day every vendor page below was read. Re-read them, and move this, when the guide is next revised. */
 export const ACCESSED = '2026-11-30'
 
+/*
+ * The guide's own words around the tables. The page renders them with rich()
+ * (`code` and [label](/path) links) and so does its Markdown copy
+ * (./markdown.ts), so the two cannot say different things.
+ */
+
+/** The breadcrumb's label. */
+export const CRUMB = 'Best backend for Claude Code'
+
+/** The paragraph under the title. */
+export const SUMMARY =
+  'Claude Code can create tables, run migrations and delete rows through a backend’s MCP server, and the backend decides what happens when one of those calls is wrong. This guide sets out what to check, what Supabase, Neon, Convex, Appwrite, Firebase, InsForge and Backenly document today, and when to pick something other than Backenly.'
+
+/** The notes after the date under the summary. */
+export const META_NOTES = ['Written by Backenly, one of the seven options', 'Every row links its source'] as const
+
+/** The closing line beside the sign-up button. */
+export const CLOSE =
+  'One free project, no credit card. Connect Claude Code with a read-only key first, then ask for a change and see what waits for you.'
+
+/** The sections, in order: the headings, the "On this page" rail and the Markdown copy. */
+export const TOC = [
+  { id: 'criteria', label: 'What to check' },
+  { id: 'agent', label: 'Connecting the agent' },
+  { id: 'changes', label: 'Changes and restores' },
+  { id: 'running', label: 'After the agent leaves' },
+  { id: 'platform', label: 'The platform' },
+  { id: 'other', label: 'When to pick something else' },
+  { id: 'method', label: 'How this was checked' },
+  { id: 'next', label: 'Read next' },
+] as const
+
+export type SectionId = (typeof TOC)[number]['id']
+
+/** A section's heading where it is longer than its rail label. */
+export const HEADINGS: Partial<Record<SectionId, string>> = {
+  changes: 'When the agent changes something',
+  platform: 'The platform underneath',
+}
+
+/** What each section says before its tables or list. */
+export const INTROS = {
+  criteria:
+    'Connected over MCP, Claude Code calls a backend’s tools itself: it reads the schema, writes a migration and runs it, often several calls in one turn. What matters most is what happens when one of those calls is wrong. These are the nine questions this guide asks of each backend, and you can ask them of any other.',
+  agent:
+    'All seven have an official MCP server. Where it runs decides whose credentials it acts with, and a read-only mode decides whether a question about production can turn into a write.',
+  changes:
+    'Three questions: what stops a destructive call, who checks a schema change after it runs, and how you get back when one goes wrong.',
+  running:
+    'Most problems show up when no agent is connected. What differs is whether a fix waits for you or your agent to apply it, or the platform applies the safe ones itself.',
+  platform: 'The last three questions decide whether the backend suits your app, not only your agent.',
+  other:
+    'Backenly is the wrong choice for some projects, starting with any where the agent has to work on a database you already run elsewhere: Backenly’s MCP server only operates a Backenly project. These are the other clear cases.',
+} as const satisfies Partial<Record<SectionId, string>>
+
+/** Before the vendors' advice on production (NOTES.readOnly), under the agent tables. */
+export const PRODUCTION_ADVICE_LEAD = 'Two of the vendors also advise against connecting an agent to production at all.'
+
+/** After the note on client prompts (NOTES.destructive), under the destructive-call table. */
+export const CLIENT_PROMPT_AFTER =
+  'The rows above describe what each server does on its own, whatever the client is set to allow.'
+
+/** Under the platform tables. */
+export const PRICES_NOTE = 'Prices and limits change often. The pricing pages linked above have the current figures.'
+
+/** "How this was checked", paragraph by paragraph, given the day the vendor pages were read as the page shows it. */
+export function method(readOn: string): string[] {
+  return [
+    `Backenly wrote this guide, and Backenly is one of the seven options in it. So every row about another product restates that vendor’s own documentation, pricing page or repository, read on ${readOn}, and links it. Nothing comes from reviews, benchmarks or memory, and nothing is ranked: which backend suits you depends on which rows matter for your app.`,
+    '“Not documented” means the linked pages do not say. It does not mean the product cannot do it, so check with the vendor before you rule something out.',
+    'Backenly’s rows link the code and docs in its public repository, and a test keeps them in line with that code: the tool counts, the refusal codes, the licences and the free plan. The same test fails if a claim about another product loses its source. Other backends were not checked; the nine questions apply to them too.',
+    'Products change faster than guides. If a row is out of date, tell us through the [contact page](/contact) and it will be corrected.',
+  ]
+}
+
 /** One statement, and the page it restates. */
 export type Claim = { text: string; source: string; accessed: string }
 

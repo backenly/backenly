@@ -234,7 +234,10 @@ describe('the guide’s wording', () => {
       ...ALL.map((c) => c.text),
       ...ALTERNATIVES.map((a) => a.when),
       ...READ_NEXT.flatMap((r) => [r.title, r.body]),
+      // The words around the tables, which the page and its Markdown copy both render.
+      read('app/guides/best-backend-for-claude-code/content.ts'),
       read('app/guides/best-backend-for-claude-code/page.tsx'),
+      read('app/guides/best-backend-for-claude-code/markdown.ts'),
     ].join('\n')
     expect(words).not.toMatch(/\bundo(ne|ing|s)?\b/i)
   })

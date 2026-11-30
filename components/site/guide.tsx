@@ -1,5 +1,6 @@
+import Link from 'next/link'
 import type { LucideIcon } from 'lucide-react'
-import type { ReactNode } from 'react'
+import { Fragment, type ReactNode } from 'react'
 import { READ, ROW_RULE } from '@/components/docs/tokens'
 import { Light, Tag } from '@/components/landing-v8/Box'
 import { ButtonLink, Trail } from '@/components/site/kit'
@@ -195,4 +196,33 @@ export function GuideSource({ href, children }: { href: string; children: ReactN
 /** Inline code in guide prose. */
 export function GuideCode({ children }: { children: string }) {
   return <code className="font-mono text-[13px] text-zinc-200">{children}</code>
+}
+
+const PROSE_PARTS = /(`[^`]+`|\[[^\]]+\]\([^)\s]+\))/g
+const LINK_PARTS = /^\[([^\]]+)\]\(([^)\s]+)\)$/
+
+/**
+ * A guide's content string as prose: `code` as GuideCode, [label](https://…)
+ * as a source link, and [label](/path) as a link within the site. The same
+ * two conventions every content file uses, so a guide's Markdown copy can
+ * print the string as it is.
+ */
+export function guideProse(text: string): ReactNode {
+  return text.split(PROSE_PARTS).map((part, index) => {
+    if (part.length > 2 && part.startsWith('`') && part.endsWith('`')) {
+      return <GuideCode key={index}>{part.slice(1, -1)}</GuideCode>
+    }
+    const link = LINK_PARTS.exec(part)
+    if (!link) return part ? <Fragment key={index}>{part}</Fragment> : null
+    const [, label, href] = link
+    return href.startsWith('/') ? (
+      <Link key={index} href={href} className={PROSE_LINK}>
+        {label}
+      </Link>
+    ) : (
+      <GuideSource key={index} href={href}>
+        {label}
+      </GuideSource>
+    )
+  })
 }
