@@ -411,10 +411,10 @@ const FEATURE_LIST: FeatureData[] = [
     slug: 'undo-and-rollback',
     name: 'Undo and rollback',
     icon: Undo2,
-    metaTitle: 'Undo and rollback for changes your AI agent makes',
+    metaTitle: 'Rollback for changes your AI coding agent makes',
     metaDescription:
-      'Undo one change your coding agent made, or roll the backend back to a point or a published version, on every plan. Data your app wrote is never rewound.',
-    headline: 'Undo a change, keep your data',
+      'Roll back one change your coding agent made, or the whole backend to a point or a published version, on every plan. Data your app wrote is never rewound.',
+    headline: 'Roll back a change, keep your data',
     subheadline:
       'Every change to your backend is one entry in History. Restore the state before one change, or roll the backend back to a point or a published version, and the rows your app wrote since are never rewound.',
     what: 'Backenly records every change to a project as one entry in its History, whoever made it: the schema, auth, storage, functions, webhooks, environment variables, API keys, integrations, allowed origins and allowed database addresses. Any entry can be undone on its own, or the whole backend restored to a point or to a published version, without rewinding the data your app wrote.',

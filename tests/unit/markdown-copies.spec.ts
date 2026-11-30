@@ -47,6 +47,7 @@ import { CRITERIA, DO_NOT_SWITCH, NOT_FOR, SWITCHING_COSTS } from '@/app/alterna
 import { INSTALLS, MCP_PAGE, TOOL_GROUPS } from '@/app/mcp/data'
 import { PRO_MONTHLY, SUPPORT_EMAIL, comparisonGroups, plansFor, pricingFaq } from '@/app/pricing/data'
 import { HOME_FAQ } from '@/components/landing-v8/faq-data'
+import * as rollbackGuide from '@/app/guides/roll-back-ai-agent-database-changes/content'
 import { ROUTES } from '@/components/site/SiteShell'
 import { softwareNode } from '@/lib/seo/schema'
 import { usagePricingPublished } from '@/lib/pricing/catalog'
@@ -286,6 +287,29 @@ describe('each copy says what its page says', () => {
     const titles = CHANGELOG.flatMap((m) => m.entries.map((e) => e.title))
     for (const t of titles) expect(doc).toContain(t)
     expect(doc.indexOf(titles[0])).toBeLessThan(doc.indexOf(titles[titles.length - 1]))
+  })
+
+  it('the rollback guide: every table row, step, fact and limit, with its sources', async () => {
+    const doc = await copyOf(rollbackGuide.GUIDE_PATH)
+    const g = rollbackGuide
+    expect(doc).toContain(table(g.KINDS.columns, g.KINDS.rows))
+    for (const text of [
+      g.SUMMARY,
+      g.FIRST_INTRO,
+      ...g.SCHEMA_GENERAL,
+      ...g.SCHEMA_NOTES,
+      g.DATA_GENERAL,
+      ...g.DATA_METHODS.map((m) => m.body),
+      g.DATA_BACKENLY,
+      ...g.SNAPSHOT_FACTS,
+      g.SELECTIVE_INTRO,
+      ...g.BEFORE.map((b) => b.body),
+      ...g.LIMITS,
+    ]) {
+      expect([text.slice(0, 40), doc.includes(absolute(text))]).toEqual([text.slice(0, 40), true])
+    }
+    for (const s of [...g.SCHEMA_STEPS, ...g.SELECTIVE_STEPS]) expect(doc).toContain(absolute(s.body))
+    for (const url of Object.values(g.SOURCES)) expect(doc).toContain(url)
   })
 
   it('home: the overview agents get from llms.txt, every copy, and the questions', async () => {

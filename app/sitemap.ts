@@ -6,6 +6,7 @@ import { absoluteUrl } from '@/lib/seo/metadata'
 import { FEATURE_SLUGS } from './features/data'
 import * as safeChangesGuide from './guides/safe-ai-database-changes/content'
 import * as bestBackendGuide from './guides/best-backend-for-claude-code/content'
+import * as rollbackGuide from './guides/roll-back-ai-agent-database-changes/content'
 import { AGENT_SLUGS, AGENTS_UPDATED } from './agents/data'
 import { CHANGELOG_UPDATED } from './changelog/entries'
 
@@ -65,7 +66,7 @@ export default function sitemap(): MetadataRoute.Sitemap {
   // ── Guides ────────────────────────────────────────────────────────────────
   //
   // Each guide is dated from the last real edit its own content records.
-  const guides: MetadataRoute.Sitemap = [safeChangesGuide, bestBackendGuide].map((guide) =>
+  const guides: MetadataRoute.Sitemap = [safeChangesGuide, bestBackendGuide, rollbackGuide].map((guide) =>
     page(guide.GUIDE_PATH, guide.GUIDE_UPDATED),
   )
 
