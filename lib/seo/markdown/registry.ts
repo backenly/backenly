@@ -1,5 +1,5 @@
 import { agentMarkdown } from '@/app/agents/markdown'
-import { AGENT_SLUGS, AGENTS_UPDATED } from '@/app/agents/data'
+import { AGENT_SLUGS, AGENTS, AGENTS_UPDATED } from '@/app/agents/data'
 import { alternativesMarkdown } from '@/app/alternatives/markdown'
 import { changelogMarkdown } from '@/app/changelog/markdown'
 import { CHANGELOG_UPDATED } from '@/app/changelog/entries'
@@ -55,8 +55,7 @@ async function home(meta: CopyMeta): Promise<MarkdownCopy> {
     code('bash', INSTALLS[0].code),
     list([
       { title: 'The MCP server', path: '/mcp', line: 'every client, the tools, and what waits for a person' },
-      { title: 'Claude Code', path: '/agents/claude-code' },
-      { title: 'Cursor', path: '/agents/cursor' },
+      ...AGENT_SLUGS.map((slug) => ({ title: AGENTS[slug].name, path: `/agents/${slug}`, line: AGENTS[slug].metaTitle })),
     ]),
     `Agent skill: https://backenly.com/skill.md · Agent docs index: https://backenly.com/llms.txt · Every agent doc in one file: https://backenly.com/llms-full.txt`,
     heading(2, 'Docs'),
