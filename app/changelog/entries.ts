@@ -546,6 +546,19 @@ export const CHANGELOG: ChangelogMonth[] = [
 /** The newest entry's date, for the page's metadata and the sitemap. */
 export const CHANGELOG_UPDATED = CHANGELOG[0]?.entries[0]?.date ?? '2026-11-15'
 
+/** The page's own words, shared with its Markdown copy (./markdown.ts). */
+export const CHANGELOG_PAGE = {
+  title: 'Changelog',
+  lede: 'What changed in Backenly, newest first. Where the code is open, each change links to the pull requests behind it.',
+  also: 'Also this month',
+} as const
+
+/** "2026-11" -> "November 2026". */
+export function monthName(month: string): string {
+  const [y, m] = month.split('-').map(Number)
+  return new Date(Date.UTC(y, m - 1, 1)).toLocaleDateString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' })
+}
+
 /** A stable anchor for one change: its date and its title, as a slug. */
 export function entrySlug(entry: Pick<ChangelogEntry, 'date' | 'title'>): string {
   const words = entry.title

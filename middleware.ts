@@ -9,6 +9,14 @@ import { exceededBodyLimit, isUploadRoute, MAX_BUFFERED_UPLOAD_FILE_BYTES } from
 import { CLOUD_CONTROL_PLANE } from '@cloud/control-plane'
 import { allowsAnyOrigin } from '@/lib/security/development-origin'
 import { isMarketingPath } from '@/lib/marketing-surfaces'
+import {
+  hasMarkdownTwin,
+  markdownPathFor,
+  markdownRouteFor,
+  NEGOTIATED_HEADER,
+  pagePathForMarkdown,
+  prefersMarkdown,
+} from '@/lib/seo/markdown/paths'
 
 // Inlined rather than imported from lib/auth/jwt, which pulls jsonwebtoken and
 // node:crypto into the Edge middleware bundle.
@@ -323,6 +331,39 @@ async function handleCORS(request: NextRequest): Promise<NextResponse | null> {
   return null
 }
 
+/**
+ * A marketing page's Markdown copy (lib/seo/markdown/paths.ts): asked for at
+ * <page>.md, or at the page itself with an Accept header that prefers
+ * text/markdown. Rewritten to the route that renders it, which is told which
+ * of the two it was so a negotiated answer can say `Vary: Accept`.
+ */
+function markdownRewrite(request: NextRequest): NextResponse | null {
+  const { pathname } = request.nextUrl
+  const fromUrl = pagePathForMarkdown(pathname)
+  const page =
+    fromUrl ?? (hasMarkdownTwin(pathname) && prefersMarkdown(request.headers.get('accept')) ? pathname : null)
+  if (page === null) return null
+  const headers = new Headers(request.headers)
+  if (fromUrl === null) headers.set(NEGOTIATED_HEADER, '1')
+  else headers.delete(NEGOTIATED_HEADER)
+  return NextResponse.rewrite(new URL(markdownRouteFor(page), request.url), { request: { headers } })
+}
+
+/**
+ * Point an agent reading only the response headers at the page's Markdown copy
+ * (RFC 8288). Only on Cloud, where the copies exist.
+ *
+ * No `Vary: Accept` here: Next sets the page's Vary itself and drops one added
+ * at this point (checked on a running server). It is not needed for safety: the
+ * negotiated Markdown answer is `private`, so no shared cache can store it and
+ * hand it to a browser; at worst a cache gives an agent the HTML page.
+ */
+function advertiseMarkdown(response: NextResponse, pathname: string): NextResponse {
+  if (!CLOUD_CONTROL_PLANE || !hasMarkdownTwin(pathname)) return response
+  response.headers.set('Link', `<${markdownPathFor(pathname)}>; rel="alternate"; type="text/markdown"`)
+  return response
+}
+
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl
 
@@ -339,6 +380,13 @@ export async function middleware(request: NextRequest) {
   if (shouldUseDomainRouting(request)) {
     const domainResponse = await domainRoutingMiddleware(request)
     if (domainResponse) return domainResponse
+  }
+
+  // STEP 1b: Markdown copies of the marketing pages, for agents. Before the
+  // static-file pass below, which would take /pricing.md for a file.
+  if (CLOUD_CONTROL_PLANE && (request.method === 'GET' || request.method === 'HEAD')) {
+    const markdown = markdownRewrite(request)
+    if (markdown) return markdown
   }
 
   // STEP 2: Static files and Next.js internals
@@ -428,13 +476,13 @@ export async function middleware(request: NextRequest) {
   // ✅ Exact public routes
   const isPublicRoute = publicRoutes.some(route => pathname === route)
   if (isPublicRoute) {
-    return applyCorsHeaders(NextResponse.next())
+    return applyCorsHeaders(advertiseMarkdown(NextResponse.next(), pathname))
   }
 
   // ✅ Public path prefixes — marketing/SEO + .well-known
   const isPublicPrefix = publicPathPrefixes.some(prefix => pathname.startsWith(prefix))
   if (isPublicPrefix) {
-    return applyCorsHeaders(NextResponse.next())
+    return applyCorsHeaders(advertiseMarkdown(NextResponse.next(), pathname))
   }
 
   // 🔒 Everything else requires auth

@@ -6,7 +6,7 @@ import { SiteShell } from '@/components/site/SiteShell'
 import { Box, BoxHead, Cells } from '@/components/landing-v8/Box'
 import { ButtonLink, HorizonClose, JsonLd, Page, PageHero } from '@/components/site/kit'
 import { StartButton } from '@/components/site/StartButton'
-import { COMPARISON_LIST } from './data'
+import { COMPARISON_LIST, COMPARISONS_INDEX } from './data'
 
 const APP_URL = 'https://backenly.com'
 
@@ -65,8 +65,8 @@ export default function ComparisonsPage() {
         <PageHero
           readableTrail
           trail={[{ label: 'Home', href: '/' }, { label: 'Comparisons' }]}
-          title="Comparisons"
-          lede="How Backenly compares with the main alternatives, including when to pick them instead."
+          title={COMPARISONS_INDEX.title}
+          lede={COMPARISONS_INDEX.lede}
           rule={false}
         />
 
@@ -76,8 +76,8 @@ export default function ComparisonsPage() {
             id="all-comparisons"
             layout="stacked"
             tag={{ icon: Scale, label: 'Side by side' }}
-            title="Pick a comparison"
-            body="Each one says plainly when the other option is the better choice."
+            title={COMPARISONS_INDEX.pickTitle}
+            body={COMPARISONS_INDEX.pickBody}
           />
           <Cells
             cols={3}
@@ -92,10 +92,10 @@ export default function ComparisonsPage() {
               })),
               {
                 icon: ListChecks,
-                title: 'Choosing a backend platform',
-                body: 'Six questions to ask any platform, this one included, and when to stay where you are.',
-                list: <p className="text-[13px] text-faint">Before you have a shortlist</p>,
-                href: '/alternatives',
+                title: COMPARISONS_INDEX.guide.title,
+                body: COMPARISONS_INDEX.guide.body,
+                list: <p className="text-[13px] text-faint">{COMPARISONS_INDEX.guide.note}</p>,
+                href: COMPARISONS_INDEX.guide.href,
                 link: 'Read the guide',
               },
             ]}

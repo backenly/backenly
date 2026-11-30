@@ -1,5 +1,9 @@
 import { Metadata } from 'next'
+import { JsonLd } from '@/components/site/kit'
+import { usagePricingPublished } from '@/lib/pricing/catalog'
+import { safeJsonLd } from '@/lib/security/safe-jsonld'
 import { pageMetadata } from '@/lib/seo/metadata'
+import { pricingStructuredData } from './structured-data'
 
 export const metadata: Metadata = pageMetadata({
   title: 'Pricing: Free, Pro and Enterprise plans',
@@ -13,6 +17,12 @@ export const metadata: Metadata = pageMetadata({
   },
 })
 
+/** The page is a client component, so its structured data is rendered here. */
 export default function PricingLayout({ children }: { children: React.ReactNode }) {
-  return <>{children}</>
+  return (
+    <>
+      <JsonLd json={safeJsonLd(pricingStructuredData(usagePricingPublished()))} />
+      {children}
+    </>
+  )
 }

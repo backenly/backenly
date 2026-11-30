@@ -193,3 +193,56 @@ export const FAQ = [
     a: 'Yes. Point the stdio package at your instance with --endpoint, or add your instance’s /api/mcp as the remote URL. Keys and projects come from your own dashboard.',
   },
 ]
+
+/**
+ * The page's own words around the tables above, shared by the page and its
+ * Markdown copy (./markdown.ts), so the two cannot drift.
+ */
+export const MCP_PAGE = {
+  title: 'The Backenly MCP server',
+  lede: 'Your coding agent builds and runs a backend through it: PostgreSQL, REST APIs, auth, storage, realtime and functions in a Backenly project. Reads are open, schema changes are checked and verified, and anything destructive waits for you.',
+  install: {
+    title: 'Connect your agent. One key, one project.',
+    lede: 'The key comes from your project’s Connect page, under Agents, and you can revoke it there. That page prints each block below with your project id and key filled in.',
+    /** Followed on the page by the command, set as code, and a full stop. */
+    fallback: 'Registered a server mid-conversation? Its tools appear in the next one. Until then, every tool is callable from the shell with the same key and the same rules: ',
+    fallbackCommand: 'npx -y @backenly/cli@latest call read_backend_state',
+  },
+  tools: {
+    title: `${ADVERTISED_TOOL_COUNT} tools, grouped by job. ${READ_ONLY_TOOL_COUNT} on a read-only key.`,
+    lede: 'A read-only key or sign-in keeps the read tools and narrows each section tool to its read actions.',
+    caption: 'The tools the Backenly MCP server advertises, by what they are for',
+    columns: ['What it is for', 'Tools', 'What they do'],
+  },
+  approvals: {
+    title: 'What waits for you. Destructive calls are parked, not run.',
+    lede: 'Dropping or emptying a table, dropping a column and discarding a branch go through `backend_chat`, which parks them the same way. `apply_migration` refuses `DROP` statements outright and says so.',
+    gated: 'Section actions that need a person',
+    steps: 'How an approval runs',
+  },
+  boundaries: {
+    title: 'Where it stops. Limits an agent cannot change.',
+    items: [
+      {
+        title: 'One project per connection',
+        body: 'Every key and sign-in is bound to one project, so a leaked credential reaches that project and nothing else. `connect { action: "whoami" }` says which one. Projects are created in the dashboard.',
+      },
+      {
+        title: 'A Backenly project, not any database',
+        body: 'It operates the PostgreSQL schema Backenly runs for the project. It is not a client for a database Backenly does not manage, though you can read that schema directly with a connection string.',
+      },
+      {
+        title: 'Agents cannot widen their own access',
+        body: 'MCP keys are issued in the dashboard, and read-only is chosen there. The runtime API your app calls refuses an MCP key (`MCP_KEY_IN_APP`), and a service-role key is never issued to an agent.',
+      },
+    ],
+  },
+  faq: { title: 'Questions about the MCP server', close: 'Anything else, ask the people who built it.' },
+  next: [
+    { href: '/docs/connect', meta: 'Docs', title: 'Connect', body: 'The setup for each client, step by step.' },
+    { href: '/agents/claude-code', meta: 'Claude Code', title: 'Backenly in Claude Code', body: 'Three ways to connect, and what to do before the tools load.' },
+    { href: '/agents/cursor', meta: 'Cursor', title: 'Backenly in Cursor', body: 'The mcp.json block, and why it belongs in your user config.' },
+    { href: '/guides/safe-ai-database-changes', meta: 'Guide', title: 'Safe database changes with AI agents', body: 'How a change is checked, verified and restored, with a production run.' },
+  ],
+  close: { title: 'Give your agent a backend', lede: `One free project, no credit card. The endpoint is ${MCP_ENDPOINT}.` },
+} as const
