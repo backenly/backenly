@@ -27,6 +27,12 @@ import { ADVERTISED_TOOL_COUNT, READ_ONLY_TOOL_COUNT } from '@/app/mcp/data'
 
 export const GUIDE_PATH = '/guides/best-backend-for-claude-code'
 
+/** The guide's title and search description; the page and the home page's Markdown copy read them. */
+export const TITLE = 'Best backend for Claude Code: how to choose one'
+
+export const DESCRIPTION =
+  'What to check before Claude Code changes your production backend, and what Supabase, Neon, Convex, Appwrite, Firebase, InsForge and Backenly each document.'
+
 /** The last real edit of this guide. Sitemap lastmod and the article's dateModified. */
 export const GUIDE_UPDATED = '2026-10-24'
 

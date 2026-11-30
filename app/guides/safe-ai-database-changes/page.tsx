@@ -32,6 +32,8 @@ import {
   READER_HASHES,
   RECOVERY_SAFETY,
   SOURCES,
+  DESCRIPTION,
+  TITLE,
 } from './content'
 
 /* ─────────────────────────────────────────────────────────────
@@ -47,9 +49,6 @@ import {
    Set as a document, like the docs and legal pages: components/site/guide.tsx.
 ───────────────────────────────────────────────────────────────────── */
 
-const TITLE = 'Safe database changes with AI coding agents'
-const DESCRIPTION =
-  'How Backenly checkpoints, verifies and recovers the schema changes an AI agent makes, why some undos need a person, and a production run of a column consolidation.'
 
 export const metadata: Metadata = pageMetadata({
   title: TITLE,
@@ -278,10 +277,10 @@ export default function SafeChangesGuide() {
                   body: 'The tools, the install for each client, and what waits for you.',
                 },
                 {
-                  href: '/docs/database',
-                  meta: 'Docs',
-                  title: 'Database',
-                  body: 'Tables, the REST API and row-level security.',
+                  href: '/guides/roll-back-ai-agent-database-changes',
+                  meta: 'Guide',
+                  title: 'Roll back what an agent changed',
+                  body: 'Schema and rows roll back differently. What to do for each.',
                 },
                 {
                   href: '/docs/autonomy',

@@ -12,6 +12,12 @@
 
 export const GUIDE_PATH = '/guides/safe-ai-database-changes'
 
+/** The guide's title and search description; the page and the home page's Markdown copy read them. */
+export const TITLE = 'Safe database changes with AI coding agents'
+
+export const DESCRIPTION =
+  'How Backenly checkpoints, verifies and recovers the schema changes an AI agent makes, why some rollbacks need a person, and a production run of a column consolidation.'
+
 /** The last real edit of this guide. Sitemap lastmod and the article's dateModified. */
 export const GUIDE_UPDATED = '2026-10-28'
 

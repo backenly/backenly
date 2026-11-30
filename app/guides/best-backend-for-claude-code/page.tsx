@@ -33,6 +33,8 @@ import {
   type Claim,
   type CriterionId,
   type GroupId,
+  DESCRIPTION,
+  TITLE,
 } from './content'
 
 /* ─────────────────────────────────────────────────────────────
@@ -49,9 +51,6 @@ import {
    Set as a document, like the other guide: components/site/guide.tsx.
 ───────────────────────────────────────────────────────────────────── */
 
-const TITLE = 'Best backend for Claude Code: how to choose one'
-const DESCRIPTION =
-  'What to check before Claude Code changes your production backend, and what Supabase, Neon, Convex, Appwrite, Firebase, InsForge and Backenly each document.'
 
 export const metadata: Metadata = pageMetadata({
   title: TITLE,

@@ -12,10 +12,21 @@ import { FEATURES, FEATURE_SLUGS } from '@/app/features/data'
 import { mcpMarkdown } from '@/app/mcp/markdown'
 import { INSTALLS, MCP_ENDPOINT } from '@/app/mcp/data'
 import { pricingMarkdown } from '@/app/pricing/markdown'
+import { rollbackGuideMarkdown } from '@/app/guides/roll-back-ai-agent-database-changes/markdown'
+import * as rollbackGuide from '@/app/guides/roll-back-ai-agent-database-changes/content'
+import * as safeChangesGuide from '@/app/guides/safe-ai-database-changes/content'
+import * as bestBackendGuide from '@/app/guides/best-backend-for-claude-code/content'
 import { HOME_FAQ } from '@/components/landing-v8/faq-data'
 import { readPublicDoc } from '@/lib/mcp/public-docs'
 import { blocks, code, faq, frontMatter, heading, link, type CopyMeta } from './format'
-import { markdownPathFor } from './paths'
+import { hasMarkdownTwin, markdownPathFor } from './paths'
+
+/** The guides, in the order the home copy lists them. */
+const GUIDES = [rollbackGuide, safeChangesGuide, bestBackendGuide].map((g) => ({
+  title: g.TITLE,
+  path: g.GUIDE_PATH,
+  line: g.DESCRIPTION,
+}))
 
 /**
  * Every page's Markdown copy, by page path. ./paths.ts says which paths have
@@ -68,6 +79,9 @@ async function home(meta: CopyMeta): Promise<MarkdownCopy> {
       ...COMPARISON_LIST.map((c) => ({ title: c.headline, path: `/comparisons/${c.slug}`, line: c.positioning })),
       { title: 'Choosing a backend platform', path: '/alternatives' },
     ]),
+    heading(2, 'Guides'),
+    // A guide links its Markdown copy where it has one, and its page otherwise.
+    GUIDES.map((g) => `- ${link(g.title, hasMarkdownTwin(g.path) ? markdownPathFor(g.path) : g.path)}: ${g.line}`).join('\n'),
     heading(2, 'Pricing and changes'),
     list([
       { title: 'Pricing', path: '/pricing', line: 'Free, Pro and Enterprise; self-hosting is free' },
@@ -153,6 +167,7 @@ const SINGLE: Record<string, (meta: CopyMeta) => MarkdownCopy | Promise<Markdown
   '/comparisons': comparisonsIndexMarkdown,
   '/features': featuresIndexMarkdown,
   '/mcp': mcpMarkdown,
+  '/guides/roll-back-ai-agent-database-changes': rollbackGuideMarkdown,
 }
 
 const SECTION: Record<string, (slug: string) => MarkdownCopy | null> = {
