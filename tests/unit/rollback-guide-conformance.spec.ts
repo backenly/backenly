@@ -164,8 +164,11 @@ describe('what the guide says to set up before the agent runs', () => {
     for (const tool of ['drop_table', 'truncate_table', 'drop_column', 'delete_file'] as const) {
       expect([tool, DESTRUCTIVE_TOOLS.has(tool)]).toEqual([tool, true])
     }
+    // A DROP TABLE sent on its own is queued for a person (tests/unit/drop-copy-truth.spec.ts holds the code).
     expect(read('lib/mcp/migration-parser.ts')).toContain("'DESTRUCTIVE_REFUSED'")
-    expect(ALL).toContain('`apply_migration` refuses `DROP` statements outright')
+    expect(read('app/api/mcp/tool/route.ts')).toContain('if (asked.drop) return withCors(await parkTableDrop(')
+    expect(ALL).toContain('including a `DROP TABLE` the agent sends as SQL')
+    expect(ALL).toContain('`apply_migration` refuses `TRUNCATE` and a `DROP TABLE` inside a larger migration')
   })
 
   it('describes branches as the docs do: a schema copy, empty unless the data is copied, in beta on Cloud', () => {

@@ -212,7 +212,7 @@ export const BEFORE = [
   },
   {
     title: 'Let destructive changes wait for you',
-    body: 'Dropping or emptying a table, dropping a column, deleting files and revoking keys do not run on an agent’s say-so: each waits for a person’s approval, and `apply_migration` refuses `DROP` statements outright.',
+    body: 'Dropping or emptying a table, dropping a column, deleting files and revoking keys do not run on an agent’s say-so: each waits for a person’s approval, including a `DROP TABLE` the agent sends as SQL. `apply_migration` refuses `TRUNCATE` and a `DROP TABLE` inside a larger migration.',
   },
   {
     title: 'No table-wide writes',

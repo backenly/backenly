@@ -174,7 +174,7 @@ export const FAQ = [
   },
   {
     q: 'Can my agent drop a table or delete data?',
-    a: 'Not on its own. apply_migration refuses DROP statements with DESTRUCTIVE_REFUSED and points at backend_chat, which parks the request for approval. Dropping or emptying a table, dropping a column, deleting files, revoking keys and the other actions listed above all wait for a person. Ordinary row inserts, updates and deletes run as normal.',
+    a: 'Not on its own. A DROP TABLE sent to apply_migration on its own waits for a person’s approval, and TRUNCATE or a DROP TABLE inside a larger migration is refused with DESTRUCTIVE_REFUSED. Dropping or emptying a table, dropping a column, deleting files, revoking keys and the other actions listed above all wait for a person. Ordinary row inserts, updates and deletes run as normal.',
   },
   {
     q: 'Can I undo what my agent did?',
@@ -216,7 +216,7 @@ export const MCP_PAGE = {
   },
   approvals: {
     title: 'What waits for you. Destructive calls are parked, not run.',
-    lede: 'Dropping or emptying a table, dropping a column and discarding a branch go through `backend_chat`, which parks them the same way. `apply_migration` refuses `DROP` statements outright and says so.',
+    lede: 'Dropping a table or a column is parked the same way, whether the agent sends the SQL to `apply_migration` or asks `backend_chat`, and so is emptying a table through `backend_chat`. `apply_migration` refuses `TRUNCATE`, and a `DROP TABLE` inside a larger migration, and says how to ask. Discarding a preview branch runs at once: it touches only the branch.',
     gated: 'Section actions that need a person',
     steps: 'How an approval runs',
   },

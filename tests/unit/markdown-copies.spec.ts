@@ -332,6 +332,16 @@ describe('the copies agree with the site around them', () => {
     }
   })
 
+  it('say rollback, and never promise that any change can be rolled back', () => {
+    // The founders' rule for descriptions search engines and answer engines quote.
+    const descriptions = [
+      ...Object.values(PAGE_METAS).map((m) => m.description),
+      softwareNode.description,
+      ...softwareNode.featureList,
+    ]
+    for (const d of descriptions) expect([d, /\bundo\b|can (undo|roll back) any|for any change/i.test(d)]).toEqual([d, false])
+  })
+
   it('price Pro as the product structured data does', () => {
     const pro = softwareNode.offers.find((o) => o.name === 'Pro')!
     expect(`$${pro.price}`).toBe(PRO_MONTHLY)
