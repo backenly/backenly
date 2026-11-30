@@ -116,7 +116,7 @@ export const SOURCES = {
   backenlyVerify: { url: backenlyFile('lib/changes/verify.ts'), label: 'lib/changes/verify.ts' },
   backenlyRecovery: { url: backenlyFile('docs/CHANGE_RECOVERY.md'), label: 'docs/CHANGE_RECOVERY.md' },
   backenlyDocs: { url: backenlyFile('app/docs/content.ts'), label: 'app/docs/content.ts' },
-  backenlyPricing: { url: backenlyFile('app/pricing/page.tsx'), label: 'app/pricing/page.tsx' },
+  backenlyPricing: { url: backenlyFile('app/pricing/data.ts'), label: 'app/pricing/data.ts' },
   backenlyComparisons: { url: backenlyFile('app/comparisons/data.ts'), label: 'app/comparisons/data.ts' },
   backenlyPackages: { url: `${GITHUB}/tree/main/packages`, label: 'packages/' },
 } as const satisfies Record<string, { url: string; label: string }>

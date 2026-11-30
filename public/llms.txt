@@ -14,6 +14,8 @@
 
 The rest of this file is the index for coding agents. Each topic below is its own document: fetch one with `fetch_docs { topic: "<topic>" }` or from its URL.
 
+The site's pages are also served as Markdown: add `.md` to a page's URL, or send `Accept: text/markdown`. https://backenly.com/index.md links every copy. This index and every topic in one file: https://backenly.com/llms-full.txt.
+
 ## Connect
 
 A key comes from **project → Connect → Agents**. Register the server in a terminal **before** the conversation starts:

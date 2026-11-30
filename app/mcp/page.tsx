@@ -23,16 +23,7 @@ import {
 import { Faq } from '@/components/site/Faq'
 import { StartButton } from '@/components/site/StartButton'
 import { HEADING, MEASURE, TEXT_LINK, TITLE } from '@/components/site/tokens'
-import {
-  ADVERTISED_TOOL_COUNT,
-  APPROVAL_STEPS,
-  FAQ,
-  GATED_ACTIONS,
-  INSTALLS,
-  MCP_ENDPOINT,
-  READ_ONLY_TOOL_COUNT,
-  TOOL_GROUPS,
-} from './data'
+import { APPROVAL_STEPS, FAQ, GATED_ACTIONS, INSTALLS, MCP_PAGE, TOOL_GROUPS } from './data'
 
 /* ─────────────────────────────────────────────────────────────
    /mcp — the Backenly MCP server.
@@ -119,8 +110,8 @@ export default function McpPage() {
         <PageHero
           readableTrail
           trail={[{ label: 'Home', href: '/' }, { label: 'MCP server' }]}
-          title="The Backenly MCP server"
-          lede="Your coding agent builds and runs a backend through it: PostgreSQL, REST APIs, auth, storage, realtime and functions in a Backenly project. Reads are open, schema changes are checked and verified, and anything destructive waits for you."
+          title={MCP_PAGE.title}
+          lede={MCP_PAGE.lede}
           actions={
             <>
               <StartButton />
@@ -135,12 +126,8 @@ export default function McpPage() {
         <Section flush aria-labelledby="install">
           <SectionHead
             id="install"
-            title={
-              <>
-                Connect your agent. One key, one project.
-              </>
-            }
-            lede="The key comes from your project’s Connect page, under Agents, and you can revoke it there. That page prints each block below with your project id and key filled in."
+            title={MCP_PAGE.install.title}
+            lede={MCP_PAGE.install.lede}
           />
           <div className={`${BODY_GAP} grid gap-3 lg:grid-cols-2`}>
             {INSTALLS.map((install) => (
@@ -158,26 +145,21 @@ export default function McpPage() {
             ))}
           </div>
           <p className={`mt-[24px] ${MEASURE} text-[15px] leading-[1.7] text-zinc-400`}>
-            Registered a server mid-conversation? Its tools appear in the next one. Until then, every tool is callable
-            from the shell with the same key and the same rules: {mono('npx -y @backenly/cli@latest call read_backend_state')}.
+            {MCP_PAGE.install.fallback}
+            {mono(MCP_PAGE.install.fallbackCommand)}.
           </p>
         </Section>
 
         <Section aria-labelledby="tools">
           <SectionHead
             id="tools"
-            title={
-              <>
-                {ADVERTISED_TOOL_COUNT} tools, grouped by job.{' '}
-                {READ_ONLY_TOOL_COUNT} on a read-only key.
-              </>
-            }
-            lede="A read-only key or sign-in keeps the read tools and narrows each section tool to its read actions."
+            title={MCP_PAGE.tools.title}
+            lede={MCP_PAGE.tools.lede}
           />
           <div className={BODY_GAP}>
             <DataTable
-              caption="The tools the Backenly MCP server advertises, by what they are for"
-              columns={['What it is for', 'Tools', 'What they do']}
+              caption={MCP_PAGE.tools.caption}
+              columns={[...MCP_PAGE.tools.columns]}
               minWidth="min-w-[760px]"
               rows={TOOL_GROUPS.map((group) => [
                 group.title,
@@ -191,18 +173,12 @@ export default function McpPage() {
         <Section aria-labelledby="approvals">
           <SectionHead
             id="approvals"
-            title={
-              <>
-                What waits for you. Destructive calls are parked, not run.
-              </>
-            }
-            lede={withCode(
-              'Dropping or emptying a table, dropping a column and discarding a branch go through `backend_chat`, which parks them the same way. `apply_migration` refuses `DROP` statements outright and says so.',
-            )}
+            title={MCP_PAGE.approvals.title}
+            lede={withCode(MCP_PAGE.approvals.lede)}
           />
           <div className={`${BODY_GAP} grid gap-3 lg:grid-cols-2`}>
             <BentoCell className="h-full">
-              <CellTitle>Section actions that need a person</CellTitle>
+              <CellTitle>{MCP_PAGE.approvals.gated}</CellTitle>
               <ul className="mt-[18px] flex flex-col">
                 {GATED_ACTIONS.map((section) => (
                   <li
@@ -216,7 +192,7 @@ export default function McpPage() {
               </ul>
             </BentoCell>
             <BentoCell className="h-full">
-              <CellTitle>How an approval runs</CellTitle>
+              <CellTitle>{MCP_PAGE.approvals.steps}</CellTitle>
               <Steps className="mt-[24px]" steps={APPROVAL_STEPS} />
             </BentoCell>
           </div>
@@ -225,27 +201,10 @@ export default function McpPage() {
         <Section aria-labelledby="boundaries">
           <SectionHead
             id="boundaries"
-            title={
-              <>
-                Where it stops. Limits an agent cannot change.
-              </>
-            }
+            title={MCP_PAGE.boundaries.title}
           />
           <div className={`${BODY_GAP} grid gap-3 md:grid-cols-3`}>
-            {[
-              {
-                title: 'One project per connection',
-                body: 'Every key and sign-in is bound to one project, so a leaked credential reaches that project and nothing else. `connect { action: "whoami" }` says which one. Projects are created in the dashboard.',
-              },
-              {
-                title: 'A Backenly project, not any database',
-                body: 'It operates the PostgreSQL schema Backenly runs for the project. It is not a client for a database Backenly does not manage, though you can read that schema directly with a connection string.',
-              },
-              {
-                title: 'Agents cannot widen their own access',
-                body: 'MCP keys are issued in the dashboard, and read-only is chosen there. The runtime API your app calls refuses an MCP key (`MCP_KEY_IN_APP`), and a service-role key is never issued to an agent.',
-              },
-            ].map((item) => (
+            {MCP_PAGE.boundaries.items.map((item) => (
               <BentoCell key={item.title} className="h-full">
                 <CellTitle>{item.title}</CellTitle>
                 <CellBody className="[text-wrap:pretty]">{withCode(item.body)}</CellBody>
@@ -257,10 +216,10 @@ export default function McpPage() {
         <Section aria-labelledby="mcp-faq">
           <div className="grid gap-[40px] lg:grid-cols-[minmax(0,4fr)_minmax(0,7fr)] lg:gap-[64px]">
             <div className="lg:sticky lg:top-[112px] lg:self-start">
-              <SectionHead id="mcp-faq" title="Questions about the MCP server" />
+              <SectionHead id="mcp-faq" title={MCP_PAGE.faq.title} />
               {/* The landing FAQ's own close to the header. */}
               <p className="mt-5 max-w-[36ch] text-[15px] leading-[1.7] text-zinc-400">
-                Anything else, ask the people who built it.
+                {MCP_PAGE.faq.close}
               </p>
               <div className="mt-7 flex flex-wrap gap-x-6 gap-y-3">
                 <Link href="/docs/connect" className={TEXT_LINK}>
@@ -281,33 +240,10 @@ export default function McpPage() {
           <h2 id="mcp-next" className={`text-[22px] text-white md:text-[26px] ${TITLE}`}>
             Read next
           </h2>
-          <NextLinks
-            className="mt-[28px]"
-            items={[
-              { href: '/docs/connect', meta: 'Docs', title: 'Connect', body: 'The setup for each client, step by step.' },
-              {
-                href: '/agents/claude-code',
-                meta: 'Claude Code',
-                title: 'Backenly in Claude Code',
-                body: 'Three ways to connect, and what to do before the tools load.',
-              },
-              {
-                href: '/agents/cursor',
-                meta: 'Cursor',
-                title: 'Backenly in Cursor',
-                body: 'The mcp.json block, and why it belongs in your user config.',
-              },
-              {
-                href: '/guides/safe-ai-database-changes',
-                meta: 'Guide',
-                title: 'Safe database changes with AI agents',
-                body: 'How a change is checked, verified and restored, with a production run.',
-              },
-            ]}
-          />
+          <NextLinks className="mt-[28px]" items={[...MCP_PAGE.next]} />
         </Section>
 
-        <HorizonClose title="Give your agent a backend" lede={`One free project, no credit card. The endpoint is ${MCP_ENDPOINT}.`}>
+        <HorizonClose title={MCP_PAGE.close.title} lede={MCP_PAGE.close.lede}>
           <StartButton />
           <ButtonLink href="/docs/connect" variant="secondary">
             Setup guide

@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { ArrowUpRight, Rss } from 'lucide-react'
+import { Rss } from 'lucide-react'
 import { useSettledReducedMotion } from '@/lib/hooks/useSettledReducedMotion'
 
 /* ─────────────────────────────────────────────────────────────
@@ -121,19 +121,6 @@ export function ChangelogFeed({
                 <a href="/changelog/rss.xml" className={`${RAIL_LINK} text-zinc-400 hover:bg-white/[0.03] hover:text-white`}>
                   <span>RSS feed</span>
                   <Rss aria-hidden className="h-[14px] w-[14px]" />
-                </a>
-              </li>
-              <li>
-                <a
-                  href="https://x.com/Backenly"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className={`${RAIL_LINK} text-zinc-400 hover:bg-white/[0.03] hover:text-white`}
-                >
-                  <span>
-                    Backenly on X<span className="sr-only"> (opens in a new tab)</span>
-                  </span>
-                  <ArrowUpRight aria-hidden className="h-[14px] w-[14px]" />
                 </a>
               </li>
             </ul>

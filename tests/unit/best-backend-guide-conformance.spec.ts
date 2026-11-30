@@ -168,7 +168,8 @@ describe('Backenly’s claims match this repository', () => {
 
   it('state the free plan and restore-point retention the pricing page states', () => {
     // The pricing page keeps a number and its unit together with a no-break space.
-    const pricing = read('app/pricing/page.tsx').replace(/\u00a0/g, ' ')
+    // The page renders its plans, comparison and questions from app/pricing/data.ts.
+    const pricing = (read('app/pricing/page.tsx') + read('app/pricing/data.ts')).replace(/\u00a0/g, ' ')
     expect(pricing).toContain("{ text: '1 live project' }")
     expect(pricing).toContain("{ text: '512 MB Postgres database' }")
     expect(pricing).toContain('No credit card.')

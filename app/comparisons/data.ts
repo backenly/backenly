@@ -1063,3 +1063,31 @@ export const COMPARISONS: Record<string, ComparisonData> = Object.fromEntries(
 
 /** Canonical slug list. The sitemap derives from this, never hand-maintained. */
 export const COMPARISON_SLUGS: readonly string[] = LIST.map((c) => c.slug)
+
+/** The headings every comparison page uses, shared by the page and its Markdown copy (./markdown.ts). */
+export const COMPARISON_LABELS = {
+  sideBySide: 'Side by side',
+  sideBySideLede: 'What changes in practice, capability by capability.',
+  pick: 'Which one to pick',
+  chooseCompetitor: (name: string) => `Choose ${name} when`,
+  chooseBackenly: 'Choose Backenly when',
+  carries: 'What carries over',
+  limits: 'What stays your work',
+  faq: 'Common questions',
+  sources: (competitor: string) => `Where the ${competitor} facts on this page come from`,
+} as const
+
+/** The words on /comparisons itself, shared by the page and its Markdown copy (./markdown.ts). */
+export const COMPARISONS_INDEX = {
+  title: 'Comparisons',
+  lede: 'How Backenly compares with the main alternatives, including when to pick them instead.',
+  pickTitle: 'Pick a comparison',
+  pickBody: 'Each one says plainly when the other option is the better choice.',
+  /** The last cell: the guide for readers who have no shortlist yet. */
+  guide: {
+    title: 'Choosing a backend platform',
+    body: 'Six questions to ask any platform, this one included, and when to stay where you are.',
+    note: 'Before you have a shortlist',
+    href: '/alternatives',
+  },
+} as const

@@ -27,10 +27,12 @@ export const organizationNode = {
   foundingDate: '2024',
   email: 'support@backenly.com',
   // Profiles that are Backenly's own, so a search engine can tie them to this
-  // site. Directory listings and the Discord invite are not identities.
+  // site. Directory listings and the Discord invite are not identities. The X
+  // account is gone (x.com/Backenly answers 404, checked 2026-11-30); add it
+  // back only once the handle is Backenly's again.
   sameAs: [
     'https://github.com/backenly',
-    'https://x.com/Backenly',
+    'https://www.npmjs.com/org/backenly',
     'https://www.linkedin.com/company/117034579',
   ],
 }
