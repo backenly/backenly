@@ -1,5 +1,6 @@
 import type { Metadata } from 'next'
 import { hasMarkdownTwin, markdownPathFor } from './markdown/paths'
+import { hasOgCard } from './og/paths'
 
 /**
  * Page metadata for the marketing site, built in one place.
@@ -60,6 +61,10 @@ export function pageMetadata(page: PageSeo): Metadata {
   const fullTitle = page.brandInTitle ? page.title : `${page.title} | ${SITE_NAME}`
   const socialTitle = page.social?.title ?? fullTitle
   const socialDescription = page.social?.description ?? page.description
+  // A page with a card of its own (lib/seo/og/paths.ts) gets it from the
+  // opengraph-image route in its segment. Naming the site card here as well
+  // would put it in twitter:image, which X reads before og:image.
+  const ownCard = hasOgCard(page.path)
 
   const shared = {
     url,
@@ -67,7 +72,7 @@ export function pageMetadata(page: PageSeo): Metadata {
     locale: 'en_US',
     title: socialTitle,
     description: socialDescription,
-    images: [OG_IMAGE],
+    ...(ownCard ? {} : { images: [OG_IMAGE] }),
   }
 
   return {
@@ -85,7 +90,7 @@ export function pageMetadata(page: PageSeo): Metadata {
       card: 'summary_large_image',
       title: socialTitle,
       description: socialDescription,
-      images: [OG_IMAGE.url],
+      ...(ownCard ? {} : { images: [OG_IMAGE.url] }),
     },
   }
 }
