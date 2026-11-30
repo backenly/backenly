@@ -33,6 +33,11 @@ export async function runScheduledBackOfficeMaintenance(): Promise<void> {
   // no-op
 }
 
+/** No back office, so nothing that cannot wait a day either. */
+export async function runFrequentBackOfficeMaintenance(): Promise<void> {
+  // no-op
+}
+
 /**
  * Admit.
  *

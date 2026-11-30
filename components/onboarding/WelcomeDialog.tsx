@@ -17,7 +17,7 @@
  *   │                                        │                              │
  *   │ Project name  [my-app              ]   │ Backenly keeps it healthy    │
  *   │ Region        (•) Mumbai  ap-south-1   │ ●─ Check     every minute    │
- *   │               Not open yet …           │ ●─ Find      what broke      │
+ *   │               ( ) a closed region, faded│ ●─ Find      what broke      │
  *   │                                        │ ●─ Fix       the safe ones   │
  *   │ [Create project]                       │ ●─ Re-check  every fix       │
  *   ├────────────────────────────────────────┴──────────────────────────────┤
