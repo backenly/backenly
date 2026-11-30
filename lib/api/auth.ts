@@ -2,6 +2,8 @@
  * Client-side API helpers for authentication
  */
 
+import { resetAnalyticsIdentity, track } from '@/lib/product-analytics/client'
+
 const API_BASE = '/api'
 
 export interface LoginRequest {
@@ -225,6 +227,7 @@ export async function signOut(destination: string = SIGNED_OUT_URL): Promise<voi
   })
   if (!response.ok) throw new Error(`Sign-out failed (${response.status})`)
 
+  track('Signed Out')
   await leaveSignedOut(destination)
 }
 
@@ -281,6 +284,8 @@ async function leaveSignedOut(destination: string): Promise<void> {
   localStorage.removeItem('auth-token')
   localStorage.removeItem('current-project-id')
   localStorage.removeItem('user-info')
+  // What follows in this browser is a new, anonymous visitor to analytics (a no-op without consent).
+  resetAnalyticsIdentity()
   try {
     const { invalidateSessionCache } = await import('@/lib/hooks/useUserSession')
     invalidateSessionCache()

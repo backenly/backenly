@@ -39,6 +39,8 @@ import { refreshAgentConnection, useAgentConnection } from '@/lib/hooks/useAgent
 import { AGENTS, KEY_PLACEHOLDER, type Agent, type Transport } from './AgentInstallGuide'
 import { AGENT_ICON, GenericAgentIcon } from './AgentBrandIcons'
 import { CliText, JsonText } from './CodeSurface'
+import { track } from '@/lib/product-analytics/client'
+import { failureOf } from '@/lib/product-analytics/failure'
 
 // ── Talking to the server ─────────────────────────────────────────────────────
 
@@ -71,7 +73,13 @@ export async function mintAgentKey(projectId: string, opts: { label: string; rea
     body: JSON.stringify({ label: opts.label, readOnly: opts.readOnly === true }),
   })
   const data = await readBody(res)
-  if (!res.ok || !data?.rawKey) throw new Error(data?.error || `Could not create the key (HTTP ${res.status}).`)
+  if (!res.ok || !data?.rawKey) {
+    // status and code ride along for analytics (lib/product-analytics/failure.ts); the message is unchanged.
+    throw Object.assign(new Error(data?.error || `Could not create the key (HTTP ${res.status}).`), {
+      status: res.status,
+      code: typeof data?.code === 'string' ? data.code : undefined,
+    })
+  }
   return { id: data.key?.id ?? '', rawKey: data.rawKey, label: data.key?.label ?? opts.label }
 }
 
@@ -199,7 +207,20 @@ function TransportSwitch({ value, onChange }: { value: Transport; onChange: (t: 
  * The command (or config block) for one agent and transport, with the key in
  * it. Reveal and Copy appear once there is a real key to carry.
  */
-export function AgentCommand({ projectId, agent, transport, rawKey }: { projectId: string; agent: Agent; transport: Transport; rawKey: string | null }) {
+export function AgentCommand({
+  projectId,
+  agent,
+  transport,
+  rawKey,
+  onCopied,
+}: {
+  projectId: string
+  agent: Agent
+  transport: Transport
+  rawKey: string | null
+  /** After the command is copied, by its button or by selecting it. */
+  onCopied?: () => void
+}) {
   const [revealed, setRevealed] = useState(false)
   const variant = agent[transport]
   // The same prefix the agents list shows, so the command and its row match.
@@ -209,6 +230,7 @@ export function AgentCommand({ projectId, agent, transport, rawKey }: { projectI
 
   // A copy made by selecting the masked command by hand gets the real key too.
   const copySelection = (event: ClipboardEvent<HTMLPreElement>) => {
+    onCopied?.()
     if (!rawKey || revealed) return
     const selected = window.getSelection()?.toString() ?? ''
     if (!selected.includes(masked)) return
@@ -237,7 +259,7 @@ export function AgentCommand({ projectId, agent, transport, rawKey }: { projectI
           >
             {revealed ? <EyeOff className="h-3.5 w-3.5" strokeWidth={1.75} /> : <Eye className="h-3.5 w-3.5" strokeWidth={1.75} />}
           </button>
-          <CopyButton value={command} label="Copy" showLabel />
+          <CopyButton value={command} label="Copy" showLabel onCopied={onCopied} />
         </span>
       )}
     </div>
@@ -381,6 +403,24 @@ export function AgentSetup({
   const [test, setTest] = useState<TestState>({ phase: 'idle' })
   const agent = agentById(agentId)
 
+  // Analytics (lib/product-analytics): the setup was shown, and the moment the
+  // console sees the agent connect while it is open. A no-op without consent.
+  const placement = 'agent-setup'
+  useEffect(() => {
+    track('Agent Setup Viewed', { placement, project_id: projectId })
+  }, [projectId])
+  const wasConnected = useRef(agentConnection.connected)
+  useEffect(() => {
+    if (agentConnection.connected && !wasConnected.current) {
+      track('Agent Connected', { placement, project_id: projectId })
+    }
+    wasConnected.current = agentConnection.connected
+  }, [agentConnection.connected, projectId])
+  const chooseAgent = (id: string) => {
+    setAgentId(id)
+    track('Agent Client Selected', { client: id, placement, project_id: projectId })
+  }
+
   // The live switch: once a key exists, watch for the agent's first call.
   useEffect(() => {
     if (!key || agentConnection.connected) return
@@ -400,10 +440,12 @@ export function AgentSetup({
     setMintError(null)
     try {
       const minted = await mintAgentKey(projectId, { label: keyLabelFor(agent) })
+      track('Agent Key Created', { client: agent.id, placement, project_id: projectId })
       setKey(minted)
       setTest({ phase: 'idle' })
       onKeyCreated?.(minted)
     } catch (err) {
+      track('Agent Key Failed', { placement, ...failureOf(err) })
       setMintError(err instanceof Error ? err.message : 'Could not create the key. Try again.')
     } finally {
       setMinting(false)
@@ -414,6 +456,12 @@ export function AgentSetup({
     if (!key) return
     setTest({ phase: 'testing' })
     const result = await testAgentKey(key.rawKey)
+    track('Agent Connection Tested', {
+      outcome: result.ok ? 'success' : 'error',
+      placement,
+      client: agent.id,
+      project_id: projectId,
+    })
     setTest({ phase: 'done', ...result })
     if (result.ok) {
       // Keep this panel up first, committed now: the refresh that follows says
@@ -427,12 +475,26 @@ export function AgentSetup({
     <div className={className}>
       <div className={`overflow-hidden ${R_PANEL} border ${EDGE} ${PLATE}`}>
         <div className={`flex min-h-[44px] items-stretch justify-between gap-[8px] border-b ${RULE} pr-[10px]`}>
-          <AgentPicker value={agent.id} onChange={setAgentId} />
+          <AgentPicker value={agent.id} onChange={chooseAgent} />
           <span className="flex flex-shrink-0 items-center">
             <TransportSwitch value={transport} onChange={setTransport} />
           </span>
         </div>
-        <AgentCommand projectId={projectId} agent={agent} transport={transport} rawKey={key?.rawKey ?? null} />
+        <AgentCommand
+          projectId={projectId}
+          agent={agent}
+          transport={transport}
+          rawKey={key?.rawKey ?? null}
+          onCopied={() =>
+            track('Agent Setup Copied', {
+              what: agent[transport].kind === 'json' ? 'config' : 'command',
+              placement,
+              client: agent.id,
+              transport,
+              project_id: projectId,
+            })
+          }
+        />
         <div className={`flex flex-col gap-[10px] border-t ${RULE} px-[16px] py-[12px] sm:flex-row sm:items-center sm:justify-between sm:gap-[16px]`}>
           <NextLine>{agent[transport].next}</NextLine>
           <KitButton
@@ -504,8 +566,10 @@ export function AddAgentDialog({
     }
   }
 
+  const placement = 'add-agent'
   const pickAgent = (id: string) => {
     setAgentId(id)
+    track('Agent Client Selected', { client: id, placement, project_id: projectId })
     // The name follows the agent until the person types their own.
     if (!named) setName(keyLabelFor(agentById(id)))
   }
@@ -516,9 +580,11 @@ export function AddAgentDialog({
     setError(null)
     try {
       const minted = await mintAgentKey(projectId, { label: name.trim() || keyLabelFor(agent), readOnly })
+      track('Agent Key Created', { client: agent.id, placement, project_id: projectId })
       setKey(minted)
       onCreated?.(minted)
     } catch (err) {
+      track('Agent Key Failed', { placement, ...failureOf(err) })
       setError(err instanceof Error ? err.message : 'Could not create the key. Try again.')
     } finally {
       setCreating(false)
@@ -529,6 +595,12 @@ export function AddAgentDialog({
     if (!key) return
     setTest({ phase: 'testing' })
     const result = await testAgentKey(key.rawKey)
+    track('Agent Connection Tested', {
+      outcome: result.ok ? 'success' : 'error',
+      placement,
+      client: agent.id,
+      project_id: projectId,
+    })
     setTest({ phase: 'done', ...result })
     if (result.ok) void refreshAgentConnection(projectId)
   }
@@ -570,7 +642,21 @@ export function AddAgentDialog({
             </span>
             <TransportSwitch value={transport} onChange={setTransport} />
           </div>
-          <AgentCommand projectId={projectId} agent={agent} transport={transport} rawKey={key.rawKey} />
+          <AgentCommand
+            projectId={projectId}
+            agent={agent}
+            transport={transport}
+            rawKey={key.rawKey}
+            onCopied={() =>
+              track('Agent Setup Copied', {
+                what: agent[transport].kind === 'json' ? 'config' : 'command',
+                placement,
+                client: agent.id,
+                transport,
+                project_id: projectId,
+              })
+            }
+          />
           <div className={`border-t ${RULE} px-[16px] py-[10px]`}>
             <NextLine>{agent[transport].next}</NextLine>
           </div>

@@ -33,6 +33,17 @@
  *   4. The capture options we deliberately disabled are still disabled, and
  *      are stated explicitly rather than left to an upstream default.
  *
+ *   5. Mixpanel has one door. Only the Cloud initializer
+ *      (components/app/MixpanelAnalytics.tsx) may import mixpanel-browser, and
+ *      only its core build, which throws rather than load the session recorder
+ *      (dist/mixpanel-core.cjs.js uses loadThrowError, and requires nothing:
+ *      no rrweb). Product code reaches Mixpanel through lib/product-analytics,
+ *      which checks consent and the tracking plan on every event.
+ *   6. In composed Cloud, the initializer states every privacy-relevant option:
+ *      autocapture, page view tracking, replay, remote settings and feature
+ *      flags off, no referrer profile write, and the SDK's full-URL and
+ *      search-term properties dropped from every event.
+ *
  * This is a structural gate, not a style gate: every assertion is about which
  * code can run, and each one has a concrete privacy consequence. Changing the
  * posture means editing the ALLOWED/DENIED lists here in the same commit,
@@ -49,6 +60,10 @@ import { join, extname, sep } from 'path'
 
 const ROOT = join(__dirname, '..')
 const INITIALIZER = 'components/app/AmplitudeAnalytics.tsx'
+const MIXPANEL_INITIALIZER = 'components/app/MixpanelAnalytics.tsx'
+/** The build of mixpanel-browser that cannot load the session recorder. */
+const MIXPANEL_CORE = 'mixpanel-browser/dist/mixpanel-core.cjs.js'
+const MIXPANEL_IMPORT = /(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*)['"](mixpanel-browser[^'"]*)['"]/g
 
 const failures: string[] = []
 const fail = (m: string) => failures.push(m)
@@ -176,6 +191,18 @@ for (const dir of SCAN_DIRS) {
     if (code.includes('initAll(')) {
       fail(`${rel} calls initAll( — that entry point loads the session replay plugin`)
     }
+
+    // 5. Mixpanel's one door, and the build behind it.
+    MIXPANEL_IMPORT.lastIndex = 0
+    let match: RegExpExecArray | null
+    while ((match = MIXPANEL_IMPORT.exec(code)) !== null) {
+      const specifier = match[1]
+      if (rel !== MIXPANEL_INITIALIZER) {
+        fail(`${rel} imports ${specifier}: Mixpanel is reached through lib/product-analytics, which checks consent on every event`)
+      } else if (specifier !== MIXPANEL_CORE) {
+        fail(`${rel} imports ${specifier}: only ${MIXPANEL_CORE} may be imported, the build that cannot load the session recorder`)
+      }
+    }
   }
 }
 
@@ -248,6 +275,48 @@ if (existsSync(join(ROOT, INITIALIZER))) {
   )
 }
 
+// ── 6. The Mixpanel initializer's options (composed Cloud) ───────────────────
+//
+// Each option is required to be STATED, not merely left at the SDK default:
+// defaults are upstream and change (mixpanel-browser 2.86.0 defaults are cited
+// in the initializer), and an omitted option is no evidence of a decision.
+
+if (existsSync(join(ROOT, MIXPANEL_INITIALIZER))) {
+  const mixpanel = stripComments(readFileSync(join(ROOT, MIXPANEL_INITIALIZER), 'utf8'))
+  const compact = mixpanel.split(/\s+/).join('')
+
+  const MUST_STATE: Array<[RegExp, string]> = [
+    [/autocapture:false/, 'autocapture: false (it reads clicked elements, their text and form submissions)'],
+    [/track_pageview:false/, 'track_pageview: false (its page views carry the query string)'],
+    [/record_sessions_percent:0[,}]/, 'record_sessions_percent: 0 (session replay)'],
+    [/save_referrer:false/, 'save_referrer: false (it writes the full referring URL to the profile, past property_blacklist)'],
+    [/flags:false/, 'flags: false (feature flags fetch and store per visitor)'],
+    [/remote_settings_mode:['"]disabled['"]/, "remote_settings_mode: 'disabled' (remote settings would override these)"],
+  ]
+  for (const [pattern, option] of MUST_STATE) {
+    if (!pattern.test(compact)) fail(`${MIXPANEL_INITIALIZER}: must state ${option}`)
+  }
+
+  // Dropped from every event: full URLs (query strings carry reset, magic-link
+  // and invite tokens) and the search term a visitor typed into a search engine.
+  for (const property of ['$current_url', '$referrer', '$initial_referrer', 'mp_keyword']) {
+    if (!mixpanel.includes(`'${property}'`) && !mixpanel.includes(`"${property}"`)) {
+      fail(`${MIXPANEL_INITIALIZER}: property_blacklist must drop ${property}`)
+    }
+  }
+
+  if (/start_session_recording\s*\(/.test(mixpanel)) {
+    fail(`${MIXPANEL_INITIALIZER}: starts a session recording`)
+  }
+  if (/['"]\$(email|name|first_name|last_name|phone)['"]/.test(mixpanel)) {
+    fail(`${MIXPANEL_INITIALIZER}: sets a name, email or phone on the profile; the account id is the identity`)
+  }
+} else {
+  console.log(
+    `  (${MIXPANEL_INITIALIZER} is not in this checkout — its option checks run in composed Cloud)`,
+  )
+}
+
 // ── Report ───────────────────────────────────────────────────────────────────
 
 if (failures.length > 0) {
@@ -258,9 +327,11 @@ if (failures.length > 0) {
 }
 
 const initializerChecked = existsSync(join(ROOT, INITIALIZER))
+const mixpanelChecked = existsSync(join(ROOT, MIXPANEL_INITIALIZER))
 console.log(
-  `✓ Analytics posture: no session-replay dependency · no initAll call site` +
+  `✓ Analytics posture: no session-replay dependency · no initAll call site · Mixpanel only through its core build` +
     (initializerChecked
       ? ` · autocapture stated as an object · capture options explicitly stated`
-      : ` · initializer not in this checkout (checked in composed Cloud)`),
+      : ` · initializer not in this checkout (checked in composed Cloud)`) +
+    (mixpanelChecked ? ` · Mixpanel options stated` : ''),
 )

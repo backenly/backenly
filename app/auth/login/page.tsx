@@ -5,6 +5,8 @@ import Link from 'next/link'
 import { Icon } from '@iconify/react'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { login, LoginError } from '@/lib/api/auth'
+import { track } from '@/lib/product-analytics/client'
+import { failureOf } from '@/lib/product-analytics/failure'
 import { useUserSession } from '@/lib/hooks/useUserSession'
 import { returnPathFrom } from '@/lib/auth/return-path'
 import { GlobalLoading } from '@/components/ui/GlobalLoading'
@@ -82,6 +84,8 @@ function LoginForm() {
     if (message) {
       setErrors({ password: message })
       setIsSubmitting(false)
+      // A provider's callback sent the person back here; the URL does not say which provider.
+      track('Signin Failed', { method: 'oauth', ...failureOf({ code: errorParam }, 'server') })
       // The email form is always on screen, so this message (second_factor_required among them) shows under the password field.
     }
   }, [errorParam])
@@ -117,12 +121,15 @@ function LoginForm() {
     }
     setErrors({})
     setIsSubmitting(true)
+    track('Signin Started', { method: 'password' })
     try {
       await login({ email, password, ...(needsCode ? { totpCode: totpCode.trim() } : {}) })
+      track('Signin Completed', { method: 'password' })
       setTimeout(() => {
         window.location.href = redirectUrl
       }, 200)
     } catch (error) {
+      track('Signin Failed', { method: 'password', ...failureOf(error) })
       const code = error instanceof LoginError ? error.code : null
       if (code === 'TOTP_REQUIRED') {
         setNeedsCode(true)
@@ -164,9 +171,10 @@ function LoginForm() {
               <div className={`grid gap-3 ${oauthProviders?.google && oauthProviders?.github ? 'grid-cols-2' : 'grid-cols-1'}`}>
                 {oauthProviders?.google && (
                   <OAuthButton
-                    onClick={() =>
-                      (window.location.href = `/api/auth/platform-google?redirect=${encodeURIComponent(redirectUrl)}`)
-                    }
+                    onClick={() => {
+                      track('Signin Started', { method: 'google' })
+                      window.location.href = `/api/auth/platform-google?redirect=${encodeURIComponent(redirectUrl)}`
+                    }}
                     variant="light"
                   >
                     <GoogleSvg />
@@ -175,9 +183,10 @@ function LoginForm() {
                 )}
                 {oauthProviders?.github && (
                   <OAuthButton
-                    onClick={() =>
-                      (window.location.href = `/api/auth/platform-github?redirect=${encodeURIComponent(redirectUrl)}`)
-                    }
+                    onClick={() => {
+                      track('Signin Started', { method: 'github' })
+                      window.location.href = `/api/auth/platform-github?redirect=${encodeURIComponent(redirectUrl)}`
+                    }}
                     variant="dark"
                   >
                     <Icon icon="ri:github-fill" width={18} className="text-zinc-100" />

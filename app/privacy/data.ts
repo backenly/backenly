@@ -65,6 +65,26 @@
  * application's form, it also records clicks on links and buttons: the words
  * on them, where a link leads and the page. It never reads form fields.
  *
+ * WHAT MIXPANEL RECEIVES
+ *
+ * Only after a yes in Cookie preferences (lib/consent.ts, CONSENT_VERSION 2),
+ * like Amplitude. What it can receive is exactly lib/product-analytics/events.ts,
+ * each property held to its kind by lib/product-analytics/sanitize.ts:
+ *   - page views with a surface, a section and a route TEMPLATE
+ *     (lib/product-analytics/surface.ts), so a dashboard address's names never
+ *     leave; marketing pages keep their real path;
+ *   - the funnel events (sign-up, sign-in, project creation, agent setup, plan
+ *     buttons, command palette), unresponsive clicks described by element role
+ *     only, and error messages, redacted, and only on pages whose errors cannot
+ *     quote a customer's data (surface.ts messageAllowedOn);
+ *   - once signed in, the account id and the TRAITS (plan, sign-up method and
+ *     date, project count, whether the email is verified). Never name or email.
+ * The Cloud overlay's initializer drops the SDK's own full-URL properties
+ * ($current_url, $referrer, $initial_referrer, the search keyword and ad click
+ * ids) and turns off its referrer profile write, so Mixpanel gets the referring
+ * DOMAIN, campaign tags, browser and device type, and the IP address, which it
+ * uses to estimate location. Autocapture and session replay are off.
+ *
  * ANCHORS ARE SLUGS, NOT ORDINALS
  *
  * These were #section-1 … #section-12, derived from array position, so any
@@ -72,7 +92,8 @@
  * reordering; verify-content-integrity.ts enforces their uniqueness and shape.
  */
 
-export const EFFECTIVE_DATE = 'November 25, 2026'
+// Mixpanel's disclosure. Set this to the day it reaches production if that is later.
+export const EFFECTIVE_DATE = 'November 30, 2026'
 export const PRIVACY_EMAIL = 'support@backenly.com'
 
 export type Provider = {
@@ -128,6 +149,12 @@ export const PROVIDERS: Provider[] = [
     href: 'https://amplitude.com/privacy',
   },
   {
+    name: 'Mixpanel',
+    purpose: 'Product analytics, only if you allow analytics',
+    data: 'Your account ID (never your name or email address), the pages and dashboard sections you visit, steps such as creating a project or connecting an agent, clicks that got no response, error messages with personal details removed, referring websites, campaign tags, browser and device type, and IP addresses',
+    href: 'https://mixpanel.com/legal/privacy-policy/',
+  },
+  {
     name: 'Sentry',
     purpose: 'Error and performance monitoring',
     data: 'Error messages, stack traces and request context',
@@ -179,7 +206,7 @@ export type PrivacySection = {
 export const PRIVACY_SUMMARY = [
   'We do not run advertising and do not share your data with advertisers or data brokers',
   'Each project database runs in its own PostgreSQL schema',
-  'Amplitude records page views, and clicks on the public website only. We do not record your screen or what you type',
+  'Only if you allow analytics, Amplitude and Mixpanel record how the website and dashboard are used. We do not record your screen or what you type into forms',
   'Stripe processes your payments. We never see your card details',
   'The platform runs on Amazon Web Services in Mumbai, India',
   'You can export your project database at any time',
@@ -349,11 +376,14 @@ export const PRIVACY_SECTIONS: PrivacySection[] = [
     id: 'analytics',
     title: 'Analytics',
     content:
-      'Backenly uses Amplitude to understand how the website and the dashboard are used. It records page views and sessions, tied to a browser identifier rather than to your account.',
+      'Backenly uses Amplitude and Mixpanel to understand how the website and the dashboard are used, and where people get stuck. Neither runs unless you allow analytics in Cookie preferences, at the foot of every page. Until you choose, after you say no, and in a browser that sends Global Privacy Control, neither is loaded at all.',
     list: [
-      'With each page view, Amplitude receives the address of the page that linked you there, any campaign tags in the link (such as utm_source), and your IP address, which it uses to estimate your country and city.',
+      'Amplitude records page views and sessions, tied to a browser identifier rather than to your account. With each page view, Amplitude receives the address of the page that linked you there, any campaign tags in the link (such as utm_source), and your IP address, which it uses to estimate your country and city.',
       'On public pages such as the home page, pricing, docs and guides, Backenly also records which links and buttons are clicked: the words on them, where a link leads and the page they are on.',
-      'It does not record what you type, and it does not record clicks in the dashboard, on sign-in pages or in the startup application. There, Amplitude receives page views and sessions only.',
+      'Amplitude does not record what you type, and it does not record clicks in the dashboard, on sign-in pages or in the startup application. There, Amplitude receives page views and sessions only.',
+      'Mixpanel records the pages you visit and the steps you take toward a working backend: signing up or in, creating a project, setting up and connecting a coding agent, the plan buttons you press and the commands you run from the command palette. It also records clicks that got no response, and errors you were shown. Once you are signed in, this is tied to your account’s ID, your plan, how and when you signed up, and how many projects you have. Mixpanel never receives your name or email address.',
+      'In the dashboard, Mixpanel receives the section you are in (such as Database) rather than the page’s address, so names that appear in an address, such as a table’s, are not sent. It also receives the website that linked you to Backenly, campaign tags, your browser and device type, and your IP address, which it uses to estimate your country and city.',
+      'Mixpanel does not record what you type into forms, your screen, or the data in your projects. Error messages are recorded with email addresses, quoted values, IDs and numbers removed, and only on pages about your account and setup; elsewhere in the dashboard only the fact that an error appeared is recorded.',
       'Until September 2026, Backenly used Amplitude Session Replay on the web application, including dashboard pages, which could capture what was shown on screen. It no longer records sessions. Recordings made before then are kept by Amplitude under its retention settings.',
       'Backenly also uses Sentry to record errors. When something fails, Sentry receives the error, a stack trace and context about the request.',
     ],
