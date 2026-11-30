@@ -14,6 +14,7 @@ import { INSTALLS, MCP_ENDPOINT } from '@/app/mcp/data'
 import { pricingMarkdown } from '@/app/pricing/markdown'
 import { rollbackGuideMarkdown } from '@/app/guides/roll-back-ai-agent-database-changes/markdown'
 import { bestBackendGuideMarkdown } from '@/app/guides/best-backend-for-claude-code/markdown'
+import { safeChangesGuideMarkdown } from '@/app/guides/safe-ai-database-changes/markdown'
 import * as rollbackGuide from '@/app/guides/roll-back-ai-agent-database-changes/content'
 import * as safeChangesGuide from '@/app/guides/safe-ai-database-changes/content'
 import * as bestBackendGuide from '@/app/guides/best-backend-for-claude-code/content'
@@ -170,6 +171,7 @@ const SINGLE: Record<string, (meta: CopyMeta) => MarkdownCopy | Promise<Markdown
   '/mcp': mcpMarkdown,
   '/guides/roll-back-ai-agent-database-changes': rollbackGuideMarkdown,
   '/guides/best-backend-for-claude-code': bestBackendGuideMarkdown,
+  '/guides/safe-ai-database-changes': safeChangesGuideMarkdown,
 }
 
 const SECTION: Record<string, (slug: string) => MarkdownCopy | null> = {

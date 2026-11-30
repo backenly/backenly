@@ -49,6 +49,7 @@ import { PRO_MONTHLY, SUPPORT_EMAIL, comparisonGroups, plansFor, pricingFaq } fr
 import { HOME_FAQ } from '@/components/landing-v8/faq-data'
 import * as rollbackGuide from '@/app/guides/roll-back-ai-agent-database-changes/content'
 import * as bestBackendGuide from '@/app/guides/best-backend-for-claude-code/content'
+import * as safeChangesGuide from '@/app/guides/safe-ai-database-changes/content'
 import { ROUTES } from '@/components/site/SiteShell'
 import { softwareNode } from '@/lib/seo/schema'
 import { usagePricingPublished } from '@/lib/pricing/catalog'
@@ -337,6 +338,31 @@ describe('each copy says what its page says', () => {
     ]
     for (const text of words) expect([text.slice(0, 40), doc.includes(absolute(text))]).toEqual([text.slice(0, 40), true])
     for (const claim of g.ALTERNATIVES.flatMap((a) => a.claims)) expect(doc).toContain(claim.text.replace(/\.$/, ''))
+  })
+
+  it('the safe-changes guide: every table, step and limit, the production record, and its sources', async () => {
+    const doc = await copyOf(safeChangesGuide.GUIDE_PATH)
+    const g = safeChangesGuide
+    expect(doc).toContain(table(['Risk', 'For example', 'What is kept'], g.CHECKPOINTS.map((c) => [c.risk, c.example, c.protection])))
+    for (const r of g.RECOVERY_SAFETY) expect(doc).toContain(`\`${r.safety}\``)
+    for (const r of g.LADDER_RUN) expect(doc).toContain(r.outcome)
+    for (const r of g.READER_HASHES) expect(doc).toContain(r.hash)
+    for (const s of g.CHANGE_STEPS) expect(doc).toContain(absolute(s.body))
+    const words = [
+      g.SUMMARY,
+      g.WHO_INTRO,
+      g.PATH_INTRO,
+      g.CHECKPOINTS_INTRO,
+      ...Object.values(g.SAFE_TO_REVERSE),
+      g.CASE.intro,
+      g.CASE.hashesIntro,
+      ...g.CASE.proved,
+      ...g.CASE.today,
+      ...g.IMPACT_CASES,
+      ...g.NOT_AUTOMATED,
+    ]
+    for (const text of words) expect([text.slice(0, 40), doc.includes(absolute(text))]).toEqual([text.slice(0, 40), true])
+    for (const url of Object.values(g.SOURCES)) expect(doc).toContain(url)
   })
 
   it('home: the overview agents get from llms.txt, every copy, and the questions', async () => {
