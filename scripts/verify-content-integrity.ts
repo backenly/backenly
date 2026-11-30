@@ -216,6 +216,8 @@ for (const c of COMPARISON_LIST) {
   dupe('competitor strength titles', c.competitorStrengths.map((s) => s.title))
   dupe('Backenly strength titles', c.backenlyStrengths.map((s) => s.title))
   dupe('FAQ questions', c.faq.map((f) => f.q))
+  // The sources list keys each fact by its URL: two facts from one page are one fact.
+  dupe('fact sources', c.facts.map((f) => f.source))
 
   if (c.migration && c.migration.limits.length < 2) {
     at('migration section names fewer than two things that stay the reader\'s work')

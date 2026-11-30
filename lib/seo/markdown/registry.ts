@@ -143,9 +143,9 @@ export const PAGE_METAS: Metas = {
       'Six questions that decide a backend platform: the data model, schema changes, upkeep, agent access, leaving and pricing. Includes where Backenly does not fit.',
   },
   '/comparisons': {
-    title: 'Backenly comparisons: Supabase, Firebase and more',
+    title: 'Backenly vs Supabase, Firebase, Neon, Convex and Appwrite',
     description:
-      'How Backenly compares with Supabase, Firebase, no-code app builders and building your own backend, including when the other option is the better choice.',
+      'Backenly compared with Supabase, Firebase, Neon, Convex, Appwrite and InsForge for coding agents, side by side, with sources and when to pick the other one.',
   },
   '/features': {
     title: 'Features: Postgres, APIs, auth, storage, realtime | Backenly',

@@ -1,5 +1,5 @@
 import type { Metadata } from 'next'
-import { Bot, Code2, Database, Flame, LayoutTemplate, ListChecks, Scale, type LucideIcon } from 'lucide-react'
+import { Bot, Boxes, Braces, Code2, Database, Flame, GitBranch, LayoutTemplate, ListChecks, Scale, type LucideIcon } from 'lucide-react'
 import { safeJsonLd } from '@/lib/security/safe-jsonld'
 import { pageMetadata } from '@/lib/seo/metadata'
 import { SiteShell } from '@/components/site/SiteShell'
@@ -10,15 +10,19 @@ import { COMPARISON_LIST, COMPARISONS_INDEX } from './data'
 
 const APP_URL = 'https://backenly.com'
 
+/**
+ * The search title names the platforms people compare, because the index is
+ * found through "<platform> vs <platform>" searches; the description names the rest.
+ */
 export const metadata: Metadata = pageMetadata({
-  title: 'Backenly comparisons: Supabase, Firebase and more',
+  title: 'Backenly vs Supabase, Firebase, Neon, Convex and Appwrite',
   brandInTitle: true,
   description:
-    'How Backenly compares with Supabase, Firebase, no-code app builders and building your own backend, including when the other option is the better choice.',
+    'Backenly compared with Supabase, Firebase, Neon, Convex, Appwrite and InsForge for coding agents, side by side, with sources and when to pick the other one.',
   path: '/comparisons',
   social: {
     title: 'Backenly comparisons',
-    description: 'How Backenly differs from Supabase, Firebase, app builders, and building it yourself.',
+    description: 'How Backenly differs from Supabase, Firebase, Neon, Convex, Appwrite and InsForge, side by side.',
   },
 })
 
@@ -29,13 +33,17 @@ export const metadata: Metadata = pageMetadata({
    One job: pick a comparison. A short header, then one lit box in the v8
    landing's grammar (site-wide pass, 2026-11-15): a cell per comparison with
    its one-line difference, its category and a link, and the guide for readers
-   earlier than a shortlist as the sixth cell, so the grid closes 3 + 3.
+   earlier than a shortlist as the last cell. Eight comparisons and the guide
+   close the grid 3 + 3 + 3.
 ───────────────────────────────────────────────────────────── */
 
 /** One icon per comparison, for the cell's title row. */
 const ICONS: Record<string, LucideIcon> = {
   'backenly-vs-supabase': Database,
   'backenly-vs-firebase': Flame,
+  'backenly-vs-neon': GitBranch,
+  'backenly-vs-convex': Braces,
+  'backenly-vs-appwrite': Boxes,
   'backenly-vs-insforge': Bot,
   'backenly-vs-no-code-builders': LayoutTemplate,
   'backenly-vs-traditional-backend-development': Code2,
