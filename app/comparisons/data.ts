@@ -709,13 +709,7 @@ const LIST: ComparisonData[] = [
     facts: [
       {
         claim:
-          'The Neon MCP server is hosted at mcp.neon.tech/mcp, and the local stdio package is deprecated. readonly=true keeps SELECT queries and schema inspection and turns writes off; roleName makes every SQL tool log in as a Postgres role you choose.',
-        source: 'https://neon.com/docs/ai/neon-mcp-server',
-        verifiedOn: '2026-11-30',
-      },
-      {
-        claim:
-          'Neon recommends MCP for development and testing only, not production environments, and says to review and authorize every action an LLM requests before it runs.',
+          'The Neon MCP server is hosted at mcp.neon.tech/mcp, and the local stdio package is deprecated. readonly=true keeps SELECT queries and schema inspection and turns writes off; roleName makes every SQL tool log in as a Postgres role you choose. Neon recommends MCP for development and testing only, not production environments, and says to review and authorize every action an LLM requests before it runs.',
         source: 'https://neon.com/docs/ai/neon-mcp-server',
         verifiedOn: '2026-11-30',
       },

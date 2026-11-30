@@ -91,6 +91,8 @@ describe('the comparison set', () => {
   it.each(COMPARISON_LIST.map((c) => [c.slug, c] as const))(
     '%s sources every externally checkable competitor fact',
     (_slug, c) => {
+      // The sources list keys each fact by its URL, so one page is cited once.
+      expect(new Set(c.facts.map((f) => f.source)).size).toBe(c.facts.length)
       for (const fact of c.facts) {
         expect(fact.source).toMatch(/^https:\/\//)
         expect(fact.verifiedOn).toMatch(/^\d{4}-\d{2}-\d{2}$/)
