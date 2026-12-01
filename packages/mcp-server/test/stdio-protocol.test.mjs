@@ -387,7 +387,8 @@ test('a key Backenly rejects at boot exits with the fix, before speaking MCP', {
   try {
     const code = await new Promise((resolve) => raw.child.on('exit', resolve))
     assert.equal(code, 1)
-    assert.match(raw.stderr.join(''), /rejected the API key \(HTTP 401\)/)
+    // With Backenly's own code and reason (refused-key-says-why.test.mjs).
+    assert.match(raw.stderr.join(''), /rejected the API key \(HTTP 401, INVALID_KEY\)\. The API key is invalid or revoked\./)
     assert.match(raw.stderr.join(''), /Connect → Agents/)
   } finally {
     raw.done()
