@@ -13,7 +13,7 @@ Call as `deploy { action: "<action>", … }`.
 | --- | --- | --- | --- | --- |
 | `status` | the live version, when it shipped and its state | nothing | yes | no |
 | `history` | every published version and which one is serving | nothing | yes | no |
-| `readiness` | the 0-100 readiness score with blockers, its behavioral checks from their latest run unless rerun is true; fixes nothing unless autoFix is true | nothing | yes | no |
+| `readiness` | the 0-100 readiness score with blockers; fixes nothing unless autoFix is true | nothing | yes | no |
 | `deploy` | publish the current backend | nothing | no | waits for a human |
 | `rollback` | ask to restore the backend to a published version (version or deploymentId); a person approves Backenly's list of the changes it would undo, and approving undoes them, newest first | nothing | no | waits for a human |
 | `changes` | every schema change to production, newest first: its changeId, who made it, what it did, whether it was verified, and whether the state before it can be restored | nothing | yes | no |

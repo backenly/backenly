@@ -1422,10 +1422,10 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
       deploymentId: { type: 'string', description: 'Specific deployment id to roll back to.' },
     }),
   fn('get_readiness',
-    'Read the production-readiness scorecard for this project (0-100). Returns blockers, warnings, and auto-fixable items. Call before trigger_deploy so you can tell the user exactly what is missing. The behavioral checks are reported from their latest run while it still covers the backend as it is now (at most five minutes old, no change since); otherwise, or with rerun, they run now. A run writes test rows inside transactions that are always rolled back and signs one test user up through the project\'s /auth/signup, removed again afterwards; a read-only key never starts one.',
+    'Read the production-readiness scorecard for this project (0-100). Returns blockers, warnings, and auto-fixable items. Call before trigger_deploy so you can tell the user exactly what is missing.',
     {
-      autoFix: { type: 'boolean', description: 'Apply the safe fixes (owner RLS where an owner is clear, the project JWT secret, the auth flag, switching off placeholder functions with live triggers), and run the checks afresh. Default false: a readiness read changes nothing.' },
-      rerun: { type: 'boolean', description: 'Run the behavioral checks now instead of reporting their latest run. Default false. A read-only key cannot: it gets the latest run.' },
+      autoFix: { type: 'boolean', description: 'Apply the safe fixes (owner RLS where an owner is clear, the project JWT secret, the auth flag, switching off placeholder functions with live triggers). Default false: a readiness read changes nothing.' },
+      rerun: { type: 'boolean', description: 'Run the behavioral checks now, not report their latest run.' },
     }),
   fn('set_env_var',
     'Save an encrypted env var for this project. Available to AI functions as ctx.env.<KEY>. Keys must be UPPER_SNAKE_CASE. Values are encrypted at rest (AES-256-GCM). Use for third-party secrets the user has (STRIPE_WEBHOOK_SECRET, RESEND_API_KEY, etc). Do NOT use for first-party platform secrets (JWT_SECRET, DATABASE_URL).',
