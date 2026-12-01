@@ -24,14 +24,22 @@
  */
 
 /**
- * Waits before each new attempt. About 1.75 s in all, which outlasts
- * PostgREST's own retry 1 s after a failed reload plus the reload itself.
+ * The wait before each new attempt, until the budget is spent.
+ *
+ * Short and even, so a request is answered within about this long of the
+ * cache coming back. The waits used to grow, 250, 500 and then 1000 ms: a
+ * request refused at the start of a reload that came back after 0.8 s waited
+ * out the whole third wait, and during a merge 35 answers took 1.6 to 2.3 s
+ * against a usual 71 ms (production QA, 2026-11-30). A resend costs PostgREST
+ * next to nothing while it refuses: it answers PGRST002 from memory, before
+ * it reads the request or touches the database.
  */
-export const SCHEMA_CACHE_RETRY_DELAYS_MS: readonly number[] = [250, 500, 1_000]
+export const SCHEMA_CACHE_RETRY_INTERVAL_MS = 100
 
 /**
  * The most time spent waiting for one request, whatever the jitter. A wait
- * that would run past it is shortened to end on it.
+ * that would run past it is shortened to end on it. It outlasts PostgREST's
+ * own retry, 1 s after a failed reload, plus the reload itself.
  */
 export const SCHEMA_CACHE_RETRY_BUDGET_MS = 2_000
 
@@ -83,10 +91,10 @@ export async function retrySchemaCacheRefusals<R extends UpstreamReply>(
   const deadline = started + SCHEMA_CACHE_RETRY_BUDGET_MS
   let reply = first
   let retries = 0
-  for (const delay of SCHEMA_CACHE_RETRY_DELAYS_MS) {
+  for (;;) {
     const remaining = deadline - Date.now()
     if (remaining <= 0) break
-    await new Promise(resolve => setTimeout(resolve, Math.min(remaining, jittered(delay))))
+    await new Promise(resolve => setTimeout(resolve, Math.min(remaining, jittered(SCHEMA_CACHE_RETRY_INTERVAL_MS))))
     try {
       reply = await resend()
     } catch (err) {
