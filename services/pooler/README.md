@@ -111,6 +111,7 @@ injected from AWS Secrets Manager by the task definition.
 | `POOLER_MAX_DB_CONNECTIONS` | 10 | Server connections per database, across all its logins. Must be at least the pool size. |
 | `POOLER_MAX_DB_CLIENT_CONNECTIONS` | 0 (no limit) | Client connections per database. When set, at least `POOLER_MAX_DB_CONNECTIONS` and at most `POOLER_MAX_CLIENT_CONN`. |
 | `POOLER_QUERY_TIMEOUT` | 900 | Seconds a query may run before the pooler cancels it; 0 turns it off. |
+| `POOLER_QUERY_WAIT_TIMEOUT` | 5 (session), 120 (transaction) | Seconds a signed-in client may wait for a server connection before it is refused with `query_wait_timeout` (1 to 3600). |
 | `POOLER_MAX_PREPARED_STATEMENTS` | 200 | Protocol-level prepared statements tracked per server connection in transaction mode; 0 turns the support off. |
 | `POOLER_DATABASE_REFRESH_SECONDS` | 10 | How often the list of project databases is read again (1 to 3600). A new project's database is served at most this long after its first login is written. |
 
@@ -131,7 +132,7 @@ may run several tasks, so a database can receive up to
 | `default_pool_size` | `POOLER_DEFAULT_POOL_SIZE` | In session mode, the number of sessions a login can have open on one database at once; more wait. In transaction mode, the number of transactions running at once. |
 | `max_db_connections` | `POOLER_MAX_DB_CONNECTIONS` | Caps server connections to one database whatever the number of logins. |
 | `max_db_client_connections` | `POOLER_MAX_DB_CLIENT_CONNECTIONS` | Optional cap on clients of one database, so one project cannot take every client slot. |
-| `query_wait_timeout` | 120 s | A client waiting this long for a server connection gets an error. PgBouncer sends a notice after 5 s of waiting. |
+| `query_wait_timeout` | `POOLER_QUERY_WAIT_TIMEOUT` | A client waiting this long for a server connection gets the error `query_wait_timeout` and is disconnected. 5 s in session mode, where a client waits only for another session to end; 120 s in transaction mode, where clients take turns. |
 | `query_timeout` | `POOLER_QUERY_TIMEOUT` | A query running longer is cancelled and its server connection closed. Long migrations need a value above their longest statement. |
 | `idle_transaction_timeout` | 300 s | A client idle inside an open transaction this long is disconnected, so a forgotten `BEGIN` cannot hold a server connection. |
 | `client_login_timeout` | 10 s | A client that has not finished logging in by then is disconnected. |
@@ -163,7 +164,17 @@ meet the refusal. A database whose logins have no limit uses
 `POOLER_DEFAULT_POOL_SIZE` on both ports.
 
 In session mode a pool of 1 means one session at a time for that login: a
-second waits for the first to end, up to `query_wait_timeout`.
+second connects, and its first query waits for the first session to end, up to
+`query_wait_timeout` (5 s), then is refused with `query_wait_timeout`. Two short
+sessions asked for at once both run; a migration started while psql holds the
+login's one session fails within seconds instead of stalling. The wait used to
+be 120 s, so that migration hung for two minutes and then failed the same way
+(production QA, 2026-11-30).
+
+The limit is deliberately not enforced at connect with PgBouncer's
+`max_user_client_connections`: that counts a client before it has signed in,
+so anyone who knew a login's name could hold its one session slot without the
+password. A client waits only after it has signed in.
 
 Fixed, not configurable: TLS 1.2 or 1.3 required from clients; no unix
 socket; no admin or stats users, so the `pgbouncer` console database cannot be

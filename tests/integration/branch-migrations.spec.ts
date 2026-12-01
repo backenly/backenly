@@ -329,6 +329,75 @@ describe('building on a branch', () => {
     expect(full.diff.addedTables.map((t: any) => t.tableName)).toEqual(['invoices'])
   }, 60_000)
 
+  // Production QA (2026-11-30): in both fresh builds the agent set its rules
+  // before the merge and set_rls answered "an EXISTS clause reads "admins",
+  // which is not a table in this project. Tables available: ." The table was on
+  // the branch. A rule is set on production's tables, and a merge carries none.
+  const SUB = "backenly_jwt_claim('sub')"
+  const mainPolicies = async (table: string) =>
+    (await prisma.$queryRaw<Array<{ policyname: string }>>`
+      SELECT policyname FROM pg_policies WHERE schemaname = ${mainSchema} AND tablename = ${table} ORDER BY policyname`)
+      .map((p) => p.policyname)
+
+  it('refuses a rule for a table only the branch has, naming the branch, the merge and the same call again', async () => {
+    const r = await call('set_rls', { tableName: 'invoices', select: `user_id::text = ${SUB}` })
+    expect(r.body.ok).toBe(false)
+    expect(r.body.code).toBe('TABLE_ON_UNMERGED_BRANCH')
+    expect(r.body.error).toContain(`"invoices" is only on branch "add-invoices" (branchId ${branchId}), not on production yet`)
+    expect(r.body.error).toContain(`branch { action: "merge", branchId: "${branchId}" }`)
+    expect(r.body.error).toContain('send this set_rls call again unchanged')
+    expect(r.body.error).not.toContain('Tables available')
+    expect(await prisma.permissionPolicy.count({ where: { projectId, tableName: 'invoices' } })).toBe(0)
+  }, 60_000)
+
+  it('refuses it the same way when an EXISTS in the rule reads the branch table, and changes no rule', async () => {
+    const before = await mainPolicies('orders')
+    const r = await call('set_rls', {
+      tableName: 'orders',
+      select: `EXISTS (SELECT 1 FROM invoices i WHERE i.user_id = orders.user_id AND i.user_id::text = ${SUB})`,
+    })
+    expect(r.body.ok).toBe(false)
+    expect(r.body.code).toBe('TABLE_ON_UNMERGED_BRANCH')
+    expect(r.body.error).toContain('No policy was applied to "orders". "invoices" is only on branch "add-invoices"')
+    expect(await mainPolicies('orders')).toEqual(before)
+  }, 60_000)
+
+  it('answers a rule for a table on neither production nor a branch as a table that does not exist', async () => {
+    const r = await call('add_rls', { tableName: 'ghosts', policy: 'owner_read_write' })
+    expect(r.body.ok).toBe(false)
+    expect(r.body.code).toBe('TABLE_NOT_FOUND')
+    expect(r.body.error).toContain('There is no table ghosts in this project, so add_rls cannot run. Nothing was changed.')
+  }, 60_000)
+
+  // backend_chat building on its own branch saves a rule for a table only the
+  // branch has for after the merge. A rule on a production table whose EXISTS
+  // reads a branch-only table is saved the same way, rather than refused with
+  // a merge call backend_chat does not make itself.
+  it('saves a backend_chat rule whose EXISTS reads a table only its branch has for after the merge', async () => {
+    const asked: string[] = []
+    const saved: unknown[] = []
+    const buildBranch = {
+      onlyOnBranch: async (table: string) => {
+        asked.push(table)
+        return table === 'invoices'
+      },
+      defer: (step: unknown) => {
+        saved.push(step)
+        return { ok: true as const, summary: 'Saved for after the merge.', data: {} }
+      },
+    }
+    const before = await mainPolicies('orders')
+    const r = await dispatchTool(
+      'set_rls',
+      { tableName: 'orders', select: `EXISTS (SELECT 1 FROM invoices i WHERE i.user_id = orders.user_id AND i.user_id::text = ${SUB})` },
+      { projectId, userId: ownerId, agentSurface: true, buildBranch: buildBranch as any, createdThisTurn: new Set<string>() },
+    )
+    expect(r).toMatchObject({ ok: true, summary: 'Saved for after the merge.' })
+    expect(asked).toEqual(['orders', 'invoices'])
+    expect(saved).toHaveLength(1)
+    expect(await mainPolicies('orders')).toEqual(before)
+  }, 60_000)
+
   it('parks an agent merge for a human, changing nothing yet', async () => {
     const r = await call('branch', { action: 'merge', branchId })
     expect(r.body.ok).toBe(true)
@@ -367,6 +436,12 @@ describe('building on a branch', () => {
     const r = await call('get_table_schema', { tableName: 'invoices', branchId })
     expect(r.body.ok).toBe(false)
     expect(r.body.code).toBe('BRANCH_NOT_FOUND')
+  }, 60_000)
+
+  it('takes the refused rule, sent again unchanged, once the merge has brought the table to production', async () => {
+    const r = await call('set_rls', { tableName: 'invoices', select: `user_id::text = ${SUB}` })
+    expect(r.body.ok).toBe(true)
+    expect(await mainPolicies('invoices')).toContain('backenly_custom_select')
   }, 60_000)
 
   it('lets the same branch name be used again once merged', async () => {
