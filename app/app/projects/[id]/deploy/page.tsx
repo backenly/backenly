@@ -684,9 +684,12 @@ export default function DeployPage() {
         {versionsSection}
         {readinessSection}
 
-        {/* Function secrets live in Functions (project decision 3). */}
+        {/* Function secrets live in Functions (project decision 3). Each kind of
+            function reads them its own way (lib/services/ai-functions/isolation/function-runner.cjs):
+            this line named ctx.env alone, which an HTTP function does not have. */}
         <p className="text-[12.5px] leading-[18px] text-faint">
-          Functions read secrets as <code className="font-mono text-[12px] text-zinc-300">ctx.env.NAME</code>.{' '}
+          HTTP functions read secrets as <code className="font-mono text-[12px] text-zinc-300">process.env.NAME</code>, and
+          functions on every other trigger as <code className="font-mono text-[12px] text-zinc-300">ctx.env.NAME</code>.{' '}
           <Link
             href={`/app/projects/${projectId}/functions?view=secrets`}
             className={`rounded-[3px] font-medium text-zinc-200 underline decoration-white/25 underline-offset-[3px] transition-colors hover:text-white hover:decoration-white/60 ${FOCUS}`}

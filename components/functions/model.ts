@@ -4,11 +4,12 @@
  * Plain functions, no React, so the page, its panes and the tests read the
  * same answers: a trigger said the way a person says it ("On insert into
  * reviews", "Daily at 02:00 UTC"), a function's state as a glyph, the first
- * line of a run, and what a function's stored code reads (ctx.env) and calls
- * (ctx.integrations).
+ * line of a run, and what a function's stored code reads (process.env in an
+ * HTTP function, ctx.env in any other) and calls (ctx.integrations).
  */
 
 import { cronInWords } from '@/lib/services/cron-expression'
+import { isRouteModuleFunction } from '@/lib/services/ai-functions/route-module-shape'
 import type { GlyphState } from '@/components/inspector/kit'
 
 export interface AiFunction {
@@ -200,25 +201,52 @@ export function runOutput(run: Pick<AiFunctionLog, 'logs' | 'error'>): string {
 
 // ─── Code ────────────────────────────────────────────────────────────────────
 
-const ENV_DOT = /ctx\s*\.\s*env\s*\??\.\s*([A-Za-z_][A-Za-z0-9_]*)/g
-const ENV_BRACKET = /ctx\s*\.\s*env\s*\??\.?\s*\[\s*(['"`])([A-Za-z_][A-Za-z0-9_]*)\1\s*\]/g
-const ENV_DESTRUCTURE = /\{([^{}]+)\}\s*=\s*ctx\s*\.\s*env\b/g
+/** The three ways code names a variable on `<object>.env`: dotted, bracketed with a literal, destructured. */
+function envPatterns(object: 'ctx' | 'process') {
+  return {
+    dot: new RegExp(`${object}\\s*\\.\\s*env\\s*\\??\\.\\s*([A-Za-z_][A-Za-z0-9_]*)`, 'g'),
+    bracket: new RegExp(`${object}\\s*\\.\\s*env\\s*\\??\\.?\\s*\\[\\s*(['"\`])([A-Za-z_][A-Za-z0-9_]*)\\1\\s*\\]`, 'g'),
+    destructure: new RegExp(`\\{([^{}]+)\\}\\s*=\\s*${object}\\s*\\.\\s*env\\b`, 'g'),
+  }
+}
+const CTX_ENV = envPatterns('ctx')
+const PROCESS_ENV = envPatterns('process')
+/** What the runtime puts on a route module's process.env itself: no secret supplies it. */
+const RUNTIME_SUPPLIED = new Set(['NODE_ENV'])
 
-/** The secrets the code reads as ctx.env.NAME, first seen first. A computed name is missed. */
+/**
+ * The secrets the code reads, first seen first, the way the runtime hands
+ * them over: process.env.NAME in an HTTP function (a route module) and
+ * ctx.env.NAME in any other (a sandbox body), by the rule the runtime itself
+ * uses (lib/services/ai-functions/route-module-shape.ts). This read ctx.env
+ * only, so an HTTP function whose secret was never set was never said to need
+ * one, and Secrets did not list it among the secret's readers. A computed name
+ * is missed.
+ */
 export function envReads(code: string | null | undefined): string[] {
   if (!code) return []
+  const route = isRouteModuleFunction(code)
+  const env = route ? PROCESS_ENV : CTX_ENV
   const found: Array<{ at: number; name: string }> = []
-  for (const m of code.matchAll(ENV_DOT)) found.push({ at: m.index ?? 0, name: m[1] })
-  for (const m of code.matchAll(ENV_BRACKET)) found.push({ at: m.index ?? 0, name: m[2] })
-  for (const m of code.matchAll(ENV_DESTRUCTURE)) {
+  for (const m of code.matchAll(env.dot)) found.push({ at: m.index ?? 0, name: m[1] })
+  for (const m of code.matchAll(env.bracket)) found.push({ at: m.index ?? 0, name: m[2] })
+  for (const m of code.matchAll(env.destructure)) {
     for (const part of m[1].split(',')) {
       const name = part.split(':')[0].split('=')[0].trim()
       if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) found.push({ at: m.index ?? 0, name })
     }
   }
   const out: string[] = []
-  for (const { name } of found.sort((a, b) => a.at - b.at)) if (!out.includes(name)) out.push(name)
+  for (const { name } of found.sort((a, b) => a.at - b.at)) {
+    if (route && RUNTIME_SUPPLIED.has(name)) continue
+    if (!out.includes(name)) out.push(name)
+  }
   return out
+}
+
+/** How the code names a secret: process.env in an HTTP function (a route module), ctx.env in any other. */
+export function envAccessor(code: string | null | undefined): 'process.env' | 'ctx.env' {
+  return isRouteModuleFunction(code) ? 'process.env' : 'ctx.env'
 }
 
 /** "a162ca5c…f37495c": a hash short enough to compare by eye. */
