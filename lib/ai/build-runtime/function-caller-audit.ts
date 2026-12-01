@@ -1152,8 +1152,14 @@ function allOrs(m: string): Array<[number, number]> {
   return hits
 }
 
+/**
+ * A name as a regular expression matches it literally. A JavaScript
+ * identifier can hold `$`, which a pattern reads as an anchor; every other
+ * metacharacter, the backslash included, is escaped too, so the pattern means
+ * the name and nothing else whatever it is given.
+ */
 function escapeName(name: string): string {
-  return name.replace(/\$/g, '\\$')
+  return name.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&')
 }
 
 /** The whole `a || b ?? c` chain holding the pair [left … right]. */
