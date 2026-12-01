@@ -1333,6 +1333,11 @@ tests/integration/readiness-reads-never-write.spec.ts
 # trigger check keeps its id and says "Function trigger configuration … All 2
 # functions" (production QA re-test, 2026-11-16, #47).
 tests/integration/deploy-readiness-says-functions.spec.ts
+# The security audit readiness runs fails a project whose function falls back
+# to the user the request names (`callerId || user_id`), says which function,
+# and counts functions as functions. Function rows stored in a real database,
+# read with their trigger, are the property.
+tests/integration/security-audit-reads-function-callers.spec.ts
 # The pages that show readiness (the Overview's /build-status, the Deploy
 # page's GET /readiness) reuse a recent behavioral verification of the backend
 # as it is now: three reads at once verify once, a governed change, five

@@ -5,19 +5,21 @@
  *
  * Fixes #80 — Generated endpoints were never checked for:
  *   - SQL injection vectors (string interpolation into queries)
- *   - Missing authentication on sensitive routes
+ *   - A function deciding who is calling from request input
+ *     (function-caller-audit.ts)
  *   - Exposed admin endpoints
  *   - Unvalidated file paths (path traversal)
  *   - Mass assignment vulnerabilities (spreading req.body directly into DB calls)
  *
  * Rules:
- *  - Runs against the REAL generated endpoint code stored in ApiDefinition/AiFunction
+ *  - Runs against the REAL function code stored in AiFunction
  *  - Produces a severity-graded report: critical, high, medium, low
  *  - Critical findings fail the build — medium/low are warnings
  *  - All checks are deterministic — no AI heuristics, only pattern matching on real code
  */
 
 import type { VerificationCheck, VerificationReport } from './verifier'
+import { auditFunctionCaller, type AuditedFunction } from './function-caller-audit'
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -55,14 +57,7 @@ const SQL_INJECTION_PATTERNS: RegExp[] = [
   /queryRaw`[^`]*\$\{[^}]*(?:req|body|params|query)\.[^}]*\}/,
 ]
 
-// ── Missing auth patterns ─────────────────────────────────────────────────────
-
-// Routes that should ALWAYS require auth
-const SENSITIVE_OPERATIONS = ['DELETE', 'PATCH', 'PUT', 'POST']
-const AUTH_PATTERNS: RegExp[] = [
-  /Authorization|Bearer|jwt|authenticate|requireAuth|verifyToken|checkAuth/i,
-  /x-api-key|apiKey|api_key/i,
-]
+// ── Admin route patterns ──────────────────────────────────────────────────────
 
 const ADMIN_ROUTE_PATTERNS: RegExp[] = [
   /\/admin\//i,
@@ -124,7 +119,7 @@ export async function auditGeneratedAPIs(
     listExposedTables(projectId).catch(() => []),
     prisma.aiFunction.findMany({
       where: { projectId },
-      select: { id: true, name: true, generatedCode: true },
+      select: { id: true, name: true, generatedCode: true, triggerType: true },
     }).catch(() => []),
     prisma.table.findMany({
       where: { projectId },
@@ -151,16 +146,29 @@ export async function auditGeneratedAPIs(
   // and detectMissingRls / detectRlsDeniesEverything cover the rest. AI function
   // code is still audited below, where there is genuine code to read.
 
-  // ── Audit AI functions ─────────────────────────────────────────────────────
-  // AI functions are invoked via the /fn/:name route which requires a valid
-  // project API key — treat as auth-enforced so we only check for SQL injection,
-  // path traversal, etc. and skip the missing-auth pattern false positive.
+  // ── Audit functions ────────────────────────────────────────────────────────
+  // A function at /fn/{name} answers any request that carries one of the
+  // project's keys, and that is no proof of who the user is: the publishable
+  // key ships to every browser that loads the app, and a function cannot tell a
+  // service-role key from it. This used to call every function auth-enforced
+  // because the route needs a key, and scored 100/100 a project whose functions
+  // let any caller book and cancel as any renter.
+  //
+  // Nor is "no auth keyword in the code" the test: functions are public unless
+  // their description asks otherwise (lib/ai/function-generator.ts), and
+  // blocking every public one would block every publish. What makes one a hole
+  // is deciding WHO is acting from request input, which auditFunctionCaller
+  // reads for (function-caller-audit.ts), beside the code patterns below.
+  const { isRouteModuleFunction } = await import('@/lib/services/ai-functions/route-module-runner')
   for (const fn of aiFunctions) {
     const code = fn.generatedCode ?? ''
-    const location = `Function /${fn.name ?? fn.id}`
     endpointsAudited++
-
-    findings.push(...auditCodeBlock(code, location, ['POST'], true))
+    findings.push(...auditFunction({
+      name: fn.name ?? fn.id,
+      code,
+      triggerType: fn.triggerType ?? null,
+      routeModule: isRouteModuleFunction(code),
+    }))
   }
 
   // ── Audit table-level auth requirements ───────────────────────────────────
@@ -184,25 +192,25 @@ export async function auditGeneratedAPIs(
       label: 'No critical security issues',
       status: criticalCount === 0 ? 'pass' : 'fail',
       detail: criticalCount === 0
-        ? 'No SQL injection, path traversal, or auth bypass found'
+        ? 'No SQL injection, path traversal, exposed admin route, or function that falls back to a user the request names'
         : `${criticalCount} critical issue(s): ${findings.filter(f => f.severity === 'critical').map(f => f.category).join(', ')}`,
     },
     {
       label: 'No high-severity issues',
       status: highCount === 0 ? 'pass' : 'fail',
       detail: highCount === 0
-        ? 'No mass assignment or missing auth on sensitive routes'
+        ? 'No mass assignment, no sensitive table without RLS, and no function that acts on a user the request names without checking a token'
         : `${highCount} high-severity issue(s) found`,
     },
     {
       label: 'Security score',
       status: score >= 80 ? 'pass' : score >= 50 ? 'warn' : 'fail',
-      detail: `Security score: ${score}/100 (${endpointsAudited} endpoints audited, ${findings.length} total findings)`,
+      detail: `Security score: ${score}/100 (${functionsLabel(endpointsAudited)} audited, ${findings.length} total findings)`,
     },
   ]
 
   const summary = passed
-    ? `Security audit passed: score ${score}/100, ${endpointsAudited} endpoints audited, ${findings.length} low/medium advisory findings`
+    ? `Security audit passed: score ${score}/100, ${functionsLabel(endpointsAudited)} audited, ${findings.length} low/medium advisory findings`
     : `Security audit FAILED: ${criticalCount} critical, ${highCount} high severity findings — build blocked until resolved`
 
   return {
@@ -220,20 +228,32 @@ export async function auditGeneratedAPIs(
   }
 }
 
+/**
+ * "1 function", "35 functions": the code the audit reads is the project's
+ * functions. Tables are checked too, for RLS, but are not counted here.
+ */
+export function functionsLabel(count: number): string {
+  return `${count} function${count === 1 ? '' : 's'}`
+}
+
+/** Every finding one function's code draws: the code patterns below, and how it decides who is calling. */
+export function auditFunction(fn: AuditedFunction): SecurityFinding[] {
+  const location = `Function /${fn.name}`
+  return [...auditCodeBlock(fn.code, location), ...auditFunctionCaller(fn, location)]
+}
+
 // ── Code auditor ──────────────────────────────────────────────────────────────
 
 /**
- * @param isAuthEnforced - true when the ApiDefinition has authRequired=true.
- *   In that case the runtime enforces JWT before any handler code runs, so we
- *   skip the code-level missing-auth pattern check (which would produce false
- *   positives on the serialized operations JSON blob).
+ * Code patterns that are wrong wherever they appear. Who the caller is, which
+ * needs a function's own reading, is function-caller-audit.ts.
+ *
+ * A "no auth keyword, so missing authentication" check used to sit here,
+ * switched off for functions on the grounds that /fn needs a project key. The
+ * key proves no user, and the check itself would have flagged every public
+ * function, so it is gone rather than switched back on.
  */
-function auditCodeBlock(
-  code: string,
-  location: string,
-  methods: string[],
-  isAuthEnforced = false,
-): SecurityFinding[] {
+function auditCodeBlock(code: string, location: string): SecurityFinding[] {
   const findings: SecurityFinding[] = []
 
   if (!code || code.length < 10) return findings
@@ -294,28 +314,6 @@ function auditCodeBlock(
         description: 'Password hashes, tokens, or secrets may be returned in API responses or logged.',
         evidence: match[0].slice(0, 200),
         recommendation: 'Explicitly exclude password_hash, token, and secret fields from SELECT clauses. Never log authentication credentials.',
-      })
-    }
-  }
-
-  // Missing auth on sensitive operations — only check when auth is NOT already
-  // enforced at the ApiDefinition level (isAuthEnforced=false).
-  // When authRequired=true, the runtimeApiExecutor gates all requests with JWT
-  // before any handler code runs, so pattern-matching the operations JSON for
-  // auth keywords is meaningless and produces false positives.
-  if (!isAuthEnforced) {
-    const hasSensitiveMethods = SENSITIVE_OPERATIONS.some(m =>
-      methods.includes(m) || code.toUpperCase().includes(`method: '${m}'`) || code.toUpperCase().includes(`'${m}'`)
-    )
-    const hasAuthCheck = AUTH_PATTERNS.some(p => p.test(code))
-
-    if (hasSensitiveMethods && !hasAuthCheck) {
-      findings.push({
-        severity: 'high',
-        category: 'Missing Authentication',
-        location,
-        description: 'This endpoint accepts write operations (POST/PATCH/DELETE/PUT) but no authentication check was found in the generated code.',
-        recommendation: 'Add `requireAuth(req)` or verify `Authorization: Bearer <token>` before processing write operations.',
       })
     }
   }
