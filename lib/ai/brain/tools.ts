@@ -1214,7 +1214,7 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     'Schema changes target the branch when apply_migration is called WITH its branchId; without one — and from ' +
     'create_table or any other build tool — they still apply to main.',
     {
-      name: { type: 'string', description: 'Branch name, e.g. "add-payments". Lowercase kebab-case.' },
+      name: { type: 'string', description: 'Branch name, as a git branch is named: "feature/add-payments". 2 to 100 characters of letters, numbers, -, _, . and /; lowercased.' },
       includeData: {
         type: 'boolean',
         description:
