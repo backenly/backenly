@@ -34,6 +34,7 @@ import type { PlannedAction } from '@/lib/mcp/migration-parser'
 import {
   applyMigrationToMain,
   checkPlan,
+  createdTableReviewNotes,
   existingTables,
   fullyAppliedStatements,
   planMigration,
@@ -134,10 +135,17 @@ export async function applyBranchMigration(
 
   if (!outcome.ok) return { ...outcome, branch: branch.name, recorded }
   const success = outcome as MigrationSuccess
+  // A new table whose default rules let a user write under another user's
+  // parent row, said now, while the branch is still the place to change it.
+  const reviewNotes = await createdTableReviewNotes(
+    projectId,
+    ok.planned.filter((p) => p.tool !== 'create_table' || created.includes(String(p.args.tableName))),
+    branch.schemaName,
+  )
   return {
     ...success,
     summary: `On branch "${branch.name}": ${success.summary}` + (rlsNotes.length ? ` ${rlsNotes.join(' ')}` : ''),
-    notes: [...success.notes, ...rlsNotes],
+    notes: [...success.notes, ...rlsNotes, ...reviewNotes],
     branch: branch.name,
     recorded,
   }

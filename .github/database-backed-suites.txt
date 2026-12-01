@@ -2193,6 +2193,12 @@ tests/integration/sql-as-written.spec.ts
 # and a Supabase-imported user with no readable sign-up date is stamped now
 # rather than refused (production, 2026-12-01). The catalog is the property.
 tests/integration/auto-timestamps-are-not-null.spec.ts
+# A child table whose default rules let a user add rows under another user's
+# parent row is said where a person decides: apply_migration's notes, the merge
+# card, readiness, each with a set_rls call that set_rls accepts as written and
+# that closes it (production, 2026-12-01). Real catalog, policies and branch
+# engine; PostgREST registration stubbed.
+tests/integration/child-rows-under-others-parents.spec.ts
 
 # A table or column declared in SQL gets the indexes its SQL declares and no
 # guessed ones (a 7-column table got 7, one beside its own unique index); a key

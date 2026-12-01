@@ -427,11 +427,24 @@ async function checkRlsApplied(
   }
 
   if (needsRls.length === 0 && undecidable.length === 0) {
+    // Every table carries a policy; that says nothing of whether each fits. A
+    // child table's default rule can let a user add rows under another user's
+    // parent row (lib/services/rls-parent-ownership.ts). Whether that is wrong
+    // depends on what the table is for (a booking is made on someone else's
+    // item), so it is said here, not failed, with the set_rls that narrows it.
+    const { parentOwnershipGaps, parentOwnershipNote } = await import('@/lib/services/rls-parent-ownership')
+    const gaps = await parentOwnershipGaps(projectId).catch(() => [])
+    const named = [...new Set(gaps.map((g) => g.table))]
     return {
       ...base,
       status: 'pass',
-      message: 'Every table carries an RLS policy',
-      details: [],
+      message:
+        'Every table carries an RLS policy' +
+        (named.length
+          ? `. Read ${named.length === 1 ? 'one' : named.length}: ${named.join(', ')} ` +
+            `${named.length === 1 ? 'lets' : 'let'} a user add rows under another user's parent row`
+          : ''),
+      details: gaps.map((g) => `⚠ ${parentOwnershipNote(g)}`),
       fixApplied: false,
     }
   }
