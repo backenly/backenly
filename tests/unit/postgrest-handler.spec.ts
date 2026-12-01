@@ -652,6 +652,25 @@ describe('error handling', () => {
       expect(res.headers['retry-after']).toBe('1')
     })
 
+    // The budget is read off the wall clock. One stepped back during a refusal
+    // (here: a clock that never moves) must not keep a request resending.
+    it('stops after 25 resends even when the clock does not move', async () => {
+      const frozen = jest.spyOn(Date, 'now').mockReturnValue(Date.now())
+      try {
+        upstreamAnswers([{ status: 503, body: REFUSAL }])
+        const res = mockRes()
+        const pending = handleViaPostgrest(mockReq('GET'), res, ['orders'], { projectId: PROJECT })
+        await jest.advanceTimersByTimeAsync(5_000)
+        await pending
+
+        expect(global.fetch).toHaveBeenCalledTimes(26)
+        expect(res.statusCode).toBe(503)
+        expect(res.headers['retry-after']).toBe('1')
+      } finally {
+        frozen.mockRestore()
+      }
+    })
+
     it('does not send again a 503 that is not PGRST002', async () => {
       // No database connection (PGRST000): it may not clear within a second,
       // and a write refused for another reason is not known to be unrun.

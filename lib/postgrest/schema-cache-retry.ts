@@ -44,6 +44,14 @@ export const SCHEMA_CACHE_RETRY_INTERVAL_MS = 100
 export const SCHEMA_CACHE_RETRY_BUDGET_MS = 2_000
 
 /**
+ * The most resends for one request, whatever the clock says. The budget is
+ * measured on the wall clock, so a clock stepped back during a refusal would
+ * otherwise keep a request resending until PostgREST recovered. The budget
+ * allows about 20 resends; this leaves room for jitter and stops there.
+ */
+export const SCHEMA_CACHE_RETRY_MAX_RESENDS = 25
+
+/**
  * Sent as Retry-After when the refusal outlasts the budget: PostgREST's next
  * reload is at least a second away by then.
  */
@@ -91,7 +99,7 @@ export async function retrySchemaCacheRefusals<R extends UpstreamReply>(
   const deadline = started + SCHEMA_CACHE_RETRY_BUDGET_MS
   let reply = first
   let retries = 0
-  for (;;) {
+  while (retries < SCHEMA_CACHE_RETRY_MAX_RESENDS) {
     const remaining = deadline - Date.now()
     if (remaining <= 0) break
     await new Promise(resolve => setTimeout(resolve, Math.min(remaining, jittered(SCHEMA_CACHE_RETRY_INTERVAL_MS))))
