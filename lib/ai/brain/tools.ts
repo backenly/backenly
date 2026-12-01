@@ -2162,6 +2162,48 @@ async function tableExistencePreflight(
   return null
 }
 
+/** The calls that set a security rule. Both install it on production's tables. */
+const RULE_TOOLS: ReadonlySet<string> = new Set(['set_rls', 'add_rls'])
+
+/**
+ * Refuse a rule whose table, or a table its EXISTS reads, production does not
+ * have: naming the open branch that has it, and the calls that get the rule on
+ * (lib/branches/unmerged-tables.ts), or, where no branch has the table either,
+ * as a table that does not exist, as the other schema calls say it. Null when
+ * every table is on production, or when the catalog could not be read: then
+ * the executor decides as it always has.
+ */
+async function ruleTablesPreflight(
+  name: string,
+  args: Record<string, unknown>,
+  projectId: string,
+): Promise<ToolResult | null> {
+  const table = typeof args.tableName === 'string' ? args.tableName.trim() : ''
+  // No name: the executor's own "table/tableName is required" answers that.
+  if (!table) return null
+  const { whereTablesAre, tablesReadByExists, rulePredicates, mergeFirstRefusal } = await import('@/lib/branches/unmerged-tables')
+  const read = tablesReadByExists(rulePredicates(args))
+  const places = await whereTablesAre(projectId, [table, ...read])
+  if (!places) return null
+
+  if (places.onBranch.size > 0) {
+    return { ok: false, code: 'TABLE_ON_UNMERGED_BRANCH', summary: mergeFirstRefusal(name, table, places.onBranch) }
+  }
+  if (places.nowhere.includes(table)) {
+    const { getWorkspaceDatabaseNames } = await import('@/lib/services/databaseProvisioning')
+    const suggestion = await closestTableName(projectId, getWorkspaceDatabaseNames(projectId).postgresSchema, table).catch(() => null)
+    return {
+      ok: false,
+      code: 'TABLE_NOT_FOUND',
+      summary:
+        `There is no table ${table} in this project, so ${name} cannot run. Nothing was changed.` +
+        (suggestion ? ` Did you mean ${suggestion}?` : '') +
+        ' If it is a new table, create it first with create_table.',
+    }
+  }
+  return null
+}
+
 /**
  * The existing table whose name is closest to `wanted` (edit distance ≤ 2, or a
  * case-only difference), read in the project's region like existingTables: the
@@ -2374,6 +2416,17 @@ export async function dispatchTool(
   // keep their idempotent create.
   if (name === 'create_table' || NEEDS_EXISTING_TABLE.has(name)) {
     const refusal = await tableExistencePreflight(name, args, ctx.projectId)
+    if (refusal) return refusal
+  }
+
+  // ── A rule goes on production's tables ────────────────────────────────────
+  // set_rls and add_rls install on production, and a merge carries a branch's
+  // migrations, not its rules. Asked for a table only an open branch has (or an
+  // EXISTS reading one), the rule was refused "not a table in this project.
+  // Tables available: ." (production QA, 2026-11-30). Refused here instead,
+  // before any change opens, naming the branch and the calls that get it on.
+  if (RULE_TOOLS.has(name)) {
+    const refusal = await ruleTablesPreflight(name, args, ctx.projectId)
     if (refusal) return refusal
   }
 

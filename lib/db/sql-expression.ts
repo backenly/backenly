@@ -644,11 +644,15 @@ function parseExistsBody(
 
   const parentCols = ctx.tables.get(parentRaw)
   if (!parentCols) {
+    // With no tables to list, "Tables available: ." read as a fault of its own
+    // (production QA, 2026-11-30): the rule was for a table still on a branch.
     const known = [...ctx.tables.keys()].sort().slice(0, 12).join(', ')
     return refuse(
       `an EXISTS clause reads "${parentRaw}", which is not a table in this project.`,
-      `Tables available: ${known}${ctx.tables.size > 12 ? ', …' : ''}. ` +
-      'A predicate can only read this project\'s own tables.',
+      (ctx.tables.size > 0
+        ? `Tables available: ${known}${ctx.tables.size > 12 ? ', …' : ''}. `
+        : 'No table was found in this project to check it against. ') +
+      'A predicate can only read this project\'s own tables, and a table made on a branch is one only once the branch is merged.',
     )
   }
 
