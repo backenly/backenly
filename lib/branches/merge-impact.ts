@@ -33,6 +33,13 @@ export interface MergeImpact {
   existingRows: string[]
   /** One line per new table: what Backenly adds besides its declared columns. */
   added: string[]
+  /**
+   * One line per new table whose default rules let a user add rows under
+   * another user's parent row, with the set_rls call that narrows it
+   * (lib/services/rls-parent-ownership.ts): for the person approving to read
+   * before production has the table.
+   */
+  review?: string[]
 }
 
 type Db = Awaited<ReturnType<typeof workspaceRawClient>>
@@ -168,6 +175,16 @@ export async function mergeImpact(projectId: string, branchSchema: string, state
       // A new table the branch cannot be read for is listed by its statement alone.
     }
   }
+
+  // A new table whose default rules let a user write under another user's
+  // parent row: the merge is the last point a person reads it before it is
+  // live (production, 2026-12-01: item_blackout_dates went live open to rows
+  // under anyone's item). A check that could not run adds nothing.
+  if (created.size > 0) {
+    const { parentOwnershipGaps, parentOwnershipNote } = await import('@/lib/services/rls-parent-ownership')
+    const gaps = await parentOwnershipGaps(projectId, { schemaName: branchSchema, tables: [...created.keys()] }).catch(() => [])
+    if (gaps.length) impact.review = gaps.map(parentOwnershipNote)
+  }
   return impact
 }
 
@@ -179,6 +196,9 @@ export function impactText(impact: MergeImpact): string {
   }
   if (impact.added.length) {
     out.push('What Backenly adds to the new tables:', ...impact.added.map((l) => `• ${l}`))
+  }
+  if (impact.review?.length) {
+    out.push('Read before approving:', ...impact.review.map((l) => `• ${l}`))
   }
   return out.join('\n')
 }
