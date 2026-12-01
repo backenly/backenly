@@ -514,7 +514,9 @@ async function handleDynamicRequest(req: Request, res: Response) {
         res.status(409).json({
           error: `Function "${fnName}" is switched off`,
           code: 'FUNCTION_DISABLED',
-          hint: 'Re-enable it from the project\'s Functions page, or regenerate it with generate_function.',
+          // Switching it back on is the remedy; regenerating it, which this
+          // used to suggest by a name agents cannot call, replaced its code.
+          hint: `Switch it back on from the project's Functions page, or over MCP with functions { action: "set_active", name: "${fnName}", active: true }.`,
         })
         return
       }
