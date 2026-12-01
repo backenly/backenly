@@ -15,7 +15,7 @@ import '../helpers/next-request-polyfill'
 import { NextRequest, NextResponse } from 'next/server'
 
 let mockReadOnly = false
-const mockDispatched: { name: string; args: Record<string, unknown> }[] = []
+const mockDispatched: { name: string; args: Record<string, unknown>; keyReadOnly?: boolean }[] = []
 
 jest.mock('@/lib/mcp/guard', () => ({
   mcpGuard: jest.fn(async () => ({
@@ -31,8 +31,8 @@ jest.mock('@/lib/ai/brain/tools', () => {
   const actual = jest.requireActual('@/lib/ai/brain/tools')
   return {
     ...actual,
-    dispatchTool: jest.fn(async (name: string, args: Record<string, unknown>) => {
-      mockDispatched.push({ name, args: { ...args } })
+    dispatchTool: jest.fn(async (name: string, args: Record<string, unknown>, ctx?: { keyReadOnly?: boolean }) => {
+      mockDispatched.push({ name, args: { ...args }, keyReadOnly: ctx?.keyReadOnly })
       return { ok: true, summary: 'ok' }
     }),
   }
@@ -60,7 +60,7 @@ describe('readiness over MCP', () => {
     const res = await call('read_backend_state', { section: 'readiness' })
     expect(res.status).toBe(200)
     expect(mockDispatched).toEqual([
-      { name: 'get_readiness', args: { autoFix: false, rerun: false, recentOnly: false } },
+      { name: 'get_readiness', args: { autoFix: false, rerun: false }, keyReadOnly: false },
     ])
   })
 
@@ -85,18 +85,20 @@ describe('readiness over MCP', () => {
     mockReadOnly = true
     await call('read_backend_state', { section: 'readiness' })
     await call('get_readiness', { rerun: true })
-    expect(mockDispatched.map((d) => ({ rerun: d.args.rerun, recentOnly: d.args.recentOnly }))).toEqual([
-      { rerun: false, recentOnly: true },
-      { rerun: false, recentOnly: true },
+    // The executor learns the key is read-only from the dispatch context
+    // (runExecutor sets recentOnly from it), never from an argument.
+    expect(mockDispatched.map((d) => ({ rerun: d.args.rerun, keyReadOnly: d.keyReadOnly }))).toEqual([
+      { rerun: false, keyReadOnly: true },
+      { rerun: false, keyReadOnly: true },
     ])
   })
 
   it('runs the checks again only when a read-write key asks', async () => {
     await call('get_readiness', { rerun: true })
     await call('get_readiness', {})
-    expect(mockDispatched.map((d) => ({ rerun: d.args.rerun, recentOnly: d.args.recentOnly }))).toEqual([
-      { rerun: true, recentOnly: false },
-      { rerun: false, recentOnly: false },
+    expect(mockDispatched.map((d) => ({ rerun: d.args.rerun, keyReadOnly: d.keyReadOnly }))).toEqual([
+      { rerun: true, keyReadOnly: false },
+      { rerun: false, keyReadOnly: false },
     ])
   })
 

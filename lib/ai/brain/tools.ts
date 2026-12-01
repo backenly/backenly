@@ -2038,7 +2038,7 @@ export const TOOL_TO_ACTION: Record<string, (args: any) => AIAction> = {
   rollback_deploy: (a) => ({ action: 'ROLLBACK_DEPLOY', params: { version: a.version, deploymentId: a.deploymentId } }),
   get_readiness: (a) => ({
     action: 'GET_READINESS',
-    params: { autoFix: a.autoFix === true, rerun: a.rerun === true, recentOnly: a.recentOnly === true },
+    params: { autoFix: a.autoFix === true, rerun: a.rerun === true },
   }),
   set_env_var: (a) => ({ action: 'SET_ENV_VAR', params: { key: a.key, value: a.value, description: a.description } }),
   list_env_vars: () => ({ action: 'LIST_ENV_VARS', params: {} }),
@@ -4032,13 +4032,20 @@ async function runExecutor(
   // acting "from CHAT" even when an org admin approved an agent's call. Name
   // the real actor and how the call was authorised; set here, after the tool
   // mapper, so no argument an agent sends can stand in for them (DEP-11).
-  const params = ACTOR_AUDITED_ACTIONS.has(action.action) && ctx.userId
+  const audited = ACTOR_AUDITED_ACTIONS.has(action.action) && ctx.userId
     ? {
         ...(confirmedParams || {}),
         actorUserId: ctx.userId,
         actorVia: ctx.destructiveConfirmed ? 'APPROVAL' : ctx.mcpOwnerConfirmed ? 'API' : 'CHAT',
       }
     : confirmedParams
+  // A read-only key never starts a run of the readiness checks, which write
+  // test rows (rolled back) and sign a test user up: its read gets the latest
+  // run's result. Set here, from the key as the MCP guard decided it, never
+  // from an argument.
+  const params = action.action === 'GET_READINESS'
+    ? { ...(audited || {}), recentOnly: ctx.keyReadOnly === true }
+    : audited
   const result = await executeAction(
     { ...action, params },
     ctx.projectId,

@@ -11357,13 +11357,15 @@ async function executeGetReadiness(params: any, projectId: string): Promise<Exec
     // words. This defaulted to true, so the brain's get_readiness, described
     // as reading the scorecard, enabled RLS policies, generated secrets and
     // switched functions off whenever an agent looked (DEP-06).
-    const autoFix = params?.autoFix === true
     // Nor does it run the behavioral checks again unless asked: a run writes
     // test rows (rolled back) and signs a test user up through the project's
     // own /auth/signup, so a read serves the latest run's result while it
     // still covers the backend as it is now. A read-only key never starts a
-    // run (`recentOnly`, set by the MCP route, never by the agent).
-    const verification = autoFix || params?.rerun === true ? 'fresh' : params?.recentOnly === true ? 'recent' : 'reuse'
+    // run and never fixes: `recentOnly` comes from the key (runExecutor,
+    // lib/ai/brain/tools.ts), never from an argument, and wins over both.
+    const recentOnly = params?.recentOnly === true
+    const autoFix = params?.autoFix === true && !recentOnly
+    const verification = recentOnly ? 'recent' : autoFix || params?.rerun === true ? 'fresh' : 'reuse'
     const report = await scoreReadiness(projectId, { autoFix, verification })
     const summary = formatReadinessReport(report)
 

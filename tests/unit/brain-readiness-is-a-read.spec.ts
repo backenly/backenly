@@ -48,6 +48,12 @@ describe('get_readiness through the brain', () => {
     expect(isMutationCall('get_readiness', { rerun: true })).toBe(false)
   })
 
+  it('tells the executor a key is read-only from the key alone, never from an argument', async () => {
+    await dispatchTool('get_readiness', { recentOnly: true }, ctx)
+    await dispatchTool('get_readiness', {}, { ...ctx, keyReadOnly: true })
+    expect(mockExecuted.map((e) => e.params.recentOnly)).toEqual([false, true])
+  })
+
   it('fixes only when asked for in so many words', async () => {
     for (const autoFix of [true, false, 'true', 1]) await dispatchTool('get_readiness', { autoFix }, ctx)
     expect(mockExecuted.map((e) => e.params.autoFix)).toEqual([true, false, false, false])

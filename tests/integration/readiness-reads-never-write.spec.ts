@@ -97,7 +97,7 @@ describe('DEP-06: a readiness read changes nothing', () => {
   }, 120_000)
 
   it('the agent readiness read is a read by default, on the executor and through the brain tool', async () => {
-    expect(TOOL_TO_ACTION.get_readiness({}).params).toEqual({ autoFix: false, rerun: false, recentOnly: false })
+    expect(TOOL_TO_ACTION.get_readiness({}).params).toEqual({ autoFix: false, rerun: false })
     const out = await executeAction({ action: 'GET_READINESS', params: {} } as any, projectId, undefined, 0, undefined, false)
     expect(out.success).toBe(true)
     expect(await state()).toEqual({ authEnabled: false, fnStatus: 'active' })
