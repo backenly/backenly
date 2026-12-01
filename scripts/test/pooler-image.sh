@@ -519,6 +519,27 @@ wait "$held" || fail "the session held on port $SESSION_PORT did not finish"
 out="$(limited "$SESSION_PORT" 'SELECT 1')" || true
 [ "$out" = 1 ] && ok "port $SESSION_PORT admits the login straight after port $TRANSACTION_PORT was used" ||
   fail "port $SESSION_PORT refused the login after port $TRANSACTION_PORT was used: $out"
+# A session asked for while the login's one session is held open, as a
+# migration started beside an open psql. It connects, its first query waits for
+# the held session up to query_wait_timeout, 5 s on this port, and it is refused
+# with query_wait_timeout. The wait was PgBouncer's 120 s, so the migration
+# stalled for two minutes and then failed the same way (production QA,
+# 2026-11-30).
+limited "$SESSION_PORT" 'SELECT pg_sleep(20)' >/dev/null &
+held=$!
+sleep 2
+started=$SECONDS
+if out="$(limited "$SESSION_PORT" 'SELECT 1')"; then
+  fail "a session behind one held open on port $SESSION_PORT ran while the other was still open: $out"
+else
+  waited=$((SECONDS - started))
+  if grep -q query_wait_timeout <<< "$out" && [ "$waited" -le 12 ]; then
+    ok "a session behind one held open on port $SESSION_PORT is refused with query_wait_timeout after ${waited} s, not 120"
+  else
+    fail "a session behind one held open on port $SESSION_PORT was refused after ${waited} s, not as expected: $out"
+  fi
+fi
+wait "$held" || fail "the session held on port $SESSION_PORT did not finish"
 
 # ── Logs ────────────────────────────────────────────────────────────────────
 echo "logs"
