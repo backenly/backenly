@@ -3781,7 +3781,7 @@ export async function dispatchTool(
                   (status.connectionShares &&
                   status.pooler &&
                   status.connectionShares.session + status.connectionShares.transaction === status.connectionLimit
-                    ? ` ${status.connectionShares.session} of them on port ${status.pooler.sessionPort} (sessions) and ${status.connectionShares.transaction} on port ${status.pooler.transactionPort} (transactions): using one port never takes from the other, and a second session on port ${status.pooler.sessionPort} beyond its share waits for one to close.`
+                    ? ` ${status.connectionShares.session} of them on port ${status.pooler.sessionPort} (sessions) and ${status.connectionShares.transaction} on port ${status.pooler.transactionPort} (transactions): using one port never takes from the other. A session on port ${status.pooler.sessionPort} beyond its share waits up to 5 seconds for one to close, then is refused with query_wait_timeout: end the session holding it (a psql left open, say) and run it again.`
                     : ''),
               ]
             : []),

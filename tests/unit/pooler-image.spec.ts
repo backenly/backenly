@@ -188,7 +188,9 @@ describe('the pooler entrypoint renders', () => {
       max_db_connections: '10',
       max_db_client_connections: '0',
       max_prepared_statements: '200',
-      query_wait_timeout: '120',
+      // A session waits only for another to end: seconds, not PgBouncer's two
+      // minutes (production QA, 2026-11-30).
+      query_wait_timeout: '5',
       query_timeout: '900',
       idle_transaction_timeout: '300',
       client_login_timeout: '10',
@@ -251,8 +253,15 @@ describe('the pooler entrypoint renders', () => {
     expect(setting(ini, 'max_db_client_connections')).toBe('400')
     expect(setting(ini, 'query_timeout')).toBe('0')
     expect(setting(ini, 'max_prepared_statements')).toBe('0')
+    // Clients take turns at the same server connections: waiting is normal here.
+    expect(setting(ini, 'query_wait_timeout')).toBe('120')
     expect(ini).toContain('\nbackenly_pooler = host=db.example.internal port=6432 dbname=backenly_pooler\n')
     expect(ini).toContain('\n%include /run/pooler/transaction/databases.ini\n')
+  })
+
+  it('the wait for a server connection, set in either mode', () => {
+    expect(setting(check(valid({ POOLER_QUERY_WAIT_TIMEOUT: '30' })).stdout, 'query_wait_timeout')).toBe('30')
+    expect(setting(check(valid({ POOLER_MODE: 'transaction', POOLER_QUERY_WAIT_TIMEOUT: '10' })).stdout, 'query_wait_timeout')).toBe('10')
   })
 
   it('the image’s roots when no CA is given, and no server TLS when it is disabled', () => {
@@ -425,6 +434,9 @@ describe('the pooler entrypoint refuses to start', () => {
     ['with a CA and server TLS off', { POOLER_SERVER_TLS_MODE: 'disable' }, /POOLER_SERVER_CA_PEM is set, but POOLER_SERVER_TLS_MODE is disable/],
     ['with an unknown POOLER_ setting', { POOLER_MAX_CLIENT_CONNS: '100' }, /POOLER_MAX_CLIENT_CONNS is not a setting the pooler reads/],
     ['with no refresh interval', { POOLER_DATABASE_REFRESH_SECONDS: '0' }, /POOLER_DATABASE_REFRESH_SECONDS must be from 1 to 3600/],
+    // 0 is PgBouncer's "wait forever", the stall this setting exists to end.
+    ['with a wait that never ends', { POOLER_QUERY_WAIT_TIMEOUT: '0' }, /POOLER_QUERY_WAIT_TIMEOUT must be from 1 to 3600/],
+    ['with a wait that is not a number', { POOLER_QUERY_WAIT_TIMEOUT: '5s' }, /POOLER_QUERY_WAIT_TIMEOUT must be a whole number/],
     ['without a certificate', { POOLER_TLS_CERT_PEM: undefined }, /POOLER_TLS_CERT_PEM is not set/],
     ['without a key', { POOLER_TLS_KEY_PEM: undefined }, /POOLER_TLS_KEY_PEM is not set/],
     ['without the lookup password', { POOLER_AUTH_PASSWORD: undefined }, /POOLER_AUTH_PASSWORD is not set/],
