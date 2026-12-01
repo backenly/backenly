@@ -2169,6 +2169,11 @@ tests/integration/v1-errors-carry-code-and-message.spec.ts
 # UNIQUE the SQL declares is a real constraint ON CONFLICT can target. A table
 # the brain designs from a description keeps its inference.
 tests/integration/sql-as-written.spec.ts
+# The "createdAt" and "updatedAt" every table is given are NOT NULL with a
+# default, through apply_migration, the typed create_table and the users table,
+# and a Supabase-imported user with no readable sign-up date is stamped now
+# rather than refused (production, 2026-12-01). The catalog is the property.
+tests/integration/auto-timestamps-are-not-null.spec.ts
 
 # A table or column declared in SQL gets the indexes its SQL declares and no
 # guessed ones (a 7-column table got 7, one beside its own unique index); a key
