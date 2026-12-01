@@ -20,6 +20,7 @@ import { sanitizeDiagnostic } from '@/lib/errors/diagnostic-sanitize'
 import { aiAvailability } from '@/lib/ai/llm'
 import { EVOLUTION_FINDING_TYPE } from '@/lib/core/types'
 import { summariseFinding } from '@/lib/core/finding-summaries'
+import type { BehavioralVerificationResult } from '@/lib/ai/behavioral-verifier'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -678,71 +679,116 @@ async function checkMonitoringBasics(projectId: string): Promise<ReadinessCheck>
  * Skipped checks (not applicable to this project) never count as failures.
  * Only checks that ran and failed will block the deploy.
  */
-async function checkBehavioralVerification(projectId: string, reuseRecent: boolean): Promise<ReadinessCheck> {
-  const base: Omit<ReadinessCheck, 'status' | 'message' | 'details' | 'fixApplied'> = {
-    id: 'behavioral_verification',
-    name: 'Behavioral verification',
-    description:
-      'CRUD, auth, RLS isolation, trigger execution, and webhook HMAC must all pass live end-to-end checks',
-    severity: 'blocking',
+const BEHAVIORAL_BASE: Omit<ReadinessCheck, 'status' | 'message' | 'details' | 'fixApplied'> = {
+  id: 'behavioral_verification',
+  name: 'Behavioral verification',
+  description:
+    'CRUD, auth, RLS isolation, trigger execution, and webhook HMAC must all pass live end-to-end checks',
+  severity: 'blocking',
+}
+
+/** A behavioral check's name without its parenthesised gloss: "CRUD lifecycle". */
+const shortCheckName = (name: string) => name.replace(/\s*\(.*$/, '')
+
+const plural = (n: number, one: string, many: string) => (n === 1 ? one : many)
+
+/**
+ * The readiness row for a behavioral verification, in four states:
+ *
+ *   failed     a check ran and an assertion failed: blocks a publish, and
+ *              names the checks that failed
+ *   not run    no check failed, but one could not get a database connection
+ *              in time: a warning that says so, never a block, because it
+ *              established nothing about the backend
+ *   passed     every check that ran passed
+ *   skipped    no check applied to this project yet
+ *
+ * Every check is listed in the details: ✗ failed, ✓ passed, ⚠ could not run,
+ * ⏭ did not apply, so a skipped check is never silently left out. One
+ * platform timeout used to reach the Deploy page as three different errors
+ * under "backend does not behave correctly", on a backend serving its traffic
+ * without one error, and the two skipped checks were not shown at all
+ * (production, 2026-12-01).
+ */
+export function behavioralReadiness(result: Pick<BehavioralVerificationResult, 'checks'>): ReadinessCheck {
+  const ran = result.checks.filter((c) => !c.skipped)
+  const failed = ran.filter((c) => !c.passed)
+  const passed = ran.filter((c) => c.passed)
+  const notRun = result.checks.filter((c) => c.skipped && c.notRun)
+  const notApplicable = result.checks.filter((c) => c.skipped && !c.notRun)
+
+  const details: string[] = []
+  for (const c of failed) {
+    details.push(`✗ ${c.name}: ${c.error ?? 'assertion failed'}`)
+    for (const d of c.details.filter((l) => l.startsWith('✗'))) details.push(`    ${d}`)
   }
+  for (const c of passed) details.push(`✓ ${c.name}`)
+  for (const c of notRun) details.push(`⚠ ${c.name}: ${c.skipReason}`)
+  for (const c of notApplicable) details.push(`⏭ ${c.name}: ${c.skipReason}`)
+
+  const notRunNote =
+    notRun.length > 0
+      ? `${notRun.length} could not run (no database connection came free in time, which is not a fault in the backend)`
+      : ''
+
+  if (failed.length > 0) {
+    return {
+      ...BEHAVIORAL_BASE,
+      status: 'fail',
+      message:
+        `${failed.length} of ${ran.length} behavioral ${plural(ran.length, 'check', 'checks')} failed: ` +
+        `${failed.map((c) => shortCheckName(c.name)).join(', ')}` +
+        (notRunNote ? `; ${notRunNote}` : ''),
+      details,
+      fixApplied: false,
+    }
+  }
+
+  if (notRun.length > 0) {
+    return {
+      ...BEHAVIORAL_BASE,
+      severity: 'warning',
+      status: 'fail',
+      message:
+        `${notRun.length} behavioral ${plural(notRun.length, 'check', 'checks')} could not run: no database connection ` +
+        `came free in time. ${passed.length > 0 ? `${passed.length} other${passed.length === 1 ? '' : 's'} passed. ` : ''}` +
+        `This is not a fault in the backend, and it does not stop a publish; the checks run again on the next readiness check.`,
+      details,
+      fixApplied: false,
+    }
+  }
+
+  // All checks were skipped (no tables/auth/etc. yet) → not a blocking failure
+  if (ran.length === 0) {
+    return {
+      ...BEHAVIORAL_BASE,
+      severity: 'warning',
+      status: 'skip',
+      message: 'No behavioral checks applicable yet — deploy pending first content',
+      details,
+      fixApplied: false,
+    }
+  }
+
+  return {
+    ...BEHAVIORAL_BASE,
+    status: 'pass',
+    message:
+      `All ${ran.length} behavioral ${plural(ran.length, 'check', 'checks')} passed` +
+      (notApplicable.length > 0 ? ` (${notApplicable.length} skipped — not applicable)` : ''),
+    details,
+    fixApplied: false,
+  }
+}
+
+async function checkBehavioralVerification(projectId: string, reuseRecent: boolean): Promise<ReadinessCheck> {
+  const base = BEHAVIORAL_BASE
 
   try {
     const result = reuseRecent
       ? await (await import('./verification-reuse')).recentBehavioralVerification(projectId)
       : await (await import('@/lib/ai/behavioral-verifier')).runBehavioralVerification(projectId)
-
-    const ran     = result.checks.filter(c => !c.skipped)
-    const failed  = ran.filter(c => !c.passed)
-    const skipped = result.checks.filter(c => c.skipped)
-
-    // All checks were skipped (no tables/auth/etc. yet) → not a blocking failure
-    if (ran.length === 0) {
-      return {
-        ...base,
-        severity: 'warning',
-        status: 'skip',
-        message: 'No behavioral checks applicable yet — deploy pending first content',
-        details: skipped.map(c => `⏭ ${c.name}: ${c.skipReason}`),
-        fixApplied: false,
-      }
-    }
-
-    if (failed.length === 0) {
-      return {
-        ...base,
-        status: 'pass',
-        message: `All ${ran.length} behavioral check${ran.length !== 1 ? 's' : ''} passed${skipped.length > 0 ? ` (${skipped.length} skipped — not applicable)` : ''}`,
-        details: [
-          ...ran.map(c => `✓ ${c.name}`),
-          ...skipped.map(c => `⏭ ${c.name}: ${c.skipReason}`),
-        ],
-        fixApplied: false,
-      }
-    }
-
-    // One or more checks failed — block the deploy
-    const details: string[] = []
-    for (const c of failed) {
-      details.push(`✗ ${c.name}: ${c.error ?? 'assertion failed'}`)
-      for (const d of c.details.filter(l => l.startsWith('✗'))) {
-        details.push(`    ${d}`)
-      }
-    }
-    for (const c of ran.filter(c => c.passed)) {
-      details.push(`✓ ${c.name}`)
-    }
-    for (const c of skipped) {
-      details.push(`⏭ ${c.name}: ${c.skipReason}`)
-    }
-
-    return {
-      ...base,
-      status: 'fail',
-      message: `${failed.length} of ${ran.length} behavioral check${failed.length !== 1 ? 's' : ''} failed — backend does not behave correctly`,
-      details,
-      fixApplied: false,
-    }
+    return behavioralReadiness(result)
   } catch (err: any) {
     // If the behavioral verifier itself errors (e.g. DB unreachable), treat as warning
     // so a transient infra issue does not permanently block deploys.

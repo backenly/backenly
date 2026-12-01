@@ -1339,6 +1339,13 @@ tests/integration/deploy-readiness-says-functions.spec.ts
 # minutes or a fix verify again, and a run that failed is not kept. Real
 # project, tables, end-user auth and HTTP stack are the property.
 tests/integration/readiness-reads-reuse-verification.spec.ts
+# The database checks hold one connection of the project's pool at a time: on
+# a pool of ONE connection, the rental schema that starved a project
+# database's pool of two (bookings -> items -> categories) passes every check,
+# and with no connection free they are reported as not run, a warning that
+# does not stop a publish. The pool and Prisma's own timeout errors are the
+# property, so it needs a real Postgres (production, 2026-12-01).
+tests/integration/readiness-checks-hold-one-connection.spec.ts
 tests/integration/security-scans-need-a-project.spec.ts
 # Connection health counts the last day in the database: bootstraps per
 # origin, key failures per origin, kind and key shape, probes without an
