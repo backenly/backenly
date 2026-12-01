@@ -289,7 +289,11 @@ async function checkRouteProtection(projectId: string): Promise<ReadinessCheck> 
   const base: Omit<ReadinessCheck, 'status' | 'message' | 'details' | 'fixApplied'> = {
     id: 'route_protection',
     name: 'API route protection',
-    description: 'Unauthenticated callers must not be able to insert, update or delete rows',
+    // What the table grants and row-level security allow over the REST API.
+    // What a function's own code lets a caller do is the security audit's
+    // (lib/ai/build-runtime/function-caller-audit.ts): a pass here once read
+    // as covering functions that let anyone act as any user.
+    description: 'Unauthenticated callers must not be able to insert, update or delete rows through the REST API',
     severity: 'blocking',
   }
 
@@ -361,7 +365,7 @@ async function checkRouteProtection(projectId: string): Promise<ReadinessCheck> 
   return {
     ...base,
     status: 'pass',
-    message: 'No table accepts writes from an unauthenticated caller',
+    message: 'No table accepts REST writes from an unauthenticated caller. Functions are checked by the security audit.',
     details: [],
     fixApplied: false,
   }
@@ -1051,18 +1055,22 @@ async function checkEmailLinks(projectId: string, project: { authManifest: any }
 
 /**
  * CHECK 9 — security_audit (blocking on critical/high findings)
- * Runs the automated security scanner against all generated API definitions
- * and AI functions. Critical findings (SQL injection, path traversal, exposed
- * admin endpoints) and high findings (mass assignment, missing auth) block the
- * deploy. Medium/low findings are surfaced as warnings only.
+ * Runs the automated security scanner against every function's code and the
+ * project's sensitive tables. Critical findings (SQL injection, path
+ * traversal, exposed admin endpoints, a function that falls back to the user
+ * the request names) and high findings (mass assignment, a function that acts
+ * on a user the request names with no token checked, a sensitive table without
+ * RLS) block the deploy. Medium/low findings are surfaced as warnings only.
  *
- * Skipped when the project has no API definitions yet (nothing to audit).
+ * Skipped when no table is exposed yet (nothing to audit).
  */
 async function checkSecurityAudit(projectId: string): Promise<ReadinessCheck> {
   const base: Omit<ReadinessCheck, 'status' | 'message' | 'details' | 'fixApplied'> = {
     id: 'security_audit',
     name: 'Security audit',
-    description: 'Generated endpoints must have no SQL injection, path traversal, mass assignment, or exposed admin routes',
+    description:
+      "Functions must take who is calling from a verified token, never from the request (a project key proves no user), " +
+      'and have no SQL injection, path traversal, mass assignment, or exposed admin routes',
     severity: 'blocking',
   }
 
@@ -1089,7 +1097,7 @@ async function checkSecurityAudit(projectId: string): Promise<ReadinessCheck> {
       }
     }
 
-    const { auditGeneratedAPIs } = await import('@/lib/ai/build-runtime/security-auditor')
+    const { auditGeneratedAPIs, functionsLabel } = await import('@/lib/ai/build-runtime/security-auditor')
     // Use a synthetic nodeId — the auditor only uses it for report correlation
     const report = await auditGeneratedAPIs(projectId, 'readiness-check')
 
@@ -1118,7 +1126,9 @@ async function checkSecurityAudit(projectId: string): Promise<ReadinessCheck> {
       details.push(`⚠ ${report.lowCount} LOW finding${report.lowCount !== 1 ? 's' : ''} (advisory)`)
     }
 
-    details.push(`Security score: ${report.score}/100 (${report.endpointsAudited} endpoint${report.endpointsAudited !== 1 ? 's' : ''} audited)`)
+    // endpointsAudited counts functions, whose code is what the audit reads.
+    const audited = functionsLabel(report.endpointsAudited)
+    details.push(`Security score: ${report.score}/100 (${audited} audited)`)
 
     if (blockingCount > 0) {
       return {
@@ -1133,7 +1143,7 @@ async function checkSecurityAudit(projectId: string): Promise<ReadinessCheck> {
     return {
       ...base,
       status: 'pass',
-      message: `Security audit passed — score ${report.score}/100, ${report.endpointsAudited} endpoint${report.endpointsAudited !== 1 ? 's' : ''} audited`,
+      message: `Security audit passed — score ${report.score}/100, ${audited} audited`,
       details,
       fixApplied: false,
     }
