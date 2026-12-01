@@ -80,6 +80,11 @@ describe('a write rule for signed-out callers', () => {
     expect(out.summary).toContain('A rule for signed-out callers (role "anon") can cover select only: insert cannot be opened to them.')
     expect(out.summary).toContain("A publishable key writes nothing without a signed-in end user's X-User-Token")
     expect(out.summary).toContain('deploy a function that does the write')
+    // Named as an agent calls them (production QA, 2026-11-30): the brain's
+    // own names for these are not in tools/list.
+    expect(out.summary).toContain('functions { action: "deploy_code", trigger: "http" }')
+    expect(out.summary).toContain('functions { action: "create", trigger: "http" }')
+    expect(out.summary).not.toMatch(/deploy_function_code|generate_function/)
     expect(out.summary).toContain('To let every signed-in user insert, send the same rule without role "anon".')
     expect(out.summary).not.toContain('Permission policy applied')
     expect(await policies()).toEqual(before)

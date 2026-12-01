@@ -11735,7 +11735,11 @@ async function executeSetPermission(params: any, projectId: string): Promise<Exe
   // with an insert rule, answered "Permission policy applied", and the next
   // insert without a signed-in user was refused 401 42501 (production QA,
   // 2026-11-21). The rule it had installed let every SIGNED-IN user insert
-  // instead, which nobody had asked for. Refused, with what does work.
+  // instead, which nobody had asked for. Refused, with what does work, named
+  // as an agent calls it: the `functions` tool and its action. The brain's own
+  // names for them (deploy_function_code, generate_function) are not in
+  // tools/list, so an agent told to call them had nothing to call (production
+  // QA, 2026-11-30).
   const WRITE_COMMANDS = ['insert', 'update', 'delete']
   const namedWrites: string[] = hasCommands
     ? Object.keys(params.commands).map((c) => c.toLowerCase()).filter((c) => WRITE_COMMANDS.includes(c))
@@ -11750,7 +11754,8 @@ async function executeSetPermission(params: any, projectId: string): Promise<Exe
         `${verbs} cannot be opened to them. A publishable key writes nothing without a signed-in end user's ` +
         `X-User-Token, whatever a table's rules say.\n` +
         `To take a write from someone who is not signed in (a page view, a contact form), deploy a function that ` +
-        `does the write and call it from the app: deploy_function_code or generate_function with trigger "http".\n` +
+        `does the write and call it from the app: functions { action: "deploy_code", trigger: "http" } with code ` +
+        `you wrote, or functions { action: "create", trigger: "http" } for Backenly's model to write it.\n` +
         `To let every signed-in user ${verbs}, send the same rule without role "${role}".`,
       error: 'Signed-out callers cannot write',
       code: 'SIGNED_OUT_CANNOT_WRITE',

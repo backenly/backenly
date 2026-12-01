@@ -932,7 +932,7 @@ export const NON_FEATURES = [
   },
   {
     pattern: 'Hosting a long-running server process',
-    why: 'Server-side code runs as Backenly functions: generate_function writes one from a description, and a coding agent can deploy code it wrote with deploy_function_code (an HTTP route module, or a sandboxed body for any other trigger). There is no host for an arbitrary server.',
+    why: 'Server-side code runs as Backenly functions: generate_function writes one from a description, and a coding agent can deploy code it wrote with functions { action: "deploy_code" } over MCP (an HTTP route module, or a sandboxed body for any other trigger). There is no host for an arbitrary server.',
   },
   {
     pattern: 'Email sending without a configured provider',
