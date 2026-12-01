@@ -20,6 +20,7 @@ Preview branches, on Backenly Cloud: a copy of the project's schema in an isolat
 3. Seed rows with `db_insert { table, row, branchId }`, or with the preview key over the data API.
 4. Test against the preview endpoint (below). Read the branch's schema with `read_backend_state { section: "schema", branchId }` and its rows with `db_query { table, branchId }`. `run_query` reads production only.
 5. `branch` `diff`, then `branch` `merge`, and tell your human it is waiting for their approval.
+6. Once `check_approval` says the merge executed, set the new tables' rules with `set_rls`. A rule is set on production's tables and a merge replays migrations, not rules, so before it a rule naming a table only the branch has is refused with `TABLE_ON_UNMERGED_BRANCH`, which names the branch. Until then the branch's tables have the row security production gives a new table.
 
 On a project whose production is protected (the default for new Backenly Cloud projects), `apply_migration` without a `branchId` is refused with `BRANCH_REQUIRED`: use the steps above. `backend_chat` takes them itself: it builds the schema on a preview branch, saves what needs the new tables on production (their APIs, row security, realtime, seed rows) for after the merge, and returns the one merge request in `approval`. Once `check_approval` says it is executed, send `backend_chat { "message": "continue" }` to run what was saved.
 
