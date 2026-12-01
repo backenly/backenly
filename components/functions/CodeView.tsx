@@ -7,7 +7,8 @@
  * SHA-256 of the SAME stored bytes, so the owner can compare the two without
  * trusting either side's summary (the deploy_code receipt). Above the source,
  * what the code reads and calls, found by reading it: the secrets it reads as
- * ctx.env.NAME (one that isn't set is said, with the way to Secrets) and the
+ * process.env.NAME in an HTTP function or ctx.env.NAME in any other (one that
+ * isn't set is said, with the way to Secrets) and the
  * providers it calls as ctx.integrations.<name> (one that isn't connected is
  * said, with the way to Integrations). A name the code computes is missed;
  * the lines say "found in code" by being plain facts about the text.
@@ -19,7 +20,7 @@ import { CopyButton, StatusGlyph } from '@/components/inspector/kit'
 import { FOCUS, FOCUS_INSET, RULE, WELL } from '@/components/console/tokens'
 import { integrationCatalog } from '@/components/hub/integration-catalog'
 import { integrationAccessors, providersForAccessor } from '@/components/hub/integration-calls'
-import { envReads, shortHash, type AiFunction } from './model'
+import { envAccessor, envReads, shortHash, type AiFunction } from './model'
 
 const LINK = `rounded-[3px] underline decoration-white/25 underline-offset-[3px] transition-colors duration-150 hover:decoration-white/60 ${FOCUS}`
 
@@ -54,6 +55,7 @@ export function CodeView({
   }, [code])
 
   const reads = useMemo(() => envReads(code), [code])
+  const accessor = useMemo(() => envAccessor(code), [code])
   const calls = useMemo(() => integrationAccessors(code), [code])
   const connected = useConnectedProviders(projectId, calls.length > 0)
   const names = useMemo(() => providerNames(), [])
@@ -96,7 +98,7 @@ export function CodeView({
                 const missing = secretNames !== null && !secretNames.includes(name)
                 return (
                   <span key={name} className="inline-flex items-center gap-[8px]">
-                    <code className="font-mono text-[12px] text-zinc-300">ctx.env.{name}</code>
+                    <code className="font-mono text-[12px] text-zinc-300">{accessor}.{name}</code>
                     {missing && (
                       <button type="button" onClick={onOpenSecrets} className={`inline-flex items-center gap-[6px] font-medium text-zinc-50 ${LINK}`}>
                         <StatusGlyph state="waiting" label="Missing" />

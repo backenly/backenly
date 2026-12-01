@@ -517,7 +517,7 @@ export const TOOL_CAPABILITIES: Capability[] = [
   {
     id: 'set_env_var',
     name: 'Save a per-project env var',
-    what: 'Save an encrypted secret (AES-256-GCM at rest). Available to AI functions on next invocation as ctx.env.<KEY>. UPPER_SNAKE_CASE keys only.',
+    what: 'Save an encrypted secret (AES-256-GCM at rest). Available to functions on their next run: process.env.<KEY> in an HTTP function, ctx.env.<KEY> in any other. UPPER_SNAKE_CASE keys only.',
     tool: 'set_env_var',
   },
   {
@@ -529,7 +529,7 @@ export const TOOL_CAPABILITIES: Capability[] = [
   {
     id: 'delete_env_var',
     name: 'Delete a project env var (destructive)',
-    what: 'Permanently delete a saved env var. AI functions reading ctx.env.<KEY> will get undefined on next invocation. Confirmation required.',
+    what: 'Permanently delete a saved env var. Functions that read it (process.env.<KEY> in an HTTP function, ctx.env.<KEY> in any other) get undefined from their next run. Confirmation required.',
     tool: 'delete_env_var',
   },
 

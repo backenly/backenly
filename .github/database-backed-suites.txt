@@ -1713,6 +1713,13 @@ tests/integration/agent-connections-revocable.spec.ts
 # approval, finding and notification rows are the property, so it needs a real
 # Postgres.
 tests/integration/parked-approvals-visible.spec.ts
+# The agent's briefing names what can be restored: the latest published version
+# the Deploy page lists and the latest governed change, never the internal
+# schema-snapshot counter it once called "Latest restore point: v48 (16
+# tables)" beside a Deploy page showing v1 to v3 (production, 2026-12-01).
+# Real deployment, change and snapshot rows are the property, so it needs a
+# real Postgres.
+tests/integration/briefing-names-real-restore-points.spec.ts
 # A real data migration asked of backend_chat waits in the Review Queue as the
 # exact call, with the rows the executor's gate counted, and changes nothing;
 # approving the card runs exactly the parked operations, once; no argument the
