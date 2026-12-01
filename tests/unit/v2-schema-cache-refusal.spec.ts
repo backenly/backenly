@@ -109,7 +109,7 @@ function send(method: string, path: string, body?: unknown): { answered: Promise
 let random: jest.SpyInstance
 beforeEach(() => {
   jest.useFakeTimers()
-  // No jitter: the waits are exactly 250, 500 and 1000 ms.
+  // No jitter: each wait is exactly 100 ms.
   random = jest.spyOn(Math, 'random').mockReturnValue(0.5)
 })
 afterEach(() => {
@@ -124,7 +124,7 @@ describe('/api/v2 while PostgREST reloads its schema cache (PGRST002)', () => {
       { status: 200, body: [{ id: 1, name: 'ready' }] },
     ])
     const { answered, res } = send('GET', `/${PROJECT}/orders?select=*`)
-    await jest.advanceTimersByTimeAsync(249)
+    await jest.advanceTimersByTimeAsync(99)
     expect(global.fetch).toHaveBeenCalledTimes(1)
     expect(res.status).toBe(0)
     await jest.advanceTimersByTimeAsync(1)
@@ -146,7 +146,7 @@ describe('/api/v2 while PostgREST reloads its schema cache (PGRST002)', () => {
       { status: 201, body: [{ id: 9, name: 'x' }] },
     ])
     const { answered } = send('POST', `/${PROJECT}/orders`, { name: 'x' })
-    await jest.advanceTimersByTimeAsync(250)
+    await jest.advanceTimersByTimeAsync(100)
     const out = await answered
 
     const calls = (global.fetch as jest.Mock).mock.calls
@@ -160,13 +160,13 @@ describe('/api/v2 while PostgREST reloads its schema cache (PGRST002)', () => {
   it('answers 503 in PostgREST\'s error shape with Retry-After: 1 once about 2 s pass', async () => {
     upstreamAnswers([{ status: 503, body: REFUSAL }])
     const { answered, res } = send('DELETE', `/${PROJECT}/orders/7`)
-    await jest.advanceTimersByTimeAsync(1_749)
-    expect(global.fetch).toHaveBeenCalledTimes(3)
+    await jest.advanceTimersByTimeAsync(1_999)
+    expect(global.fetch).toHaveBeenCalledTimes(20)
     expect(res.status).toBe(0)
     await jest.advanceTimersByTimeAsync(1)
     const out = await answered
 
-    expect(global.fetch).toHaveBeenCalledTimes(4)
+    expect(global.fetch).toHaveBeenCalledTimes(21)
     expect(out.status).toBe(503)
     expect(out.headers['retry-after']).toBe('1')
     expect(out.json).toEqual({
