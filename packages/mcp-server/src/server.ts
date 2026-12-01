@@ -39,6 +39,25 @@ import { shapeToolResult, type McpToolResult } from './result.js'
 import { getPackageVersion } from './version.js'
 
 /**
+ * What a refused key is told: Backenly's own code and reason, which say
+ * whether the key was never issued or revoked, has expired, is an SDK key,
+ * or was issued by someone no longer an admin. This used to say "It is
+ * invalid, revoked, or scoped to a different project" whatever the server
+ * said, so an owner with an old entry for another folder's project could not
+ * tell which (production, 2026-12-01).
+ */
+export function refusedKeyText(err: BackenlyHttpError): string {
+  const reason = typeof err.body?.error === 'string' && err.body.error.trim() ? err.body.error.trim() : null
+  return (
+    `Backenly rejected the API key (HTTP ${err.status}${err.code ? `, ${err.code}` : ''}). ` +
+    `${reason ?? 'It is not a key this Backenly has.'}\n` +
+    'An MCP host can keep one Backenly entry per folder (Claude Code keeps them in ~/.claude.json); check this ' +
+    "is the entry for this project. A working connection is on your project's Connect → Agents tab: " +
+    'https://backenly.com/app. Connecting through the browser keeps the key off the command line.'
+  )
+}
+
+/**
  * The resources served when the manifest does not list them: a server older
  * than manifest 1.1.0, or a boot that could not reach Backenly. Each reads
  * through a side-effect free tool.
@@ -151,10 +170,7 @@ export async function startServer(overrides: ConfigOverrides = {}) {
     log(`connected to Backenly — project ${projectLabel} (${health.toolCount} tools available)`)
   } catch (err) {
     if (err instanceof BackenlyHttpError && err.isAuthFailure) {
-      log(
-        `Backenly rejected the API key (HTTP ${err.status}). It is invalid, revoked, or scoped to a different project.\n` +
-          `Re-copy the install command from your project's Connect → Agents tab: https://backenly.com/app`,
-      )
+      log(refusedKeyText(err))
       process.exit(1)
     }
     // Transient — log and carry on degraded. Tools still resolve once reachable.
@@ -181,10 +197,7 @@ export async function startServer(overrides: ConfigOverrides = {}) {
     adopt(await client.manifest())
   } catch (err) {
     if (err instanceof BackenlyHttpError && err.isAuthFailure) {
-      log(
-        `Backenly rejected the API key (HTTP ${err.status}).\n` +
-          `Re-copy the install command from your project's Connect → Agents tab: https://backenly.com/app`,
-      )
+      log(refusedKeyText(err))
       process.exit(1)
     }
     const msg = err instanceof Error ? err.message : String(err)
@@ -295,10 +308,7 @@ export async function startServer(overrides: ConfigOverrides = {}) {
         await serving?.sendToolListChanged().catch(() => {})
       } catch (err) {
         if (err instanceof BackenlyHttpError && err.isAuthFailure) {
-          log(
-            `Backenly rejected the API key (HTTP ${err.status}) while loading the tool catalog. ` +
-              `Re-copy the install command from your project's Connect → Agents tab.`,
-          )
+          log(`while loading the tool catalog: ${refusedKeyText(err)}`)
           return
         }
         recoverCatalog(attempt + 1)

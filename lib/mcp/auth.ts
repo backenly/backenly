@@ -76,11 +76,34 @@ function issuerRefusal(credential: 'key' | 'connection'): McpAuthResult {
   }
 }
 
+/** The characters of a key the dashboard lists it by (app/api/projects/[id]/mcp/keys, keyPrefix). */
+const LISTED_PREFIX_LENGTH = 16
+
+/**
+ * What a key Backenly does not have is told. A revoked key's row is deleted
+ * (revocation is the row's absence), so revoked, never issued, and belonging
+ * to a project since deleted cannot be told apart here; the key's own first
+ * characters, which the dashboard lists every key by, let its holder find
+ * which it is. They are echoed only to the caller who sent them. An MCP host
+ * keeps one entry per folder, and an old entry for another project was the
+ * case in production (2026-12-01).
+ */
+export function unknownKeyMessage(rawKey: string): string {
+  const shown = /^[A-Za-z0-9_]+$/.test(rawKey.slice(0, LISTED_PREFIX_LENGTH)) ? rawKey.slice(0, LISTED_PREFIX_LENGTH) : null
+  return (
+    `This MCP key${shown ? ` (${shown}…)` : ''} is not one Backenly has: it was never issued, it was revoked, or its ` +
+    'project was deleted. Compare it with the keys listed under your project → Connect → Agents. An MCP host can keep ' +
+    'one Backenly entry per folder, so it may be another project\'s. Connect again from Connect → Agents; connecting ' +
+    'through the browser keeps a key off the command line.'
+  )
+}
+
 /**
  * Validate an `x-api-key` header on an MCP endpoint.
  *
  *   - 401 NO_AUTH          — header missing
- *   - 401 INVALID_KEY      — key not found / expired
+ *   - 401 INVALID_KEY      — key not found (never issued, revoked, or its project deleted)
+ *   - 401 KEY_EXPIRED      — key past its expiry
  *   - 403 WRONG_SCOPE      — scope is "runtime", not "mcp". User pasted their
  *                            SDK key into the MCP server.
  *   - 401 ISSUER_NOT_ADMIN — whoever issued the key is no longer a project ADMIN
@@ -126,9 +149,7 @@ export async function authenticateMcp(request: NextRequest): Promise<McpAuthResu
       success: false,
       status: 401,
       code: 'INVALID_KEY',
-      error:
-        'This MCP key is not recognised. It may have been revoked from the dashboard. ' +
-        'Generate a new MCP key in the Backenly dashboard under your project → Connect → Agents.',
+      error: unknownKeyMessage(rawKey),
     }
   }
 
