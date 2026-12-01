@@ -369,6 +369,35 @@ describe('building on a branch', () => {
     expect(r.body.error).toContain('There is no table ghosts in this project, so add_rls cannot run. Nothing was changed.')
   }, 60_000)
 
+  // backend_chat building on its own branch saves a rule for a table only the
+  // branch has for after the merge. A rule on a production table whose EXISTS
+  // reads a branch-only table is saved the same way, rather than refused with
+  // a merge call backend_chat does not make itself.
+  it('saves a backend_chat rule whose EXISTS reads a table only its branch has for after the merge', async () => {
+    const asked: string[] = []
+    const saved: unknown[] = []
+    const buildBranch = {
+      onlyOnBranch: async (table: string) => {
+        asked.push(table)
+        return table === 'invoices'
+      },
+      defer: (step: unknown) => {
+        saved.push(step)
+        return { ok: true as const, summary: 'Saved for after the merge.', data: {} }
+      },
+    }
+    const before = await mainPolicies('orders')
+    const r = await dispatchTool(
+      'set_rls',
+      { tableName: 'orders', select: `EXISTS (SELECT 1 FROM invoices i WHERE i.user_id = orders.user_id AND i.user_id::text = ${SUB})` },
+      { projectId, userId: ownerId, agentSurface: true, buildBranch: buildBranch as any, createdThisTurn: new Set<string>() },
+    )
+    expect(r).toMatchObject({ ok: true, summary: 'Saved for after the merge.' })
+    expect(asked).toEqual(['orders', 'invoices'])
+    expect(saved).toHaveLength(1)
+    expect(await mainPolicies('orders')).toEqual(before)
+  }, 60_000)
+
   it('parks an agent merge for a human, changing nothing yet', async () => {
     const r = await call('branch', { action: 'merge', branchId })
     expect(r.body.ok).toBe(true)

@@ -2397,10 +2397,16 @@ export async function dispatchTool(
     }
     // A step on a table only the turn's branch has cannot run on production
     // before the merge brings the table there: it is saved to run after it.
+    // So is a rule whose EXISTS reads such a table, even when the table it
+    // secures is on production already.
     if (ctx.buildBranch && typeof args.tableName === 'string' && args.tableName) {
       const { AFTER_MERGE_TOOLS } = await import('@/lib/branches/build-branch')
-      if (AFTER_MERGE_TOOLS.has(name) && (await isProductionProtected(ctx.projectId)) && (await ctx.buildBranch.onlyOnBranch(args.tableName))) {
-        return ctx.buildBranch.defer({ label: title, tool: name, args })
+      if (AFTER_MERGE_TOOLS.has(name) && (await isProductionProtected(ctx.projectId))) {
+        const { tablesReadByExists, rulePredicates } = await import('@/lib/branches/unmerged-tables')
+        const needed = [args.tableName, ...(RULE_TOOLS.has(name) ? tablesReadByExists(rulePredicates(args)) : [])]
+        for (const table of needed) {
+          if (await ctx.buildBranch.onlyOnBranch(table)) return ctx.buildBranch.defer({ label: title, tool: name, args })
+        }
       }
     }
   }
