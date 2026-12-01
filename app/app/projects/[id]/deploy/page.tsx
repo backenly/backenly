@@ -34,7 +34,7 @@ import { formatTime } from '@/components/console/format'
 import { ErrorRow } from '@/components/console/states'
 import { EmptyLine, Fact, Facts, Panel, Row, RowList, RowSkeleton, ROW_TEXT, ROW_TITLE, Section } from '@/components/autonomy/rows'
 import { publishFact } from '@/components/deploy/publish-fact'
-import { checkName, fixPageFor, readinessSummary, stopsPublish } from '@/components/deploy/readiness-headline'
+import { checkLines, checkName, fixPageFor, readinessSummary, stopsPublish } from '@/components/deploy/readiness-headline'
 
 type ProjectStatus = 'PRIVATE' | 'DEPLOYING' | 'LIVE' | 'FAILED'
 
@@ -548,8 +548,10 @@ export default function DeployPage() {
   const checkRow = (c: ReadinessCheck) => {
     const stops = stopsPublish(c)
     const page = fixPageFor(c.id)
-    // What failed, in the checker's own lines ("✗ RLS isolation: …"), when it says more than the message.
-    const failedLines = c.details.filter((d) => d.trim().startsWith('✗')).map((d) => d.trim().replace(/^✗\s*/, '')).slice(0, 6)
+    // What failed, in the checker's own lines ("✗ RLS isolation: …"), then what
+    // it warns of (a check that could not run) and what did not apply, so every
+    // part the message counts is on the row.
+    const lines = checkLines(c.details)
     return (
       <Row
         key={c.id}
@@ -566,11 +568,20 @@ export default function DeployPage() {
         }
       >
         <p className={ROW_TEXT}>{c.message}</p>
-        {failedLines.length > 0 && (
+        {lines.failed.length + lines.warnings.length > 0 && (
           <ul className="mt-[6px] space-y-[2px] text-[12.5px] leading-[18px] text-zinc-400">
-            {failedLines.map((line) => (
+            {[...lines.failed, ...lines.warnings].map((line) => (
               <li key={line} className="[overflow-wrap:anywhere]">
                 {line}
+              </li>
+            ))}
+          </ul>
+        )}
+        {lines.notApplicable.length > 0 && (
+          <ul aria-label="Did not apply" className="mt-[6px] space-y-[2px] text-[12.5px] leading-[18px] text-faint">
+            {lines.notApplicable.map((line) => (
+              <li key={line} className="[overflow-wrap:anywhere]">
+                Did not apply · {line}
               </li>
             ))}
           </ul>

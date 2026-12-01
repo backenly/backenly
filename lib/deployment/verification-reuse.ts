@@ -12,8 +12,10 @@
  * A result is reused while the project's latest governed change is still the
  * one it was taken after, and for at most five minutes. Every change to the
  * backend is a governed change, so a new one means a new run. Requests that
- * arrive together share one run. Go-live, an explicit fix and an agent's
- * readiness check still run the verifier themselves.
+ * arrive together share one run. An agent's readiness read reuses it too,
+ * unless it asks for a re-run; a read-only key's read only ever reuses it.
+ * Go-live, an explicit fix and an agent's re-run verify afresh, and their
+ * result is kept for the reads that follow.
  */
 
 import { prisma } from '@/lib/db/prisma'
@@ -41,13 +43,14 @@ async function backendVersion(projectId: string): Promise<string> {
   return latest ? `${latest.seq}:${latest.status}` : 'none'
 }
 
-export async function recentBehavioralVerification(projectId: string): Promise<BehavioralVerificationResult> {
-  const version = await backendVersion(projectId)
+/** The kept result while it still covers the backend as it is now. */
+function stillCurrent(projectId: string, version: string): Kept | null {
   const hit = kept.get(projectId)
-  if (hit && hit.version === version && Date.now() - hit.startedAt < VERIFICATION_REUSE_MS) return hit.result
+  return hit && hit.version === version && Date.now() - hit.startedAt < VERIFICATION_REUSE_MS ? hit : null
+}
 
-  // Kept before anything else is awaited, so a request arriving meanwhile
-  // shares this run instead of starting its own.
+/** Start a run and keep it, so a read arriving meanwhile shares it instead of starting its own. */
+function startRun(projectId: string, version: string): Promise<BehavioralVerificationResult> {
   const result = import('@/lib/ai/behavioral-verifier').then(({ runBehavioralVerification }) =>
     runBehavioralVerification(projectId),
   )
@@ -62,6 +65,32 @@ export async function recentBehavioralVerification(projectId: string): Promise<B
     if (kept.get(projectId)?.result === result) kept.delete(projectId)
   })
   return result
+}
+
+export async function recentBehavioralVerification(projectId: string): Promise<BehavioralVerificationResult> {
+  const version = await backendVersion(projectId)
+  return stillCurrent(projectId, version)?.result ?? startRun(projectId, version)
+}
+
+/**
+ * A run now, whatever is kept (a deploy, a fix, an agent's rerun), kept for
+ * the reads that follow: a read-only key, which never starts a run, then gets
+ * the result of the one that was asked for.
+ */
+export async function freshBehavioralVerification(projectId: string): Promise<BehavioralVerificationResult> {
+  return startRun(projectId, await backendVersion(projectId))
+}
+
+/**
+ * The kept result while it still covers the backend as it is now, and null
+ * otherwise: never a run of its own. For a caller that must change nothing
+ * (a read-only key), because a run writes test rows, rolled back, and signs a
+ * test user up. A run another request started and has not finished is waited
+ * for; one that fails gives null.
+ */
+export async function keptBehavioralVerification(projectId: string): Promise<BehavioralVerificationResult | null> {
+  const hit = stillCurrent(projectId, await backendVersion(projectId))
+  return hit ? hit.result.catch(() => null) : null
 }
 
 /** For tests: forget every kept result. */

@@ -704,8 +704,15 @@ async function handleCall(request: NextRequest, auth: McpGuardAuth, startedAt: n
   // contract and is offered to read-only keys. So a readiness call over MCP
   // fixes nothing unless a read-write key asks for `autoFix: true` in so many
   // words.
+  //
+  // Nor does a read-only key start a run of the behavioral checks, which
+  // writes test rows (rolled back) and signs a test user up: it gets the latest
+  // run's result or the check reported as not run. The executor is told so
+  // from the key (keyReadOnly in the dispatch context, below), never from an
+  // argument; `rerun` is cleared here as well, so the call reads as what runs.
   if (dispatchName === 'get_readiness') {
     dispatchArgs.autoFix = dispatchArgs.autoFix === true && !auth.readOnly
+    dispatchArgs.rerun = dispatchArgs.rerun === true && !auth.readOnly
   }
 
   // Runtime data tools (db_query/insert/update/delete) live in the catalog but
