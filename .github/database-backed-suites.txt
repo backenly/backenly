@@ -2215,6 +2215,12 @@ tests/integration/storage-shows-who-uploaded.spec.ts
 # are active against the limit with merged ones counted apart. Real schemas,
 # real branch engine; PostgREST registration stubbed.
 tests/integration/branch-limit-holds.spec.ts
+# Preview branches are named as git branches are: feature/owner-availability-blocks
+# is created with a schema of its own holding the clone, git's own refusals
+# are kept, and two short names that differ only by - and _ are told apart by
+# name before any clone starts (production, 2026-12-01). Real schemas, real
+# branch engine; PostgREST registration stubbed.
+tests/integration/branch-names-like-git.spec.ts
 
 # A preview key ends with its branch: merging or discarding a branch expires
 # its keys (and no other key), and the agent's key list says which keys ended

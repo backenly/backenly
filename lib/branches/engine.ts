@@ -134,6 +134,19 @@ async function cutBranch(projectId: string, userId: string, name: string, option
 
   const mainSchema = `workspace_${projectId}`
   const schemaName = branchSchemaName(projectId, name)
+  // Two short names that differ only by - and _ write the same identifier
+  // (branchSchemaName). Said here, by name, rather than as CREATE SCHEMA's
+  // "already exists" from the middle of the clone.
+  const sameSchema = await prisma.workspaceBranch.findFirst({
+    where: { projectId, schemaName, status: 'active' },
+    select: { name: true },
+  })
+  if (sameSchema) {
+    return {
+      ok: false as const,
+      error: `"${name}" would share its database schema with the open branch "${sameSchema.name}". Pick a name that differs by more than - and _.`,
+    }
+  }
   const main = await readWorkspaceSchema(projectId)
   // Main as it was when the branch was cut. A merge compares main now against
   // this, so a change made on main since is told apart from one made here.
