@@ -331,6 +331,9 @@ const READ_ONLY_WHEN: Partial<Record<ToolName, (args: Record<string, unknown>) =
   run_data_migration: (a) => TOOL_TO_ACTION.run_data_migration(a).params.dryRun === true,
   // Readiness changes nothing unless fixing is asked for, and then it can
   // install RLS policies, generate the JWT secret and switch functions off.
+  // A re-run of its checks is still a read: what it writes is rolled back and
+  // its test user removed, and it leaves no change for the turn to verify. A
+  // read-only key cannot ask for one (app/api/mcp/tool/route.ts).
   get_readiness: (a) => TOOL_TO_ACTION.get_readiness(a).params.autoFix !== true,
 }
 
@@ -1419,8 +1422,11 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
       deploymentId: { type: 'string', description: 'Specific deployment id to roll back to.' },
     }),
   fn('get_readiness',
-    'Read the production-readiness scorecard for this project (0-100). Returns blockers, warnings, and auto-fixable items. Call before trigger_deploy so you can tell the user exactly what is missing.',
-    { autoFix: { type: 'boolean', description: 'Apply the safe fixes (owner RLS where an owner is clear, the project JWT secret, the auth flag, switching off placeholder functions with live triggers). Default false: a readiness read changes nothing.' } }),
+    'Read the production-readiness scorecard for this project (0-100). Returns blockers, warnings, and auto-fixable items. Call before trigger_deploy so you can tell the user exactly what is missing. The behavioral checks are reported from their latest run while it still covers the backend as it is now (at most five minutes old, no change since); otherwise, or with rerun, they run now. A run writes test rows inside transactions that are always rolled back and signs one test user up through the project\'s /auth/signup, removed again afterwards; a read-only key never starts one.',
+    {
+      autoFix: { type: 'boolean', description: 'Apply the safe fixes (owner RLS where an owner is clear, the project JWT secret, the auth flag, switching off placeholder functions with live triggers), and run the checks afresh. Default false: a readiness read changes nothing.' },
+      rerun: { type: 'boolean', description: 'Run the behavioral checks now instead of reporting their latest run. Default false. A read-only key cannot: it gets the latest run.' },
+    }),
   fn('set_env_var',
     'Save an encrypted env var for this project. Available to AI functions as ctx.env.<KEY>. Keys must be UPPER_SNAKE_CASE. Values are encrypted at rest (AES-256-GCM). Use for third-party secrets the user has (STRIPE_WEBHOOK_SECRET, RESEND_API_KEY, etc). Do NOT use for first-party platform secrets (JWT_SECRET, DATABASE_URL).',
     {
@@ -2030,7 +2036,10 @@ export const TOOL_TO_ACTION: Record<string, (args: any) => AIAction> = {
   // Publish / Deploy
   trigger_deploy: () => ({ action: 'TRIGGER_DEPLOY', params: {} }),
   rollback_deploy: (a) => ({ action: 'ROLLBACK_DEPLOY', params: { version: a.version, deploymentId: a.deploymentId } }),
-  get_readiness: (a) => ({ action: 'GET_READINESS', params: { autoFix: a.autoFix === true } }),
+  get_readiness: (a) => ({
+    action: 'GET_READINESS',
+    params: { autoFix: a.autoFix === true, rerun: a.rerun === true, recentOnly: a.recentOnly === true },
+  }),
   set_env_var: (a) => ({ action: 'SET_ENV_VAR', params: { key: a.key, value: a.value, description: a.description } }),
   list_env_vars: () => ({ action: 'LIST_ENV_VARS', params: {} }),
   delete_env_var: (a) => ({ action: 'DELETE_ENV_VAR', params: { key: a.key } }),
@@ -4265,7 +4274,12 @@ export function humanTitle(name: string, args: Record<string, unknown>): string 
     case 'rollback_deploy': return args.version ? `Restoring the backend to v${args.version}` : 'Restoring the backend to a published version'
     case 'list_schema_changes': return 'Reading the change history'
     case 'revert_schema_change': return 'Restoring the state before a change'
-    case 'get_readiness': return isReadOnlyCall(name, args) ? 'Reading deploy readiness' : 'Applying the safe readiness fixes'
+    case 'get_readiness':
+      return !isReadOnlyCall(name, args)
+        ? 'Applying the safe readiness fixes'
+        : args.rerun === true
+          ? 'Running the readiness checks again'
+          : 'Reading deploy readiness'
     case 'set_env_var': return `Saving env var ${args.key ?? ''}`.trim()
     case 'list_env_vars': return 'Listing project env vars'
     case 'delete_env_var': return `Deleting env var ${args.key ?? ''}`.trim()

@@ -59,7 +59,9 @@ describe('readiness over MCP', () => {
   it('fixes nothing when read through read_backend_state', async () => {
     const res = await call('read_backend_state', { section: 'readiness' })
     expect(res.status).toBe(200)
-    expect(mockDispatched).toEqual([{ name: 'get_readiness', args: { autoFix: false } }])
+    expect(mockDispatched).toEqual([
+      { name: 'get_readiness', args: { autoFix: false, rerun: false, recentOnly: false } },
+    ])
   })
 
   it('fixes nothing from a read-only key, even when asked to', async () => {
@@ -73,5 +75,37 @@ describe('readiness over MCP', () => {
     await call('get_readiness', { autoFix: true })
     await call('get_readiness', {})
     expect(mockDispatched.map((d) => d.args.autoFix)).toEqual([true, false])
+  })
+
+  // Production, 2026-12-01: a readiness read re-ran the behavioral checks,
+  // which write test rows (rolled back) and sign a test user up through the
+  // project's own /auth/signup, while the docs promised a read-only key's read
+  // never changes anything.
+  it('never starts a run of the behavioral checks from a read-only key, even when asked to', async () => {
+    mockReadOnly = true
+    await call('read_backend_state', { section: 'readiness' })
+    await call('get_readiness', { rerun: true })
+    expect(mockDispatched.map((d) => ({ rerun: d.args.rerun, recentOnly: d.args.recentOnly }))).toEqual([
+      { rerun: false, recentOnly: true },
+      { rerun: false, recentOnly: true },
+    ])
+  })
+
+  it('runs the checks again only when a read-write key asks', async () => {
+    await call('get_readiness', { rerun: true })
+    await call('get_readiness', {})
+    expect(mockDispatched.map((d) => ({ rerun: d.args.rerun, recentOnly: d.args.recentOnly }))).toEqual([
+      { rerun: true, recentOnly: false },
+      { rerun: false, recentOnly: false },
+    ])
+  })
+
+  it("leaves recentOnly to the key: an agent that sends it is refused, whichever key it holds", async () => {
+    for (const readOnly of [false, true]) {
+      mockReadOnly = readOnly
+      const res = await call('get_readiness', { recentOnly: !readOnly })
+      expect({ readOnly, status: res.status }).toEqual({ readOnly, status: 400 })
+    }
+    expect(mockDispatched).toEqual([])
   })
 })

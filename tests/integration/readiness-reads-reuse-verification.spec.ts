@@ -44,6 +44,8 @@ import { closeChangeLockPool } from '@/lib/changes/lock'
 import { ensureAuthUsersTable } from '@/lib/services/end-user-auth-table'
 import { generateToken } from '@/lib/auth/jwt'
 import { forgetBehavioralVerifications, VERIFICATION_REUSE_MS } from '@/lib/deployment/verification-reuse'
+import { BEHAVIORAL_NOT_RUN_FOR_READ } from '@/lib/deployment/readiness-scorer'
+import { executeAction } from '@/lib/ai/minimal-executor'
 import { GET as buildStatus } from '@/app/api/projects/[id]/build-status/route'
 import { GET as readReadiness, POST as fixReadiness } from '@/app/api/projects/[id]/readiness/route'
 
@@ -183,5 +185,45 @@ describe('what verifies afresh', () => {
     expect(runs).toHaveBeenCalledTimes(1)
     await deployPage('POST')
     expect(runs).toHaveBeenCalledTimes(2)
+  }, 180_000)
+})
+
+// Production, 2026-12-01: an agent's readiness read, documented as "a read",
+// re-ran the behavioral checks, which write test rows (rolled back) and sign
+// a test user up through the project's own /auth/signup. A read now reports
+// the latest run; a read-only key never starts one.
+describe("an agent's readiness read", () => {
+  /** The agent's readiness, as the executor serves it (the MCP route sets recentOnly from the key). */
+  async function agentRead(params: Record<string, unknown>): Promise<any> {
+    const out = await executeAction({ action: 'GET_READINESS', params } as any, projectId, undefined, 0, undefined, false)
+    expect(out.success).toBe(true)
+    return (out.data as any).report
+  }
+  const testUsers = async () =>
+    (await prisma.$queryRawUnsafe<Array<{ n: number }>>(`SELECT count(*)::int AS n FROM "${schema}".users WHERE email LIKE '%.internal'`))[0].n
+
+  it('reports the latest run, and runs the checks again only when asked', async () => {
+    await deployPage()
+    expect(runs).toHaveBeenCalledTimes(1)
+    expect(behavioral(await agentRead({}))).toMatchObject({ status: 'pass' })
+    expect(runs).toHaveBeenCalledTimes(1)
+    await agentRead({ rerun: true })
+    expect(runs).toHaveBeenCalledTimes(2)
+  }, 180_000)
+
+  it('from a read-only key, never starts a run: with none recent it says the check was not run', async () => {
+    const report = await agentRead({ recentOnly: true })
+    expect(runs).not.toHaveBeenCalled()
+    expect(behavioral(report)).toMatchObject({ status: 'skip', severity: 'warning', message: BEHAVIORAL_NOT_RUN_FOR_READ })
+    expect(await testUsers()).toBe(0)
+  }, 180_000)
+
+  it('from a read-only key, gets a recent run, the one an agent asked for included', async () => {
+    await agentRead({ rerun: true })
+    expect(runs).toHaveBeenCalledTimes(1)
+    expect(behavioral(await agentRead({ recentOnly: true }))).toMatchObject({ status: 'pass' })
+    // And the Deploy page reuses it too: a fresh run is kept for the reads that follow.
+    expect(behavioral(await deployPage())).toMatchObject({ status: 'pass' })
+    expect(runs).toHaveBeenCalledTimes(1)
   }, 180_000)
 })

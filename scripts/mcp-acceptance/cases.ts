@@ -267,7 +267,7 @@ export const ACCEPTANCE_CASES: AcceptanceCase[] = [
   ) },
 
   // ── Deploy ─────────────────────────────────────────────────────────────────
-  { id: 'DEPLOY-READINESS', area: 'Deploy', title: 'readiness is a read, even when asked to fix', evidence: unit('mcp-readiness-is-a-read.spec.ts', 'fixes nothing when read through read_backend_state', 'fixes nothing from a read-only key, even when asked to') },
+  { id: 'DEPLOY-READINESS', area: 'Deploy', title: 'readiness is a read, even when asked to fix', evidence: unit('mcp-readiness-is-a-read.spec.ts', 'fixes nothing when read through read_backend_state', 'fixes nothing from a read-only key, even when asked to', 'never starts a run of the behavioral checks from a read-only key, even when asked to') },
   { id: 'DEPLOY-READINESS-DB', area: 'Deploy', title: 'readiness changes nothing in the database', evidence: golden('reads readiness without changing anything, even from a read-only key') },
   { id: 'DEPLOY-REQUEST', area: 'Deploy', title: 'a deploy waits for a human, and a read-only key cannot ask', evidence: golden('asks a human before it deploys, and the read-only key cannot even ask') },
   { id: 'DEPLOY-STATUS-HISTORY', area: 'Deploy', title: 'status and history', evidence: ops('says plainly that nothing is published yet', 'lists published versions newest first') },

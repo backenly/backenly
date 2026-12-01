@@ -34,7 +34,18 @@ beforeEach(() => {
 describe('get_readiness through the brain', () => {
   it('reaches the executor as a read when the model passes nothing', async () => {
     await dispatchTool('get_readiness', {}, ctx)
-    expect(mockExecuted).toEqual([{ action: 'GET_READINESS', params: { autoFix: false } }])
+    expect(mockExecuted).toEqual([{ action: 'GET_READINESS', params: { autoFix: false, rerun: false, recentOnly: false } }])
+  })
+
+  // Production, 2026-12-01: an agent's readiness read, documented as a read,
+  // re-ran the live checks, a test sign-up through the project's own
+  // /auth/signup among them. A read now reports the latest run.
+  it('runs the behavioral checks again only when asked for in so many words, and counts that as a read', async () => {
+    for (const rerun of [true, false, 'true', 1]) await dispatchTool('get_readiness', { rerun }, ctx)
+    expect(mockExecuted.map((e) => e.params.rerun)).toEqual([true, false, false, false])
+    // What a re-run writes is rolled back and its test user removed: no change
+    // for the turn to count or verify.
+    expect(isMutationCall('get_readiness', { rerun: true })).toBe(false)
   })
 
   it('fixes only when asked for in so many words', async () => {

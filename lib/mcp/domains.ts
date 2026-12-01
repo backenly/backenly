@@ -244,7 +244,7 @@ export const DOMAIN_TOOLS: DomainTool[] = [
     actions: {
       status: { tool: 'get_deploy_status', gloss: 'the live version, when it shipped and its state' },
       history: { tool: 'list_deploy_versions', gloss: 'every published version and which one is serving' },
-      readiness: { tool: 'get_readiness', gloss: 'the 0-100 readiness score with blockers; fixes nothing unless autoFix is true', brief: 'fixes nothing unless autoFix', readBrief: '' },
+      readiness: { tool: 'get_readiness', gloss: 'the 0-100 readiness score with blockers, its behavioral checks from their latest run unless rerun is true; fixes nothing unless autoFix is true', brief: 'fixes nothing unless autoFix', readBrief: '' },
       deploy: { tool: 'trigger_deploy', gloss: 'publish the current backend' },
       rollback: { tool: 'rollback_deploy', gloss: 'ask to restore the backend to a published version (version or deploymentId); a person approves Backenly\'s list of the changes it would undo, and approving undoes them, newest first', brief: 'to a published version (version or deploymentId)' },
       changes: { tool: 'list_schema_changes', gloss: 'every schema change to production, newest first: its changeId, who made it, what it did, whether it was verified, and whether the state before it can be restored', brief: 'schema changes, with their changeId' },

@@ -13,14 +13,16 @@ Call as `deploy { action: "<action>", … }`.
 | --- | --- | --- | --- | --- |
 | `status` | the live version, when it shipped and its state | nothing | yes | no |
 | `history` | every published version and which one is serving | nothing | yes | no |
-| `readiness` | the 0-100 readiness score with blockers; fixes nothing unless autoFix is true | nothing | yes | no |
+| `readiness` | the 0-100 readiness score with blockers, its behavioral checks from their latest run unless rerun is true; fixes nothing unless autoFix is true | nothing | yes | no |
 | `deploy` | publish the current backend | nothing | no | waits for a human |
 | `rollback` | ask to restore the backend to a published version (version or deploymentId); a person approves Backenly's list of the changes it would undo, and approving undoes them, newest first | nothing | no | waits for a human |
 | `changes` | every schema change to production, newest first: its changeId, who made it, what it did, whether it was verified, and whether the state before it can be restored | nothing | yes | no |
 | `revert_change` | ask to restore the state before one change (changeId); a person approves it, and data written since is never dropped silently | `changeId` | no | waits for a human |
 <!-- end generated -->
 
-- `readiness` reports what stands between the project and a working deploy. It is a read and fixes nothing, unless a read-write key passes `autoFix: true`; a read-only key's readiness read never changes anything. It counts the problems the self-healing loop found and nothing has fixed or dismissed: a critical one blocks a deploy, and a warning is reported without blocking.
+- `readiness` reports what stands between the project and a working deploy. It fixes nothing unless a read-write key passes `autoFix: true`. It counts the problems the self-healing loop found and nothing has fixed or dismissed: a critical one blocks a deploy, and a warning is reported without blocking.
+- Its behavioral checks (CRUD, auth, row-level security, row-event functions, webhook signatures, the live HTTP API) are reported from their latest run while that run still covers the backend as it is now: at most five minutes old, with no change since. Otherwise, or when a read-write key passes `rerun: true`, they run now. A run is not a pure read: it writes test rows inside transactions that are always rolled back (sequence values it takes are not given back), and it signs one test user up through your project's own `/auth/signup`, removed again afterwards. A read-only key never starts a run, so its readiness read never changes anything: it gets the latest run, or the behavioral check reported as not run.
+- A check that could not get a database connection in time is reported as not run, never as failed: it says nothing about your backend, does not block a deploy, and runs again on the next readiness check.
 - `history` lists every published version and which one is serving.
 - `deploy` waits for a human's approval (see `autonomy`); the approved call runs exactly as you made it.
 - `rollback { version }` asks for the backend to be restored to that published version: every change made since it was published is undone, newest first, each checked before it runs, and the version is recorded as current. Backenly measures it first and queues its own list of those changes; a version that does not exist, or that nothing has changed since, is answered at once. A project admin approves exactly that list, and nothing runs if the history changed since. A change that would set aside data written since stops it there for the person to review. You can request it, never approve it.

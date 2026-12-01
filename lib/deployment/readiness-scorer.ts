@@ -59,13 +59,24 @@ export interface ReadinessOptions {
    */
   autoFix?: boolean
   /**
-   * When true, a behavioral verification of the backend as it is now (no
-   * governed change since, at most five minutes old) is reused instead of run
-   * again (lib/deployment/verification-reuse.ts). For the pages that show
-   * readiness; a deploy, a fix and an agent's check verify afresh.
+   * How the behavioral verification (CHECK 8) is had. A run is not a pure
+   * read: it writes test rows inside transactions that are always rolled back
+   * (taking sequence values it never gives back), and signs one test user up
+   * through the project's own /auth/signup, removed again afterwards.
+   *
+   *   'fresh'   run it now. The default, and always so with autoFix: a
+   *             deploy, a fix, and an agent that asks for a re-run.
+   *   'reuse'   the latest run's result while the backend is still the one it
+   *             verified (no governed change since, at most five minutes old,
+   *             lib/deployment/verification-reuse.ts), else run it now: the
+   *             pages that show readiness, and an agent's readiness read.
+   *   'recent'  the latest run's result as for 'reuse', else report the check
+   *             as not run, never starting one: a read-only key.
    */
-  reuseRecentVerification?: boolean
+  verification?: VerificationMode
 }
+
+export type VerificationMode = 'fresh' | 'reuse' | 'recent'
 
 // ─── Weights ──────────────────────────────────────────────────────────────────
 
@@ -81,7 +92,7 @@ export async function scoreReadiness(
   projectId: string,
   options: ReadinessOptions = {},
 ): Promise<ReadinessReport> {
-  const { autoFix = false, reuseRecentVerification = false } = options
+  const { autoFix = false, verification = 'fresh' } = options
 
   // Load everything we need in one round-trip
   // `apiDefs` was destructured here and never referenced again in this file —
@@ -131,7 +142,7 @@ export async function scoreReadiness(
     checkApiExposure(projectId),
     checkEndUserAuthTable(projectId, project),           // auth enabled → users table ready (or created on first sign-up)
     checkMonitoringBasics(projectId),
-    checkBehavioralVerification(projectId, reuseRecentVerification && !autoFix),
+    checkBehavioralVerification(projectId, autoFix ? 'fresh' : verification),
     checkSecurityAudit(projectId),          // #31/#7 security — blocks deploy on critical/high findings
     checkFunctionTriggers(projectId, autoFix), // signup functions must have auto-triggers; placeholders must be cleaned up
     checkOpenFindings(projectId),           // problems Backenly found and nothing has fixed or dismissed
@@ -781,13 +792,26 @@ export function behavioralReadiness(result: Pick<BehavioralVerificationResult, '
   }
 }
 
-async function checkBehavioralVerification(projectId: string, reuseRecent: boolean): Promise<ReadinessCheck> {
+/** What a read that may start no run says when no recent one covers the backend as it is now. */
+export const BEHAVIORAL_NOT_RUN_FOR_READ =
+  'Not run for this read: no run in the last five minutes covers the backend as it is now, and a run writes ' +
+  'test rows (rolled back) and signs one test user up, which a read-only key never causes. The Deploy page ' +
+  'runs it, and so does a read-write key with rerun: true.'
+
+async function checkBehavioralVerification(projectId: string, mode: VerificationMode): Promise<ReadinessCheck> {
   const base = BEHAVIORAL_BASE
 
   try {
-    const result = reuseRecent
-      ? await (await import('./verification-reuse')).recentBehavioralVerification(projectId)
-      : await (await import('@/lib/ai/behavioral-verifier')).runBehavioralVerification(projectId)
+    const reuse = await import('./verification-reuse')
+    const result =
+      mode === 'fresh'
+        ? await reuse.freshBehavioralVerification(projectId)
+        : mode === 'reuse'
+          ? await reuse.recentBehavioralVerification(projectId)
+          : await reuse.keptBehavioralVerification(projectId)
+    if (!result) {
+      return { ...base, severity: 'warning', status: 'skip', message: BEHAVIORAL_NOT_RUN_FOR_READ, details: [], fixApplied: false }
+    }
     return behavioralReadiness(result)
   } catch (err: any) {
     // If the behavioral verifier itself errors (e.g. DB unreachable), treat as warning
