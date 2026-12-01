@@ -20,10 +20,26 @@ describe('titleInWords', () => {
     ['GENERATE_API orders', 'Generate API orders'],
     ['SET_ENV_VAR STRIPE_KEY', 'Set environment variable STRIPE_KEY'],
     ['ADD_FULLTEXT_SEARCH posts', 'Add full-text search posts'],
-    ['DELETE_AI_FUNCTION send-welcome', 'Delete AI function send-welcome'],
     ['ENABLE_TEAMS', 'Enable teams'],
   ])('%s reads %s', (stored, shown) => {
     expect(titleInWords(stored)).toBe(shown)
+  })
+
+  // Production QA (2026-11-30): an agent's own route module, deleted, read
+  // "Asked for: Delete AI function submit-review" while every other page said
+  // function. Whoever wrote its code, it is a function.
+  it.each([
+    ['DELETE_AI_FUNCTION submit-review', 'Delete function submit-review'],
+    ['CREATE_AI_FUNCTION send-welcome', 'Create function send-welcome'],
+    ['TOGGLE_AI_FUNCTION send-welcome', 'Toggle function send-welcome'],
+    ['FIX_AI_FUNCTION send-welcome', 'Fix function send-welcome'],
+    ['LIST_AI_FUNCTIONS', 'List functions'],
+  ])('%s reads %s, never "AI function"', (stored, shown) => {
+    expect(titleInWords(stored)).toBe(shown)
+  })
+
+  it('keeps a function\'s own name, even one that spells AI_FUNCTION', () => {
+    expect(titleInWords('DELETE_AI_FUNCTION AI_FUNCTION_CLEANUP')).toBe('Delete function AI_FUNCTION_CLEANUP')
   })
 
   it('keeps what the action names exactly as it was written', () => {

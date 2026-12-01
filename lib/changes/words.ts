@@ -24,6 +24,15 @@ const WORDS: Record<string, string> = {
   fulltext: 'full-text',
 }
 
+/**
+ * Whole phrases an action's name keeps from what the product used to call a
+ * thing. A function is a function, whoever wrote its code: an agent's own
+ * route module deleted with DELETE_AI_FUNCTION read "Delete AI function
+ * submit-review" in History while every other page said function (production
+ * QA, 2026-11-30).
+ */
+const PHRASES: Array<[RegExp, string]> = [[/\bAI (functions?)\b/g, '$1']]
+
 /** An executor action and what it names: `DROP_TABLE reviews`, `ENABLE_TEAMS`. */
 const EXECUTOR_TITLE = /^([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)(?:\s+(.+))?$/
 
@@ -35,11 +44,14 @@ export function titleInWords(title: string | null | undefined): string {
   const text = (title ?? '').trim()
   const m = EXECUTOR_TITLE.exec(text)
   if (!m) return text
-  const words = m[1]
-    .toLowerCase()
-    .split('_')
-    .map((w) => WORDS[w] ?? w)
-    .join(' ')
+  const words = PHRASES.reduce(
+    (said, [phrase, replacement]) => said.replace(phrase, replacement),
+    m[1]
+      .toLowerCase()
+      .split('_')
+      .map((w) => WORDS[w] ?? w)
+      .join(' '),
+  )
   return `${words.charAt(0).toUpperCase()}${words.slice(1)}${m[2] ? ` ${m[2]}` : ''}`
 }
 
