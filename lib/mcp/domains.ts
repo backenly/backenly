@@ -87,8 +87,7 @@ export const DOMAIN_TOOLS: DomainTool[] = [
     argText: {
       provider: 'The sign-in provider.', kind: 'Which email.',
       clientId: '', clientSecret: '', requireEmailVerification: '', magicLinksEnabled: '',
-      allowSignUps: 'false: only your server creates accounts (/auth/admin/users).', sessionLifetimeDays: '1 to 365. Default 30.',
-      emailCodesEnabled: 'Six-digit codes typed into the app.', emailCodeMinutes: '5 to 15. Default 10.',
+      allowSignUps: '', sessionLifetimeDays: '', emailCodesEnabled: '', emailCodeMinutes: '',
       host: '', port: '', password: '', fromName: '', enabled: '', to: '',
       appName: '', appUrl: 'Where reset links land.', fromAddress: 'A verified sender.',
     },

@@ -104,15 +104,15 @@ export function isBranchScopedRuntimePath(pathname: string): boolean {
     if (section === 'auth') {
       const action = rest[2]?.toLowerCase() ?? ''
       if (rest.length === 3) return BRANCH_SCOPED_AUTH_ACTIONS.has(action)
-      // One of the signed-in user's own sessions, by id (lib/auth/end-user-sessions.ts),
-      // or a typed code's verification (never the code email's link page).
-      if (rest.length === 4) return action === 'sessions' || (action === 'otp' && rest[3].toLowerCase() === 'verify')
       // The admin users API manages the key's own environment's users
       // (lib/services/end-user-admin.ts): /admin/users, /admin/users/{id},
       // /admin/users/{id}/sessions.
       if (action === 'admin' && rest[3]?.toLowerCase() === 'users') {
         return rest.length === 4 || rest.length === 5 || (rest.length === 6 && rest[5].toLowerCase() === 'sessions')
       }
+      // One of the signed-in user's own sessions, by id (lib/auth/end-user-sessions.ts),
+      // or a typed code's verification (never the code email's link page).
+      if (rest.length === 4) return action === 'sessions' || (action === 'otp' && rest[3].toLowerCase() === 'verify')
       return false
     }
     return false

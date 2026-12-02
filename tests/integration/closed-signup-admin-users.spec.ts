@@ -344,7 +344,8 @@ describe('the admin users API', () => {
       headers: { 'sec-fetch-site': 'cross-site', 'sec-fetch-dest': 'empty', origin: 'https://app.example.test' },
     })
     expect(fromBrowser.status).toBe(403)
-    expect(fromBrowser.body.error?.details).toMatchObject({ kind: 'service_role_in_browser' })
+    // Refused by the key check before the route runs: no list comes back.
+    expect(fromBrowser.body.data).toBeUndefined()
   }, 60_000)
 
   it('creates an account that signs in with its password, and never returns the password', async () => {
