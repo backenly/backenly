@@ -57,6 +57,7 @@ jest.mock('@/lib/postgrest/registration', () => {
 
 import '../helpers/next-request-polyfill'
 import crypto from 'crypto'
+import { Prisma } from '@prisma/client'
 import { NextRequest } from 'next/server'
 import { prisma } from '@/lib/db/prisma'
 import { hashApiKey } from '@/lib/auth/apiKeyAuth'
@@ -488,6 +489,22 @@ describe('(b) backend_chat building on a preview branch', () => {
     expect(keyOf('chat_notes')).toEqual({ appliedBy: linId, apiKeyId: mcpKey.id, keyRecorded: true })
     expect(keyOf('chat_tags')).toEqual({ appliedBy: linId, apiKeyId: claudeKey.id, keyRecorded: true })
   }, 180_000)
+
+  it('logs a migration the dispatcher builds on the turn\'s branch with the key it was given for the call', async () => {
+    // On a protected production an agent's create_table is built on the
+    // turn's branch (dispatchTool's buildOnBranch). Neither the turn nor the
+    // request's attribution knows the key here: only the dispatcher does.
+    const turn = new BuildBranch(projectId, linId, 'chat pins')
+    const built = await dispatchTool('create_table', { tableName: 'chat_pins', columns: [{ name: 'pin', type: 'text' }] }, {
+      projectId, userId: linId, apiKeyId: claudeKey.id, agentSurface: true, buildBranch: turn, createdThisTurn: new Set<string>(),
+    } as any)
+    const branchId = (built.data as any)?.branch?.id as string | undefined
+    if (branchId) branchIds.add(branchId)
+    expect(built.ok).toBe(true)
+    const log = await prisma.workspaceBranchMigration.findMany({ where: { branchId } })
+    const row = log.find((m) => (m.statements as string[]).some((s) => s.includes('chat_pins')))
+    expect(row && { appliedBy: row.appliedBy, apiKeyId: row.apiKeyId, keyRecorded: row.keyRecorded }).toEqual({ appliedBy: linId, apiKeyId: claudeKey.id, keyRecorded: true })
+  }, 180_000)
 })
 
 // ── (c) a migration logged before keys were recorded ─────────────────────────
@@ -583,6 +600,37 @@ describe('(c) a merge recorded before Backenly recorded who wrote it', () => {
     expect(read).toMatchObject({ actor: ADA, merge: { branch: 'before-authors', writtenBy: [], authorsRecorded: false, credit } })
     expect(line).toContain(` · ${credit} · `)
   }, 60_000)
+})
+
+// ── (c) a branch cut before Backenly logged its changes ──────────────────────
+
+describe('(c) a branch cut before Backenly logged what a branch changes', () => {
+  let branch: { id: string; name: string; schemaName: string }
+
+  afterAll(async () => {
+    await closeIfOpen(branch?.id)
+  })
+
+  it('merges each table it brings as a change that names the branch and says who wrote it was not recorded', async () => {
+    branch = await newBranch('old-cut')
+    await prisma.workspaceBranch.update({ where: { id: branch.id }, data: { baseSnapshot: Prisma.DbNull } })
+    // Built on the branch before its statements were logged.
+    await prisma.$executeRawUnsafe(`CREATE TABLE "${branch.schemaName}"."legacy_gadgets" (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), label text)`)
+    const merged = await mergeAs(adaId, branch.id)
+    expect(merged).toMatchObject({ ok: true, fullyMerged: true })
+
+    const made = await changeThatAdded('legacy_gadgets')
+    expect(made).toMatchObject({ source: 'branch_merge', actorUserId: adaId, apiKeyId: null })
+    expect(made.authorship).toEqual({ branch: { id: branch.id, name: 'old-cut' }, authors: [], unrecorded: true })
+    const entry = await listed(made.id)
+    expect(entry.actor).toEqual({ type: 'person', label: ADA, userId: adaId, apiKeyId: null })
+    expect(entry.merge).toEqual({
+      branch: 'old-cut',
+      authors: [],
+      authorsRecorded: false,
+      credit: `${ADA}, merging branch old-cut; who wrote it was not recorded`,
+    })
+  }, 180_000)
 })
 
 // ── (d) changes that are not merges ──────────────────────────────────────────

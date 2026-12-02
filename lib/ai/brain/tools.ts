@@ -2411,7 +2411,8 @@ function preflightValidate(
 async function buildOnBranch(name: string, args: Record<string, unknown>, ctx: ToolDispatchContext, title: string): Promise<ToolResult> {
   const branch = ctx.buildBranch!
   ctx.onToolEvent?.({ phase: 'start', tool: name as ToolName, title: `${title} on a preview branch` })
-  const r = await branch.apply(name, args)
+  // Logged with this call's agent key, as a staged rule is (stageOnBranchInstead).
+  const r = await branch.apply(name, args, { apiKeyId: ctx.apiKeyId ?? null })
   const where = branch.current ? ` on preview branch "${branch.current.name}"` : ''
   ctx.onToolEvent?.({ phase: r.ok ? 'done' : 'fail', tool: name as ToolName, title: `${title}${where}`, detail: r.summary })
   if (r.ok && name === 'create_table' && typeof args.tableName === 'string') ctx.createdThisTurn?.add(args.tableName)
