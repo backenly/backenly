@@ -67,6 +67,9 @@ export async function resolveEndUserFromToken(
     return null
   }
   if (payload?.projectId !== projectId || !payload.userId) return null
+  // A realtime ticket (typ 'sse'), or any other typed token, is not a session:
+  // only the door it was minted for redeems it (lib/realtime/sse-ticket.ts).
+  if (payload.typ !== undefined) return null
   if ((payload.br ?? null) !== (branch?.id ?? null)) return null
   // The blacklist and the users table are in the project's database, in its
   // region. Resolved before the fail-open checks below: they accept a token
