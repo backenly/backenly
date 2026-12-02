@@ -385,6 +385,86 @@ export const POST = withUser(async (request, me) => {
   await asService((tx) => tx.$executeRawUnsafe('INSERT INTO notes (owner_id, title) VALUES ($1, $2)', owner_id, title))
   return Response.json({})
 })`],
+  // Review of #932: each handler is read with every top-level declaration it refers to, not only the ones it calls by name.
+  ['a guard that is an object method', `const auth = {
+  user(request) {${TOKEN}
+    if (!payload) throw new Error('Unauthorized')
+    return payload
+  },
+}
+export async function POST(request) {
+  const me = auth.user(request)
+  const { user_id, item_id } = await request.json()
+  if (user_id !== me.userId) return Response.json({ error: 'Forbidden' }, { status: 403 })
+  await asService((tx) => tx.$executeRawUnsafe('INSERT INTO bookings (renter_id, item_id) VALUES ($1, $2)', user_id, item_id))
+  return Response.json({})
+}`],
+  ['a guard a factory made', `function guard(header) {
+  return (request) => {
+    const payload = verifyToken((request.headers.get(header) || '').replace(/^Bearer /i, ''))
+    if (!payload) throw new Error('Unauthorized')
+    return payload
+  }
+}
+const requireUser = guard('authorization')
+export async function POST(request) {
+  const me = requireUser(request)
+  const { user_id, item_id } = await request.json()
+  if (user_id !== me.userId) return Response.json({ error: 'Forbidden' }, { status: 403 })
+  await asService((tx) => tx.$executeRawUnsafe('INSERT INTO bookings (renter_id, item_id) VALUES ($1, $2)', user_id, item_id))
+  return Response.json({})
+}`],
+  ['a guard handed on by reference', `async function authenticate(request) {${TOKEN}
+  if (!payload) throw new Error('Unauthorized')
+  return payload
+}
+async function run(request, steps, fn) {
+  let user = null
+  for (const step of steps) user = await step(request)
+  return fn(user)
+}
+export async function POST(request) {
+  return run(request, [authenticate], async (me) => {
+    const { user_id, item_id } = await request.json()
+    if (user_id !== me.userId) return Response.json({ error: 'Forbidden' }, { status: 403 })
+    await asService((tx) => tx.$executeRawUnsafe('INSERT INTO bookings (renter_id, item_id) VALUES ($1, $2)', user_id, item_id))
+    return Response.json({})
+  })
+}`],
+  ['the admin key checked in an object method', `const gate = {
+  admin(request) { if (!isAdminRequest(request)) throw new Error('Forbidden') },
+}
+export async function POST(request) {${TOKEN}
+  gate.admin(request)
+  const body = await request.json()
+  const uid = payload?.userId || body.user_id
+  await asService((tx) => tx.$executeRawUnsafe('UPDATE users SET plan = $1 WHERE id = $2', 'pro', uid))
+  return Response.json({})
+}`],
+  ['a public GET beside a verified PATCH that names its own owner_id', `export async function GET(request, { params }) {
+  const [item] = await db.$queryRawUnsafe('SELECT * FROM items WHERE id = $1', params.id)
+  const owner_id = item.owner_id
+  const [owner] = await asService((tx) => tx.$queryRawUnsafe('SELECT name, avatar FROM profiles WHERE user_id = $1', owner_id))
+  return Response.json({ ...item, owner })
+}
+export async function PATCH(request, { params }) {${TOKEN}
+  if (!payload) return Response.json({ error: 'Unauthorized' }, { status: 401 })
+  const { owner_id, title } = await request.json()
+  if (owner_id !== payload.userId) return Response.json({ error: 'Forbidden' }, { status: 403 })
+  await db.$executeRawUnsafe('UPDATE items SET title = $1 WHERE id = $2', title, params.id)
+  return Response.json({})
+}`],
+  ['a public GET filtering in code beside a verified POST that uses asService', `export async function GET(request) {
+  const user_id = new URL(request.url).searchParams.get('user_id')
+  const rows = await db.$queryRawUnsafe('SELECT * FROM posts WHERE published')
+  return Response.json(rows.filter((r) => r.author_id === user_id))
+}
+export async function POST(request) {${TOKEN}
+  if (!payload) return Response.json({ error: 'Unauthorized' }, { status: 401 })
+  const { title } = await request.json()
+  await asService((tx) => tx.$executeRawUnsafe('INSERT INTO posts (author_id, title) VALUES ($1, $2)', payload.userId, title))
+  return Response.json({}, { status: 201 })
+}`],
   ['every method handed to one function that verifies the token', `async function handle(request) {${TOKEN}
   if (!payload) return Response.json({ error: 'Unauthorized' }, { status: 401 })
   const { user_id } = await request.json()
@@ -470,6 +550,27 @@ export async function POST(request) {${TOKEN}
   await asService((tx) => tx.$executeRawUnsafe('DELETE FROM bookings WHERE renter_id = $1', uid))
   return Response.json({})
 }`],
+  // Review of #932: handlers exported by name in a list are handlers too.
+  ['export { create as POST } beside a GET that verifies a token', 'high', `export async function GET(request) {${TOKEN}
+  if (!payload) return Response.json({ error: 'Unauthorized' }, { status: 401 })
+  return Response.json([])
+}
+async function create(request) {
+  const { user_id, item_id } = await request.json()
+  await asService((tx) => tx.$executeRawUnsafe('INSERT INTO bookings (renter_id, item_id) VALUES ($1, $2)', user_id, item_id))
+  return Response.json({})
+}
+export { create as POST }`],
+  ['function POST, then export { POST }, beside a GET that verifies a token', 'high', `export async function GET(request) {${TOKEN}
+  if (!payload) return Response.json({ error: 'Unauthorized' }, { status: 401 })
+  return Response.json([])
+}
+async function POST(request) {
+  const { user_id, item_id } = await request.json()
+  await asService((tx) => tx.$executeRawUnsafe('INSERT INTO bookings (renter_id, item_id) VALUES ($1, $2)', user_id, item_id))
+  return Response.json({})
+}
+export { POST }`],
 ]
 
 describe('correct code is not flagged', () => {

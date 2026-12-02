@@ -127,10 +127,15 @@ export function auditFunctionCaller(fn: AuditedFunction, location: string): Secu
   const findings: SecurityFinding[] = []
 
   if (fn.routeModule) {
-    const symbols = collectSymbols(src)
-    const sinks = collectSinks(src)
-    const scope = handlerScope(src)
-    const fallback = identityFallback(src, symbols, sinks, scope)
+    // Each handler is read as a module of its own (handlerUnits).
+    let fallback: string | null = null
+    let unverified: string | null = null
+    for (const unit of handlerUnits(src)) {
+      const symbols = collectSymbols(unit)
+      const sinks = collectSinks(unit)
+      fallback ??= identityFallback(unit, symbols, sinks)
+      unverified ??= unverifiedIdentityUse(unit, symbols, sinks)
+    }
     if (fallback) {
       findings.push({
         severity: 'critical',
@@ -140,18 +145,15 @@ export function auditFunctionCaller(fn: AuditedFunction, location: string): Secu
         evidence: fallback,
         recommendation: IDENTITY_RECOMMENDATION,
       })
-    } else {
-      const unverified = unverifiedIdentityUse(src, symbols, sinks, scope)
-      if (unverified) {
-        findings.push({
-          severity: 'high',
-          category: 'Unverified Caller Identity',
-          location,
-          description: `Lets the request choose who is acting: it acts on the user the request names and checks no token. ${PROJECT_KEY_NOTE}`,
-          evidence: unverified,
-          recommendation: IDENTITY_RECOMMENDATION,
-        })
-      }
+    } else if (unverified) {
+      findings.push({
+        severity: 'high',
+        category: 'Unverified Caller Identity',
+        location,
+        description: `Lets the request choose who is acting: it acts on the user the request names and checks no token. ${PROJECT_KEY_NOTE}`,
+        evidence: unverified,
+        recommendation: IDENTITY_RECOMMENDATION,
+      })
     }
   }
 
@@ -1230,33 +1232,30 @@ function tokenLetsIn(src: Source, s: Symbols, at: number, kind: Kind): boolean {
   return condition !== null && tokenOnlyBranch(src, s, condition) === 'then'
 }
 
-// ── The handler a place is in ────────────────────────────────────────────────
+// ── Each handler on its own ──────────────────────────────────────────────────
 //
 // A token check, the admin key, a signature or a shared secret tells who is
-// calling the handler that checks it, not its neighbours. A module that
-// exports a GET verifying a token and a POST taking the user from the body was
-// read as a whole, and the GET's check excused the POST. So each place is read
-// with the code of the handler it is in, and of the module's own functions
-// that handler calls, as deep as they go. A place in no handler (a helper the
-// handlers share) is read with the whole module, as before.
+// calling the handler that has it, not its neighbours. Read as a whole, a
+// module whose GET verifies a token and whose POST takes the user from the body
+// drew nothing: the GET's check excused the POST. So each exported handler is
+// read as a module of its own: its export, and every top-level declaration it
+// refers to, as deep as the references go (a helper it calls, a guard a factory
+// made, a function it hands on, an object or class whose method it calls).
+// Its names, what it writes and what it checks are its own, so one handler's
+// `owner_id` or asService never colours another's. A module with no handler
+// this finds is read whole, as before.
 
 const HANDLER_EXPORT = [
   /(^|[^\w$.])export\s+(?:async\s+)?function\s+(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s*\(/g,
   /(^|[^\w$.])export\s+(?:const|let|var)\s+(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s*=(?![=>])/g,
 ]
-const TOP_FUNCTION = [
-  /(^|[^\w$.])(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*\(/g,
-  /(^|[^\w$.])(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?=(?:async\s+)?(?:function\b|\(|[A-Za-z_$][\w$]*\s*=>))/g,
-]
-
-interface HandlerScope {
-  /** [from, to) of each exported handler: its whole export statement. */
-  handlers: Array<[number, number]>
-  /** The module's own top-level functions by name: [from, to) of each declaration. */
-  functions: Map<string, [number, number]>
-  /** The code each handler reaches, kept once read. */
-  read: Map<number, Source>
-}
+/** `export { create as POST, GET }`: which local each method is. */
+const EXPORT_LIST = /(^|[^\w$.])export\s*\{([^}]*)\}/g
+const METHOD_NAME = /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/
+/** A top-level declaration's keyword and name: function, class, const, let or var. */
+const TOP_DECLARATION = /(^|[^\w$.])(?:export\s+)?(async\s+function\s*\*?|function\s*\*?|class|const|let|var)\s+([A-Za-z_$][\w$]*)/g
+/** A name read in code: not a property (`a.name`) and not an object key. */
+const NAME_READ = /(^|[^\w$.])([A-Za-z_$][\w$]*)/g
 
 /** Bracket depth at each position of the masked code. */
 function depths(m: string): Int32Array {
@@ -1284,9 +1283,42 @@ function declarationEnd(m: string, from: number, paramsOpen: number | null): num
   return expressionEnd(m, from, false)
 }
 
-function handlerScope(src: Source): HandlerScope {
+/** Each top-level declaration by name: [from, to) of the whole of it. */
+function topDeclarations(m: string, depth: Int32Array): Map<string, [number, number]> {
+  const declared = new Map<string, [number, number]>()
+  for (const d of m.matchAll(TOP_DECLARATION)) {
+    const from = d.index! + d[1].length
+    if (depth[from] !== 0 || declared.has(d[3])) continue
+    const after = d.index! + d[0].length
+    let to: number
+    if (/function/.test(d[2])) {
+      const open = m.indexOf('(', after)
+      to = open < 0 ? m.length : declarationEnd(m, after, open)
+    } else if (d[2] === 'class') {
+      const body = m.indexOf('{', after)
+      const close = body < 0 ? -1 : closing(m, body)
+      to = close < 0 ? m.length : close + 1
+    } else {
+      // `const name = …`: to the end of its value (`, next = …` ends it too).
+      let k = after
+      while (k < m.length && /\s/.test(m[k])) k++
+      if (m[k] !== '=' || m[k + 1] === '=') continue
+      to = expressionEnd(m, k + 1, true)
+    }
+    declared.set(d[3], [from, to])
+  }
+  return declared
+}
+
+/**
+ * The module each handler is, read on its own: its code, and every top-level
+ * declaration it refers to, as deep as they go, in the order written. The
+ * whole module when no handler is found.
+ */
+function handlerUnits(src: Source): Source[] {
   const m = src.masked
   const depth = depths(m)
+  const declared = topDeclarations(m, depth)
   const handlers: Array<[number, number]> = []
   for (const [i, re] of HANDLER_EXPORT.entries()) {
     for (const h of m.matchAll(re)) {
@@ -1296,44 +1328,34 @@ function handlerScope(src: Source): HandlerScope {
       handlers.push([from, i === 0 ? declarationEnd(m, end, end - 1) : declarationEnd(m, end, null)])
     }
   }
-  const functions = new Map<string, [number, number]>()
-  for (const [i, re] of TOP_FUNCTION.entries()) {
-    for (const f of m.matchAll(re)) {
-      const from = f.index! + f[1].length
-      if (depth[from] !== 0 || functions.has(f[2])) continue
-      const end = f.index! + f[0].length
-      functions.set(f[2], [from, i === 0 ? declarationEnd(m, end, end - 1) : declarationEnd(m, end, null)])
+  // export { create as POST } and export { POST }: the local declared for each method.
+  for (const list of m.matchAll(EXPORT_LIST)) {
+    for (const entry of list[2].split(',')) {
+      const [local, exported = local] = entry.trim().split(/\s+as\s+/).map((x) => x.trim())
+      const range = METHOD_NAME.test(exported) ? declared.get(local) : undefined
+      if (range && !handlers.some(([a, b]) => a === range[0] && b === range[1])) handlers.push(range)
     }
   }
-  return { handlers, functions, read: new Map() }
-}
+  if (handlers.length === 0) return [src]
 
-/**
- * The code that tells who is calling at `at`: its handler and the module's own
- * functions the handler calls, or the whole module when `at` is in no handler.
- */
-function scoped(src: Source, scope: HandlerScope, at: number): Source {
-  const index = scope.handlers.findIndex(([a, b]) => at >= a && at < b)
-  if (index < 0) return src
-  const kept = scope.read.get(index)
-  if (kept) return kept
-  const reached: Array<[number, number]> = [scope.handlers[index]]
-  const seen = new Set<string>()
-  for (let i = 0; i < reached.length; i++) {
-    const [a, b] = reached[i]
-    for (const c of src.masked.slice(a, b).matchAll(/(^|[^\w$.])([A-Za-z_$][\w$]*)\s*\(/g)) {
-      const range = scope.functions.get(c[2])
-      if (!range || seen.has(c[2])) continue
-      seen.add(c[2])
-      reached.push(range)
+  return handlers.map((handler) => {
+    const reached: Array<[number, number]> = [handler]
+    const seen = new Set<string>()
+    for (let i = 0; i < reached.length; i++) {
+      const [a, b] = reached[i]
+      for (const n of m.slice(a, b).matchAll(NAME_READ)) {
+        const range = declared.get(n[2])
+        if (!range || seen.has(n[2]) || (range[0] >= a && range[1] <= b)) continue
+        seen.add(n[2])
+        reached.push(range)
+      }
     }
-  }
-  const read: Source = {
-    masked: reached.map(([a, b]) => src.masked.slice(a, b)).join('\n'),
-    plain: reached.map(([a, b]) => src.plain.slice(a, b)).join('\n'),
-  }
-  scope.read.set(index, read)
-  return read
+    reached.sort((x, y) => x[0] - y[0])
+    return {
+      masked: reached.map(([a, b]) => m.slice(a, b)).join('\n'),
+      plain: reached.map(([a, b]) => src.plain.slice(a, b)).join('\n'),
+    }
+  })
 }
 
 // ── Rule 1: a verified identity that falls back to the request's ───────────
@@ -1342,9 +1364,9 @@ function scoped(src: Source, scope: HandlerScope, at: number): Source {
 const ADMIN_ONLY = /\bif\s*\(\s*!\s*isAdminRequest\s*\(/
 
 /** The evidence line of the first identity fallback that decides something, or null. */
-function identityFallback(src: Source, s: Symbols, sinks: Sinks, scope: HandlerScope): string | null {
+function identityFallback(src: Source, s: Symbols, sinks: Sinks): string | null {
   const m = src.masked
-  const adminOnly = (at: number) => ADMIN_ONLY.test(scoped(src, scope, at).masked)
+  if (ADMIN_ONLY.test(m)) return null
 
   // The same line choosing with isAdminRequest is the admin naming the user;
   // a request value checked against the verified id cannot be someone else's.
@@ -1367,7 +1389,7 @@ function identityFallback(src: Source, s: Symbols, sinks: Sinks, scope: HandlerS
     if (!requestSide) continue
     const [start, end] = chainBounds(m, left, right)
     if (!inValuePosition(m, start, end) || excused(x, requestSide)) continue
-    if (carried(start, end) && !adminOnly(x)) return lineAt(src, x)
+    if (carried(start, end)) return lineAt(src, x)
   }
 
   // const uid = payload ? payload.sub : body.user_id
@@ -1382,10 +1404,12 @@ function identityFallback(src: Source, s: Symbols, sinks: Sinks, scope: HandlerS
     if (!requestSide || excused(from, requestSide)) continue
     // `payload.role === "admin" ? body.user_id : payload.userId`: the token chooses.
     if (tokenOnlyBranch(src, s, parts[0]) === (requestSide === parts[1] ? 'then' : 'else')) continue
-    if (nameDecides(src, s, sinks, d[2]) && !adminOnly(from)) return lineAt(src, from)
+    if (nameDecides(src, s, sinks, d[2])) return lineAt(src, from)
   }
 
   // let uid = body.user_id; if (payload) uid = payload.sub
+  // A handler that consults the admin key anywhere chooses with it.
+  if (/\bisAdminRequest\s*\(/.test(m)) return null
   for (const [name, held] of s.reassignable) {
     let verified = false
     let request = false
@@ -1394,10 +1418,7 @@ function identityFallback(src: Source, s: Symbols, sinks: Sinks, scope: HandlerS
       if (tokenLetsIn(src, s, at, kind)) continue
       verified ||= isVerifiedId(kind)
       request ||= isRequest(kind)
-      if (!((verified && request) || kind?.kind === 'mixed') || !nameDecides(src, s, sinks, name)) continue
-      // A handler that consults the admin key anywhere chooses with it.
-      if (/\bisAdminRequest\s*\(/.test(scoped(src, scope, at).masked)) continue
-      return lineAt(src, at)
+      if (((verified && request) || kind?.kind === 'mixed') && nameDecides(src, s, sinks, name)) return lineAt(src, at)
     }
   }
   return null
@@ -1499,13 +1520,10 @@ function knowsCallerOtherwise(src: Source): boolean {
 const CHECKS_TOKEN = /\bverifyToken\s*\(|\.\s*verify\s*\(|(^|[^\w$.])verify\s*\(/
 
 /** The evidence line of the first place a request's user id decides something in code that checks no token, or null. */
-function unverifiedIdentityUse(src: Source, s: Symbols, sinks: Sinks, scope: HandlerScope): string | null {
+function unverifiedIdentityUse(src: Source, s: Symbols, sinks: Sinks): string | null {
   const m = src.masked
-  // Whether the code that runs at `at` knows its caller: a token checked, or another way.
-  const knowsCaller = (at: number) => {
-    const read = scoped(src, scope, at)
-    return CHECKS_TOKEN.test(read.masked) || knowsCallerOtherwise(read)
-  }
+  if (CHECKS_TOKEN.test(m)) return null
+  if (knowsCallerOtherwise(src)) return null
 
   for (const o of m.matchAll(/(^|[^\w$.])([A-Za-z_$][\w$]*)/g)) {
     const at = o.index! + o[1].length
@@ -1515,12 +1533,10 @@ function unverifiedIdentityUse(src: Source, s: Symbols, sinks: Sinks, scope: Han
     if (!operand) continue
     const k = classify(src, s, operand[0], operand[1])
     if (k?.kind !== 'request' || !isIdKey(k.key)) continue
-    if (decides(src, s, sinks, operand) && !knowsCaller(operand[0])) return lineAt(src, operand[0])
+    if (decides(src, s, sinks, operand)) return lineAt(src, operand[0])
     // Passed on in an array or object: `const values = [user_id, item_id]` … `...values`.
     for (const [name, [a, b]] of s.literals) {
-      if (operand[0] > a && operand[1] < b && nameDecides(src, s, sinks, name) && !knowsCaller(operand[0])) {
-        return lineAt(src, operand[0])
-      }
+      if (operand[0] > a && operand[1] < b && nameDecides(src, s, sinks, name)) return lineAt(src, operand[0])
     }
   }
   return null
