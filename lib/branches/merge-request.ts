@@ -78,6 +78,19 @@ export async function mergeRequest(projectId: string, branchId: string, requeste
       hint: 'Create a new branch from main as it is now and apply the change there.',
     }
   }
+  // A branch from before merges were recorded cannot carry what is staged on
+  // it (lib/branches/engine.ts mergeBranch refuses it): not put to a person.
+  if (!d.recorded && d.staged.length > 0) {
+    return {
+      kind: 'refused',
+      status: 409,
+      code: 'BRANCH_TOO_OLD',
+      error:
+        `Preview branch "${d.branch}" was cut before Backenly recorded what a branch changes, so its merge cannot carry ` +
+        `the ${d.staged.length} row-security or function step(s) staged on it. Nothing was requested.`,
+      hint: 'Create a new branch with branch { "action": "create" }, and apply and stage the change there.',
+    }
+  }
 
   // A merge that would fail on production's rows is not put to a person: a
   // branch has none of them, so it cannot tell (./merge-preflight.ts).
