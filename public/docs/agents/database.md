@@ -48,6 +48,17 @@ Use `set_rls` whenever you can write the predicate. Describing a policy to a mod
 - Names starting `backenly_`, `bkn_`, `pgrst_` or `_` are Backenly's own and refused (403). A project with RPC off answers 404 `RPC_DISABLED`.
 - A call is never sent twice unless PostgREST refused it before running anything (a schema cache reload, or a function created a moment ago).
 
+## Security managed by your migrations
+
+A project can let its own SQL migrations write its grants, policies and column defaults (Settings, under Security: "Security managed by your migrations"). On such a project:
+
+- A new table gets no grants from Backenly, no policy from a template and no owner-column default. The migration that creates it grants what the app's roles (`anon`, `authenticated`) may do and writes its policies.
+- `set_rls` and Backenly's own policy repairs refuse with `CUSTOMER_MANAGED_SECURITY`, saying why, and `apply_migration` refuses, because it adds Backenly's own columns to each table it creates. Run the migration over the project's read-write database connection (Direct access, below) instead.
+- Health checks report what they find in the access rules and repair none of it. Grants, policies and function owners come back as they were after a restore.
+- RPC is always on.
+
+Backenly's own tables, `users` and the ones starting with `_`, stay closed to the REST API either way. Turning the setting on changes nothing that exists.
+
 ## Direct access
 
 `connect { action: "database_credentials" }` issues a read-only Postgres role on demand, and a read-write role only after a human arms it in the dashboard. `pg_dump` of the workspace schema works when run with `--enable-row-security` (the copied command includes it; without the flag, pg_dump refuses every RLS table the read-only role is subject to). A read-write role changes rows only: Postgres refuses it any schema change unless a human allows schema changes over it in the dashboard, which is possible only on a database that holds one project (a self-hosted deployment), never on one other projects share (Backenly Cloud's). Allowed, DDL run over it bypasses the kernel; reconcile it afterwards with `adopt_external_schema`, which updates Backenly's metadata and never emits DDL itself.
