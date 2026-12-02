@@ -71,7 +71,7 @@ With `set_email_policy { allowSignUps: false }` (or the Auth page's "Allow new s
 | GET | `/auth/admin/users/{userId}/sessions` | `{ data: { sessions } }`, their live sessions |
 | DELETE | `/auth/admin/users/{userId}/sessions` | signs them out everywhere: `{ data: { revoked } }` |
 
-A `user` is `{ id, email, name, role, emailVerified, blocked, provider, metadata, createdAt, updatedAt, lastSignInAt }`; `metadata` is a JSON object of your own, at most 16 KB (`user_metadata` and `email_confirm`, Supabase's names, are accepted too); `emailVerified` is null for a project that has never tracked verification, and the password is never returned. A preview branch's service-role key manages the branch's users.
+A `user` is `{ id, email, name, role, emailVerified, blocked, provider, metadata, createdAt, updatedAt, lastSignInAt }`; `metadata` is a JSON object of your own, at most 16 KB (`user_metadata` and `email_confirm` are accepted as other names for `metadata` and `emailVerified`); `emailVerified` is null for a project that has never tracked verification, and the password is never returned. A preview branch's service-role key manages the branch's users.
 
 ## Teams
 
