@@ -53,6 +53,7 @@ import { dispatchTool, type ToolDispatchContext, type ToolResult } from '@/lib/a
 import type { RestoreRequest } from '@/lib/changes/recovery'
 import type { VersionRestoreRequest } from '@/lib/changes/range'
 import type { LiveChangeCard } from '@/lib/branches/live-change-request'
+import type { MergeRequest } from '@/lib/branches/merge-request'
 import { restoreRequestChangeId } from '@/lib/changes/types'
 import {
   forgetApprovalRequests,
@@ -87,6 +88,20 @@ export const APPROVAL_TTL_MS = 24 * 60 * 60 * 1000
  * bounded, so a genuinely stuck run cannot hold the row in `approved` forever.
  */
 const EXECUTE_CAP_MS = 10 * 60 * 1000
+
+/**
+ * The most a card Backenly composed may hold (a merge's statements, rules and
+ * functions; a parked change; a measured restore). Past it the request is
+ * refused, never cut: what a person approves is everything they were shown.
+ */
+const CARD_MAX_CHARS = 100_000
+/** A request's words when they are only what an agent wrote: they run nothing, so they are cut to this. */
+const AGENT_WORDS_MAX_CHARS = 4000
+
+/** An agent's words quoted inside a card Backenly composed: its case for the call, kept short, marked when cut. */
+function agentWords(words: string): string {
+  return words.length > 600 ? `${words.slice(0, 600)}…` : words
+}
 
 export interface DangerInfo {
   tool: string
@@ -175,6 +190,13 @@ export async function createApprovalRequest(input: {
    * (lib/branches/live-change-request.ts). Left out, it is built here.
    */
   liveChange?: LiveChangeCard
+  /**
+   * For a merge: Backenly's card for it, when the caller has just built one
+   * (lib/branches/merge-request.ts mergeRequest). Built by Backenly's code
+   * only, never from an agent's arguments. Left out, it is built here from the
+   * branch as it is now, and any pins the call carried are discarded.
+   */
+  merge?: MergeRequest
 }) {
   // A restore is parked with what Backenly measured it would do, whichever door
   // asked: a brain run's parked call carries the model's own arguments, counts
@@ -183,6 +205,10 @@ export async function createApprovalRequest(input: {
   let danger = input.danger
   let toolArgs = input.toolArgs
   let message = input.message
+  // Whether Backenly wrote this card from its own measurement of the call. Such
+  // a card is stored whole (CARD_MAX_CHARS), because it lists what approving
+  // runs; words an agent wrote are capped where they are quoted.
+  let composed = false
   if (danger.tool === 'revert_schema_change') {
     const restore = input.restore ?? (await measuredRestore(input.projectId, input.toolArgs))
     danger = { ...danger, target: restore.target, rowCount: restore.rowCount, reversible: true }
@@ -190,7 +216,8 @@ export async function createApprovalRequest(input: {
     // A restore card shows its words as Backenly's, under Backenly's own
     // measurement. Words a model wrote (a brain run's message) are quoted as the
     // agent's, so "verified lossless" from an agent never reads as Backenly's.
-    if (!input.restore) message = `Requested by an agent: ${restore.target}\nThe agent wrote: “${input.message}”`
+    if (!input.restore) message = `Requested by an agent: ${restore.target}\nThe agent wrote: “${agentWords(input.message)}”`
+    composed = true
   }
   // A rollback to a published version, likewise: the card lists the changes
   // Backenly measured it would undo, and approval runs that list or nothing.
@@ -200,21 +227,33 @@ export async function createApprovalRequest(input: {
     toolArgs = { ...restore.toolArgs }
     message = input.versionRestore
       ? message
-      : `Requested by an agent.\n${restore.detail}\nThe agent wrote: “${input.message}”`
+      : `Requested by an agent.\n${restore.detail}\nThe agent wrote: “${agentWords(input.message)}”`
+    composed = true
   }
 
-  // A merge is parked with the statements its card lists, pinned, and what they
-  // do to production's rows (lib/branches/merge-request.ts), whichever door
-  // asked: backend_chat's used to carry the branch id alone, so approval
-  // replayed whatever the branch held by then. One that cannot happen (no such
-  // branch, main moved under it) is refused here, and nothing is queued.
-  if (danger.tool === 'merge_branch' && !Array.isArray(toolArgs.approvedMigrations)) {
-    const { mergeRequest } = await import('@/lib/branches/merge-request')
-    const m = await mergeRequest(input.projectId, String(toolArgs.branchId ?? toolArgs.branch ?? ''), 'Requested by an agent through backend_chat')
-    if (m.kind === 'refused') throw new RequestRefusedError(m.status, m.code, m.error)
-    danger = { ...danger, target: m.target, reversible: true }
-    toolArgs = { ...m.toolArgs }
-    message = m.message
+  // A merge is parked with the statements, rules and functions its card lists,
+  // pinned, and what they do to production's rows (lib/branches/merge-request.ts),
+  // whichever door asked. The card and the pins are always Backenly's own,
+  // from the branch as it is now: a merge_branch a model held carried whatever
+  // it passed, and pins it copied from a diff would have let it choose what the
+  // person was shown. Only a card Backenly's code just built is taken as given.
+  // One that cannot happen (no such branch, main moved under it) is refused
+  // here, and nothing is queued.
+  if (danger.tool === 'merge_branch') {
+    const m = input.merge ?? (await (await import('@/lib/branches/merge-request')).mergeRequest(
+      input.projectId,
+      String(toolArgs.branchId ?? toolArgs.branch ?? ''),
+      'Requested by an agent through backend_chat',
+    ))
+    if (m.kind === 'refused') {
+      const refused = m as Extract<MergeRequest, { kind: 'refused' }>
+      throw new RequestRefusedError(refused.status, refused.code, refused.error)
+    }
+    const card = m as Extract<MergeRequest, { kind: 'ok' }>
+    danger = { ...danger, target: card.target, reversible: true }
+    toolArgs = { ...card.toolArgs }
+    message = card.message
+    composed = true
   }
 
   // An agent's change to a protected production's access rules or function
@@ -239,6 +278,23 @@ export async function createApprovalRequest(input: {
     }
     danger = { ...danger, target: card.target, rowCount: null, reversible: true }
     message = liveChangeMessage(card, input.liveChange ? undefined : input.message)
+    composed = true
+  }
+
+  // A person must be able to read everything an approval runs. A card Backenly
+  // composed used to be cut at 4,000 characters with no mark, while approving
+  // ran all of it: a merge of six tables with their rules lists more than that,
+  // so the last tables' rules and every function went unread. It is stored
+  // whole; past CARD_MAX_CHARS it is refused, and nothing is queued. An agent's
+  // own words, which run nothing, keep their cap (AGENT_WORDS_MAX_CHARS).
+  if (composed && message.length > CARD_MAX_CHARS) {
+    throw new RequestRefusedError(
+      413,
+      'REQUEST_TOO_LONG',
+      `This request lists ${message.length.toLocaleString('en-US')} characters of changes, more than one card can put ` +
+        `in front of a person (${CARD_MAX_CHARS.toLocaleString('en-US')}). Nothing was queued. Split it: a branch ` +
+        `holding part of the change merges on its own.`,
+    )
   }
 
   // The request's words, its target and its exact call are what the approver
@@ -250,7 +306,7 @@ export async function createApprovalRequest(input: {
   const id = randomUUID()
   const quote = await quotesKeptHere(input.projectId)
   const request = {
-    message: message.slice(0, 4000),
+    message: composed ? message : message.slice(0, AGENT_WORDS_MAX_CHARS),
     target: danger.target.slice(0, 300),
     toolArgs,
   }
@@ -464,8 +520,9 @@ export async function listApprovals(projectId: string) {
   // read back for the approver; when the region cannot be read, the rows as
   // stored and `readable: false` (lib/mcp/approval-request-bodies.ts).
   const rows = await withApprovalRequests(projectId, found)
-  return rows.map((r) => {
+  return Promise.all(rows.map(async (r) => {
     const view = effectiveView(r)
+    const pending = view.status === 'pending' && r.readable
     return {
       id: r.id,
       status: view.status,
@@ -489,9 +546,44 @@ export async function listApprovals(projectId: string) {
       /** False when the card can show only stand-ins: its request cannot be approved from it. */
       readable: r.readable,
       /** What an approval of this card sends back (decideApproval's shownDigest). */
-      shownDigest: view.status === 'pending' && r.readable ? digestOf(r) : null,
+      shownDigest: pending ? digestOf(r) : null,
+      /**
+       * The code each function the request deploys runs, as the card names it
+       * by sha256 and size: a person reads the code before approving it, not
+       * its digest alone.
+       */
+      ...(pending ? await functionCodeOf(r).then((code) => (code.length ? { functionCode: code } : {})) : {}),
     }
-  })
+  }))
+}
+
+/**
+ * The code a pending request deploys: a parked deploy_code's own code, or the
+ * functions a merge's approval pins (each staged step whose digest it lists).
+ * Read from the exact call, never from the card's words.
+ */
+async function functionCodeOf(r: { tool: string; toolArgs: unknown }): Promise<Array<{ name: string; sha256: string; code: string }>> {
+  if (r.tool !== 'deploy_function_code' && r.tool !== 'merge_branch') return []
+  const args = (r.toolArgs ?? {}) as Record<string, unknown>
+  const { codeDigest, stepDigest } = await import('@/lib/branches/staged-steps')
+  if (r.tool === 'deploy_function_code' && typeof args.code === 'string') {
+    return [{ name: String(args.name ?? ''), sha256: codeDigest(args.code), code: args.code }]
+  }
+  if (r.tool === 'merge_branch' && typeof args.branchId === 'string' && Array.isArray(args.approvedSteps)) {
+    const pinned = new Set((args.approvedSteps as unknown[]).map(String))
+    const steps = await prisma.workspaceBranchStep.findMany({
+      where: { branchId: args.branchId, kind: 'function' },
+      orderBy: { seq: 'asc' },
+    })
+    return steps
+      .filter((s) => pinned.has(stepDigest(s.tool, (s.args ?? {}) as Record<string, unknown>)))
+      .map((s) => {
+        const a = (s.args ?? {}) as Record<string, unknown>
+        const code = typeof a.code === 'string' ? a.code : ''
+        return { name: String((s.shown as { name?: unknown } | null)?.name ?? a.name ?? ''), sha256: codeDigest(code), code }
+      })
+  }
+  return []
 }
 
 function versionOf(toolArgs: unknown): number | null {

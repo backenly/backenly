@@ -278,14 +278,17 @@ export async function turnBody(
   ].filter(Boolean).join(' ')
   const onlyNotQueued = notQueued.length > 0 && !escalated && !result.applied?.length && !result.failureCode
   // A build on a protected production asks for one merge of its branch: the
-  // branch has changed, production has not.
-  const branchMerge = !!result.branchBuild && queued[0]?.tool === 'merge_branch'
+  // branch has changed, production has not. Found wherever it was queued, so a
+  // function held beside it does not take its words.
+  const mergeQueued = result.branchBuild ? queued.find((q) => q.tool === 'merge_branch') : undefined
+  const branchMerge = !!mergeQueued
   const summary =
     (escalated && branchMerge
       ? `${result.summary}\n\n⏸ The merge of preview branch "${result.branchBuild!.branch}" into production needs a ` +
         `person's approval and is waiting in the project's Review Queue (Autonomy page), listing exactly the ` +
-        `statements${result.branchBuild!.staged?.length ? ' and row security' : ''} it will apply. Poll \`check_approval\` with id "${approval!.id}" until the status is executed, ` +
-        `rejected or expired. Production has not changed yet.`
+        `statements${result.branchBuild!.staged?.length ? ' and row security' : ''} it will apply. Poll \`check_approval\` with id "${mergeQueued!.id}" until the status is executed, ` +
+        `rejected or expired. Production has not changed yet.` +
+        (queued.length > 1 ? ` ${queued.length - 1} more request(s) from this turn wait beside it, listed in \`approvals\`.` : '')
       : escalated
       ? `${result.summary}\n\n⏸ This operation needs a human's approval, so Backenly did not run it. ` +
         `It is waiting, exactly as requested, in the project's Review Queue (Autonomy page). ` +

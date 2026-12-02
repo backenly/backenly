@@ -2380,8 +2380,14 @@ async function runAgentLoop(
     await saveAfterMerge(input.projectId, branch, ctx.buildBranch.afterMerge)
       .catch((err) => console.error('[Brain] could not save the steps for after the merge:', err))
   }
-  if (mergeNow && !blockedCalls.some((b) => b.tool === 'merge_branch' && b.args.branchId === branch!.id)) {
-    blockedCalls.push(mergeCall(branch!))
+  if (mergeNow) {
+    // The merge is Backenly's: a merge_branch the model held for this branch,
+    // with whatever it passed, is replaced by Backenly's own call, whose card
+    // and pins come from Backenly's diff (lib/mcp/approvals.ts). It comes
+    // first, so the turn's answer leads with the merge and not a function
+    // held beside it.
+    const others = blockedCalls.filter((b) => !(b.tool === 'merge_branch' && b.args.branchId === branch!.id))
+    blockedCalls.splice(0, blockedCalls.length, mergeCall(branch!), ...others)
   }
   if (branch && (branchBuilt.length > 0 || savedForMerge.length > 0)) {
     finalSummary = [

@@ -1314,6 +1314,8 @@ async function parkBranchMerge(auth: McpGuardAuth, branchId: string, startedAt: 
       // The replay is held to exactly these statements (MERGE_STALE otherwise):
       // the card's text and the executed DDL are the same list by construction.
       toolArgs: m.toolArgs,
+      // Backenly's own card, just built: taken as given, not built again.
+      merge: m,
     })
     recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 200, tool: callLabel, mutation: false, summary: `awaiting approval ${row.id}` })
     // The row security and functions staged on the branch ride the same merge,
