@@ -2326,6 +2326,11 @@ tests/integration/function-redeploy-in-history.spec.ts
 # role, on the project's own login, so a checkout takes stock a shopper may not
 # update and still reaches nothing outside the project. Real policies and role.
 tests/integration/function-trusted-work.spec.ts
+# A function's verifyToken honours sign-out and blocking: a session whose jti
+# was revoked, or whose user is blocked, is null to it, as to every data door;
+# a live session and a token with no project claim read as before. Real
+# database, real end-user sessions and the real runner.
+tests/integration/function-verify-token-honours-sign-out.spec.ts
 
 # A function that imports only @backenly/functions and answers with
 # Response.json deploys through deploy_code and answers at /fn as its caller
@@ -2682,6 +2687,13 @@ tests/integration/workspace-routes-create-no-database.spec.ts
 # answered from home; a home project reads the home database as before. Both
 # databases and their catalogs are the property, so it needs a real Postgres.
 tests/integration/build-branch-regional.spec.ts
+
+# /auth/refresh-token never renews a signed-out session: it reads the revocation
+# list /auth/logout writes, and a revocation is kept until the session could no
+# longer be renewed (through a later sign-out's prune). A sign-out whose
+# revocation was not recorded answers 503. Real provisioned project, real routes,
+# real revocation list: the property is the database's.
+tests/integration/end-user-refresh-honours-sign-out.spec.ts
 # Customer-managed security, the database side: on a schema whose project
 # writes its own grants, the next CREATE TABLE widens no grant, registration
 # (every self-heal) adds no soft-delete policy and no owner default, the

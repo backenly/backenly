@@ -186,7 +186,14 @@ on('job.failed', async (e) => {
         body:
           `A ${e.payload.type} job has failed after ${e.payload.attempts} attempt(s) and been moved to the dead-letter queue. ` +
           `Last error: ${String(e.payload.error).slice(0, 200)}`,
-        metadata: { jobId: e.payload.jobId, type: e.payload.type, projectId: e.projectId, errorMessage: e.payload.error },
+        metadata: {
+          jobId: e.payload.jobId,
+          type: e.payload.type,
+          projectId: e.projectId,
+          errorMessage: e.payload.error,
+          attempts: e.payload.attempts,
+          reason: 'dead_letter',
+        },
       })
     }
   }
@@ -205,7 +212,7 @@ on('job.timeout', async (e) => {
         type: 'job_failed',
         title: 'Background job timed out',
         body: `A ${e.payload.type} job (ID: ${e.payload.jobId}) exceeded its maximum execution time and was terminated.`,
-        metadata: { jobId: e.payload.jobId, type: e.payload.type, projectId: e.projectId },
+        metadata: { jobId: e.payload.jobId, type: e.payload.type, projectId: e.projectId, reason: 'timeout' },
       })
     }
   }
@@ -230,9 +237,11 @@ on('webhook.dead_letter', async (e) => {
           `Last error: ${String(e.payload.error).slice(0, 200)}. ` +
           `Check that your endpoint is reachable and returns a 2xx status.`,
         metadata: {
+          notice: 'webhook_failing',
           webhookId: e.payload.webhookId,
           targetUrl: e.payload.targetUrl,
           attempts: e.payload.attempts,
+          error: String(e.payload.error ?? '').slice(0, 300),
           projectId: e.projectId,
         },
       })
@@ -248,11 +257,16 @@ on('deploy.complete', async (e) => {
   if (e.projectId) {
     const userId = e.userId ?? await getProjectOwner(e.projectId)
     if (userId) {
+      // A rollback or a version marked current says which version runs now
+      // (lib/deployment/rollback.ts); nothing else emits this today.
+      const kind = e.payload.type === 'rollback' || e.payload.type === 'restore' ? e.payload.type : null
+      const version = typeof e.payload.version === 'number' ? e.payload.version : null
       await notifyDeployComplete(
         userId,
         e.projectId,
         e.payload.projectName ?? e.projectId,
-        e.payload.url
+        e.payload.url,
+        kind && version !== null ? { kind, version } : null,
       )
     }
   }
