@@ -39,6 +39,25 @@ const WHY =
 const str = (args: Record<string, unknown>, key: string) =>
   typeof args[key] === 'string' && (args[key] as string).trim() ? (args[key] as string).trim() : null
 
+interface AddRlsParams {
+  template: string
+  using?: string
+  withCheck?: string
+  commands?: Record<string, unknown>
+}
+
+/** add_rls as the executor receives it: the template its policy name maps to, and any custom predicates. */
+async function addRlsParams(args: Record<string, unknown>): Promise<AddRlsParams> {
+  const { TOOL_TO_ACTION } = await import('@/lib/ai/brain/tools')
+  return TOOL_TO_ACTION.add_rls(args).params as AddRlsParams
+}
+
+/** The templates SET_PERMISSION installs (lib/ai/minimal-executor.ts executeSetPermission); any other is refused there. */
+const TEMPLATES = new Set([
+  'auto', 'own_rows', 'own_rows_read', 'party_rows', 'related_rows', 'public_read', 'admin_only',
+  'all_access', 'org_members', 'admin_read_all', 'role_based', 'moderator_access', 'teams', 'custom',
+])
+
 /**
  * The card for `tool` called with `args` on production. `deploy` is a
  * deploy_code call its caller has just checked (checkLiveChange); left out, it
@@ -73,14 +92,52 @@ export async function liveChangeRequest(
   }
 
   if (tool === 'add_rls') {
+    const params = await addRlsParams(args)
+    // The custom template carries its own predicates: every rule it installs
+    // is listed, resolved as the installer resolves it (a `using` for every
+    // command, `withCheck` on the writes), never left for the approval to
+    // discover. A card that listed none let `commands: { select: "true" }`
+    // through as "rules from the table's columns".
+    if (params.template === 'custom') {
+      const { checkCustomRules } = await import('@/lib/services/workspace-rls')
+      const check = await checkCustomRules(projectId, {
+        tableName: str(args, 'tableName') ?? '',
+        using: params.using,
+        withCheck: params.withCheck,
+        commands: params.commands as Parameters<typeof checkCustomRules>[1]['commands'],
+      })
+      const ok = check.ok ? (check as Extract<typeof check, { ok: true }>) : null
+      const shown: StepShown = {
+        kind: 'rls',
+        table,
+        rules: (ok?.rules ?? []).map((r) => ({ command: r.command.toUpperCase(), using: r.using, check: r.check })),
+      }
+      return {
+        target: `Set row security on ${table} in production (${shown.rules.map((r) => r.command).join(', ') || 'no command named'})`,
+        prose:
+          `${WHY} ${ok?.scoped === false ? 'It replaces every rule on the table.' : 'The commands it does not name keep their rules.'} ` +
+          `Written out with set_rls and a branchId, the same rules could be tested on a preview branch first and ` +
+          `reach production with the branch's merge.`,
+        lines: stepLines({ shown }),
+      }
+    }
+    // A named template: Backenly writes its rules from the table when it runs.
+    // What the table implies now is said, and it is said that it is read again.
     const policy = str(args, 'policy') ?? 'auto'
     const via = str(args, 'via')
     const parties = Array.isArray(args.partyColumns) ? (args.partyColumns as unknown[]).map(String) : []
+    let now = ''
+    if (params.template === 'auto') {
+      const { inferRlsPlan } = await import('@/lib/services/rls-ownership')
+      const plan = await inferRlsPlan(projectId, str(args, 'tableName') ?? '').catch(() => null)
+      if (plan && plan.kind !== 'undecidable') now = ` On ${table} as it is now, auto is the ${plan.template} template: ${plan.reason}`
+    }
     return {
       target: `Set row security on ${table} in production from the ${policy} template`,
       prose:
-        `${WHY} The template is resolved against production's ${table} when this is approved: the rules come from ` +
-        `the table's columns and keys then${via ? `, owned through ${via}` : ''}${parties.length ? `, shared by ${parties.join(', ')}` : ''}.`,
+        `${WHY} Backenly writes the ${policy} template's rules for production's ${table} when this is approved, from ` +
+        `the table's columns and keys then${via ? `, owned through ${via}` : ''}${parties.length ? `, shared by ${parties.join(', ')}` : ''}.` +
+        now,
       lines: [],
     }
   }
@@ -175,6 +232,31 @@ async function refusedRules(projectId: string, tool: string, args: Record<string
         `branch has takes its rules on that branch: set_rls with its branchId, and the merge brings both.`,
     }
   }
+  const { checkCustomRules } = await import('@/lib/services/workspace-rls')
+  if (tool === 'add_rls') {
+    // The same checks set_rls gets, for the custom template's predicates; a
+    // template the installer does not have, or an `auto` that cannot tell who
+    // owns a row, would be refused when approved, so they are refused now.
+    const params = await addRlsParams(args)
+    if (!TEMPLATES.has(params.template)) {
+      return { code: 'UNKNOWN_TEMPLATE', summary: `There is no row-security template "${params.template}".` }
+    }
+    if (params.template === 'custom') {
+      const check = await checkCustomRules(projectId, {
+        tableName: table,
+        using: params.using,
+        withCheck: params.withCheck,
+        commands: params.commands as Parameters<typeof checkCustomRules>[1]['commands'],
+      })
+      return check.ok ? null : { code: 'RLS_NOT_APPLIED', summary: `These rules for "${table}" would be refused: ${(check as { reason: string }).reason}` }
+    }
+    if (params.template === 'auto') {
+      const { inferRlsPlan } = await import('@/lib/services/rls-ownership')
+      const plan = await inferRlsPlan(projectId, table)
+      if (plan.kind === 'undecidable') return { code: 'RLS_NOT_APPLIED', summary: `Backenly cannot tell who owns a row of "${table}": ${plan.reason}` }
+    }
+    return null
+  }
   if (tool !== 'set_rls') return null
   const { TOOL_TO_ACTION } = await import('@/lib/ai/brain/tools')
   const params = TOOL_TO_ACTION.set_rls(args).params as { commands?: Record<string, unknown>; role?: string }
@@ -186,7 +268,6 @@ async function refusedRules(projectId: string, tool: string, args: Record<string
       summary: `A rule for signed-out callers covers select only: ${writes.join(', ')} cannot be opened to them.`,
     }
   }
-  const { checkCustomRules } = await import('@/lib/services/workspace-rls')
   const commands = params.commands as Parameters<typeof checkCustomRules>[1]['commands']
   const check = await checkCustomRules(projectId, { tableName: table, commands })
   return check.ok ? null : { code: 'RLS_NOT_APPLIED', summary: `These rules for "${table}" would be refused: ${(check as { reason: string }).reason}` }

@@ -585,21 +585,35 @@ async function customRuleValidator(
 }
 
 /**
- * Whether set_rls's rules for `tableName` would be accepted as the table is
- * now, without installing anything: the predicate grammar, EXISTS checked
- * against the live schema, and the guards resolveCustomCommands applies. A
- * call parked for a person on a protected production is checked with it
- * (lib/branches/live-change-request.ts), so nobody is asked to approve rules
- * the installer would refuse; the installer checks them again when it runs.
+ * Whether custom rules (set_rls, or add_rls with the custom template) for
+ * `tableName` would be accepted as the table is now, without installing
+ * anything: the predicate grammar, EXISTS checked against the live schema, and
+ * the guards resolveCustomCommands applies. A call parked for a person on a
+ * protected production is checked with it (lib/branches/live-change-request.ts),
+ * so nobody is asked to approve rules the installer would refuse; the
+ * installer checks them again when it runs.
+ *
+ * Accepted, it answers with the rule each command gets, resolved exactly as
+ * the installer resolves it (a `using` broadcast to every command, `withCheck`
+ * on the writes), so a card can list every rule the call installs.
  */
 export async function checkCustomRules(
   projectId: string,
   config: Pick<PolicyConfig, 'tableName' | 'using' | 'withCheck' | 'commands'>,
   target: RlsTarget = {},
-): Promise<{ ok: true } | { ok: false; reason: string }> {
+): Promise<
+  | { ok: true; rules: Array<{ command: RlsCommand; using: string | null; check: string | null }>; scoped: boolean }
+  | { ok: false; reason: string }
+> {
   const schemaName = target.schemaName ?? `workspace_${projectId}`
   const plan = resolveCustomCommands(config, await customRuleValidator(projectId, schemaName, config.tableName))
-  return plan.kind === 'refused' ? { ok: false, reason: (plan as { reason: string }).reason } : { ok: true }
+  if (plan.kind === 'refused') return { ok: false, reason: (plan as { reason: string }).reason }
+  const ok = plan as Extract<CustomPolicyPlan, { kind: 'ok' }>
+  return {
+    ok: true,
+    rules: ok.rules.map((r) => ({ command: r.command, using: r.using ?? null, check: r.check ?? null })),
+    scoped: ok.scoped,
+  }
 }
 
 /**
