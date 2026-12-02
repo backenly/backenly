@@ -117,6 +117,8 @@ describe('the agent docs describe the real MCP surface', () => {
       'proj_preview_', 'svc_preview_',
       // An end user's token claims, as SQL reads them (lib/auth/end-user-sessions.ts).
       'session_id', 'auth_time', 'user_role',
+      // Supabase's field names the admin users API accepts beside its own.
+      'user_metadata', 'email_confirm',
     ])
     // The RLS template names come from the add_rls enum itself, so documenting
     // a new template never needs this list edited, and a template that is
