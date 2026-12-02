@@ -38,8 +38,8 @@ Relative to `https://backenly.com/api/v1/{projectId}`, with `x-api-key: <project
 | --- | --- | --- |
 | POST | `/auth/signup` | `{ email, password, name? }` returns `{ data: { user, token } }` |
 | POST | `/auth/signin` | `{ email, password }` returns `{ data: { user, token } }` |
-| POST | `/auth/refresh-token` | current token as `Authorization: Bearer <token>` (or `{ token }`) returns `{ data: { token, user } }` — there is no separate refresh token |
-| POST | `/auth/logout` | current token as `Authorization: Bearer <token>` (or `{ token }`); revokes it. Always answers 200 |
+| POST | `/auth/refresh-token` | current token as `Authorization: Bearer <token>` (or `{ token }`) returns `{ data: { token, user } }` — there is no separate refresh token. Accepts a token up to 7 days past its expiry. A signed-out session answers 401 and is never renewed |
+| POST | `/auth/logout` | current token as `Authorization: Bearer <token>` (or `{ token }`); revokes it everywhere, refresh included. Answers 200 once it is signed out (also when it already was, or the token is not a session of this project), and 503 `SIGN_OUT_FAILED` when the revocation could not be recorded: the session still works, so call it again |
 | GET | `/auth/me` | current token as `Authorization: Bearer <token>` (or `X-User-Token`) returns the signed-in user, `{ data: { user: { id, email, name, role } } }`, as the account is now. A revoked token answers 401, a suspended account 403 |
 | POST | `/auth/forgot-password` | `{ email }`, always 200 (no account enumeration) |
 | POST | `/auth/reset-password` | `{ token, password }` |

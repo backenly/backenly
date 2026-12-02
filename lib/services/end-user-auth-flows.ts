@@ -60,6 +60,33 @@ function err(code: string, message: string, status: number, details?: Record<str
 }
 
 /**
+ * How long past its expiry /auth/refresh-token still renews a session. A
+ * sign-out's revocation is kept at least as long, so a signed-out session can
+ * be renewed neither before its expiry nor after it.
+ */
+export const REFRESH_GRACE_SECONDS = 7 * 24 * 60 * 60
+
+/**
+ * Whether a session was signed out: its jti is on the environment's revocation
+ * list, the one /auth/logout writes and every data door reads. A project that
+ * has never signed anyone out has no list yet. Any other failure throws: the
+ * caller is about to issue a new session and must not on an unread list.
+ */
+async function sessionSignedOut(projectId: string, schemaName: string, jti: string): Promise<boolean> {
+  const db = await workspaceRawClient(projectId)
+  try {
+    const rows = await db.$queryRawUnsafe<{ jti: string }[]>(
+      `SELECT jti FROM "${schemaName}"."_token_blacklist" WHERE jti = $1 LIMIT 1`,
+      jti,
+    )
+    return rows.length > 0
+  } catch (e: any) {
+    if (e?.code === '42P01' || String(e?.message ?? e).includes('42P01')) return false
+    throw e
+  }
+}
+
+/**
  * POST /auth/refresh-token
  * Issues a new access token from a still-valid token (sliding window) or an
  * expired one within a 7-day grace window.
@@ -113,8 +140,7 @@ export async function refreshEndUserToken(
           }) as any
           const exp: number = payload?.exp ?? 0
           const secondsSinceExpiry = Math.floor(Date.now() / 1000) - exp
-          const GRACE_PERIOD_SECONDS = 7 * 24 * 60 * 60
-          if (secondsSinceExpiry > GRACE_PERIOD_SECONDS) {
+          if (secondsSinceExpiry > REFRESH_GRACE_SECONDS) {
             return err('UNAUTHORIZED', 'Token has expired beyond the refresh grace period. Please sign in again.', 401)
           }
         } catch {
@@ -132,6 +158,13 @@ export async function refreshEndUserToken(
     if ((payload.br ?? null) !== (env.branch?.id ?? null)) return invalid()
 
     const schemaName = env.schemaName
+
+    // A signed-out session stays signed out. Renewing it would issue a live
+    // session under a new jti that no revocation names, so signing out would
+    // last only until someone holding the old token refreshed it.
+    if (payload.jti && (await sessionSignedOut(projectId, schemaName, String(payload.jti)))) {
+      return err('UNAUTHORIZED', 'This session was signed out. Please sign in again.', 401)
+    }
 
     // Read only columns that actually exist — an AI-generated users table may
     // lack `role` / `is_blocked` / `name`. A hardcoded list would 42703 → 500.
@@ -182,7 +215,10 @@ export async function refreshEndUserToken(
 /**
  * POST /auth/logout
  * Server-side token invalidation: stores the JWT ID (jti) in a per-workspace
- * blacklist table (lazily created). Always returns 200 — logout is idempotent.
+ * blacklist table (lazily created), kept until the session could no longer be
+ * refreshed either. Idempotent: 200 for a session signed out now or before,
+ * and for a token that is not a session of this project. 503 when the
+ * revocation could not be recorded, because the session then still works.
  *
  * On a preview branch the token is checked against the branch's secret and
  * revoked in the branch's own blacklist, which is the one the data plane reads
@@ -219,34 +255,53 @@ export async function logoutEndUser(
       const probeAccount = caller.carriesProbeToken === true && isReservedTestEmail(payload?.email)
       if (payload?.jti && payload?.projectId === projectId && !probeAccount) {
         const schemaName = env.schemaName
-        const expiresAt = payload.exp
-          ? new Date(payload.exp * 1000)
-          : new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
+        // Kept while the session can still be renewed, not only while it is
+        // valid: /auth/refresh-token renews a session up to
+        // REFRESH_GRACE_SECONDS past its expiry, and every pruner of this list
+        // deletes the rows past their expires_at.
+        const validUntil = typeof payload.exp === 'number' ? payload.exp : Math.floor(Date.now() / 1000) + 7 * 24 * 60 * 60
+        const expiresAt = new Date((validUntil + REFRESH_GRACE_SECONDS) * 1000)
 
         // The blacklist the data routes read, in the project's database in
         // its region.
         const db = await workspaceRawClient(projectId)
 
-        await db.$executeRawUnsafe(`
-          CREATE TABLE IF NOT EXISTS "${schemaName}"."_token_blacklist" (
-            jti        TEXT        PRIMARY KEY,
-            expires_at TIMESTAMPTZ NOT NULL,
-            revoked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        // A revocation that is not recorded leaves the session working, so
+        // saying it was signed out would be false: answer that it was not.
+        // Signing the same session out again keeps the longer of the two
+        // retentions (a row written before this one may have kept only the
+        // token's own expiry).
+        try {
+          await db.$executeRawUnsafe(`
+            CREATE TABLE IF NOT EXISTS "${schemaName}"."_token_blacklist" (
+              jti        TEXT        PRIMARY KEY,
+              expires_at TIMESTAMPTZ NOT NULL,
+              revoked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+          `)
+          await db.$executeRawUnsafe(
+            `INSERT INTO "${schemaName}"."_token_blacklist" (jti, expires_at)
+             VALUES ($1, $2)
+             ON CONFLICT (jti) DO UPDATE SET expires_at = GREATEST("_token_blacklist".expires_at, EXCLUDED.expires_at)`,
+            payload.jti,
+            expiresAt,
           )
-        `)
+        } catch (writeError: any) {
+          if (isRegionError(writeError)) throw writeError
+          console.error(`Logout: the revocation for project ${projectId} was not recorded:`, writeError?.message ?? writeError)
+          return err(
+            'SIGN_OUT_FAILED',
+            'The session could not be signed out: its revocation was not recorded, so it still works. Try again.',
+            503,
+          )
+        }
 
-        // Prune tokens that have already expired (keep the table small)
-        await db.$executeRawUnsafe(
-          `DELETE FROM "${schemaName}"."_token_blacklist" WHERE expires_at < NOW()`,
-        )
-
-        await db.$executeRawUnsafe(
-          `INSERT INTO "${schemaName}"."_token_blacklist" (jti, expires_at)
-           VALUES ($1, $2)
-           ON CONFLICT (jti) DO NOTHING`,
-          payload.jti,
-          expiresAt,
-        )
+        // Drop revocations no session can use any more, to keep the list
+        // small. Best effort: a prune that fails leaves rows, never a live
+        // session.
+        await db
+          .$executeRawUnsafe(`DELETE FROM "${schemaName}"."_token_blacklist" WHERE expires_at < NOW()`)
+          .catch(() => {})
       }
     }
 

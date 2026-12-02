@@ -13,7 +13,8 @@ import { carriesInternalToken } from '@/lib/security/platform-probe'
  * and is shared with the Express runtime (which serves /api/v1/* in prod).
  *
  * Blacklists the token's jti server-side so revoked tokens are rejected
- * before their natural expiry. Idempotent — always 200.
+ * before their natural expiry, and are never refreshed. Idempotent: 200 once
+ * signed out; 503 SIGN_OUT_FAILED when the revocation could not be recorded.
  */
 async function handlePOST(request: NextRequest, props: { params: Promise<{ projectId: string }> }) {
   const params = await props.params;

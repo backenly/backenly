@@ -2682,3 +2682,10 @@ tests/integration/workspace-routes-create-no-database.spec.ts
 # answered from home; a home project reads the home database as before. Both
 # databases and their catalogs are the property, so it needs a real Postgres.
 tests/integration/build-branch-regional.spec.ts
+
+# /auth/refresh-token never renews a signed-out session: it reads the revocation
+# list /auth/logout writes, and a revocation is kept until the session could no
+# longer be renewed (through a later sign-out's prune). A sign-out whose
+# revocation was not recorded answers 503. Real provisioned project, real routes,
+# real revocation list: the property is the database's.
+tests/integration/end-user-refresh-honours-sign-out.spec.ts
