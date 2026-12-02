@@ -129,7 +129,7 @@ export const ACCEPTANCE_CASES: AcceptanceCase[] = [
 
   // ── Auth ───────────────────────────────────────────────────────────────────
   { id: 'AUTH-ENABLE', area: 'Auth', title: 'enable auth and teams', evidence: golden('turns on end-user auth and teams') },
-  { id: 'AUTH-STATE', area: 'Auth', title: 'auth email state, for a read-only key too', evidence: ops('shows the sender and the three templates, for a read-only key too') },
+  { id: 'AUTH-STATE', area: 'Auth', title: 'auth email state, for a read-only key too', evidence: ops('shows the sender and every template, the emailed code included, for a read-only key too') },
   { id: 'AUTH-ADMIN', area: 'Auth', title: 'list users; blocking a user waits for a human', evidence: gap('AUTH-ADMIN') },
   { id: 'AUTH-SETTINGS', area: 'Auth', title: 'templates and SMTP, secrets never returned', evidence: ops('saves a template and puts the default back', 'stores the password and never returns it', 'refuses a template without the link it exists to deliver') },
   { id: 'AUTH-PROVIDER', area: 'Auth', title: 'an OAuth provider configured with real credentials', evidence: staging({

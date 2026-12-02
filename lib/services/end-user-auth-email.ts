@@ -156,8 +156,7 @@ async function deliver(
  * Send one auth email, using the operator's template when there is a usable one.
  *
  * Every caller routes through here so the override, the fallback and the
- * logging cannot be applied to two of the three emails and forgotten on the
- * third.
+ * logging cannot be applied to some of the emails and forgotten on another.
  */
 async function sendAuthEmail(
   projectId: string,
