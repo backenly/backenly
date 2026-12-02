@@ -191,6 +191,15 @@ describe('Overview of an empty project', () => {
     expect(screen.getByRole('button', { name: 'New key' })).toBeInTheDocument()
   })
 
+  it('with no key made, leads each agent with its own first form when switching back', async () => {
+    render(<MainWorkspace projectId="p1" />)
+    await settle()
+    fireEvent.click(screen.getByRole('radio', { name: 'Cursor' }))
+    expect(screen.getByRole('radio', { name: 'Local' })).toHaveAttribute('aria-checked', 'true')
+    fireEvent.click(screen.getByRole('radio', { name: 'Claude Code' }))
+    expect(screen.getByRole('radio', { name: 'Sign in' })).toHaveAttribute('aria-checked', 'true')
+  })
+
   it('watches for the agent once the sign-in command is copied', async () => {
     const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: jest.fn(async () => {}) } })

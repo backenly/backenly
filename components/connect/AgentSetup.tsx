@@ -536,8 +536,8 @@ export function AgentSetup({
     wasConnected.current = agentConnection.connected
   }, [agentConnection.connected, projectId, onConnected])
   const chooseAgent = (id: string) => {
-    // Keep the form on screen: a key made for one agent's Local stays in view on the next agent's.
-    setTransport(transport)
+    // A key made for one agent's Local stays in view on the next agent's; with no key, each agent leads with its own first form.
+    if (key) setTransport(transport)
     setAgentId(id)
     track('Agent Client Selected', { client: id, placement, project_id: projectId })
   }
