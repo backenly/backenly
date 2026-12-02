@@ -39,7 +39,7 @@ import { replicateForeignKeys, verifyForeignKeyParity, type ForeignKeyCloneResul
 import { registerSchemaByName } from '@/lib/postgrest/registration'
 import { BranchCreateBusyError, withBranchCreateLock } from './create-lock'
 import type { StagedStep } from './staged-steps'
-import { authorsOf, type MergeAuthorship, type RecordedAuthor } from '@/lib/changes/authorship'
+import { authorsOf, displayPrefix, type MergeAuthorship, type RecordedAuthor } from '@/lib/changes/authorship'
 
 /** How many branches a project may have active at once. */
 export const MAX_ACTIVE_BRANCHES = 5
@@ -682,22 +682,28 @@ async function replayMerge(projectId: string, userId: string, branchId: string, 
 
 /**
  * What a merge's change records about where its work came from: the branch,
- * and who wrote what it replays, each agent's key with its name as it is now,
- * so History still names a key revoked after the merge. A key already revoked
- * is recorded by its id alone, and said as revoked.
+ * and who wrote what it replays, each agent's key with its name and display
+ * prefix as they are now, so History still names a key revoked after the
+ * merge, and tells it from another of the same name. A key already revoked is
+ * recorded by its id alone, and said as revoked.
  */
 async function authorshipOf(branchId: string, d: BranchDiff): Promise<MergeAuthorship> {
   const keyIds = [...new Set(d.authors.map((a) => a.apiKeyId).filter((id): id is string => !!id))]
-  const keys: Array<{ id: string; name: string; mcpClientLabel: string | null }> = keyIds.length
+  const keys: Array<{ id: string; name: string; mcpClientLabel: string | null; keyPrefix: string | null; keyType: string | null }> = keyIds.length
     ? await prisma.apiKey
-        .findMany({ where: { id: { in: keyIds } }, select: { id: true, name: true, mcpClientLabel: true } })
+        .findMany({ where: { id: { in: keyIds } }, select: { id: true, name: true, mcpClientLabel: true, keyPrefix: true, keyType: true } })
         .catch(() => [])
     : []
-  // As Connect lists a key, and History names an agent (lib/changes/history.ts).
-  const label = new Map(keys.map((k): [string, string] => [k.id, k.mcpClientLabel || k.name]))
+  const byId = new Map(keys.map((k): [string, (typeof keys)[number]] => [k.id, k]))
   return {
     branch: { id: branchId, name: d.branch },
-    authors: d.authors.map((a) => (a.apiKeyId && label.has(a.apiKeyId) ? { ...a, keyLabel: label.get(a.apiKeyId) } : a)),
+    authors: d.authors.map((a) => {
+      const k = a.apiKeyId ? byId.get(a.apiKeyId) : undefined
+      if (!k) return a
+      const prefix = displayPrefix(k)
+      // As Connect lists a key, and History names an agent (lib/changes/history.ts).
+      return { ...a, keyLabel: k.mcpClientLabel || k.name, ...(prefix ? { keyPrefix: prefix } : {}) }
+    }),
   }
 }
 

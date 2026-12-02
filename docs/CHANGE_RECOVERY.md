@@ -319,12 +319,15 @@ approver, or nothing if the history changed since. The executor's own
 `backend_change_events` is append-only, enforced by a database trigger: no
 update, no delete except with the project. `backend_changes` rows cannot change
 their identity, attribution or evidence once written, and status can only move
-along the lifecycle above. A branch merge's attribution is the person who
-merged it and, apart from them, its branch and who wrote what it brought, each
-person and agent's key once (`authorship`, `lib/changes/authorship.ts`), so
-History never credits a merge's work to the person who approved it. Each event
-carries the principals (`lib/principal`): who requested, who authorised, who
-executed. Recoveries and restores are also written to the audit log as
+along the lifecycle above. A branch merge also records, apart from the person
+who merged it, its branch and who wrote what it brought, each person and
+agent's key once (`authorship`, `lib/changes/authorship.ts`). A merge recorded
+before `20261203120000_merge_authorship`, or of a branch cut before Backenly
+logged its changes, has no authors on record, and its record cannot be given
+any: History names its branch and says who wrote it was not recorded. Either
+way, History never credits a merge's work to the person who approved it. Each
+event carries the principals (`lib/principal`): who requested, who authorised,
+who executed. Recoveries and restores are also written to the audit log as
 `ROLLBACK_CHANGE_*` rows, so the Autonomy page's activity feed shows them; its
 "Rolled back" count counts undone fixes (`HEALTH_FIX_ROLLED_BACK`) only. A
 reapply (`CHANGE_REAPPLIED`), a change kept as it is (`CHANGE_KEPT`) and a

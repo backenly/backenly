@@ -23,8 +23,10 @@
  * once, in the order they first wrote there, from the branch's migration log
  * and its staged steps. A migration logged before Backenly recorded keys names
  * only the person, so it is said as that person or an agent of theirs, never
- * as one or the other. Names and ids only: nothing here quotes the work
- * (lib/changes/residency.ts).
+ * as one or the other. A merge recorded before Backenly recorded authors, or
+ * one of a branch cut before it logged its changes, names its branch and says
+ * who wrote it was not recorded. Names, ids and a key's display prefix only:
+ * nothing here quotes the work (lib/changes/residency.ts).
  */
 
 /**
@@ -44,6 +46,12 @@ export interface RecordedAuthor {
   apiKeyId?: string
   /** The key's name when the merge ran, so a key revoked since is still named. */
   keyLabel?: string
+  /**
+   * The key's display prefix when the merge ran ("mcp_live_1a2b3c4"), as
+   * Connect lists the key: what tells two keys of one name apart. None for a
+   * connection made from the browser, which has no key to show.
+   */
+  keyPrefix?: string
 }
 
 /** What a merge's change records about where its work came from (backend_changes.authorship). */
@@ -90,7 +98,7 @@ export function readAuthorship(raw: unknown): MergeAuthorship | null {
   if (!branch || typeof branch !== 'object' || typeof branch.name !== 'string' || !branch.name) return null
   const authors: RecordedAuthor[] = []
   for (const a of Array.isArray(r.authors) ? r.authors : []) {
-    const x = a as { userId?: unknown; via?: unknown; apiKeyId?: unknown; keyLabel?: unknown } | null
+    const x = a as { userId?: unknown; via?: unknown; apiKeyId?: unknown; keyLabel?: unknown; keyPrefix?: unknown } | null
     if (!x || typeof x.userId !== 'string') continue
     if (x.via !== 'agent' && x.via !== 'person' && x.via !== 'unrecorded') continue
     authors.push({
@@ -98,6 +106,7 @@ export function readAuthorship(raw: unknown): MergeAuthorship | null {
       via: x.via,
       ...(typeof x.apiKeyId === 'string' && x.apiKeyId ? { apiKeyId: x.apiKeyId } : {}),
       ...(typeof x.keyLabel === 'string' && x.keyLabel ? { keyLabel: x.keyLabel } : {}),
+      ...(typeof x.keyPrefix === 'string' && x.keyPrefix ? { keyPrefix: x.keyPrefix } : {}),
     })
   }
   return {
@@ -108,22 +117,80 @@ export function readAuthorship(raw: unknown): MergeAuthorship | null {
 }
 
 /**
- * An author as History names them. `person` is who it was written on the
- * authority of; `key` the agent's key by its label, now or when the merge ran;
- * `keyRevoked` when that key is gone.
+ * The branch a merge's change names in its title, `Merge branch "<name>" (…)`
+ * (lib/branches/engine.ts replayMerge): how a merge recorded before Backenly
+ * recorded authors is still credited with its branch. Null for any other
+ * title, so nothing is read into a change that does not say it was a merge.
+ */
+export function branchFromMergeTitle(title: string | null | undefined): string | null {
+  const m = /^Merge branch "([^"]+)" \(/.exec(title ?? '')
+  return m ? m[1] : null
+}
+
+/**
+ * A key's display prefix, as Connect lists it ("mcp_live_1a2b3c4"), or null for
+ * a connection made from the browser: every connection's row carries the same
+ * placeholder there, and it has no key to show (app/api/projects/[id]/mcp/keys).
+ * Connect shows the prefix to anyone who may read the project's history.
+ */
+export function displayPrefix(k: { keyPrefix: string | null; keyType: string | null }): string | null {
+  return k.keyPrefix && k.keyType !== 'mcp_oauth' ? k.keyPrefix : null
+}
+
+/** An author with what History knows of them now. */
+export interface AuthorToName {
+  via: AuthorVia
+  /** Who it was written on the authority of, as History names a person. */
+  person: string
+  /** The agent's key: its label now, or the one recorded when the merge ran; null when neither is known. */
+  key: string | null
+  keyRevoked: boolean
+  apiKeyId: string | null
+  /** The key's display prefix, now or as recorded; null for a connection made from the browser. */
+  keyPrefix: string | null
+}
+
+/**
+ * What tells an agent's key apart from another of its person's with the same
+ * name (two unnamed keys are both "MCP Key", and every connection a client
+ * makes from the browser takes the client's name): the key's display prefix,
+ * as Connect lists it, or, for a connection, which has no key to show, the
+ * start of its id. Both are on the History record already and never a secret.
+ */
+function keyTell(a: AuthorToName): string {
+  return a.keyPrefix ? `${a.keyPrefix}…` : `id ${(a.apiKeyId ?? '').slice(0, 8)}`
+}
+
+/**
+ * Each author as History names them, in order. `person` is who it was written
+ * on the authority of; `key` the agent's key by its label, now or when the
+ * merge ran; `keyRevoked` when that key is gone.
  *
  *   MCP Key (Lin's agent)
  *   MCP Key (Lin's agent, key since revoked)
  *   an agent of Lin's (key since revoked)        the key went before the merge named it
  *   Lin                                          the person, with no key
  *   Lin or an agent of Lin's (not recorded which)
+ *
+ * Two of one person's keys with the same name would read as one author twice,
+ * so each of them also says which it is:
+ *
+ *   MCP Key (Lin's agent, mcp_live_1a2b3c4…) and MCP Key (Lin's agent, mcp_live_9f8e7d6…)
  */
-export function authorLabel(a: { via: AuthorVia; person: string; key: string | null; keyRevoked: boolean }): string {
+export function authorLabels(authors: AuthorToName[]): string[] {
+  const plain = authors.map((a) => authorLabel(a))
+  const seen = new Map<string, number>()
+  for (const label of plain) seen.set(label, (seen.get(label) ?? 0) + 1)
+  return authors.map((a, i) => (a.via === 'agent' && a.apiKeyId && (seen.get(plain[i]) ?? 0) > 1 ? authorLabel(a, keyTell(a)) : plain[i]))
+}
+
+function authorLabel(a: AuthorToName, tell?: string): string {
   const whose = `${a.person}'s`
   if (a.via === 'person') return a.person
   if (a.via === 'unrecorded') return `${a.person} or an agent of ${whose} (not recorded which)`
-  if (!a.key) return `an agent of ${whose} (key since revoked)`
-  return a.keyRevoked ? `${a.key} (${whose} agent, key since revoked)` : `${a.key} (${whose} agent)`
+  const which = tell ? `, ${tell}` : ''
+  if (!a.key) return `an agent of ${whose} (key since revoked${which})`
+  return `${a.key} (${whose} agent${which}${a.keyRevoked ? ', key since revoked' : ''})`
 }
 
 /** "A", "A and B", "A, B and C". */
@@ -139,20 +206,15 @@ function listed(items: string[]): string {
  *
  *   Ada, merging branch owner-availability-blocks, written by MCP Key (Lin's agent)
  *   Ada, approving Claude Code's request to merge branch add-coupons, written by MCP Key (Lin's agent)
- *   Ada, merging branch old-work, whose authors were not recorded
+ *   Ada, merging branch old-work; who wrote it was not recorded
  *
- * `requested` when the actor is a person approving an agent's request.
+ * `requested` when the actor is a person approving an agent's request. No
+ * authors: who wrote it was not recorded, which is said, never guessed.
  */
-export function mergeCredit(input: {
-  lead: string
-  requested: boolean
-  branch: string
-  authors: string[]
-  unrecorded: boolean
-}): string {
+export function mergeCredit(input: { lead: string; requested: boolean; branch: string; authors: string[] }): string {
   const merging = input.requested
     ? `${input.lead} to merge branch ${input.branch}`
     : `${input.lead}, merging branch ${input.branch}`
-  if (input.authors.length === 0) return `${merging}, whose authors were not recorded`
-  return `${merging}, written by ${listed(input.authors)}${input.unrecorded ? ' and others not recorded' : ''}`
+  if (input.authors.length === 0) return `${merging}; who wrote it was not recorded`
+  return `${merging}, written by ${listed(input.authors)}`
 }

@@ -1059,7 +1059,7 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     {},
     []),
   fn('list_schema_changes',
-    'The change history: every governed change to the production backend, newest first, with its changeId and number, who made it (a coding agent, a person, Backenly autonomy), what it did, and how its lifecycle ended: applied and verified; recovered automatically after it stopped part-way or failed verification, with the reason; restored by a person; waiting for a person to approve its recovery; or needing attention. Also whether restoring the state before it is available. Every apply_migration, typed schema tool, approved drop and branch merge is recorded here, with the checkpoint taken before it. Side-effect free.',
+    'The change history: every governed change to the production backend, newest first, with its changeId and number, who made it (a coding agent, a person, Backenly autonomy; for a branch merge, the person who merged it, and in `merge` the branch and who wrote what it brought), what it did, and how its lifecycle ended: applied and verified; recovered automatically after it stopped part-way or failed verification, with the reason; restored by a person; waiting for a person to approve its recovery; or needing attention. Also whether restoring the state before it is available. Every apply_migration, typed schema tool, approved drop and branch merge is recorded here, with the checkpoint taken before it. Side-effect free.',
     { limit: { type: 'integer', minimum: 1, maximum: 50, description: 'How many changes, newest first (default 15).' } },
     []),
   fn('revert_schema_change',
@@ -4128,8 +4128,18 @@ export async function dispatchTool(
           changes: changes.map((c) => ({
             changeId: c.id, seq: c.seq, summary: c.summary, outcome: c.outcome.state, note: c.outcome.note,
             actor: c.actor.label, createdAt: c.createdAt, touched: c.touched,
-            // A branch merge: its branch and who wrote it, apart from `actor`, who merged it.
-            ...(c.merge ? { merge: { branch: c.merge.branch, writtenBy: c.merge.authors.map((a) => a.label), credit: c.merge.credit } } : {}),
+            // A branch merge: its branch and who wrote it, apart from `actor`, who
+            // merged it. authorsRecorded false: who wrote it was not recorded.
+            ...(c.merge
+              ? {
+                  merge: {
+                    branch: c.merge.branch,
+                    writtenBy: c.merge.authors.map((a) => a.label),
+                    authorsRecorded: c.merge.authorsRecorded,
+                    credit: c.merge.credit,
+                  },
+                }
+              : {}),
             canRestore: !!c.action?.available && c.action.kind === 'restore',
             ...(c.action && !c.action.available ? { whyNot: c.action.reason } : {}),
           })),

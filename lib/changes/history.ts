@@ -21,7 +21,7 @@ import { describeOp, opsOf, type ResourceOp, type ResourceSnapshot } from './res
 import type { ChangeVerification } from './verify'
 import { quotesKeptHere } from './residency'
 import { changeLabel, titleInWords } from './words'
-import { authorLabel, mergeCredit, readAuthorship, type AuthorVia } from './authorship'
+import { authorLabels, branchFromMergeTitle, displayPrefix, mergeCredit, readAuthorship, type AuthorVia } from './authorship'
 
 export interface ChangeActor {
   /** agent: a coding agent's key. person: someone in the console or approving. system: Backenly itself. */
@@ -54,8 +54,12 @@ export interface ChangeMerge {
   branch: string
   /** Each person and agent's key once, in the order they first wrote on the branch. */
   authors: ChangeAuthor[]
-  /** Part of what it brought has no record of who wrote it: a branch cut before Backenly logged its changes. */
-  unrecorded: boolean
+  /**
+   * False when who wrote it was not recorded, and `authors` is empty: a merge
+   * recorded before Backenly recorded authors, or of a branch cut before it
+   * logged its changes. The credit then says so.
+   */
+  authorsRecorded: boolean
   /** Who merged it and who wrote it, in one line: "Ada, merging branch add-refunds, written by MCP Key (Lin's agent)". */
   credit: string
 }
@@ -149,6 +153,8 @@ type Row = Awaited<ReturnType<typeof prisma.backendChange.findFirstOrThrow>>
 interface Names {
   userBy: Map<string, string>
   keyBy: Map<string, string>
+  /** A key's display prefix, as Connect lists it; none for a connection made from the browser. */
+  prefixBy: Map<string, string>
 }
 
 /** Everyone the rows name: who each ran as, and who wrote what a merge brought. One read of each table. */
@@ -166,14 +172,23 @@ async function namesFor(rows: Row[]): Promise<Names> {
   const [users, keys] = await Promise.all([
     userIds.size ? prisma.user.findMany({ where: { id: { in: [...userIds] } }, select: { id: true, name: true, email: true } }) : Promise.resolve([]),
     keyIds.size
-      ? prisma.apiKey.findMany({ where: { id: { in: [...keyIds] } }, select: { id: true, name: true, mcpClientLabel: true } })
+      ? prisma.apiKey.findMany({
+          where: { id: { in: [...keyIds] } },
+          select: { id: true, name: true, mcpClientLabel: true, keyPrefix: true, keyType: true },
+        })
       : Promise.resolve([]),
   ])
+  const prefixBy = new Map<string, string>()
+  for (const k of keys) {
+    const prefix = displayPrefix(k)
+    if (prefix) prefixBy.set(k.id, prefix)
+  }
   return {
     userBy: new Map<string, string>(users.map((u): [string, string] => [u.id, u.name || u.email])),
     // An agent's key by the label its person gave it, as Connect lists it
     // ("Agent setup"), not the stored name ("MCP Key").
     keyBy: new Map<string, string>(keys.map((k): [string, string] => [k.id, k.mcpClientLabel || k.name])),
+    prefixBy,
   }
 }
 
@@ -211,32 +226,39 @@ async function actorsFor(rows: Row[], names?: Names): Promise<Map<string, Change
  * (lib/changes/authorship.ts); null for every other change. An agent's key is
  * named as it is now, or by the name it had when the merge ran once it is
  * revoked; a person no longer here is "a former member", as for an actor.
+ *
+ * A merge recorded before Backenly recorded authors has none, and nothing can
+ * add them now: its record is permanent. It is still a merge, and its title
+ * names its branch, so it says that, and that who wrote it was not recorded,
+ * rather than read as the person's own work.
  */
-function mergeOf(r: Row, actor: ChangeActor, { userBy, keyBy }: Names): ChangeMerge | null {
+function mergeOf(r: Row, actor: ChangeActor, { userBy, keyBy, prefixBy }: Names): ChangeMerge | null {
   const recorded = readAuthorship(r.authorship)
-  if (!recorded) return null
-  const authors = recorded.authors.map((a): ChangeAuthor => {
-    const person = a.userId ? userBy.get(a.userId) ?? 'a former member' : 'someone'
+  const branch = recorded?.branch.name ?? (r.source === 'branch_merge' && r.kind === 'change' ? branchFromMergeTitle(r.title) : null)
+  if (!branch) return null
+  const kept = recorded?.authors ?? []
+  const labels = authorLabels(kept.map((a) => {
     const live = a.apiKeyId ? keyBy.get(a.apiKeyId) : undefined
     return {
-      type: a.via,
-      label: authorLabel({ via: a.via, person, key: live ?? a.keyLabel ?? null, keyRevoked: !!a.apiKeyId && live === undefined }),
-      userId: a.userId,
+      via: a.via,
+      person: a.userId ? userBy.get(a.userId) ?? 'a former member' : 'someone',
+      key: live ?? a.keyLabel ?? null,
+      keyRevoked: !!a.apiKeyId && live === undefined,
       apiKeyId: a.apiKeyId ?? null,
+      keyPrefix: (a.apiKeyId ? prefixBy.get(a.apiKeyId) : undefined) ?? a.keyPrefix ?? null,
     }
-  })
-  const unrecorded = recorded.unrecorded === true
+  }))
+  const authors = kept.map((a, i): ChangeAuthor => ({ type: a.via, label: labels[i], userId: a.userId, apiKeyId: a.apiKeyId ?? null }))
   return {
-    branch: recorded.branch.name,
+    branch,
     authors,
-    unrecorded,
+    authorsRecorded: authors.length > 0,
     credit: mergeCredit({
       lead: actor.label,
       // The actor reads "Ada, approving Claude Code's request" (actorsFor).
       requested: !!r.apiKeyId && actor.type === 'person',
-      branch: recorded.branch.name,
-      authors: authors.map((a) => a.label),
-      unrecorded,
+      branch,
+      authors: labels,
     }),
   }
 }

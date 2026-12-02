@@ -37,7 +37,7 @@ function change(over: Partial<ChangeSummary> = {}): ChangeSummary {
     merge: {
       branch: 'owner-availability-blocks',
       authors: [{ type: 'agent', label: "MCP Key (Lin's agent)", userId: 'u-lin', apiKeyId: 'k-mcp' }],
-      unrecorded: false,
+      authorsRecorded: true,
       credit: CREDIT,
     },
     touched: ['availability_blocks'],
@@ -67,6 +67,12 @@ describe('a branch merge in History', () => {
 
   it('is credited the same way in the drawer\'s facts', () => {
     expect(creditOf(change())).toBe(CREDIT)
+  })
+
+  it('says who wrote it was not recorded for a merge from before Backenly recorded it, never leaving it to the person who merged it', () => {
+    const credit = 'Ada, merging branch owner-availability-blocks; who wrote it was not recorded'
+    const { container } = row(change({ merge: { branch: 'owner-availability-blocks', authors: [], authorsRecorded: false, credit } }))
+    expect(container.textContent).toContain(credit)
   })
 })
 
