@@ -168,7 +168,8 @@ export const AUTH_LIMITS = {
     hourly:   { limit: 5,    windowMs: 60 * 60_000 },
     // Code requests from one address of origin, across addresses.
     ip:       { limit: 20,   windowMs: 60 * 60_000 },
-    // Every code request to one project: a ceiling on what it can be made to mail.
+    // Every code one project mails: a ceiling on what it can be made to mail. A
+    // request that mails nothing gives its unit back (lib/services/end-user-email-codes.ts).
     project:  { limit: 1000, windowMs: 60 * 60_000 },
     // Verify attempts from one address of origin, across codes; each code also
     // dies after its own five wrong tries.
