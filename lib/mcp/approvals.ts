@@ -34,7 +34,15 @@
  *     its card lists (lib/branches/merge-request.ts), and an agent's change to
  *     a protected production's access rules or function code is parked with
  *     Backenly's card for the exact call (lib/branches/live-change-request.ts):
- *     every rule as the agent sent it, or the code's digest and size.
+ *     every rule as the agent sent it, what a template installs, the code's
+ *     digest and size, or a description Backenly's model writes code from,
+ *     whole. Where that card was built against production as it was, the call
+ *     carries Backenly's pin of it, and the approved call refuses when
+ *     production no longer matches.
+ *   • A card Backenly composes is stored as data beside its text
+ *     (lib/mcp/approval-card.ts): its words, the lines approving applies, and
+ *     the agent's own words apart, never told apart by parsing one string. It
+ *     is part of the digest an approval sends back.
  *   • Requests expire (default 24h). Expired requests cannot be approved.
  *   • A request executes at most once (atomic pending → approved claim).
  *   • Execution happens server-side at decision time, by the approver's
@@ -54,6 +62,7 @@ import type { RestoreRequest } from '@/lib/changes/recovery'
 import type { VersionRestoreRequest } from '@/lib/changes/range'
 import type { LiveChangeCard } from '@/lib/branches/live-change-request'
 import type { MergeRequest } from '@/lib/branches/merge-request'
+import { cardLength, parseApprovalCard, type ApprovalCard } from '@/lib/mcp/approval-card'
 import { restoreRequestChangeId } from '@/lib/changes/types'
 import {
   forgetApprovalRequests,
@@ -101,6 +110,17 @@ const AGENT_WORDS_MAX_CHARS = 4000
 /** An agent's words quoted inside a card Backenly composed: its case for the call, kept short, marked when cut. */
 function agentWords(words: string): string {
   return words.length > 600 ? `${words.slice(0, 600)}…` : words
+}
+
+/**
+ * An agent's own words about a request, kept apart from a card Backenly
+ * composed (ApprovalCard.agentWrote): they run nothing, so they keep the cap an
+ * agent's request text has, marked when cut. Nothing when there are none.
+ */
+function capped(words: string): string | undefined {
+  const w = words.trim()
+  if (!w) return undefined
+  return w.length > AGENT_WORDS_MAX_CHARS ? `${w.slice(0, AGENT_WORDS_MAX_CHARS)}…` : w
 }
 
 export interface DangerInfo {
@@ -197,6 +217,13 @@ export async function createApprovalRequest(input: {
    * branch as it is now, and any pins the call carried are discarded.
    */
   merge?: MergeRequest
+  /**
+   * Backenly's card, as data, for a request a door composed itself from the
+   * exact call (a migration held for review, app/api/mcp/tool/route.ts):
+   * `message` is then Backenly's text of it, stored whole like every card
+   * Backenly composes. Built by Backenly's code only.
+   */
+  card?: ApprovalCard
 }) {
   // A restore is parked with what Backenly measured it would do, whichever door
   // asked: a brain run's parked call carries the model's own arguments, counts
@@ -208,7 +235,11 @@ export async function createApprovalRequest(input: {
   // Whether Backenly wrote this card from its own measurement of the call. Such
   // a card is stored whole (CARD_MAX_CHARS), because it lists what approving
   // runs; words an agent wrote are capped where they are quoted.
-  let composed = false
+  let composed = !!input.card
+  // The card as data: Backenly's words, the lines approving applies, and the
+  // agent's own words, apart (lib/mcp/approval-card.ts). Null for a request
+  // whose text is only what an agent or a door wrote.
+  let card: ApprovalCard | null = input.card ?? null
   if (danger.tool === 'revert_schema_change') {
     const restore = input.restore ?? (await measuredRestore(input.projectId, input.toolArgs))
     danger = { ...danger, target: restore.target, rowCount: restore.rowCount, reversible: true }
@@ -249,35 +280,44 @@ export async function createApprovalRequest(input: {
       const refused = m as Extract<MergeRequest, { kind: 'refused' }>
       throw new RequestRefusedError(refused.status, refused.code, refused.error)
     }
-    const card = m as Extract<MergeRequest, { kind: 'ok' }>
-    danger = { ...danger, target: card.target, reversible: true }
-    toolArgs = { ...card.toolArgs }
-    message = card.message
+    const merge = m as Extract<MergeRequest, { kind: 'ok' }>
+    danger = { ...danger, target: merge.target, reversible: true }
+    toolArgs = { ...merge.toolArgs }
+    message = merge.message
+    card = merge.card
     composed = true
   }
 
   // An agent's change to a protected production's access rules or function
-  // code (set_rls, add_rls, deploy_code, generate_function, create_cron_job)
-  // is parked with Backenly's card for the exact call, whichever door asked:
-  // every rule as sent, or the code's digest and size. Words the door passed (a
-  // backend_chat turn's message) are quoted as the agent's. A call that could
+  // code (lib/branches/protection.ts GATED_LIVE_TOOLS) is parked with
+  // Backenly's card for the exact call, whichever door asked: every rule as
+  // sent, what a template installs, the code's digest and size, or the
+  // description Backenly's model writes code from, whole. Words the door
+  // passed (a backend_chat turn's message) are kept apart as the agent's, never
+  // inside Backenly's text. The pins the card was built against (production's
+  // code, a template's resolution) are Backenly's, set here over any the call
+  // carried, and checked again when the approved call runs. A call that could
   // not happen (rules the installer refuses, code the runtime refuses) is
   // refused here as the typed door refuses it, and nothing is queued.
   const { GATED_LIVE_TOOLS } = await import('@/lib/branches/protection')
   if (GATED_LIVE_TOOLS.has(danger.tool)) {
-    const { checkLiveChange, liveChangeMessage, liveChangeRequest } = await import('@/lib/branches/live-change-request')
-    let card = input.liveChange
-    if (!card) {
+    const { checkLiveChange, liveChangeApprovalCard, liveChangeMessage, liveChangeRequest, withoutPins } =
+      await import('@/lib/branches/live-change-request')
+    toolArgs = withoutPins(toolArgs)
+    let live = input.liveChange
+    if (!live) {
       const checked = await checkLiveChange(input.projectId, danger.tool, toolArgs, input.userId)
       if (!checked.ok) {
         const refused = checked as Extract<typeof checked, { ok: false }>
         throw new RequestRefusedError(400, refused.code, refused.summary)
       }
       const deploy = (checked as Extract<typeof checked, { ok: true }>).deploy
-      card = await liveChangeRequest(input.projectId, danger.tool, toolArgs, { userId: input.userId, deploy })
+      live = await liveChangeRequest(input.projectId, danger.tool, toolArgs, { userId: input.userId, deploy })
     }
-    danger = { ...danger, target: card.target, rowCount: null, reversible: true }
-    message = liveChangeMessage(card, input.liveChange ? undefined : input.message)
+    danger = { ...danger, target: live.target, rowCount: null, reversible: true }
+    toolArgs = { ...toolArgs, ...(live.pins ?? {}) }
+    message = liveChangeMessage(live)
+    card = liveChangeApprovalCard(live, input.liveChange ? undefined : capped(input.message))
     composed = true
   }
 
@@ -287,20 +327,21 @@ export async function createApprovalRequest(input: {
   // so the last tables' rules and every function went unread. It is stored
   // whole; past CARD_MAX_CHARS it is refused, and nothing is queued. An agent's
   // own words, which run nothing, keep their cap (AGENT_WORDS_MAX_CHARS).
-  if (composed && message.length > CARD_MAX_CHARS) {
+  const longest = Math.max(composed ? message.length : 0, card ? cardLength(card) : 0)
+  if (longest > CARD_MAX_CHARS) {
     throw new RequestRefusedError(
       413,
       'REQUEST_TOO_LONG',
-      `This request lists ${message.length.toLocaleString('en-US')} characters of changes, more than one card can put ` +
+      `This request lists ${longest.toLocaleString('en-US')} characters of changes, more than one card can put ` +
         `in front of a person (${CARD_MAX_CHARS.toLocaleString('en-US')}). Nothing was queued. Split it: a branch ` +
         `holding part of the change merges on its own.`,
     )
   }
 
-  // The request's words, its target and its exact call are what the approver
-  // reads and what approval runs. A project kept in another region keeps them
-  // there, written first under the id the row then takes, and the row keeps the
-  // tool, a stand-in for the target and the call's shape
+  // The request's words, its target, its card and its exact call are what the
+  // approver reads and what approval runs. A project kept in another region
+  // keeps them there, written first under the id the row then takes, and the
+  // row keeps the tool, a stand-in for the target and the call's shape
   // (lib/mcp/approval-request-bodies.ts). When the region cannot be written no
   // row is, and this throws: nothing is queued.
   const id = randomUUID()
@@ -309,8 +350,10 @@ export async function createApprovalRequest(input: {
     message: composed ? message : message.slice(0, AGENT_WORDS_MAX_CHARS),
     target: danger.target.slice(0, 300),
     toolArgs,
+    ...(card ? { card } : {}),
   }
   const stored = quote ? request : await keepApprovalRequest(input.projectId, id, danger.tool, request)
+  const storedCard = (stored as { card?: unknown }).card
   const row = await prisma.agentApprovalRequest
     .create({
       data: {
@@ -324,6 +367,8 @@ export async function createApprovalRequest(input: {
         rowCount: danger.rowCount,
         reversible: danger.reversible,
         toolArgs: stored.toolArgs as Prisma.InputJsonValue,
+        // None on a regional project's row: its region keeps the card with the rest.
+        ...(storedCard ? { card: storedCard as Prisma.InputJsonValue } : {}),
         expiresAt: new Date(Date.now() + APPROVAL_TTL_MS),
       },
     })
@@ -557,7 +602,11 @@ export async function listApprovals(projectId: string) {
   return Promise.all(rows.map(async (r) => {
     const view = effectiveView(r)
     const pending = view.status === 'pending' && r.readable
+    // Backenly's card as data, when the request has one: the Review Queue
+    // renders its parts apart and parses nothing (lib/mcp/approval-card.ts).
+    const card = r.readable ? parseApprovalCard(r.card) : null
     return {
+      ...(card ? { card } : {}),
       id: r.id,
       status: view.status,
       tool: r.tool,
@@ -626,7 +675,7 @@ function versionOf(toolArgs: unknown): number | null {
 }
 
 /** The digest of a request as a card shows it, or null when none can be made. */
-function digestOf(row: { id: string; tool: string; message: string; target: string; toolArgs: unknown }): string | null {
+function digestOf(row: { id: string; tool: string; message: string; target: string; toolArgs: unknown; card?: unknown }): string | null {
   try {
     return shownDigest(row.id, row.tool, row)
   } catch {

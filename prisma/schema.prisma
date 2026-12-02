@@ -2335,6 +2335,13 @@ model AgentApprovalRequest {
   decidedAt     DateTime?
   executedAt    DateTime?
   resultSummary String?
+  // Backenly's card for the request, as data (lib/mcp/approval-card.ts): its
+  // sentences, the lines approving applies, text the call carries that
+  // Backenly acts on, and the agent's own words, each apart, so the Review
+  // Queue never tells them apart by parsing one string. Null for a request
+  // whose words are only an agent's or a door's, and on a regional project's
+  // row, whose region keeps the card with the rest of the request.
+  card          Json?
   createdAt     DateTime  @default(now())
   expiresAt     DateTime
   project       Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)

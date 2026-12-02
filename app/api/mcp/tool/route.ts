@@ -1200,6 +1200,15 @@ async function parkMigration(auth: McpGuardAuth, sql: string, review: MigrationN
         `These statements will be applied to production, in order:\n${review.statements.map((s) => `  ${s}`).join('\n')}`,
       danger: { tool: 'apply_migration', target, rowCount: null, reversible: true },
       toolArgs: { sql },
+      // The card as data, one entry per statement: stored whole, as every card
+      // Backenly composes is, since approving runs every statement on it. Its
+      // text used to be cut at 4,000 characters with no mark.
+      card: {
+        v: 1,
+        prose: review.reasons.join(' '),
+        linesTitle: 'These statements will be applied to production, in order:',
+        lines: [...review.statements],
+      },
     })
     recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 200, tool: callLabel, mutation: false, summary: `awaiting approval ${row.id}` })
     return NextResponse.json({
