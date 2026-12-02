@@ -13,6 +13,8 @@
  *     and the multipart upload, including two uploads racing for one name;
  *   - the bytes' SHA-256 is recorded, and a declared one that does not match
  *     is refused;
+ *   - two signed uploads whose claims on one name both ran out, confirming
+ *     at once: exactly one is stored;
  *   - a customer-managed project keeps storage_objects in its own schema,
  *     matching every upload, delete, restore and removal, reconciled when it
  *     drifts, with row-level security on and its rows lockable by a function;
@@ -35,6 +37,7 @@ import jwt from 'jsonwebtoken'
 import { prisma } from '@/lib/db/prisma'
 import { hashApiKey } from '@/server/lib/end-user-identity'
 import { clearStorageObjectsCache, reconcileStorageObjects } from '@/lib/storage/object-metadata'
+import { SIGNED_UPLOAD_CLAIM_MS } from '@/lib/storage/object-claims'
 import { readCatalog } from '@/lib/changes/catalog'
 import { directAccessRoleNames } from '@/lib/services/direct-access'
 
@@ -316,6 +319,42 @@ describe('no file is written over a name another holds', () => {
       ),
     )
     expect(started.status).toBe(409)
+  })
+})
+
+describe('two uploads whose claims on one name both ran out', () => {
+  it('are not both stored when they confirm at once: one is, the other is refused', async () => {
+    const bucket = await prisma.storageBucket.findFirstOrThrow({ where: { projectId, name: 'reviews' } })
+    const name = `expired/${randomBytes(6).toString('hex')}.txt`
+    const longAgo = new Date(Date.now() - SIGNED_UPLOAD_CLAIM_MS - 60_000)
+    const rows = await Promise.all(
+      [0, 1].map(() =>
+        prisma.storageFile.create({
+          data: {
+            bucketId: bucket.id, projectId, name, path: `${bucket.id}/${randomUUID()}`, size: BigInt(5),
+            mimeType: 'text/plain', createdAt: longAgo, metadata: { status: 'pending', exact: true },
+          },
+        }),
+      ),
+    )
+    const { POST: confirm } = await import('@/app/api/v1/[projectId]/storage/confirm-upload/route')
+    const answers = await Promise.all(
+      rows.map(async (r) =>
+        answer(
+          await confirm(
+            req({ method: 'POST', path: `/api/v1/${projectId}/storage/confirm-upload`, key: serviceKey, json: { fileId: r.id } }),
+            params(projectId),
+          ),
+        ),
+      ),
+    )
+    expect(answers.map((a) => a.status).sort()).toEqual([200, 409])
+    expect(codeOf(answers.find((a) => a.status === 409)!.body)).toBe('CONFLICT')
+
+    const after = await prisma.storageFile.findMany({ where: { bucketId: bucket.id, name }, select: { deletedAt: true, metadata: true } })
+    const status = (m: unknown) => (m as { status?: string } | null)?.status
+    expect(after.filter((r) => r.deletedAt === null && status(r.metadata) === 'complete')).toHaveLength(1)
+    expect(after.filter((r) => r.deletedAt !== null && status(r.metadata) === 'conflict')).toHaveLength(1)
   })
 })
 
