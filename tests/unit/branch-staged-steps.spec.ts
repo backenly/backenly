@@ -214,6 +214,11 @@ describe('the arguments a parked call\'s card is built from (third review, A and
     expect(refusedArgumentKinds('toggle_ai_function', { active: 'yes' })).toContain('active must be true or false')
     expect(refusedArgumentKinds('create_cron_job', { schedule: 15 })).toContain('schedule must be a string')
     expect(refusedArgumentKinds('generate_api', { tableName: { name: 'posts' } })).toContain('tableName must be a string')
+    // A delete's card names what it deletes by these (final review, finding 1).
+    expect(refusedArgumentKinds('delete_ai_function', { functionId: ['f1'] })).toContain('functionId must be a string, not a list')
+    expect(refusedArgumentKinds('delete_ai_function', { name: 7 })).toContain('name must be a string, not a number')
+    expect(refusedArgumentKinds('delete_cron_job', { jobId: { id: 'j1' } })).toContain('jobId must be a string, not an object')
+    expect(refusedArgumentKinds('delete_cron_job', { jobId: 'j1', name: 'nightly' })).toBeNull()
   })
 
   it('takes every kind the tools take, and absent or null values', () => {

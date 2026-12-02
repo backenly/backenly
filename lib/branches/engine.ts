@@ -436,6 +436,36 @@ async function dropBranchSchema(projectId: string, schemaName: string): Promise<
   await pool.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`)
 }
 
+/** Who asked for a merge (mergeBranch). */
+export interface MergeOptions {
+  /**
+   * `person` (the default): a person merging the branch themselves, in the
+   * dashboard (app/api/projects/[id]/branches/[branchId]/route.ts). They are
+   * the reviewer (./protection.ts): their merge runs on any project, a branch
+   * from before Backenly recorded its changes included.
+   * `agent`: an agent's merge request, run once a person approved it
+   * (lib/ai/brain/tools.ts merge_branch). On a protected production such a
+   * request for a branch from before Backenly recorded its changes that adds
+   * tables is refused (BRANCH_TOO_OLD): its card cannot list the row security
+   * creating them installs.
+   */
+  requestedBy?: 'person' | 'agent'
+}
+
+/**
+ * Merge a branch into production.
+ *
+ * What runs, whoever asks:
+ *   - without a pin (no approvedMigrations): the branch as it is now;
+ *   - with one: exactly the statements, staged steps and, on a protected
+ *     production, generated endpoints it names, or nothing (MERGE_STALE). The
+ *     dashboard's confirm and every agent request send the pin of what they
+ *     listed (./merge-mark.ts mergePin);
+ *   - a branch cut before Backenly recorded what a branch changes, with steps
+ *     staged on it, is refused (BRANCH_TOO_OLD); one that adds tables is
+ *     refused too on a protected production when an agent asked for it
+ *     (MergeOptions.requestedBy).
+ */
 export async function mergeBranch(
   projectId: string,
   userId: string,
@@ -468,9 +498,12 @@ export async function mergeBranch(
    * would register now refuses with MERGE_STALE, and each table's CREATE_TABLE
    * registers its own pinned list or nothing (it fails, and the merge is
    * restored). An approval pinned to statements alone approved none, so it
-   * refuses a merge that would register any.
+   * refuses a merge that would register any. Only on a protected production:
+   * elsewhere the endpoints register as generated when the merge runs, as
+   * they did before merges listed them, and a pin of them is not checked.
    */
   approvedEndpoints?: string[],
+  opts: MergeOptions = {},
 ) {
   assertCloudEdition('Preview branches')
   const result = await diffBranch(projectId, branchId)
@@ -529,17 +562,20 @@ export async function mergeBranch(
     }
   }
 
+  const { isProductionProtected } = await import('./protection')
+  const guarded = await isProductionProtected(projectId)
+
   // A branch from before Backenly recorded what a branch changes creates each
   // table it added with Backenly's create_table, which installs the row
   // security Backenly infers from the table's columns: rules no card can list
   // exactly, since production does not have the table yet. On a protected
-  // production nothing changes its row security without a person reading it,
-  // so such a merge is refused there, whoever asks (./merge-request.ts refuses
-  // to put it to a person), and the change is made on a new branch.
-  if (!d.recorded && d.diff.addedTables.length > 0) {
-    const { isProductionProtected } = await import('./protection')
-    if (await isProductionProtected(projectId)) return legacyRefused(d)
-  }
+  // production an agent's request for such a merge is refused
+  // (./merge-request.ts does not put it to a person), and so is one approved
+  // before protection was turned on: the change is made on a new branch. A
+  // person merging it themselves is the reviewer (./protection.ts), and their
+  // confirm lists each table it creates (./merge-request.ts legacyLines), so
+  // their merge runs.
+  if (!d.recorded && d.diff.addedTables.length > 0 && guarded && opts.requestedBy === 'agent') return legacyRefused(d)
 
   const pinnedSteps = approvedSteps ?? (approvedStatements ? [] : undefined)
   if (pinnedSteps) {
@@ -558,9 +594,12 @@ export async function mergeBranch(
   }
 
   // The endpoints Backenly generates for the tables the merge creates, pinned
-  // the same way, and handed to each table's CREATE_TABLE so that it registers
-  // only what was approved.
-  const pinnedEndpoints = approvedEndpoints ?? (approvedStatements ? [] : undefined)
+  // the same way on a protected production, and handed to each table's
+  // CREATE_TABLE so that it registers only what was approved. Elsewhere they
+  // register as generated when the merge runs, as before merges listed them: a
+  // table added to production between the confirm and the merge does not
+  // refuse a person's merge there (./merge-request.ts says which on the card).
+  const pinnedEndpoints = guarded ? (approvedEndpoints ?? (approvedStatements ? [] : undefined)) : undefined
   let endpointPins: Record<string, string[]> | undefined
   if (pinnedEndpoints) {
     const { endpointPinsByTable, mergeEndpointPins, planEndpointsForNewTables } = await import('@/lib/services/domain-endpoints')

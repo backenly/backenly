@@ -174,11 +174,31 @@ export async function describeApproval(
       }
     }
     case 'delete_ai_function':
-      // Recorded whole by the change, code and switch included; its restore puts it back.
-      return { tool, target: `the function \`${namedThing ?? 'unknown'}\``, rowCount: null, reversible: kept, confirmPhrase: 'Confirm — delete the function' }
-    case 'delete_cron_job':
-      // A schedule is a function with a cron trigger, recorded and restored the same way.
-      return { tool, target: `the scheduled job \`${namedThing ?? 'unknown'}\``, rowCount: null, reversible: kept, confirmPhrase: 'Confirm — delete the scheduled job' }
+    case 'delete_cron_job': {
+      // The function or job the executor deletes, found as it finds it: by its
+      // id first, then its name (lib/branches/live-change-request.ts
+      // functionToDelete). The card used to name it by `name` alone, so a call
+      // naming one function by id and another by name showed the second and
+      // deleted the first. Recorded whole by the change, code and switch
+      // included; its restore puts it back. A schedule is a function with a
+      // cron trigger, recorded and restored the same way.
+      const job = tool === 'delete_cron_job'
+      const { functionDeleteTarget, functionToDelete } = await import('@/lib/branches/live-change-request')
+      const found = await functionToDelete(projectId, tool, args).catch(() => null)
+      const named = str(job ? 'jobId' : 'functionId') ?? str('name')
+      const target = found?.ok
+        ? functionDeleteTarget(tool, found as Extract<typeof found, { ok: true }>)
+        : named
+          ? `the ${job ? 'scheduled job' : 'function'} \`${named}\` (${found ? (found as { summary: string }).summary.replace(/\.$/, '') : 'not looked up'})`
+          : `no ${job ? 'scheduled job' : 'function'} (the call names none)`
+      return {
+        tool,
+        target,
+        rowCount: null,
+        reversible: kept,
+        confirmPhrase: job ? 'Confirm — delete the scheduled job' : 'Confirm — delete the function',
+      }
+    }
     case 'remove_integration_key':
       return { tool, target: `the ${namedThing ?? ''} integration (functions calling it will fail)`.trim(), rowCount: null, reversible: false, confirmPhrase: 'Confirm — disconnect the integration' }
     case 'delete_webhook': {

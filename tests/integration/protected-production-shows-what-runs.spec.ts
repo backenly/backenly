@@ -606,19 +606,29 @@ describe('11. a branch from before Backenly recorded what a branch changes', () 
     }
   }, 180_000)
 
-  it('on a protected production, is refused rather than creating tables whose rules its card cannot list', async () => {
+  it('on a protected production, refuses an agent\'s request rather than creating tables whose rules its card cannot list, and runs a person\'s own merge', async () => {
     const branch = await newBranch('too-old-protected')
     try {
       await prisma.workspaceBranch.update({ where: { id: branch.id }, data: { baseSnapshot: Prisma.DbNull } })
       await ddl(`CREATE TABLE ${T(branch.schemaName, 'legacy_sprockets')} (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), label text)`)
       expect(await mergeRequest(projectId, branch.id, 'Requested by an agent over MCP')).toMatchObject({ kind: 'refused', code: 'BRANCH_TOO_OLD' })
-      const res: any = await mergeBranch(projectId, ownerId, branch.id)
+      // An agent's request a person approved (one asked for before protection was on).
+      const res: any = await mergeBranch(projectId, ownerId, branch.id, [], [], undefined, { requestedBy: 'agent' })
       expect(res).toMatchObject({ ok: false, code: 'BRANCH_TOO_OLD' })
       expect(res.error).toContain('legacy_sprockets')
       expect(await tableExists(schema, 'legacy_sprockets')).toBe(false)
       expect((await prisma.workspaceBranch.findUniqueOrThrow({ where: { id: branch.id } })).status).toBe('active')
+
+      // A person merging it themselves is the reviewer: their merge runs, and
+      // without a pin it runs the branch as it is now (lib/branches/engine.ts
+      // mergeBranch), as a dashboard merge did before its confirm sent one.
+      const merged: any = await mergeBranch(projectId, ownerId, branch.id)
+      expect(merged).toMatchObject({ ok: true, fullyMerged: true })
+      expect(await tableExists(schema, 'legacy_sprockets')).toBe(true)
     } finally {
       await closeBranch(branch.id)
+      await ddl(`DROP TABLE IF EXISTS ${T(schema, 'legacy_sprockets')}`)
+      await prisma.table.deleteMany({ where: { projectId, name: 'legacy_sprockets' } })
     }
   }, 180_000)
 

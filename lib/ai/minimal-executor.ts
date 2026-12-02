@@ -2999,7 +2999,9 @@ async function resolveDependencies(
         where: { projectId, name: tableName }
       })
       
-      if (!table) {
+      // Never for a call that may change only the endpoints it registers: it
+      // records an existing table and creates none (executeGenerateAPI).
+      if (!table && !generateApiRegistryOnly(action.params)) {
         console.log(`🤖 [Auto-Repair] Table "${tableName}" missing - adding CREATE_TABLE`)
         actions.push({
           action: 'CREATE_TABLE',
@@ -5399,6 +5401,18 @@ async function executeCreateJunctionTable(
 }
 
 /**
+ * Whether a GENERATE_API may change only the endpoints it registers: one a
+ * person approved from a card listing them (approvedEndpoints), or a coding
+ * agent's on a protected production (registryOnly, set by lib/ai/brain/tools.ts
+ * runExecutor from the door and the project, never from an argument). Such a
+ * call never creates its table, nor runs create_table on one production has
+ * that the registry does not: it records it in the registry and nothing else.
+ */
+function generateApiRegistryOnly(params: any): boolean {
+  return params?.registryOnly === true || Array.isArray(params?.approvedEndpoints)
+}
+
+/**
  * REAL BACKEND CALL: Generate API
  * DIRECT SERVICE CALL (bypasses HTTP layer)
  */
@@ -5448,6 +5462,41 @@ async function executeGenerateAPI(
       },
     })
     
+    // A table the registry does not have, for a call that may change only the
+    // endpoints its card listed (generateApiRegistryOnly): recorded in the
+    // registry as it is, never created, and never given the rules, trigger,
+    // indexes or keys create_table adds. On a protected production an agent's
+    // generate_api, and one a person approved from an agent's card, came here
+    // for a table production has but the registry did not (the end-user users
+    // table, or one made in SQL) and ran create_table on it: rules inferred for
+    // it and, through the reconcile after it, for every table without any, an
+    // updatedAt trigger, none of it on the card.
+    if (!table && generateApiRegistryOnly(params)) {
+      const { getWorkspaceDatabaseNames } = await import('@/lib/services/databaseProvisioning')
+      const { productionHasTable } = await import('@/lib/branches/live-change-request')
+      if (!(await productionHasTable(projectId, tableName))) {
+        return {
+          success: false,
+          message: `There is no table "${tableName}" in production, so no endpoint was registered and nothing was created.`,
+          error: 'TABLE_NOT_FOUND',
+          code: 'TABLE_NOT_FOUND',
+        }
+      }
+      await prisma.table.createMany({
+        data: [{
+          projectId,
+          name: tableName,
+          schema: getWorkspaceDatabaseNames(projectId).postgresSchema,
+          description: `${tableName} table (recorded by generate_api)`,
+        }],
+        skipDuplicates: true,
+      })
+      table = await prisma.table.findFirst({ where: { projectId, name: tableName } })
+      if (!table) {
+        return { success: false, message: `"${tableName}" could not be recorded, so no endpoint was registered.`, error: 'Table not recorded' }
+      }
+    }
+
     // 🎯 FIX #1: Auto-create table if it doesn't exist
     if (!table) {
       console.log(`🤖 [AI Auto-Repair] Table "${tableName}" not found. Creating it now...`)
@@ -5506,9 +5555,10 @@ async function executeGenerateAPI(
     // OpenAI call) so they are fast and deterministic.
     // Registered in one place (lib/services/domain-endpoints.ts), because a
     // restore or reapply registers and removes them as well.
-    const _allProjectTables = await prisma.table.findMany({ where: { projectId }, select: { name: true } })
-      .then(rows => rows.map(r => r.name)).catch(() => [])
-    const { registerDomainEndpoints } = await import('@/lib/services/domain-endpoints')
+    // In one order every plan of them reads too (registryTables): some code
+    // the generator writes depends on it.
+    const { registerDomainEndpoints, registryTables } = await import('@/lib/services/domain-endpoints')
+    const _allProjectTables = await registryTables(projectId).catch(() => [] as string[])
     const domainEndpoints = await registerDomainEndpoints(projectId, tableName, _allProjectTables)
     if (domainEndpoints.length > 0) {
       console.log(`[AI Executor] 🎯 Registered ${domainEndpoints.length} domain endpoints for "${tableName}"`)
@@ -12971,6 +13021,8 @@ async function executeDeleteAiFunction(params: any, projectId: string): Promise<
     const found = await findAiFunctionForAction(projectId, functionId, name)
     if ('result' in found) return found.result
     const fn = found
+    const disagree = await idAndNameDisagree(projectId, fn, 'functionId', functionId, name)
+    if (disagree) return disagree
 
     // history: GOVERNED_ACTIONS (DELETE_AI_FUNCTION)
     await prisma.aiFunction.delete({ where: { id: fn.id } })
@@ -13034,6 +13086,33 @@ async function findAiFunctionForAction(
     }
   }
   return found.fn
+}
+
+/**
+ * A delete names its function by id first (findAiFunctionForAction). One whose
+ * id and name name different functions is refused, deleting nothing: its card
+ * named the function by its name while this deleted the one its id named
+ * (lib/branches/live-change-request.ts functionToDelete refuses it before
+ * anyone is asked; this refuses one parked before that).
+ */
+async function idAndNameDisagree(
+  projectId: string,
+  found: { id: string; name: string },
+  idKey: 'functionId' | 'jobId',
+  id: unknown,
+  name: unknown,
+  where: Record<string, unknown> = {},
+): Promise<ExecutionResult | null> {
+  if (typeof id !== 'string' || !id || typeof name !== 'string' || !name.trim()) return null
+  const { resolveFunctionByName } = await import('@/lib/services/ai-functions/names')
+  const byName = await resolveFunctionByName(projectId, name, where as any)
+  if (byName && 'fn' in byName && byName.fn.id === found.id) return null
+  return {
+    success: false,
+    message:
+      `${idKey} "${id}" is ${found.name}, but name "${name}" does not name it. Nothing was deleted: send one of them.`,
+    error: 'INVALID_ARGUMENT',
+  }
 }
 
 /** "18,512 queued runs from row changes were dropped and will not run." */
@@ -13925,6 +14004,8 @@ async function executeDeleteCronJob(params: any, projectId: string): Promise<Exe
       }
     }
     const job = found
+    const disagree = await idAndNameDisagree(projectId, job, 'jobId', jobId, name, { triggerType: 'cron' })
+    if (disagree) return disagree
 
     // history: GOVERNED_ACTIONS (DELETE_CRON_JOB)
     await db.aiFunction.delete({ where: { id: job.id } })

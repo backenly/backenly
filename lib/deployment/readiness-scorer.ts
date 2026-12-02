@@ -472,10 +472,16 @@ async function checkRlsApplied(
         `${total} table${total > 1 ? 's are' : ' is'} missing RLS` +
         (held
           ? '. Not fixed: this project\'s production is protected, so a rule for them waits for a person. set_rls ' +
-            'asks for one; with a branchId it is tested on that preview branch and reaches production with its merge'
+            'asks for rules written out, or add_rls { "policy": "<template>" } for a named one; set_rls with a ' +
+            'branchId tests them on that preview branch, and they reach production with its merge'
           : ''),
       details: [
-        ...needsRls.map((t) => `✗ ${t.tableName} — will apply ${t.plan.template}: ${t.plan.reason}`),
+        // Held, nothing is applied: what would fit is said, not what will happen.
+        ...needsRls.map((t) =>
+          held
+            ? `✗ ${t.tableName} — no rule yet; ${t.plan.template} fits: ${t.plan.reason.replace(/\.$/, '')}. ` +
+              `add_rls { "tableName": "${t.tableName}", "policy": "auto" } asks for it, and its card lists each rule`
+            : `✗ ${t.tableName} — will apply ${t.plan.template}: ${t.plan.reason}`),
         ...undecidableDetails,
       ],
       fixApplied: false,
@@ -1228,6 +1234,7 @@ async function checkFunctionTriggers(
 
     const issues: string[] = []
     const toDeactivate: string[] = []
+    const toDeactivateNames: string[] = []
 
     for (const fn of fns) {
       const isPlaceholder =
@@ -1237,6 +1244,7 @@ async function checkFunctionTriggers(
       if (isPlaceholder && fn.status === 'active' && fn.triggerType !== 'manual') {
         issues.push(`✗ Placeholder function "${fn.name}" has an active ${fn.triggerType} trigger — will error on every event`)
         toDeactivate.push(fn.id)
+        toDeactivateNames.push(fn.name)
         continue
       }
       if (isPlaceholder) {
@@ -1258,7 +1266,9 @@ async function checkFunctionTriggers(
       issues.push(
         held
           ? `→ Not switched off: this project's production is protected, so turning ${toDeactivate.length === 1 ? 'a placeholder function' : `${toDeactivate.length} placeholder functions`} ` +
-            'off waits for a person. functions { "action": "set_active", "active": false } asks for it.'
+            `off waits for a person. ${toDeactivateNames
+              .map((n) => `functions { "action": "set_active", "name": ${JSON.stringify(n)}, "active": false }`)
+              .join('; ')} asks for ${toDeactivate.length === 1 ? 'it' : 'them, one call each'}.`
           : `→ Applying safe fixes deactivates ${toDeactivate.length} placeholder function${toDeactivate.length !== 1 ? 's' : ''} with live triggers`,
       )
     }

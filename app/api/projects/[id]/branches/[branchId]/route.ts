@@ -43,17 +43,14 @@ export const GET = withProjectAccess(async (req: NextRequest, { projectId }) => 
     return NextResponse.json({ success: false, error: fail.error }, { status: 404 })
   }
   const ok = result as Extract<typeof result, { ok: true }>
-  const { pinnedDigests, stepView } = await import('@/lib/branches/staged-steps')
+  const { stepView } = await import('@/lib/branches/staged-steps')
   // The endpoints Backenly generates for the tables the merge creates, which
   // creating them on production registers as functions (the branch never had
-  // them): listed with their code, and pinned with the rest of the merge.
-  const { tablesTheMergeCreates } = await import('@/lib/branches/engine')
-  const { endpointLine, mergeEndpointPins, planEndpointsForNewTables } = await import('@/lib/services/domain-endpoints')
-  const { legacyLeftUndone, legacyLines } = await import('@/lib/branches/merge-request')
-  const { mergePin } = await import('@/lib/branches/merge-mark')
-  const endpoints = await planEndpointsForNewTables(projectId, await tablesTheMergeCreates(ok))
-  const approvedSteps = pinnedDigests(ok.staged)
-  const approvedEndpoints = mergeEndpointPins(endpoints)
+  // them): listed with their code, and, on a protected production, pinned with
+  // the rest of the merge (lib/branches/merge-request.ts mergePlan).
+  const { endpointLine } = await import('@/lib/services/domain-endpoints')
+  const { legacyLeftUndone, legacyLines, mergePlan } = await import('@/lib/branches/merge-request')
+  const { endpoints, pin } = await mergePlan(projectId, ok)
   return NextResponse.json({
     success: true,
     branch: ok.branch,
@@ -82,7 +79,7 @@ export const GET = withProjectAccess(async (req: NextRequest, { projectId }) => 
     // What the merge confirm sends back, so the merge runs exactly what it
     // listed. Marked when steps are staged, so a task from before steps could
     // be staged refuses it rather than replaying the statements alone.
-    pin: mergePin(ok.migrations, approvedSteps, approvedEndpoints),
+    pin,
     conflicts: ok.conflicts,
     mainChanged: ok.mainChanged,
     recorded: ok.recorded,
@@ -113,7 +110,8 @@ export const POST = withProjectAccess(async (req: NextRequest, { user, projectId
   const approvedMigrations = strings(body?.approvedMigrations)
   const approvedSteps = strings(body?.approvedSteps)
   const approvedEndpoints = strings(body?.approvedEndpoints)
-  const result = await mergeBranch(projectId, user.userId, branchIdFrom(req), approvedMigrations, approvedSteps, approvedEndpoints)
+  // A person merging themselves (lib/branches/engine.ts MergeOptions).
+  const result = await mergeBranch(projectId, user.userId, branchIdFrom(req), approvedMigrations, approvedSteps, approvedEndpoints, { requestedBy: 'person' })
   if (!result.ok) {
     const fail = result as { ok: false; error: string; code?: string; applied?: string[]; remaining?: string[] }
     // A branch too old to carry the steps staged on it is there, in a state its merge cannot take: a conflict, not a 404.
