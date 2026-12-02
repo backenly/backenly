@@ -817,32 +817,34 @@ async function adminContext(req: Request, res: Response): Promise<AdminContext |
   return { projectId: req.params.projectId, env }
 }
 
+/** A route of the admin users API: the gate above, then the operation, answered as it answers. */
 function adminRoute(work: (admin: AdminContext, req: Request) => Promise<AuthFlowResult>) {
-  return asyncRoute(async (req: Request, res: Response) => {
+  return async (req: Request, res: Response) => {
     const admin = await adminContext(req, res)
     if (!admin) return
     const result = await work(admin, req)
     res.status(result.status).json(result.body)
-  })
+  }
 }
 
-const serviceKey = asyncRoute(v1AuthMiddleware)
-const adminUpdate = adminRoute((admin, req) => adminUpdateUser(admin, req.params.userId, req.body))
-
-router.post('/:projectId/auth/admin/users', serviceKey, adminRoute((admin, req) => adminCreateUser(admin, req.body)))
-router.get('/:projectId/auth/admin/users', serviceKey, adminRoute((admin, req) =>
+const handleAdminCreate = adminRoute((admin, req) => adminCreateUser(admin, req.body))
+const handleAdminList = adminRoute((admin, req) =>
   adminListUsers(admin, { page: req.query.page, perPage: req.query.perPage ?? req.query.per_page, email: req.query.email }),
-))
-router.get('/:projectId/auth/admin/users/:userId', serviceKey, adminRoute((admin, req) => adminGetUser(admin, req.params.userId)))
-router.patch('/:projectId/auth/admin/users/:userId', serviceKey, adminUpdate)
-router.put('/:projectId/auth/admin/users/:userId', serviceKey, adminUpdate)
-router.delete('/:projectId/auth/admin/users/:userId', serviceKey, adminRoute((admin, req) => adminDeleteUser(admin, req.params.userId)))
-router.get('/:projectId/auth/admin/users/:userId/sessions', serviceKey, adminRoute((admin, req) =>
-  adminListUserSessions(admin, req.params.userId),
-))
-router.delete('/:projectId/auth/admin/users/:userId/sessions', serviceKey, adminRoute((admin, req) =>
-  adminRevokeUserSessions(admin, req.params.userId),
-))
+)
+const handleAdminGet = adminRoute((admin, req) => adminGetUser(admin, req.params.userId))
+const handleAdminUpdate = adminRoute((admin, req) => adminUpdateUser(admin, req.params.userId, req.body))
+const handleAdminDelete = adminRoute((admin, req) => adminDeleteUser(admin, req.params.userId))
+const handleAdminSessions = adminRoute((admin, req) => adminListUserSessions(admin, req.params.userId))
+const handleAdminSignOut = adminRoute((admin, req) => adminRevokeUserSessions(admin, req.params.userId))
+
+router.post('/:projectId/auth/admin/users', asyncRoute(v1AuthMiddleware), asyncRoute(handleAdminCreate))
+router.get('/:projectId/auth/admin/users', asyncRoute(v1AuthMiddleware), asyncRoute(handleAdminList))
+router.get('/:projectId/auth/admin/users/:userId', asyncRoute(v1AuthMiddleware), asyncRoute(handleAdminGet))
+router.patch('/:projectId/auth/admin/users/:userId', asyncRoute(v1AuthMiddleware), asyncRoute(handleAdminUpdate))
+router.put('/:projectId/auth/admin/users/:userId', asyncRoute(v1AuthMiddleware), asyncRoute(handleAdminUpdate))
+router.delete('/:projectId/auth/admin/users/:userId', asyncRoute(v1AuthMiddleware), asyncRoute(handleAdminDelete))
+router.get('/:projectId/auth/admin/users/:userId/sessions', asyncRoute(v1AuthMiddleware), asyncRoute(handleAdminSessions))
+router.delete('/:projectId/auth/admin/users/:userId/sessions', asyncRoute(v1AuthMiddleware), asyncRoute(handleAdminSignOut))
 
 // Primary routes
 router.post('/:projectId/auth/signup', asyncRoute(handleSignUp))
