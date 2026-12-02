@@ -3927,6 +3927,11 @@ model ProjectAuthConfig {
   // How many days an end user's session lasts before they must sign in again,
   // however often it is refreshed (lib/auth/end-user-sessions.ts). Null: 30.
   sessionLifetimeDays      Int?
+  // Whether anyone may create an account by signing up (open), or only the
+  // project's own server through the admin users API (closed). Closed refuses
+  // sign-up and never creates an account from an email link, code or OAuth
+  // sign-in (lib/services/end-user-signup-policy.ts).
+  signUpMode               String   @default("open")
   createdAt                DateTime @default(now())
   updatedAt                DateTime @updatedAt
   project                  Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)

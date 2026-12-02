@@ -81,7 +81,11 @@ function policyLine(policy: AuthEmailPolicyView): string {
       ? `link back to ${policy.effectiveAppUrl}. `
       : 'have no app URL to link back to: password reset links open a page Backenly hosts, and magic links can be turned on once appUrl is set. ') +
     `Sign-in ${policy.requireEmailVerification ? 'requires' : 'does not require'} a verified email; ` +
-    `magic links are ${policy.magicLinksEnabled ? 'on' : 'off'}.`
+    `magic links are ${policy.magicLinksEnabled ? 'on' : 'off'}; ` +
+    (policy.allowSignUps
+      ? 'anyone may sign up; '
+      : 'sign-up is closed, so only the app\'s server creates accounts (service-role key, /auth/admin/users); ') +
+    `a session lasts ${policy.sessionLifetimeDays} day${policy.sessionLifetimeDays === 1 ? '' : 's'} from its sign-in.`
   )
 }
 
@@ -106,20 +110,24 @@ export async function emailSettings(actor: EmailActor): Promise<EmailActionResul
 
 export async function setEmailPolicy(
   actor: EmailActor,
-  args: { appName?: unknown; appUrl?: unknown; requireEmailVerification?: unknown; magicLinksEnabled?: unknown },
+  args: {
+    appName?: unknown
+    appUrl?: unknown
+    requireEmailVerification?: unknown
+    magicLinksEnabled?: unknown
+    allowSignUps?: unknown
+    sessionLifetimeDays?: unknown
+  },
 ): Promise<EmailActionResult> {
   const denied = await refused(actor, 'write')
   if (denied) return denied
-  const input = Object.fromEntries(
-    (['appName', 'appUrl', 'requireEmailVerification', 'magicLinksEnabled'] as const)
-      .filter((k) => args[k] !== undefined)
-      .map((k) => [k, args[k]]),
-  )
+  const fields = ['appName', 'appUrl', 'requireEmailVerification', 'magicLinksEnabled', 'allowSignUps', 'sessionLifetimeDays'] as const
+  const input = Object.fromEntries(fields.filter((k) => args[k] !== undefined).map((k) => [k, args[k]]))
   if (Object.keys(input).length === 0) {
     return {
       ok: false,
       code: 'INVALID_ARGUMENT',
-      summary: 'Nothing to change: pass at least one of appName, appUrl, requireEmailVerification, magicLinksEnabled.',
+      summary: `Nothing to change: pass at least one of ${fields.join(', ')}.`,
     }
   }
   const result = await saveAuthEmailPolicy(actor.projectId, input)

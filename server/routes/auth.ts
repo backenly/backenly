@@ -24,9 +24,24 @@ import {
   verifyEndUserEmail,
   requestMagicLink,
   verifyMagicLink,
+  type AuthFlowResult,
 } from '@/lib/services/end-user-auth-flows'
+import {
+  adminCreateUser,
+  adminDeleteUser,
+  adminGetUser,
+  adminListUserSessions,
+  adminListUsers,
+  adminRevokeUserSessions,
+  adminUpdateUser,
+  SERVICE_ROLE_REQUIRED_CODE,
+  SERVICE_ROLE_REQUIRED_MESSAGE,
+  type AdminContext,
+} from '@/lib/services/end-user-admin'
+import { checkCapability, v1AuthMiddleware } from '../lib/auth'
 import { getAuthEmailContext } from '@/lib/services/end-user-auth-email'
 import { startSessionFor } from '@/lib/auth/end-user-session'
+import { SIGNUP_CLOSED_CODE, SIGNUP_CLOSED_MESSAGE, signUpsAllowed } from '@/lib/services/end-user-signup-policy'
 import { z } from 'zod'
 import { signInSchema, signUpSchema } from '@/lib/api/v1/schemas'
 import { describeIssues, plainErrorMap } from '@/lib/validation/plain-issues'
@@ -170,6 +185,16 @@ async function handleSignUp(req: Request, res: Response) {
     if (!parsed.success) {
       const refused = describeIssues(parsed.error)
       sendError(res, ErrorCodes.VALIDATION_ERROR, refused.message, 400, { fields: refused.fields })
+      return
+    }
+
+    // A project whose team creates its accounts (lib/services/end-user-signup-policy.ts):
+    // the same refusal for every address, before anything looks one up, so it
+    // says nothing about which addresses have accounts. Backenly's signed
+    // probe still signs up its check accounts, or the contract sweep would
+    // report the refusal as the project's sign-up being down.
+    if (!probe && !(await signUpsAllowed(projectId))) {
+      sendError(res, SIGNUP_CLOSED_CODE, SIGNUP_CLOSED_MESSAGE, 403)
       return
     }
 
@@ -771,6 +796,53 @@ async function handleMagicPage(req: Request, res: Response) {
     ),
   )
 }
+
+// ─── Admin users API (lib/services/end-user-admin.ts) ─────────────────────────
+
+/**
+ * What every admin users route checks after the key itself (v1AuthMiddleware:
+ * a valid key of this project, and a service-role key never from a browser):
+ * the key is a service-role key, it may use auth, and the environment it
+ * chose, production or its preview branch. Null once the refusal is sent.
+ */
+async function adminContext(req: Request, res: Response): Promise<AdminContext | null> {
+  const ctx = req.v1Context
+  if (!ctx?.apiKey.serviceRole) {
+    sendError(res, SERVICE_ROLE_REQUIRED_CODE, SERVICE_ROLE_REQUIRED_MESSAGE, 403)
+    return null
+  }
+  if (!checkCapability(res, ctx, '/auth')) return null
+  const env = await authEnvironment(req, res)
+  if (!env) return null
+  return { projectId: req.params.projectId, env }
+}
+
+function adminRoute(work: (admin: AdminContext, req: Request) => Promise<AuthFlowResult>) {
+  return asyncRoute(async (req: Request, res: Response) => {
+    const admin = await adminContext(req, res)
+    if (!admin) return
+    const result = await work(admin, req)
+    res.status(result.status).json(result.body)
+  })
+}
+
+const serviceKey = asyncRoute(v1AuthMiddleware)
+const adminUpdate = adminRoute((admin, req) => adminUpdateUser(admin, req.params.userId, req.body))
+
+router.post('/:projectId/auth/admin/users', serviceKey, adminRoute((admin, req) => adminCreateUser(admin, req.body)))
+router.get('/:projectId/auth/admin/users', serviceKey, adminRoute((admin, req) =>
+  adminListUsers(admin, { page: req.query.page, perPage: req.query.perPage ?? req.query.per_page, email: req.query.email }),
+))
+router.get('/:projectId/auth/admin/users/:userId', serviceKey, adminRoute((admin, req) => adminGetUser(admin, req.params.userId)))
+router.patch('/:projectId/auth/admin/users/:userId', serviceKey, adminUpdate)
+router.put('/:projectId/auth/admin/users/:userId', serviceKey, adminUpdate)
+router.delete('/:projectId/auth/admin/users/:userId', serviceKey, adminRoute((admin, req) => adminDeleteUser(admin, req.params.userId)))
+router.get('/:projectId/auth/admin/users/:userId/sessions', serviceKey, adminRoute((admin, req) =>
+  adminListUserSessions(admin, req.params.userId),
+))
+router.delete('/:projectId/auth/admin/users/:userId/sessions', serviceKey, adminRoute((admin, req) =>
+  adminRevokeUserSessions(admin, req.params.userId),
+))
 
 // Primary routes
 router.post('/:projectId/auth/signup', asyncRoute(handleSignUp))

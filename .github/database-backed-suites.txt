@@ -2732,3 +2732,11 @@ tests/integration/end-user-sessions.spec.ts
 # transaction carry include the session. Roles, policies and the sessions
 # table are the property, so it needs a real Postgres.
 tests/integration/session-claims-in-sql.spec.ts
+# Closed sign-up and the admin users API: with sign-up off, nothing a stranger
+# can reach creates an account (sign-up refused the same for every address on
+# both runtimes, an email link for an unknown address stores and sends nothing,
+# a link never creates an account, an unknown OAuth identity is refused), while
+# a service-role key, and no other, creates, lists, changes, blocks, signs out
+# and deletes accounts. Provisioned project, users table and sessions, so it
+# needs a real Postgres.
+tests/integration/closed-signup-admin-users.spec.ts

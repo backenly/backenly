@@ -134,6 +134,7 @@ const FORWARD_MIGRATIONS = [
   '20261121120000_project_database_tenancy',
   '20261204120000_project_security_mode',
   '20261204130000_auth_session_lifetime',
+  '20261204140000_auth_sign_up_mode',
 ]
 
 describe('the assembled migration workspace', () => {

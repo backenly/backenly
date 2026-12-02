@@ -22,6 +22,7 @@ import { getAuthEmailContext } from '@/lib/services/end-user-auth-email'
 import { ensureEmailVerifiedColumn, requestEmailVerification } from '@/lib/services/end-user-auth-flows'
 import { resolveJwtSecret } from '@/lib/services/jwtSecretManager'
 import { startSessionFor } from '@/lib/auth/end-user-session'
+import { SIGNUP_CLOSED_CODE, SIGNUP_CLOSED_MESSAGE, signUpsAllowed } from '@/lib/services/end-user-signup-policy'
 import {
   SKIPPED_ON_BRANCH_SIGNUP,
   type AuthEnvironment,
@@ -100,6 +101,15 @@ async function signUp(request: NextRequest, projectId: string, env: AuthEnvironm
     if (mayBeProbe && !probe) {
       const limit = await admitSignupRequest(projectId, ip)
       if (!limit.allowed) return throttledV1Response(limit)
+    }
+
+    // A project whose team creates its accounts (lib/services/end-user-signup-policy.ts):
+    // the same refusal for every address, before anything looks one up, so it
+    // says nothing about which addresses have accounts. Backenly's signed
+    // probe still signs up its check accounts, or the contract sweep would
+    // report the refusal as the project's sign-up being down.
+    if (!probe && !(await signUpsAllowed(projectId))) {
+      return createErrorResponse(SIGNUP_CLOSED_CODE, SIGNUP_CLOSED_MESSAGE, 403)
     }
 
     // The addresses of Backenly's own check accounts are signed up by its

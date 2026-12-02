@@ -20,7 +20,7 @@ Call as `auth { action: "<action>", … }`.
 | `unblock_user` | let a blocked user sign in again | `userId or email` | no | no |
 | `enable_teams` | organizations with members and roles | nothing | no | no |
 | `email_settings` | how verification and password-reset emails are sent, whether the last test worked, the templates, and the sign-in email policy | nothing | yes | no |
-| `set_email_policy` | the app name and URL auth emails link to, whether sign-in requires a verified email (needs a working sender first), and whether magic links are on (off until turned on; needs the app URL) | nothing | no | no |
+| `set_email_policy` | the app name and URL auth emails link to, whether sign-in requires a verified email (needs a working sender first), whether magic links are on (off until turned on; needs the app URL), whether anyone may sign up, and how many days a session lasts | nothing | no | no |
 | `set_smtp` | the SMTP server auth emails are sent through (the password is stored encrypted and never returned) | `host`, `port`, `username`, `fromAddress` | no | no |
 | `test_smtp` | send one real test email and record whether it arrived at the server | `to` | no | no |
 | `remove_smtp` | remove the SMTP settings | nothing | no | waits for a human |
@@ -36,7 +36,7 @@ Relative to `https://backenly.com/api/v1/{projectId}`, with `x-api-key: <project
 
 | Method | Path | Body / notes |
 | --- | --- | --- |
-| POST | `/auth/signup` | `{ email, password, name? }` returns `{ data: { user, token } }` |
+| POST | `/auth/signup` | `{ email, password, name? }` returns `{ data: { user, token } }`. While sign-up is closed (`set_email_policy { allowSignUps: false }`) it answers 403 `SIGNUP_CLOSED` for every address |
 | POST | `/auth/signin` | `{ email, password }` returns `{ data: { user, token } }` |
 | POST | `/auth/refresh-token` | current token as `Authorization: Bearer <token>` (or `{ token }`) returns `{ data: { token, user } }` — there is no separate refresh token. The new token keeps the session, `amr` and `auth_time`; the one it replaces stops working 30 seconds later, so always keep the newest. Accepts a session up to 7 days past the token's expiry, never past the session's own limit (30 days unless the project sets another). A signed-out session, a realtime ticket or a token with no expiry answers 401 and is never renewed |
 | POST | `/auth/logout` | current token as `Authorization: Bearer <token>` (or `{ token }`), optional `{ scope }`: `local` (default) signs out this session, `others` every other session of the user, `global` all of them. Revokes refresh too. 200 means signed out (also when it already was, or the token is no session of this project). Any other answer means the session still works: 400 for an unknown scope, 401 with a code for a token of the other environment (a branch token on production, or the reverse), 422 `SIGN_OUT_UNSUPPORTED` for a token with no session id, and 503 `SIGN_OUT_FAILED` (or a region code) when the revocation could not be recorded, so call it again |
@@ -56,6 +56,22 @@ Every sign-in starts a session. Its token carries, beside `userId`, `email`, `ro
 In SQL (policies, functions, RPC) the same claims are in `request.jwt.claims`, through the REST API and in a function's queries alike: `sub`, `email`, `role` (`authenticated`, `anon` or `service_role`), `user_role` (the user's own role), `session_id`, `amr`, `aal` and `auth_time`. Every schema with sessions has helpers beside `backenly_jwt_claim(text)`: `backenly_jwt()` returns all claims as jsonb, `backenly_auth_time()` the sign-in time as timestamptz, and `backenly_session_is_live()` is true only while the caller's session is signed in, within its limit and their own (false, never an error, otherwise). For example, `WITH CHECK (owner_id::text = backenly_jwt_claim('sub') AND backenly_session_is_live())` refuses a write from a signed-out session, and `backenly_auth_time() > now() - interval '15 minutes'` asks for a recent sign-in.
 
 OAuth `redirect_to` only redirects to a **connected frontend origin** — connect it first with `connect { "action": "connect_frontend", "url": "…" }`. An unconnected origin never receives a token: the OAuth start refuses with `REDIRECT_NOT_ALLOWED` so the failure is visible on your screen, not after the provider round-trip.
+
+### Closed sign-up and the admin users API
+
+With `set_email_policy { allowSignUps: false }` (or the Auth page's "Allow new sign-ups" switch), nobody can create an account from outside: `/auth/signup` answers 403 `SIGNUP_CLOSED` whatever the address, an email link asked for an address with no account answers the usual 200 and sends nothing, and an OAuth sign-in by an identity with no account is refused. People who already have an account sign in as before. The app's server creates accounts with a **service-role key**; a public key, or a service-role key sent from a browser, is refused (403):
+
+| Method | Path | Body / notes |
+| --- | --- | --- |
+| POST | `/auth/admin/users` | `{ email, password?, name?, role?, emailVerified? }` returns 201 `{ data: { user } }`. With no password the account signs in by emailed link, or sets one through `/auth/forgot-password`. 409 when the address has an account. Runs on-sign-up functions and `auth.user.created` webhooks like a sign-up |
+| GET | `/auth/admin/users?page=1&perPage=50&email=` | `{ data: { users, page, perPage, total } }`, newest first, at most 200 a page; `email` finds one address |
+| GET | `/auth/admin/users/{userId}` | `{ data: { user } }`, 404 when there is no such user |
+| PATCH | `/auth/admin/users/{userId}` | any of `{ email, password, name, role, emailVerified, blocked }`; `blocked: true` also ends all their sessions. A new `role` reaches their token at its next refresh |
+| DELETE | `/auth/admin/users/{userId}` | deletes the account and ends its sessions. 409 when rows of your tables still reference the user; delete those first, or block the user instead |
+| GET | `/auth/admin/users/{userId}/sessions` | `{ data: { sessions } }`, their live sessions |
+| DELETE | `/auth/admin/users/{userId}/sessions` | signs them out everywhere: `{ data: { revoked } }` |
+
+A `user` is `{ id, email, name, role, emailVerified, blocked, provider, createdAt, updatedAt, lastSignInAt }`; `emailVerified` is null for a project that has never tracked verification, and the password is never returned. A preview branch's service-role key manages the branch's users.
 
 ## Teams
 

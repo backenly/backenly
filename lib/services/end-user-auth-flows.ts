@@ -55,6 +55,7 @@ import {
   type SessionInfo,
 } from '@/lib/auth/end-user-sessions'
 import { isCustomerManaged } from '@/lib/security/security-mode'
+import { signUpsAllowed } from '@/lib/services/end-user-signup-policy'
 import jwt from 'jsonwebtoken'
 import crypto from 'crypto'
 
@@ -604,6 +605,28 @@ function afterAnswering(label: string, work: () => Promise<unknown>): void {
     .catch((error: any) => console.warn(`[${label}] failed after answering:`, error?.message ?? error))
 }
 
+/**
+ * Whether the project has an end-user account for this address (already
+ * lowercased). Service-role, as the caller has no session yet. A project with
+ * no users table has no accounts; any other failure is reported as no account,
+ * so a request it cannot check is a request that sends nothing.
+ */
+export async function endUserExists(projectId: string, schemaName: string, email: string): Promise<boolean> {
+  try {
+    const rows = await executeWithUserContext<{ found: number }>(
+      projectId,
+      '',
+      true,
+      `SELECT 1 AS found FROM "${schemaName}"."users" WHERE email = $1 LIMIT 1`,
+      [email],
+    )
+    return rows.length > 0
+  } catch (error: any) {
+    if (!hasSqlState(error, ['42P01'])) console.warn('[EndUserLookup] account check failed:', error?.message ?? error)
+    return false
+  }
+}
+
 export async function forgotEndUserPassword(projectId: string, emailRaw: unknown): Promise<AuthFlowResult> {
   try {
     const project = await authorizingProject(projectId)
@@ -1099,22 +1122,34 @@ export async function requestMagicLink(projectId: string, emailRaw: unknown): Pr
 
     const schemaName = `workspace_${projectId}`
     const db = await workspaceRawClient(projectId)
-    await ensureTokenTable(db, schemaName, '_magic_links')
+    const issue = async () => {
+      await ensureTokenTable(db, schemaName, '_magic_links')
+      const token = crypto.randomBytes(32).toString('hex')
+      await db.$executeRawUnsafe(
+        `DELETE FROM "${schemaName}"."_magic_links" WHERE email = $1 AND used_at IS NULL`,
+        email,
+      )
+      await db.$executeRawUnsafe(
+        `INSERT INTO "${schemaName}"."_magic_links" (email, token, expires_at) VALUES ($1, $2, $3)`,
+        email, token, new Date(Date.now() + 15 * 60 * 1000),
+      )
+      try {
+        await sendEndUserMagicLinkEmail(projectId, email, token, emailCtx)
+      } catch (mailErr: any) {
+        console.warn('[MagicLink] send failed (non-fatal):', mailErr?.message)
+      }
+    }
 
-    const token = crypto.randomBytes(32).toString('hex')
-    await db.$executeRawUnsafe(
-      `DELETE FROM "${schemaName}"."_magic_links" WHERE email = $1 AND used_at IS NULL`,
-      email,
-    )
-    await db.$executeRawUnsafe(
-      `INSERT INTO "${schemaName}"."_magic_links" (email, token, expires_at) VALUES ($1, $2, $3)`,
-      email, token, new Date(Date.now() + 15 * 60 * 1000),
-    )
-
-    try {
-      await sendEndUserMagicLinkEmail(projectId, email, token, emailCtx)
-    } catch (mailErr: any) {
-      console.warn('[MagicLink] send failed (non-fatal):', mailErr?.message)
+    if (await signUpsAllowed(projectId)) {
+      await issue()
+    } else {
+      // A project whose team creates its accounts (lib/services/end-user-signup-policy.ts):
+      // a link only for an address that has an account, decided after the
+      // answer, so the answer and its time are the same for every address and
+      // nothing is stored or sent for one with no account.
+      afterAnswering('MagicLink', async () => {
+        if (await endUserExists(projectId, schemaName, email)) await issue()
+      })
     }
 
     return ok({ message: 'If that email is valid, a sign-in link has been sent.' })
@@ -1163,6 +1198,12 @@ export async function verifyMagicLink(projectId: string, tokenRaw: unknown): Pro
     if (users[0]?.is_blocked) return err('FORBIDDEN', 'This account has been suspended.', 403)
 
     if (users.length === 0) {
+      // A project whose team creates its accounts never makes one here
+      // (lib/services/end-user-signup-policy.ts). The link was consumed, and
+      // the answer is the one an expired link gets.
+      if (!(await signUpsAllowed(projectId))) {
+        return err('BAD_REQUEST', 'Invalid or expired link.', 400)
+      }
       // First sign-in: create the account with an unguessable password hash.
       const { buildUserInsert } = await import('@/lib/services/end-user-auth-table')
       const randomPassword = await hashPassword(crypto.randomBytes(32).toString('hex'))

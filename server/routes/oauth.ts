@@ -22,6 +22,8 @@ import { touchProjectActivity } from '@/lib/projects/activity'
 import { startSessionFor } from '@/lib/auth/end-user-session'
 import { mainAuthEnvironment } from '@/lib/branches/auth-environment'
 import { clientIpFromNodeRequest } from '@/lib/security/client-ip'
+import { SIGNUP_CLOSED_CODE, SIGNUP_CLOSED_MESSAGE, signUpsAllowed } from '@/lib/services/end-user-signup-policy'
+import { endUserExists } from '@/lib/services/end-user-auth-flows'
 
 /**
  * END-USER OAUTH RUNTIME (Express)
@@ -338,6 +340,29 @@ async function fetchProviderUser(provider: string, accessToken: string): Promise
   throw new Error(`Unsupported provider: ${provider}`)
 }
 
+/**
+ * Whether a provider identity already has an account: the match the callback's
+ * sign-in makes (the provider's id, or the address), read without changing the
+ * table, which may not have the OAuth columns yet. No users table, or no
+ * oauth_id column, is no account by that id.
+ */
+async function oauthIdentityHasAccount(projectId: string, user: ProviderUser): Promise<boolean> {
+  const schemaName = `workspace_${projectId}`
+  if (user.email && (await endUserExists(projectId, schemaName, user.email))) return true
+  try {
+    const rows = await executeWithUserContext<{ found: number }>(
+      projectId,
+      '',
+      true,
+      `SELECT 1 AS found FROM "${schemaName}"."users" WHERE oauth_id = $1 LIMIT 1`,
+      [String(user.id)],
+    )
+    return rows.length > 0
+  } catch {
+    return false
+  }
+}
+
 // ─── GET /:projectId/auth/:provider — initiate OAuth ──────────────────────────
 
 async function handleOAuthInit(req: Request, res: Response) {
@@ -483,6 +508,15 @@ async function handleOAuthCallback(req: Request, res: Response) {
       return jsonError(res, 400, 'This email address is reserved. Sign in with another account.', 'VALIDATION_ERROR')
     }
 
+    // A project whose team creates its accounts (lib/services/end-user-signup-policy.ts):
+    // only an identity that already has an account signs in, and for one that
+    // does not, the users table is not touched. The person proved the identity
+    // to the provider, so saying it has no account tells them nothing new.
+    const closed = !(await signUpsAllowed(projectId))
+    if (closed && !(await oauthIdentityHasAccount(projectId, providerUser))) {
+      return jsonError(res, 403, SIGNUP_CLOSED_MESSAGE, SIGNUP_CLOSED_CODE)
+    }
+
     // 3. Bring the users table to the auth contract, then add OAuth columns.
     const baseSchema = await ensureAuthUsersTable(projectId, { email: providerUser.email })
     const schemaName = baseSchema.schemaName
@@ -535,6 +569,9 @@ async function handleOAuthCallback(req: Request, res: Response) {
         [provider, providerUser.id, providerUser.avatarUrl || null, userId],
       )
     } else {
+      // Never created while sign-up is closed, even if the account checked
+      // above went away in between.
+      if (closed) return jsonError(res, 403, SIGNUP_CLOSED_MESSAGE, SIGNUP_CLOSED_CODE)
       // New OAuth end-user → subject to the project's MAU cap.
       const mau = await canAcceptNewEndUser(projectId)
       if (!mau.allowed) {

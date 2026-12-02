@@ -250,6 +250,7 @@ await backend.auth.signIn({ email, password })
       'The people who use your app and your own Backenly account are two separate systems. They share no tables and no tokens.',
       'Google and GitHub sign-in can be set up in the console, and your agent can also add Discord or Facebook. Each uses your own OAuth app, and its secret is stored encrypted for the project.',
       'Verification, password reset and magic link emails can go out through your own SMTP server with your own templates. A test send in the console confirms the settings actually deliver.',
+      'For an app whose team creates the accounts, turn off “Allow new sign-ups” in the console. Sign-up is then refused for everyone, and your server creates, changes, blocks and deletes accounts at `/auth/admin/users` with a service-role key.',
       'The `users` table is managed here and is never served at `/db/users`, because it holds password hashes.',
     ],
   },

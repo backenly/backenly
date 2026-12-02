@@ -33,9 +33,13 @@ interface Policy {
   appUrl: string | null
   requireEmailVerification: boolean
   magicLinksEnabled: boolean
+  allowSignUps: boolean
+  sessionLifetimeDays: number
   effectiveAppName: string
   effectiveAppUrl: string | null
 }
+
+type PolicyPatch = Partial<Pick<Policy, 'appName' | 'appUrl' | 'requireEmailVerification' | 'magicLinksEnabled' | 'allowSignUps' | 'sessionLifetimeDays'>>
 
 interface Hooks {
   functions: string[]
@@ -57,6 +61,7 @@ export function SignInMethods({ projectId, canWrite, canAdminister, userCount }:
   const [dialog, setDialog] = useState<ProviderId | null>(null)
   const [appName, setAppName] = useState('')
   const [appUrl, setAppUrl] = useState('')
+  const [lifetime, setLifetime] = useState('')
 
   const load = useCallback(async () => {
     try {
@@ -71,6 +76,7 @@ export function SignInMethods({ projectId, canWrite, canAdminister, userCount }:
       setPolicy(pol.settings)
       setAppName(pol.settings.appName ?? '')
       setAppUrl(pol.settings.appUrl ?? '')
+      setLifetime(String(pol.settings.sessionLifetimeDays))
       setNoSender(smtp?.smtp?.activeSource === 'none')
       setState('ready')
     } catch {
@@ -112,7 +118,7 @@ export function SignInMethods({ projectId, canWrite, canAdminister, userCount }:
   }, [projectId, load])
 
   /** Saves the sign-in rules; the server's words when it refuses. */
-  const savePolicy = async (row: string, patch: Partial<Pick<Policy, 'appName' | 'appUrl' | 'requireEmailVerification' | 'magicLinksEnabled'>>) => {
+  const savePolicy = async (row: string, patch: PolicyPatch) => {
     if (!policy) return
     setSaving(row)
     setRefused(null)
@@ -126,6 +132,8 @@ export function SignInMethods({ projectId, canWrite, canAdminister, userCount }:
           appUrl: (patch.appUrl !== undefined ? patch.appUrl : policy.appUrl)?.trim() || null,
           requireEmailVerification: patch.requireEmailVerification ?? policy.requireEmailVerification,
           magicLinksEnabled: patch.magicLinksEnabled ?? policy.magicLinksEnabled,
+          allowSignUps: patch.allowSignUps ?? policy.allowSignUps,
+          sessionLifetimeDays: patch.sessionLifetimeDays ?? policy.sessionLifetimeDays,
         }),
       })
       const data = await res.json().catch(() => ({}))
@@ -137,6 +145,7 @@ export function SignInMethods({ projectId, canWrite, canAdminister, userCount }:
       setPolicy(data.settings)
       setAppName(data.settings.appName ?? '')
       setAppUrl(data.settings.appUrl ?? '')
+      setLifetime(String(data.settings.sessionLifetimeDays))
     } catch (err) {
       setRefused({ row, text: err instanceof Error ? err.message : 'That change was not saved.' })
     } finally {
@@ -147,7 +156,8 @@ export function SignInMethods({ projectId, canWrite, canAdminister, userCount }:
   const emailActive = emailOn || (userCount ?? 0) > 0
   const base = `/app/projects/${projectId}`
   const refusedOn = (row: string) => (refused?.row === row ? <RefusedLine className="mt-[6px]">{refused.text}</RefusedLine> : null)
-  const detailsDirty = !!policy && ((policy.appName ?? '') !== appName || (policy.appUrl ?? '') !== appUrl)
+  const detailsDirty =
+    !!policy && ((policy.appName ?? '') !== appName || (policy.appUrl ?? '') !== appUrl || String(policy.sessionLifetimeDays) !== lifetime)
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
@@ -227,6 +237,27 @@ export function SignInMethods({ projectId, canWrite, canAdminister, userCount }:
               <RowList>
                 <Row
                   lead="none"
+                  title={<span className={ROW_TITLE}>Allow new sign-ups</span>}
+                  actions={
+                    canWrite ? (
+                      <KitSwitch
+                        checked={policy.allowSignUps}
+                        onChange={(next) => void savePolicy('signups', { allowSignUps: next })}
+                        label="Allow new sign-ups"
+                        disabled={saving !== null}
+                      />
+                    ) : undefined
+                  }
+                >
+                  <p className={`${ROW_TEXT} !mt-[2px] text-faint`}>
+                    {policy.allowSignUps
+                      ? 'Anyone can create an account.'
+                      : 'Only your server creates accounts, with a service-role key on /auth/admin/users. People who have one still sign in.'}
+                  </p>
+                  {refusedOn('signups')}
+                </Row>
+                <Row
+                  lead="none"
                   title={<span className={ROW_TITLE}>Require a verified email</span>}
                   actions={
                     canWrite ? (
@@ -251,7 +282,9 @@ export function SignInMethods({ projectId, canWrite, canAdminister, userCount }:
                     className="grid grid-cols-1 gap-[14px] sm:grid-cols-2"
                     onSubmit={(e) => {
                       e.preventDefault()
-                      void savePolicy('details', { appName, appUrl })
+                      // Not a whole number: sent as typed, so the server's words say why.
+                      const days = Number(lifetime)
+                      void savePolicy('details', { appName, appUrl, sessionLifetimeDays: lifetime.trim() === '' ? undefined : days })
                     }}
                   >
                     <KitField label="App URL" hint="Where reset and magic links open.">
@@ -259,6 +292,9 @@ export function SignInMethods({ projectId, canWrite, canAdminister, userCount }:
                     </KitField>
                     <KitField label="App name" hint={`Shown in sign-in emails. Empty uses “${policy.effectiveAppName}”.`}>
                       <KitInput value={appName} onChange={(e) => setAppName(e.target.value)} placeholder={policy.effectiveAppName} disabled={!canWrite} />
+                    </KitField>
+                    <KitField label="Session lifetime (days)" hint="How long someone stays signed in before signing in again. 1 to 365.">
+                      <KitInput type="number" inputMode="numeric" min={1} max={365} step={1} value={lifetime} onChange={(e) => setLifetime(e.target.value)} disabled={!canWrite} />
                     </KitField>
                     {canWrite && (
                       <div className="flex items-center gap-[12px] sm:col-span-2">
