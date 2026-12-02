@@ -52,7 +52,7 @@ sender), a user signs in with a six-digit code typed into your app:
 
 ```ts
 await backend.auth.requestEmailCode({ email })
-// …the user types the code from the email…
+// …the user types the code from the email into your app as `code`…
 const { user } = await backend.auth.verifyEmailCode({ email, code })
 ```
 
@@ -73,6 +73,8 @@ await backend.auth.logout({ scope: 'global' })      // every device
 With a service-role key, which the API refuses from a browser:
 
 ```ts
+import { createClient } from '@backenly/sdk'
+
 const admin = createClient({ projectId, apiKey: process.env.BACKENLY_SERVICE_ROLE_KEY! })
 
 const user = await admin.auth.admin.createUser({ email, password, role: 'staff', emailVerified: true })
@@ -88,8 +90,8 @@ the console: sign-up is then refused, and only your server creates accounts.
 ## Database functions
 
 ```ts
-const slot = await backend.rpc('reserve_slot', { p_slot_id: id })
-const open = await backend.rpc('open_slots', { day }, { get: true }) // a STABLE function, with GET
+const slot = await backend.rpc('reserve_slot', { p_slot_id: slotId })
+const open = await backend.rpc('open_slots', { day: '2026-12-07' }, { get: true }) // a STABLE function, with GET
 ```
 
 Calls one of the project's own PostgreSQL functions as the signed-in user,
@@ -155,11 +157,13 @@ service-role key, may.
 
 ```ts
 // Under exactly this name, or a 409 FILE_EXISTS: never renamed, never replaced.
-await backend.storage.upload(file, 'reservations/r1/receipt.jpg', { bucket: 'receipts', exact: true, checksumSha256 })
+const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer())
+const checksumSha256 = btoa(String.fromCharCode(...new Uint8Array(digest)))
+const receipt = await backend.storage.upload(file, 'reservations/r1/receipt.jpg', { bucket: 'receipts', exact: true, checksumSha256 })
 
-// A link for 60 seconds; from your server, up to 100 files at once.
-const { signedUrl, expiresAt } = await backend.storage.createSignedUrl(id, 60)
-const links = await admin.storage.createSignedUrls({ bucket: 'receipts', paths }, 60)
+// A link for 60 seconds; from your server (`admin`, above), up to 100 files at once.
+const { signedUrl, expiresAt } = await backend.storage.createSignedUrl(receipt.id, 60)
+const links = await admin.storage.createSignedUrls({ bucket: 'receipts', paths: ['reservations/r1/receipt.jpg'] }, 60)
 
 // A large file, straight to storage, under a name claimed when the link is made.
 const signed = await backend.storage.createSignedUploadUrl({
