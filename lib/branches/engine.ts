@@ -744,15 +744,18 @@ async function legacyAdditiveMerge(projectId: string, userId: string, branchId: 
     // the failure to a model to choose another action. Every new table became
     // a review item, and the branch never closed. Now the table is created as
     // the branch has it, through the governed kernel, and never replanned: a
-    // model's substitute is not what the person approved.
-    const result: any = await executeAction(
-      { action: 'CREATE_TABLE', params: { tableName: t.tableName, columns } },
-      projectId,
-      undefined,
-      0,
-      undefined,
-      false,
-    )
+    // model's substitute is not what the person approved. Recorded as the
+    // merge it is, under the person who merged it, as a replayed merge is.
+    const { withChangeAttribution } = await import('@/lib/changes/ledger')
+    const result: any = await withChangeAttribution({ source: 'branch_merge', actorUserId: userId }, () =>
+      executeAction(
+        { action: 'CREATE_TABLE', params: { tableName: t.tableName, columns } },
+        projectId,
+        undefined,
+        0,
+        undefined,
+        false,
+      ))
     if (result?.success === false) {
       review.push(`Table "${t.tableName}" could not be created: ${result.error ?? 'unknown'} — bring it over via chat`)
     } else {

@@ -231,8 +231,9 @@ describe('2. fix_backend on a protected production', () => {
     await ddl(`CREATE TABLE ${T(schema, 'bare_board')} (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid, body text)`)
     try {
       const deploys = await prisma.deployment.count({ where: { projectId } })
-      for (const target of ['deploy', 'api']) {
-        const r = await dispatchTool('fix_backend', { target }, { projectId, userId: ownerId, ...asAgent })
+      // `api` names its table, as fix_backend requires of it.
+      for (const args of [{ target: 'deploy' }, { target: 'api', tableName: 'bare_board' }]) {
+        const r = await dispatchTool('fix_backend', args, { projectId, userId: ownerId, ...asAgent })
         expect(r).toMatchObject({ ok: false, code: 'APPROVAL_REQUIRED' })
         expect(r.summary).toContain('production is protected')
       }
@@ -484,7 +485,8 @@ describe('7. rules a person changed on production after an agent staged rules fo
   it('refuse the merge, so the person\'s rules are not replaced unread', async () => {
     const branch = await newBranch('rules-drifted')
     try {
-      expect((await call('set_rls', { tableName: 'items', delete: { using: 'true' }, branchId: branch.id })).body.ok).toBe(true)
+      // The agent stages a looser delete rule than the one a person is about to set.
+      expect((await call('set_rls', { tableName: 'items', delete: { using: OWNER }, branchId: branch.id })).body.ok).toBe(true)
       // A person tightens production's rule meanwhile.
       const tightened = await asPerson(() => dispatchTool('set_rls', { tableName: 'items', delete: { using: `${OWNER} AND is_public = false` } },
         { projectId, userId: ownerId, createdThisTurn: new Set<string>() }))
@@ -608,6 +610,9 @@ describe('11. a branch from before Backenly recorded what a branch changes', () 
       expect(res.applied).toEqual([expect.stringContaining('Created table "legacy_widgets"')])
       expect(await tableExists(schema, 'legacy_widgets')).toBe(true)
       expect(await prisma.backendChange.count({ where: { projectId } })).toBeGreaterThan(changes)
+      // On the change history as the merge it is, under the person who merged it.
+      const made = await prisma.backendChange.findFirstOrThrow({ where: { projectId }, orderBy: { seq: 'desc' } })
+      expect(made).toMatchObject({ source: 'branch_merge', actorUserId: ownerId })
       expect((await prisma.workspaceBranch.findUniqueOrThrow({ where: { id: branch.id } })).status).toBe('merged')
     } finally {
       await closeBranch(branch.id)
