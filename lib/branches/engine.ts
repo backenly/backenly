@@ -703,10 +703,19 @@ async function legacyAdditiveMerge(projectId: string, userId: string, branchId: 
         })
         return { name: c.columnName, type: mapped.type }
       })
+    // The executor dispatches on `action`. This passed `type`, so the executor
+    // saw no action at all: it created nothing and, allowed to replan, handed
+    // the failure to a model to choose another action. Every new table became
+    // a review item, and the branch never closed. Now the table is created as
+    // the branch has it, through the governed kernel, and never replanned: a
+    // model's substitute is not what the person approved.
     const result: any = await executeAction(
-      { type: 'CREATE_TABLE', params: { tableName: t.tableName, columns } } as any,
+      { action: 'CREATE_TABLE', params: { tableName: t.tableName, columns } },
       projectId,
       undefined,
+      0,
+      undefined,
+      false,
     )
     if (result?.success === false) {
       review.push(`Table "${t.tableName}" could not be created: ${result.error ?? 'unknown'} — bring it over via chat`)
