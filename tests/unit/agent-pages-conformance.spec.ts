@@ -103,6 +103,9 @@ describe('the Claude Code page gives the commands agents are told', () => {
   it('describes the browser sign-in as client-setup.md and the consent screen do', () => {
     const oauth = CLAUDE_CODE.installs.find((i) => i.id === 'claude-code-oauth')!
     expect(oauth.code).not.toContain('x-api-key')
+    // The Connect page leads with this same command, carrying no key (field report, 2026-12-01).
+    const signIn = GUIDE_AGENTS.find((a) => a.id === 'claude-code')!.browser!
+    expect(signIn.build('<id>', '<scoped-key>')).toBe(oauth.code)
     expect(CLIENT_SETUP).toContain('run `/mcp`, pick `backenly` and choose Authenticate')
     // "Read-only access starts checked": the consent screen's box is on by default.
     expect(oauth.body).toContain('Read-only access starts checked')

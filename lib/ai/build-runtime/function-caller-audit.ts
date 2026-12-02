@@ -68,6 +68,12 @@
  *     does. A webhook that checks a signature, and a function that checks a
  *     shared secret from its environment, know their caller too.
  *
+ * A token check, the admin key, a signature, a shared secret or a sign-in
+ * counts for the handler that has it, and the module's own functions that
+ * handler calls: a GET that verifies a token does not excuse the POST beside
+ * it. Code in no handler (a helper the handlers share) is read with the whole
+ * module.
+ *
  * Deterministic pattern matching over the code as esbuild normalises it (types
  * and comments gone, one statement per line), never a model.
  */
@@ -121,9 +127,15 @@ export function auditFunctionCaller(fn: AuditedFunction, location: string): Secu
   const findings: SecurityFinding[] = []
 
   if (fn.routeModule) {
-    const symbols = collectSymbols(src)
-    const sinks = collectSinks(src)
-    const fallback = identityFallback(src, symbols, sinks)
+    // Each handler is read as a module of its own (handlerUnits).
+    let fallback: string | null = null
+    let unverified: string | null = null
+    for (const unit of handlerUnits(src)) {
+      const symbols = collectSymbols(unit)
+      const sinks = collectSinks(unit)
+      fallback ??= identityFallback(unit, symbols, sinks)
+      unverified ??= unverifiedIdentityUse(unit, symbols, sinks)
+    }
     if (fallback) {
       findings.push({
         severity: 'critical',
@@ -133,18 +145,15 @@ export function auditFunctionCaller(fn: AuditedFunction, location: string): Secu
         evidence: fallback,
         recommendation: IDENTITY_RECOMMENDATION,
       })
-    } else {
-      const unverified = unverifiedIdentityUse(src, symbols, sinks)
-      if (unverified) {
-        findings.push({
-          severity: 'high',
-          category: 'Unverified Caller Identity',
-          location,
-          description: `Lets the request choose who is acting: it acts on the user the request names and checks no token. ${PROJECT_KEY_NOTE}`,
-          evidence: unverified,
-          recommendation: IDENTITY_RECOMMENDATION,
-        })
-      }
+    } else if (unverified) {
+      findings.push({
+        severity: 'high',
+        category: 'Unverified Caller Identity',
+        location,
+        description: `Lets the request choose who is acting: it acts on the user the request names and checks no token. ${PROJECT_KEY_NOTE}`,
+        evidence: unverified,
+        recommendation: IDENTITY_RECOMMENDATION,
+      })
     }
   }
 
@@ -1223,13 +1232,191 @@ function tokenLetsIn(src: Source, s: Symbols, at: number, kind: Kind): boolean {
   return condition !== null && tokenOnlyBranch(src, s, condition) === 'then'
 }
 
+// ── Each handler on its own ──────────────────────────────────────────────────
+//
+// A token check, the admin key, a signature or a shared secret tells who is
+// calling the handler that has it, not its neighbours. Read as a whole, a
+// module whose GET verifies a token and whose POST takes the user from the body
+// drew nothing: the GET's check excused the POST. So each exported handler is
+// read as a module of its own: its export, and every top-level declaration it
+// refers to, as deep as the references go (a helper it calls, a guard a factory
+// made, a function it hands on, an object or class whose method it calls).
+// Its names, what it writes and what it checks are its own, so one handler's
+// `owner_id` or asService never colours another's. Code no handler reaches is
+// never run by a request. A module is read whole, as before, when no handler is
+// found, when an export names a method this cannot map to code (`export const
+// { POST } = handlers`), or when a handler assigns a top-level let or var,
+// state every handler shares.
+
+const HANDLER_EXPORT = [
+  /(^|[^\w$.])export\s+(?:async\s+)?function\s+(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s*\(/g,
+  /(^|[^\w$.])export\s+(?:const|let|var)\s+(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s*=(?![=>])/g,
+]
+/** `export { create as POST, GET }`: which local each method is. */
+const EXPORT_LIST = /(^|[^\w$.])export\s*\{([^}]*)\}/g
+const METHOD_NAME = /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/
+/** A top-level function or class declaration's keyword and name. */
+const TOP_FUNCTION_OR_CLASS = /(^|[^\w$.])(?:export\s+)?(async\s+function\s*\*?|function\s*\*?|class)\s+([A-Za-z_$][\w$]*)/g
+/** A top-level variable statement: `const a = …, b = …`, `const { a, b: c } = …`, `let [x] = …`. */
+const TOP_VARIABLES = /(^|[^\w$.])(?:export\s+)?(const|let|var)\s+(?=[{[A-Za-z_$])/g
+/** A name read in code, or spread (`...steps`): not a property (`a.name`). */
+const NAME_READ = /(^|\.\.\.|[^\w$.])([A-Za-z_$][\w$]*)/g
+
+/** Bracket depth at each position of the masked code. */
+function depths(m: string): Int32Array {
+  const out = new Int32Array(m.length + 1)
+  let depth = 0
+  for (let k = 0; k < m.length; k++) {
+    out[k] = depth
+    const c = m[k]
+    if (c === '(' || c === '[' || c === '{') depth++
+    else if (c === ')' || c === ']' || c === '}') depth--
+  }
+  out[m.length] = depth
+  return out
+}
+
+/** Where a function declared at `from` ends: past its body, or its expression. */
+function declarationEnd(m: string, from: number, paramsOpen: number | null): number {
+  if (paramsOpen !== null) {
+    const paramsClose = closing(m, paramsOpen)
+    if (paramsClose < 0) return m.length
+    const body = m.indexOf('{', paramsClose)
+    const close = body < 0 ? -1 : closing(m, body)
+    return close < 0 ? m.length : close + 1
+  }
+  return expressionEnd(m, from, false)
+}
+
+interface TopLevel {
+  /** Each name a top-level statement binds: [from, to) of the whole statement. */
+  declared: Map<string, [number, number]>
+  /** The names top-level let and var statements bind: state every handler shares. */
+  mutable: Set<string>
+}
+
+/** The names a variable statement's declarators bind: plain names, and every name in a destructuring pattern. */
+function boundNames(m: string, from: number, to: number): string[] {
+  const names: string[] = []
+  let start = from
+  for (const [x, y] of [...topLevel(m, from, to, (k) => (m[k] === ',' ? 1 : 0)), [to, to] as [number, number]]) {
+    // The declarator's target: what stands before its own `=` (not `==` or `=>`).
+    const eq = topLevel(m, start, x, (k) =>
+      m[k] === '=' && m[k + 1] !== '=' && m[k + 1] !== '>' && !'=!<>'.includes(m[k - 1] ?? '') ? 1 : 0,
+    )[0]
+    const target = m.slice(start, eq ? eq[0] : x)
+    // Every name in it but a pattern's keys (`{ a: b }` binds b).
+    for (const n of target.matchAll(/[A-Za-z_$][\w$]*/g)) {
+      if (!/^\s*:/.test(target.slice(n.index! + n[0].length))) names.push(n[0])
+    }
+    start = y
+  }
+  return names
+}
+
+function topDeclarations(m: string, depth: Int32Array): TopLevel {
+  const declared = new Map<string, [number, number]>()
+  const mutable = new Set<string>()
+  for (const d of m.matchAll(TOP_FUNCTION_OR_CLASS)) {
+    const from = d.index! + d[1].length
+    if (depth[from] !== 0 || declared.has(d[3])) continue
+    const after = d.index! + d[0].length
+    let to: number
+    if (/function/.test(d[2])) {
+      const open = m.indexOf('(', after)
+      to = open < 0 ? m.length : declarationEnd(m, after, open)
+    } else {
+      const body = m.indexOf('{', after)
+      const close = body < 0 ? -1 : closing(m, body)
+      to = close < 0 ? m.length : close + 1
+    }
+    declared.set(d[3], [from, to])
+  }
+  // `const a = …, b = guard(a)` and `const { requireUser } = makeAuth()`: each name it binds, to the whole statement.
+  for (const v of m.matchAll(TOP_VARIABLES)) {
+    const from = v.index! + v[1].length
+    if (depth[from] !== 0) continue
+    const after = v.index! + v[0].length
+    const to = expressionEnd(m, after, false)
+    for (const name of boundNames(m, after, to)) {
+      if (!declared.has(name)) declared.set(name, [from, to])
+      if (v[2] !== 'const') mutable.add(name)
+    }
+  }
+  return { declared, mutable }
+}
+
+/**
+ * The module each handler is, read on its own: its code, and every top-level
+ * declaration it refers to, as deep as they go, in the order written. The
+ * whole module when no handler is found.
+ */
+function handlerUnits(src: Source): Source[] {
+  const m = src.masked
+  const depth = depths(m)
+  const { declared, mutable } = topDeclarations(m, depth)
+  const handlers: Array<[number, number]> = []
+  for (const [i, re] of HANDLER_EXPORT.entries()) {
+    for (const h of m.matchAll(re)) {
+      const from = h.index! + h[1].length
+      if (depth[from] !== 0) continue
+      const end = h.index! + h[0].length
+      handlers.push([from, i === 0 ? declarationEnd(m, end, end - 1) : declarationEnd(m, end, null)])
+    }
+  }
+  // export { create as POST } and export { POST }: the local declared for each method.
+  for (const list of m.matchAll(EXPORT_LIST)) {
+    for (const entry of list[2].split(',')) {
+      const [local, exported = local] = entry.trim().split(/\s+as\s+/).map((x) => x.trim())
+      if (!METHOD_NAME.test(exported)) continue
+      const range = declared.get(local)
+      // A method exported from something this cannot see as code: read the whole module.
+      if (!range) return [src]
+      if (!handlers.some(([a, b]) => a === range[0] && b === range[1])) handlers.push(range)
+    }
+  }
+  // export const { POST } = handlers: a method this cannot map to code.
+  for (const e of m.matchAll(/(^|[^\w$.])export\s+(?:const|let|var)\s*([{[][^}\]]*[}\]])/g)) {
+    if (/\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b/.test(e[2])) return [src]
+  }
+  if (handlers.length === 0) return [src]
+  // A handler that assigns a top-level let or var shares that state with every other: read the whole module.
+  for (const name of mutable) {
+    const assigned = new RegExp(`(^|[^\\w$.])${escapeName(name)}\\s*(?:[-+*/%&|^]?=(?!=)|\\+\\+|--)|(?:\\+\\+|--)\\s*${escapeName(name)}(?![\\w$])`)
+    if (handlers.some(([a, b]) => assigned.test(m.slice(a, b)))) return [src]
+  }
+
+  return handlers.map((handler) => {
+    const reached: Array<[number, number]> = [handler]
+    const seen = new Set<string>()
+    for (let i = 0; i < reached.length; i++) {
+      const [a, b] = reached[i]
+      for (const n of m.slice(a, b).matchAll(NAME_READ)) {
+        const range = declared.get(n[2])
+        if (!range || seen.has(n[2]) || (range[0] >= a && range[1] <= b)) continue
+        seen.add(n[2])
+        reached.push(range)
+      }
+    }
+    reached.sort((x, y) => x[0] - y[0])
+    // Each piece ends its own statement: a const's range stops before its `;`, and
+    // without one its value would run on into the next piece.
+    return {
+      masked: reached.map(([a, b]) => m.slice(a, b)).join(';\n'),
+      plain: reached.map(([a, b]) => src.plain.slice(a, b)).join(';\n'),
+    }
+  })
+}
+
 // ── Rule 1: a verified identity that falls back to the request's ───────────
+
+/** A handler that refuses everyone but the admin: the admin names the user. */
+const ADMIN_ONLY = /\bif\s*\(\s*!\s*isAdminRequest\s*\(/
 
 /** The evidence line of the first identity fallback that decides something, or null. */
 function identityFallback(src: Source, s: Symbols, sinks: Sinks): string | null {
   const m = src.masked
-  // A function that refuses everyone but the admin: the admin names the user.
-  if (/\bif\s*\(\s*!\s*isAdminRequest\s*\(/.test(m)) return null
+  if (ADMIN_ONLY.test(m)) return null
 
   // The same line choosing with isAdminRequest is the admin naming the user;
   // a request value checked against the verified id cannot be someone else's.
@@ -1271,6 +1458,7 @@ function identityFallback(src: Source, s: Symbols, sinks: Sinks): string | null 
   }
 
   // let uid = body.user_id; if (payload) uid = payload.sub
+  // A handler that consults the admin key anywhere chooses with it.
   if (/\bisAdminRequest\s*\(/.test(m)) return null
   for (const [name, held] of s.reassignable) {
     let verified = false
@@ -1379,10 +1567,12 @@ function knowsCallerOtherwise(src: Source): boolean {
   )
 }
 
+const CHECKS_TOKEN = /\bverifyToken\s*\(|\.\s*verify\s*\(|(^|[^\w$.])verify\s*\(/
+
 /** The evidence line of the first place a request's user id decides something in code that checks no token, or null. */
 function unverifiedIdentityUse(src: Source, s: Symbols, sinks: Sinks): string | null {
   const m = src.masked
-  if (/\bverifyToken\s*\(|\.\s*verify\s*\(|(^|[^\w$.])verify\s*\(/.test(m)) return null
+  if (CHECKS_TOKEN.test(m)) return null
   if (knowsCallerOtherwise(src)) return null
 
   for (const o of m.matchAll(/(^|[^\w$.])([A-Za-z_$][\w$]*)/g)) {
