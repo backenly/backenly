@@ -42,6 +42,25 @@ const SENTENCES = new Set([
   'set_rls', 'add_rls', 'deploy_function_code', 'generate_function', 'create_cron_job',
 ])
 
+/**
+ * Requests whose card Backenly writes from its own reading of the exact call:
+ * a merge (lib/branches/merge-request.ts) and an agent's change to a protected
+ * production's rules or function code (lib/branches/live-change-request.ts).
+ * Their words are Backenly's; only a quoted "The agent wrote: “…”." is the
+ * agent's. A card with no lines to list (a template, code a model has yet to
+ * write) used to be shown as what the agent wrote, unchecked.
+ */
+export const BACKENLY_CARDS: ReadonlySet<string> = new Set([
+  'merge_branch', 'set_rls', 'add_rls', 'deploy_function_code', 'generate_function', 'create_cron_job',
+])
+
+/** A Backenly card's words, and the agent's own words it quotes, apart. */
+export function splitAgentQuote(text: string): { backenly: string; agent: string } {
+  const m = /\s*The agent wrote: “([\s\S]*?)”\.?/.exec(text)
+  if (!m) return { backenly: text, agent: '' }
+  return { backenly: `${text.slice(0, m.index)}${text.slice(m.index + m[0].length)}`.trim(), agent: m[1] }
+}
+
 export function approvalTitle(tool: string, target: string): string {
   const text = target.trim()
   if (SENTENCES.has(tool)) return text.charAt(0).toUpperCase() + text.slice(1)

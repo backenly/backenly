@@ -339,6 +339,15 @@ export function BranchPage({
                           {l}
                         </p>
                       ))}
+                      {/* The code the merge deploys, not only its digest. */}
+                      {s.kind === 'function' && s.code !== undefined && (
+                        <details className="pt-[2px]">
+                          <summary className="cursor-pointer text-[12px] leading-[18px] text-zinc-400 hover:text-zinc-200">Show the code</summary>
+                          <pre className="mt-[6px] max-h-[360px] overflow-auto rounded-[6px] bg-white/[0.03] p-[10px] font-mono text-[12px] leading-[18px] text-zinc-300">
+                            {s.code}
+                          </pre>
+                        </details>
+                      )}
                     </div>
                   </li>
                 ))}

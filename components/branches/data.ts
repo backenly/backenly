@@ -82,6 +82,8 @@ export interface StagedStep {
   stagedAt: string
   /** Staged by an agent's key rather than a person. */
   apiKeyId: string | null
+  /** A function's code, as the merge deploys it; the lines name it by sha256. */
+  code?: string
 }
 
 /** GET /branches/[id]: what a merge would do. */

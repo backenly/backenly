@@ -37,7 +37,7 @@ import { decisionLabels } from '@/lib/core/finding-summaries'
 import { findingOriginLabel } from '@/lib/core/finding-origin'
 import { isEvolutionApprovalFinding } from '@/lib/core/types'
 import { EvolutionRequestRow } from '@/components/autonomy/EvolutionRequestRow'
-import { approvalTitle } from '@/lib/mcp/approval-title'
+import { approvalTitle, BACKENLY_CARDS, splitAgentQuote } from '@/lib/mcp/approval-title'
 import { onArchitectureChange } from '@/components/autonomy/architecture-decisions'
 import { MaintenanceLadderRow, useMaintenanceLadder } from '@/components/MaintenanceLadderPanel'
 import { Time } from '@/components/console/Time'
@@ -112,6 +112,8 @@ interface AgentApproval {
   readable?: boolean
   /** The request as this card shows it, sent back with an approval so only what was shown runs. */
   shownDigest?: string | null
+  /** The code each function this request deploys runs, by name and sha256 as the card lists them. */
+  functionCode?: Array<{ name: string; sha256: string; code: string }>
 }
 
 /** Per-row state while a decision is made. */
@@ -804,12 +806,26 @@ function AgentRequestRow({
   // behind "Show the full request" past that.
   const [showFull, setShowFull] = useState(false)
   const [showAgentWords, setShowAgentWords] = useState(false)
-  const { prose, statements } = splitRequest(a.message, a.target)
+  const [showCode, setShowCode] = useState(false)
+  const { prose: requestProse, statements } = splitRequest(a.message, a.target)
   // What an agent wrote is its case for the call, not a description of it: the
   // title is Backenly's description, and the agent's words stay closed until
-  // asked for, marked as unchecked.
-  const agentWords = !restore && !fromBackenly && statements.length === 0 && prose && prose !== a.target ? prose : ''
-  const backenlyProse = agentWords ? '' : prose
+  // asked for, marked as unchecked. A card Backenly writes from the exact call
+  // (a merge, a change to a protected production's rules or code) is Backenly's
+  // words even with no lines to list; only what it quotes is the agent's.
+  const backenlyCard = BACKENLY_CARDS.has(a.tool)
+  const quoted = backenlyCard ? splitAgentQuote(requestProse) : { backenly: requestProse, agent: '' }
+  // The headline already names the target; the sentence that repeats it goes.
+  const prose = backenlyCard && quoted.backenly.startsWith(`${a.target}.`)
+    ? quoted.backenly.slice(a.target.length + 1).trim()
+    : quoted.backenly
+  const agentWords = backenlyCard
+    ? quoted.agent
+    : !restore && !fromBackenly && statements.length === 0 && prose && prose !== a.target ? prose : ''
+  const backenlyProse = !backenlyCard && agentWords ? '' : prose
+  // The code a function approval deploys, readable here: the card itself
+  // names it only by its sha256 and size.
+  const functionCode = a.functionCode ?? []
   const long = statements.length > 0 ? statements.length > MAX_STATEMENTS : backenlyProse.length > 180
   const shownProse = statements.length === 0 && long && !showFull ? clip(backenlyProse, 180) : backenlyProse
   const shownStatements = showFull ? statements : statements.slice(0, MAX_STATEMENTS)
@@ -869,6 +885,21 @@ function AgentRequestRow({
         <Disclosure open={showFull} onToggle={() => setShowFull(v => !v)}>
           {showFull ? 'Show less' : 'Show the full request'}
         </Disclosure>
+      )}
+      {!settled && functionCode.length > 0 && (
+        <>
+          <Disclosure open={showCode} onToggle={() => setShowCode(v => !v)}>
+            {showCode ? 'Hide the code' : functionCode.length === 1 ? 'Show the code' : `Show the code of the ${functionCode.length} functions`}
+          </Disclosure>
+          {showCode && functionCode.map((f) => (
+            <div key={`${f.name}:${f.sha256}`} className="mt-2">
+              <p className="text-[12.5px] leading-[18px] text-zinc-400">
+                <span className="font-mono text-zinc-300">{f.name}</span> · sha256 <span className="font-mono">{f.sha256.slice(0, 12)}…</span>
+              </p>
+              <CodeBlock>{f.code}</CodeBlock>
+            </div>
+          ))}
+        </>
       )}
       <Facts>
         <Fact>{fromBackenly ? 'From Backenly' : 'From your agent'}</Fact>
