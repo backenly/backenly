@@ -78,7 +78,7 @@ import { hashApiKey } from '@/lib/auth/apiKeyAuth'
 import { createProvisionedProject } from '@/lib/projects/provision'
 import { POST } from '@/app/api/mcp/tool/route'
 import { dispatchTool } from '@/lib/ai/brain/tools'
-import { createBranch, diffBranch, mergeBranch } from '@/lib/branches/engine'
+import { createBranch, diffBranch, discardBranch, mergeBranch } from '@/lib/branches/engine'
 import { forgetProtection } from '@/lib/branches/protection'
 import { stepDigest } from '@/lib/branches/staged-steps'
 import { withChangeAttribution } from '@/lib/changes/ledger'
@@ -195,6 +195,16 @@ async function newBranch(name: string) {
 }
 
 const steps = (branchId: string) => prisma.workspaceBranchStep.findMany({ where: { branchId }, orderBy: { seq: 'asc' } })
+
+/**
+ * Close a branch a test leaves open, and say so if it does not close: a
+ * project has at most five active branches (MAX_ACTIVE_BRANCHES), so one left
+ * open is the next test's "Branch limit reached".
+ */
+async function closeBranch(id: string): Promise<void> {
+  expect(await discardBranch(projectId, ownerId, id)).toEqual({ ok: true })
+  expect((await prisma.workspaceBranch.findUniqueOrThrow({ where: { id } })).status).toBe('discarded')
+}
 
 beforeAll(async () => {
   process.env.BACKENLY_EDITION = 'cloud'
@@ -536,6 +546,7 @@ describe('(d) a branch that changed after its merge was asked for', () => {
     const res: any = await mergeBranch(projectId, ownerId, branch.id, [])
     expect(res).toMatchObject({ ok: false, code: 'MERGE_STALE' })
     expect((await prisma.workspaceBranch.findUniqueOrThrow({ where: { id: branch.id } })).status).toBe('active')
+    await closeBranch(branch.id)
   }, 180_000)
 
   it('refuses a merge pinned to steps the branch does not hold, as a dashboard confirm read before a step was staged', async () => {
@@ -544,6 +555,7 @@ describe('(d) a branch that changed after its merge was asked for', () => {
     const res: any = await mergeBranch(projectId, ownerId, branch.id, [], [])
     expect(res).toMatchObject({ ok: false, code: 'MERGE_STALE' })
     expect(res.error).toContain('approved 0 staged step(s), the branch now holds 1')
+    await closeBranch(branch.id)
   }, 180_000)
 })
 
@@ -570,7 +582,8 @@ describe('a merge an agent asks for with pins of its own', () => {
     })
     expect(row.message).toContain(`row security on items, DELETE: USING (${OWNER})`)
     expect(row.message).not.toContain('nothing to see')
-    await decideApproval({ projectId, approvalId: row.id, approverUserId: ownerId, decision: 'reject' })
+    expect(await decideApproval({ projectId, approvalId: row.id, approverUserId: ownerId, decision: 'reject' })).toMatchObject({ ok: true, status: 'rejected' })
+    await closeBranch(branch.id)
   }, 180_000)
 })
 
@@ -596,7 +609,8 @@ describe('a merge whose card lists more than 4,000 characters', () => {
     // The last lines are the ones a cut card lost: the rule and the function.
     expect(request.message).toContain(`row security on ${last}, SELECT: USING (${OWNER})`)
     expect(request.message).toContain('function long-card-fn (manual, new)')
-    await decideApproval({ projectId, approvalId: request.id, approverUserId: ownerId, decision: 'reject' })
+    expect(await decideApproval({ projectId, approvalId: request.id, approverUserId: ownerId, decision: 'reject' })).toMatchObject({ ok: true, status: 'rejected' })
+    await closeBranch(branch.id)
   }, 300_000)
 })
 
@@ -623,6 +637,7 @@ describe('a function production changed after it was staged', () => {
     expect(await policies(schema, 'items')).toEqual(before)
     expect((await prisma.aiFunction.findFirstOrThrow({ where: { projectId, name: 'drifting-fn' } })).generatedCode).toBe('return "v1.1"')
     expect((await prisma.workspaceBranch.findUniqueOrThrow({ where: { id: branch.id } })).status).toBe('active')
+    await closeBranch(branch.id)
   }, 240_000)
 })
 
@@ -653,6 +668,10 @@ describe('a merge whose staged rule fails on production', () => {
     merged = await mergeBranch(projectId, ownerId, branch.id)
   }, 300_000)
 
+  afterAll(async () => {
+    if (branch) await closeBranch(branch.id)
+  }, 120_000)
+
   it('stops at the rule and says what reached production and what did not', () => {
     expect(merged).toMatchObject({ ok: false, code: 'MERGE_FAILED', applied: [] })
     expect(merged.error).toContain('stopped at: row security on items (UPDATE)')
@@ -675,22 +694,23 @@ describe('a merge whose staged rule fails on production', () => {
 describe('a template rule staged on a branch', () => {
   it('is replayed by the merge, the template written on production as it was on the branch', async () => {
     const made = await withChangeAttribution({ source: 'dashboard', actorUserId: ownerId }, () =>
-      dispatchTool('create_table', { tableName: 'audit_notes', columns: [{ name: 'body', type: 'text' }] },
+      dispatchTool('create_table', { tableName: 'audit_notes', columns: [{ name: 'user_id', type: 'uuid' }, { name: 'body', type: 'text' }] },
         { projectId, userId: ownerId, createdThisTurn: new Set<string>() }))
     if (!made.ok) throw new Error(`setup create_table failed: ${made.summary}`)
     const branch = await newBranch('template-rule')
     // add_rls takes no branchId over MCP; backend_chat stages it on its turn's
-    // branch, and the dispatcher stages any call that names one.
-    const staged = await dispatchTool('add_rls', { tableName: 'audit_notes', policy: 'admin_only', branchId: branch.id },
+    // branch, and the dispatcher stages any call that names one. public_read is
+    // no table's default rule, so its policies on production can only be the merge's.
+    const staged = await dispatchTool('add_rls', { tableName: 'audit_notes', policy: 'public_read', branchId: branch.id },
       { projectId, userId: ownerId, createdThisTurn: new Set<string>() })
-    expect(staged).toMatchObject({ ok: true, data: { staged: { kind: 'rls', label: 'row security on audit_notes (the admin_only template)' } } })
-    expect((await policies(branch.schemaName, 'audit_notes')).map((p) => p.name)).toContain('backenly_admin_only')
-    expect((await policies(schema, 'audit_notes')).map((p) => p.name)).not.toContain('backenly_admin_only')
+    expect(staged).toMatchObject({ ok: true, data: { staged: { kind: 'rls', label: 'row security on audit_notes (the public_read template)' } } })
+    expect((await policies(branch.schemaName, 'audit_notes')).map((p) => p.name)).toContain('backenly_public_read_select')
+    expect((await policies(schema, 'audit_notes')).map((p) => p.name)).not.toContain('backenly_public_read_select')
 
     const merged: any = await mergeBranch(projectId, ownerId, branch.id)
     expect(merged).toMatchObject({ ok: true })
-    expect(merged.applied).toEqual(['Applied to production: row security on audit_notes (the admin_only template)'])
-    expect((await policies(schema, 'audit_notes')).map((p) => p.name)).toContain('backenly_admin_only')
+    expect(merged.applied).toEqual(['Applied to production: row security on audit_notes (the public_read template)'])
+    expect((await policies(schema, 'audit_notes')).map((p) => p.name)).toContain('backenly_public_read_select')
   }, 240_000)
 })
 
@@ -895,5 +915,6 @@ describe('(f) on an unprotected production', () => {
     const d: any = await diffBranch(projectId, branch.id)
     expect(d.staged.map((s: any) => s.tool)).toEqual(['set_rls'])
     expect((await policies(schema, 'items')).find((p) => p.name === 'backenly_custom_select')!.qual).not.toBe('true')
+    await closeBranch(branch.id)
   }, 120_000)
 })
