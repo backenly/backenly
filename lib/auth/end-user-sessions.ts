@@ -33,6 +33,7 @@
 import crypto from 'crypto'
 import jwt from 'jsonwebtoken'
 import type { WorkspaceRawClient } from '@/lib/data-plane/regional'
+import { JWT_CLAIM_FN, jwtClaimFunctionSql, SESSION_HELPER_FUNCTIONS, sessionHelperStatements } from '@/lib/postgrest/rls-translation'
 
 export type AuthMethod = 'password' | 'otp' | 'oauth' | 'recovery' | 'custom'
 
@@ -108,6 +109,7 @@ export async function ensureSessionsTable(db: WorkspaceRawClient, schemaName: st
     `"${schemaName.replace(/"/g, '""')}"."${SESSIONS_TABLE}"`,
   )
   if (present?.t) {
+    await ensureSessionHelpers(db, schemaName)
     ensured.add(schemaName)
     return
   }
@@ -136,7 +138,28 @@ export async function ensureSessionsTable(db: WorkspaceRawClient, schemaName: st
   } catch (e) {
     if (!hasSqlState(e, ['42P07', '23505'])) throw e
   }
+  await ensureSessionHelpers(db, schemaName)
   ensured.add(schemaName)
+}
+
+/**
+ * Install the claim reader and the session helpers in a schema, where any is
+ * missing (lib/postgrest/rls-translation.ts): backenly_jwt_claim, backenly_jwt,
+ * backenly_auth_time and backenly_session_is_live, which a project's own
+ * policies and functions call. Asked before anything is created, as above.
+ */
+export async function ensureSessionHelpers(db: WorkspaceRawClient, schemaName: string): Promise<void> {
+  const s = `"${schemaName.replace(/"/g, '""')}"`
+  const [have] = await db.$queryRawUnsafe<Array<{ claim: boolean; helpers: boolean }>>(
+    `SELECT to_regprocedure($1) IS NOT NULL AS claim,
+            (to_regprocedure($2) IS NOT NULL AND to_regprocedure($3) IS NOT NULL AND to_regprocedure($4) IS NOT NULL) AS helpers`,
+    `${s}."${JWT_CLAIM_FN}"(text)`,
+    `${s}."${SESSION_HELPER_FUNCTIONS[0]}"()`,
+    `${s}."${SESSION_HELPER_FUNCTIONS[1]}"()`,
+    `${s}."${SESSION_HELPER_FUNCTIONS[2]}"()`,
+  )
+  if (!have?.claim) await db.$executeRawUnsafe(jwtClaimFunctionSql(schemaName))
+  if (!have?.helpers) for (const statement of sessionHelperStatements(schemaName)) await db.$executeRawUnsafe(statement)
 }
 
 export interface StartedSession {

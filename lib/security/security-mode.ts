@@ -267,6 +267,20 @@ export async function setSecurityMode(
       await writeMirror(projectId, 'managed').catch(() => {})
       throw err
     }
+    // The project's migrations will call the session helpers (backenly_jwt,
+    // backenly_auth_time, backenly_session_is_live) from their policies and
+    // functions, possibly before anyone has signed in, which is when they
+    // would otherwise first appear. Made now, after the mirror, so the event
+    // trigger already treats the schema as the project's. A failure here
+    // leaves the mode set: the first sign-in makes them.
+    try {
+      const { workspaceRawClient } = await import('@/lib/data-plane/regional')
+      const { resolveWorkspaceSchema } = await import('@/lib/services/workspace-pool')
+      const { ensureSessionsTable } = await import('@/lib/auth/end-user-sessions')
+      await ensureSessionsTable(await workspaceRawClient(projectId), await resolveWorkspaceSchema(projectId))
+    } catch (err) {
+      console.warn(`[SecurityMode] ${projectId} is customer-managed, but its session helpers were not made yet:`, (err as Error)?.message)
+    }
   } else {
     await prisma.project.update({ where: { id: projectId }, data: { securityMode: 'managed' } })
     try {

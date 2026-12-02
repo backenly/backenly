@@ -17,6 +17,7 @@ import type { Request, Response } from 'express'
 import {
   buildUpstreamHeaders,
   internalClaimsFor,
+  type VerifiedEndUser,
   mintInternalToken,
   profileForProject,
   profileForBranchSchema,
@@ -54,6 +55,8 @@ import { projectPostgrest, workspaceRawClient } from '@/lib/data-plane/regional'
 export interface PostgrestCallerContext {
   projectId: string
   endUserId?: string
+  /** What the runtime verified about that end user: address, role, session (lib/postgrest/gateway.ts). */
+  endUser?: VerifiedEndUser | null
   isServiceRole?: boolean
   /**
    * Branch schema to serve instead of main, resolved from the API key during
@@ -281,6 +284,7 @@ export async function handleViaPostgrest(
       internalClaimsFor({
         projectId: ctx.projectId,
         endUserId: ctx.endUserId,
+        endUser: ctx.endUser ?? null,
         serviceRole: ctx.isServiceRole,
         // Only for a database of its own; absent, the claims are as they always were.
         database,

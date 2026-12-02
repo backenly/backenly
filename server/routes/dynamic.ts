@@ -24,7 +24,7 @@ import { enforceKeyRateLimit, enforceRateLimitByKeyId } from '../lib/auth'
 import { clientIpFromNodeRequest } from '@/lib/security/client-ip'
 import { isSharedKey } from '@/lib/security/shared-key-rate'
 import { regionalRateCounting, type RateKey } from '@/lib/auth-projection/rate'
-import { hashApiKey, resolveEndUserFromToken, crossEnvironmentUserToken } from '../lib/end-user-identity'
+import { hashApiKey, resolveEndUserFromToken, crossEnvironmentUserToken, type EndUserIdentity } from '../lib/end-user-identity'
 import { handleViaPostgrest } from './postgrest-handler'
 import { ADMIN_KEY_IN_BROWSER, adminKeyInBrowser, isRlsBoundAdminKey } from '@/lib/security/admin-key-placement'
 import { isFunctionSwitchedOff } from '@/lib/services/ai-functions/status'
@@ -68,6 +68,8 @@ interface AuthResolution {
   userId?: string
   // RLS identity for the workspace DB session.
   endUserId?: string
+  /** What the runtime verified about that end user (address, role, session), for the claims SQL reads. */
+  endUser?: { email: string | null; role: string; session: EndUserIdentity['session'] } | null
   isServiceRole?: boolean
   userRole?: string
   /**
@@ -241,6 +243,7 @@ export async function getProjectIdFromAuth(req: Request): Promise<AuthResolution
     // branch as a production user id; it is now refused by name, as is a
     // branch token sent with a main key.
     let endUserId: string | undefined
+    let endUserVerified: { email: string | null; role: string; session: EndUserIdentity['session'] } | null = null
     let userRole: string | undefined
     if (!key.serviceRole) {
       const userToken = (req.headers['x-user-token'] as string | undefined) ?? endUserBearer(req)
@@ -270,6 +273,7 @@ export async function getProjectIdFromAuth(req: Request): Promise<AuthResolution
       if (endUser) {
         endUserId = endUser.userId
         userRole = endUser.role
+        endUserVerified = { email: endUser.email ?? null, role: endUser.role, session: endUser.session ?? null }
       } else if (userToken) {
         const other = await crossEnvironmentUserToken(key.projectId, userToken, branch)
         if (other) {
@@ -311,6 +315,7 @@ export async function getProjectIdFromAuth(req: Request): Promise<AuthResolution
       keyId: key.id,
       userId: key.userId,
       endUserId,
+      endUser: endUserVerified,
       isServiceRole: !!key.serviceRole,
       userRole,
       branchSchema: key.branch?.schemaName,
@@ -436,7 +441,7 @@ async function handleDynamicRequest(req: Request, res: Response) {
     return
   }
 
-  const { projectId, keyId, userId, endUserId, isServiceRole, userRole, branchSchema, branchName } = authResult
+  const { projectId, keyId, userId, endUserId, endUser, isServiceRole, userRole, branchSchema, branchName } = authResult
 
   // The project served here is the KEY's, which the URL-keyed serving gate
   // never saw when the path is the legacy `/api/v1/{table}` form. Judge it now
@@ -713,6 +718,7 @@ async function handleDynamicRequest(req: Request, res: Response) {
   const handled = await handleViaPostgrest(req, res, path, {
     projectId: projectId!,
     endUserId,
+    endUser,
     isServiceRole,
     branchSchema,
   })

@@ -42,6 +42,17 @@ export interface RlsIdentity {
   isServiceRole?: boolean
   /** Application-level role (e.g. 'admin'), used by admin_read_all policies. */
   userRole?: string | null
+  /** The signed-in end user's address, when their token carries one. */
+  email?: string | null
+  /**
+   * The end user's session, as their token names it (lib/auth/end-user-sessions.ts):
+   * which session, how and when they signed in. SQL reads it through
+   * backenly_jwt(), backenly_auth_time() and backenly_session_is_live().
+   */
+  session?: { session_id: string; amr: Array<{ method: string; timestamp: number }>; aal: string; auth_time: number } | null
+  /** The end user's token's own issued-at and expiry, in seconds. */
+  iat?: number | null
+  exp?: number | null
 }
 
 export function claimRoleFor(identity: RlsIdentity): ClaimRole {
@@ -59,9 +70,23 @@ export function claimRoleFor(identity: RlsIdentity): ClaimRole {
  * matching the semantics PostgREST itself produces for an anonymous request.
  */
 export function jwtClaimsJson(identity: RlsIdentity): string {
-  const claims: Record<string, string> = { role: claimRoleFor(identity) }
+  const claims: Record<string, unknown> = { role: claimRoleFor(identity) }
   if (identity.userId) claims.sub = identity.userId
   if (identity.userRole) claims.user_role = identity.userRole
+  // A signed-in end user's address and session, the same claims the REST
+  // path's token carries (lib/postgrest/gateway.ts internalClaimsFor), so a
+  // policy reads them alike from a function and from the API.
+  if (identity.userId && !identity.isServiceRole) {
+    if (identity.email) claims.email = identity.email
+    if (identity.session) {
+      claims.session_id = identity.session.session_id
+      claims.amr = identity.session.amr
+      claims.aal = identity.session.aal
+      claims.auth_time = identity.session.auth_time
+    }
+    if (typeof identity.iat === 'number') claims.iat = identity.iat
+    if (typeof identity.exp === 'number') claims.exp = identity.exp
+  }
   return JSON.stringify(claims)
 }
 
