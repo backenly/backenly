@@ -53,9 +53,16 @@
  *     from.
  *   - A function that refuses every caller but the admin, or chooses between a
  *     named user and the caller with isAdminRequest. A user id from the body is
- *     then the admin's to name (admin-users-suspend does exactly that).
+ *     then the admin's to name (admin-users-suspend does exactly that). The
+ *     same when a claim of the verified token chooses (`payload.role ===
+ *     "admin" ? body.user_id : payload.userId`): with no token no claim
+ *     holds, so a request without one never takes that branch.
  *   - A request's user id compared with the verified one, or only read with
- *     the caller's own access (a public listing filtered by `?owner=`).
+ *     the caller's own access (a public listing filtered by `?owner=`). That
+ *     includes rows filtered, mapped or sorted in code by it
+ *     (`rows.filter((r) => r.author_id === params.userId)`) in a function that
+ *     has no more than the caller's own access: no asService, no
+ *     createSession.
  *   - A function that signs a user in (createSession): it takes the user the
  *     request claims to be and proves it its own way, as phone verification
  *     does. A webhook that checks a signature, and a function that checks a
@@ -954,6 +961,8 @@ interface Sinks {
   sql: Array<{ from: number; to: number; write: boolean; service: boolean }>
   /** createSession(…): [from, to) of its arguments. */
   sessions: Array<[number, number]>
+  /** Whether the code can do more than its caller: it calls asService or createSession anywhere. */
+  privileged: boolean
 }
 
 const WRITE_SQL = /\b(?:insert\s+into|update\s+[\s\S]*?\bset\b|delete\s+from|merge\s+into)\b/i
@@ -990,7 +999,7 @@ function collectSinks(src: Source): Sinks {
     const close = closing(m, open)
     if (close > 0) sessions.push([open, close])
   }
-  return { sql, sessions }
+  return { sql, sessions, privileged: service.length > 0 || sessions.length > 0 }
 }
 
 /** The SQL a call's first argument holds: a literal, or a local declared as one. */
@@ -1009,7 +1018,30 @@ function sqlText(src: Source, [from, to]: [number, number]): string | null {
 function decides(src: Source, s: Symbols, sinks: Sinks, [from, to]: [number, number]): boolean {
   if (sinks.sessions.some(([a, b]) => from > a && to <= b)) return true
   if (sinks.sql.some((c) => from > c.from && to <= c.to && (c.write || c.service))) return true
-  return comparedWithSomething(src, s, [from, to])
+  if (!comparedWithSomething(src, s, [from, to])) return false
+  // Rows filtered, mapped or sorted by it in code that has only its caller's
+  // access shape what the caller may read already, as a WHERE clause does.
+  return sinks.privileged || !inDataCallback(src.masked, from)
+}
+
+/** filter, map, flatMap, sort, toSorted, reduce and forEach: methods that shape data. find, some and every decide. */
+const DATA_METHOD = /(?:\?\.|\.)\s*(?:filter|map|flatMap|sort|toSorted|reduce|forEach)\s*$/
+
+/** Whether `at` is inside a callback handed to one of DATA_METHOD's methods. */
+function inDataCallback(m: string, at: number): boolean {
+  let depth = 0
+  for (let k = at - 1; k >= 0; k--) {
+    const c = m[k]
+    if (c === ')' || c === ']' || c === '}') depth++
+    else if (c === '(' || c === '[' || c === '{') {
+      if (depth > 0) {
+        depth--
+        continue
+      }
+      if (c === '(' && DATA_METHOD.test(m.slice(Math.max(0, k - 24), k))) return true
+    }
+  }
+  return false
 }
 
 /** A literal starts at `at` (`void 0` is how esbuild writes undefined), or ends just before it. */
@@ -1084,6 +1116,113 @@ function nameDecides(src: Source, s: Symbols, sinks: Sinks, name: string, depth 
   return false
 }
 
+// ── A claim of the verified token choosing ───────────────────────────────────
+
+/** A claim's name that holds a flag: isAdmin, is_staff, admin, superuser, staff. */
+const FLAG_CLAIM = /^(?:is_?[A-Za-z][\w$]*|admin|superuser|staff)$/i
+/** A literal a claim equals only when a token carries it: not null, undefined or an empty string. */
+const HELD_LITERAL = /^(?:"[^"]+"|'[^']+'|`[^`$]+`|-?\d[\d_.]*|true|false)$/
+
+/**
+ * The branch of a condition that only a request with a token can take, or
+ * null: a claim of the verified token compared with a literal that is not
+ * null or undefined (`payload.role === "admin"`), a flag claim on its own
+ * (`payload?.isAdmin`), or a conjunction holding either. With no token every
+ * claim is undefined, so that branch is never the one a request without a
+ * token reaches: the token chooses, as isAdminRequest does. 'then' when the
+ * branch is taken on true, 'else' on false (`!==`, `!payload.isAdmin`).
+ */
+function tokenOnlyBranch(src: Source, s: Symbols, [from, to]: [number, number]): 'then' | 'else' | null {
+  const m = src.masked
+  let [a, b] = unwrap(m, from, to)
+  let negated = false
+  while (m[a] === '!' && m[a + 1] !== '=') {
+    negated = !negated
+    ;[a, b] = unwrap(m, a + 1, b)
+  }
+  const on = (taken: boolean): 'then' | 'else' => (taken !== negated ? 'then' : 'else')
+
+  // c1 && c2 holds only when every part does: one part only a token passes is enough.
+  const ands = topLevel(m, a, b, (k) => (m[k] === '&' && m[k + 1] === '&' && m[k + 2] !== '=' ? 2 : 0))
+  if (ands.length > 0) {
+    if (negated) return null
+    let start = a
+    for (const [x, y] of [...ands, [b, b] as [number, number]]) {
+      if (tokenOnlyBranch(src, s, [start, x]) === 'then') return 'then'
+      start = y
+    }
+    return null
+  }
+  if (topLevel(m, a, b, isOr(m)).length > 0) return null
+
+  const ops = topLevel(m, a, b, (k) => {
+    const op = /^[!=]==?/.exec(m.slice(k, k + 3))
+    return op && !'=!<>'.includes(m[k - 1] ?? '') && m[k + op[0].length] !== '>' ? op[0].length : 0
+  })
+  if (ops.length === 0) {
+    const kind = classify(src, s, a, b)
+    const prop = /([A-Za-z_$][\w$]*)\s*$/.exec(m.slice(a, b))?.[1] ?? ''
+    return kind?.kind === 'verified' && !kind.id && FLAG_CLAIM.test(prop) ? on(true) : null
+  }
+  if (ops.length !== 1) return null
+  const [x, y] = ops[0]
+  const left = trim(m, a, x)
+  const right = trim(m, y, b)
+  const literal =
+    classify(src, s, left[0], left[1])?.kind === 'verified' ? right : classify(src, s, right[0], right[1])?.kind === 'verified' ? left : null
+  if (!literal || !HELD_LITERAL.test(src.plain.slice(literal[0], literal[1]).trim())) return null
+  return on(m[x] === '=')
+}
+
+/** The condition of the `if` whose branch holds the assignment at `at` (`if (c) x = …`, `if (c) { … x = … }`), or null. */
+function ifConditionAround(m: string, at: number): [number, number] | null {
+  // Back past `=` (or ||=, ??=) and the name to what stands before the statement.
+  let k = at - 1
+  while (k >= 0 && /[\s=|?]/.test(m[k])) k--
+  while (k >= 0 && /[\w$]/.test(m[k])) k--
+  while (k >= 0 && /\s/.test(m[k])) k--
+  if (m[k] !== ')') {
+    // Not straight after a condition: the block the statement is in.
+    let depth = 0
+    for (; k >= 0; k--) {
+      const c = m[k]
+      if (c === ')' || c === ']' || c === '}') depth++
+      else if (c === '(' || c === '[' || c === '{') {
+        if (depth === 0) break
+        depth--
+      }
+    }
+    if (k < 0 || m[k] !== '{') return null
+    k--
+    while (k >= 0 && /\s/.test(m[k])) k--
+    if (m[k] !== ')') return null
+  }
+  const open = opening(m, k)
+  if (open < 0 || !/(?:^|[^\w$.])if\s*$/.test(m.slice(Math.max(0, open - 8), open))) return null
+  return [open + 1, k]
+}
+
+/**
+ * Whether the value a let or var takes at `at` is the request's only where
+ * the token chooses: `if (payload.role === "admin") uid = body.user_id`, or
+ * `payload.role === "admin" ? body.user_id : payload.userId`.
+ */
+function tokenLetsIn(src: Source, s: Symbols, at: number, kind: Kind): boolean {
+  const m = src.masked
+  if (kind?.kind === 'mixed') {
+    const [a, b] = unwrap(m, at, expressionEnd(m, at, true))
+    const parts = ternaryParts(m, a, b)
+    if (!parts) return false
+    const t = isRequest(classify(src, s, parts[1][0], parts[1][1]))
+    const f = isRequest(classify(src, s, parts[2][0], parts[2][1]))
+    if (t === f) return false
+    return tokenOnlyBranch(src, s, parts[0]) === (t ? 'then' : 'else')
+  }
+  if (!isRequest(kind)) return false
+  const condition = ifConditionAround(m, at)
+  return condition !== null && tokenOnlyBranch(src, s, condition) === 'then'
+}
+
 // ── Rule 1: a verified identity that falls back to the request's ───────────
 
 /** The evidence line of the first identity fallback that decides something, or null. */
@@ -1125,7 +1264,10 @@ function identityFallback(src: Source, s: Symbols, sinks: Sinks): string | null 
     const t = classify(src, s, parts[1][0], parts[1][1])
     const f = classify(src, s, parts[2][0], parts[2][1])
     const requestSide = isVerifiedId(t) && isRequest(f) ? parts[2] : isVerifiedId(f) && isRequest(t) ? parts[1] : null
-    if (requestSide && !excused(from, requestSide) && nameDecides(src, s, sinks, d[2])) return lineAt(src, from)
+    if (!requestSide || excused(from, requestSide)) continue
+    // `payload.role === "admin" ? body.user_id : payload.userId`: the token chooses.
+    if (tokenOnlyBranch(src, s, parts[0]) === (requestSide === parts[1] ? 'then' : 'else')) continue
+    if (nameDecides(src, s, sinks, d[2])) return lineAt(src, from)
   }
 
   // let uid = body.user_id; if (payload) uid = payload.sub
@@ -1134,6 +1276,8 @@ function identityFallback(src: Source, s: Symbols, sinks: Sinks): string | null 
     let verified = false
     let request = false
     for (const { kind, at } of held) {
+      // `if (payload.role === "admin") uid = body.user_id`: the token chooses.
+      if (tokenLetsIn(src, s, at, kind)) continue
       verified ||= isVerifiedId(kind)
       request ||= isRequest(kind)
       if (((verified && request) || kind?.kind === 'mixed') && nameDecides(src, s, sinks, name)) return lineAt(src, at)

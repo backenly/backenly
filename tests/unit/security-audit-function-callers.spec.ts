@@ -330,12 +330,83 @@ export async function POST(req) {
   await asService((tx) => tx.$executeRawUnsafe('DELETE FROM phone_codes WHERE user_id = $1', userId))
   return Response.json(await createSession(userId))
 }`],
+  // Review of #931: these were flagged high or critical, and stopped a publish.
+  ['a public listing filtered in code by a route param, with the caller’s own access', `export async function GET(request, { params }) {
+  const rows = await db.$queryRawUnsafe('SELECT * FROM posts ORDER BY created_at DESC')
+  return Response.json(rows.filter((r) => r.author_id === params.userId).map((r) => ({ id: r.id, title: r.title })))
+}`],
+  ['an admin claim of the verified token choosing whom it is for', `export async function POST(request) {${TOKEN}
+  if (!payload) return Response.json({ error: 'Unauthorized' }, { status: 401 })
+  const body = await request.json()
+  const target = payload.role === 'admin' ? body.user_id : payload.userId
+  await asService((tx) => tx.$executeRawUnsafe('UPDATE profiles SET verified = true WHERE user_id = $1', target))
+  return Response.json({})
+}`],
+  ['an admin claim letting a named user in, in an if', `export async function POST(request) {${TOKEN}
+  const body = await request.json()
+  let target = payload?.userId
+  if (payload?.role === 'admin' && body.user_id) {
+    target = body.user_id
+  }
+  await asService((tx) => tx.$executeRawUnsafe('UPDATE profiles SET verified = true WHERE user_id = $1', target))
+  return Response.json({})
+}`],
+  ['a flag claim, negated, keeping the caller', `export async function POST(request) {${TOKEN}
+  const body = await request.json()
+  const target = !payload?.isAdmin ? payload?.sub : body.user_id
+  await db.$executeRawUnsafe('DELETE FROM sessions WHERE user_id = $1', target)
+  return Response.json({})
+}`],
+]
+
+// The same shapes one step over: each still lets a request without a token choose.
+const stillCaught: Array<[string, 'critical' | 'high', string]> = [
+  ['the route param filter in code that can do more than its caller', 'high', `export async function GET(request, { params }) {
+  const rows = await asService((tx) => tx.$queryRawUnsafe('SELECT * FROM messages'))
+  return Response.json(rows.filter((r) => r.recipient_id === params.userId))
+}`],
+  ['a check made with some, which decides', 'high', `export async function POST(request) {
+  const { user_id, booking_id } = await request.json()
+  const owners = await db.$queryRawUnsafe('SELECT owner_id FROM items')
+  if (!owners.some((o) => o.owner_id === user_id)) return Response.json({ error: 'Forbidden' }, { status: 403 })
+  await asService((tx) => tx.$executeRawUnsafe('UPDATE bookings SET status = $1 WHERE id = $2', 'accepted', booking_id))
+  return Response.json({})
+}`],
+  ['the request on the branch a missing token takes', 'critical', `export async function POST(request) {${TOKEN}
+  const body = await request.json()
+  const target = payload?.role === 'admin' ? payload.userId : body.user_id
+  await asService((tx) => tx.$executeRawUnsafe('UPDATE profiles SET verified = true WHERE user_id = $1', target))
+  return Response.json({})
+}`],
+  ['a claim compared with undefined, which a missing token passes', 'critical', `export async function POST(request) {${TOKEN}
+  const body = await request.json()
+  const target = payload?.role === undefined ? body.user_id : payload.userId
+  await asService((tx) => tx.$executeRawUnsafe('UPDATE profiles SET verified = true WHERE user_id = $1', target))
+  return Response.json({})
+}`],
+  ['a negated flag claim letting the request in', 'critical', `export async function POST(request) {${TOKEN}
+  const body = await request.json()
+  let target = payload?.sub
+  if (!payload?.isAdmin) target = body.user_id
+  await asService((tx) => tx.$executeRawUnsafe('DELETE FROM sessions WHERE user_id = $1', target))
+  return Response.json({})
+}`],
+  ['any token at all letting the request name the user', 'critical', `export async function POST(request) {${TOKEN}
+  const body = await request.json()
+  const target = payload ? body.user_id : payload?.sub
+  await asService((tx) => tx.$executeRawUnsafe('UPDATE profiles SET verified = true WHERE user_id = $1', target))
+  return Response.json({})
+}`],
 ]
 
 describe('correct code is not flagged', () => {
   it.each(correct)('%s', (_label, code) => {
     expect(identity(route('f', IMPORTS + code))).toEqual([])
     expect(blocking(route('f', IMPORTS + code))).toEqual([])
+  })
+
+  it.each(stillCaught)('while one step over still is: %s', (_label, severity, code) => {
+    expect(identity(route('f', IMPORTS + code)).map((f) => f.severity)).toEqual([severity])
   })
 
   it('a sandbox body: its ctx.db runs as the caller, so the identity checks do not apply', () => {
