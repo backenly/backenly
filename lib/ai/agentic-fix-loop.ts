@@ -80,6 +80,14 @@ export interface FixLoopOptions {
   signal?: AbortSignal
   /** SSE emitter — every progress milestone goes here. */
   emit: (event: FixLoopEvent) => void
+  /**
+   * False: verify, and apply no repair. A turn a coding agent asked for on a
+   * protected production runs the checks only: nothing an agent does alone
+   * changes production's rules or code there (lib/branches/protection.ts),
+   * and this loop's repairs install rules, register endpoints and write
+   * functions through the executor, past the dispatcher's gates.
+   */
+  applyFixes?: boolean
 }
 
 export type FixLoopTerminalReason =
@@ -90,6 +98,8 @@ export type FixLoopTerminalReason =
   | 'no_initial_failures'
   /** The project was mid-incident, so no fix was applied (lib/autonomy/change-freeze.ts). */
   | 'held_for_incident'
+  /** A coding agent's turn on a protected production: checked, and no repair applied (FixLoopOptions.applyFixes). */
+  | 'held_for_person'
 
 export interface FixLoopResult {
   passed: boolean
@@ -132,15 +142,30 @@ export async function runAgenticFixLoop(
       .map(c => ({ id: c.id, name: c.name, reason: c.skipReason })),
   })
 
+  // A coding agent's turn on a protected production verifies and stops here:
+  // a repair would change production's rules or code with no person reading it.
+  if (options.applyFixes === false && !snapshot.passed) {
+    const failing = countFailures(snapshot.checks)
+    const summary =
+      `${failing} check${failing === 1 ? '' : 's'} failing. No repair was applied: this project's production is ` +
+      `protected, so a repair a coding agent asks for waits for a person. resolve_finding puts the fix for a ` +
+      `problem Backenly found in the Review Queue on the Autonomy page.`
+    emit({ type: 'fix_loop_complete', success: false, rounds: 0, reason: 'held_for_person', summary })
+    return { passed: false, rounds: 0, reason: 'held_for_person' as const, finalCheckSnapshot: snapshot, appliedFixes: 0, summary }
+  }
+
   // Even when behavioral verification passes, /scan may still have actionable
   // findings (missing APIs, weak RLS, unwired integrations, missing indexes).
   // Only exit early when BOTH behavioral checks pass AND scan has no
   // auto-fixable candidates — otherwise fall through to the round loop so
   // the scan-derived candidates get applied.
   if (snapshot.passed) {
-    const initialScanCandidates = await harvestScanFixes(projectId)
-      .then(h => h.candidates.length)
-      .catch(() => 0)
+    // Verifying only, scan findings are not applied either: the checks passing is the answer.
+    const initialScanCandidates = options.applyFixes === false
+      ? 0
+      : await harvestScanFixes(projectId)
+        .then(h => h.candidates.length)
+        .catch(() => 0)
     if (initialScanCandidates === 0) {
       // Do not claim verification that did not happen. `passed` is true when
       // every check skipped (empty project: no tables, no auth, no triggers),

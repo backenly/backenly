@@ -522,13 +522,29 @@ export async function applyMigrationToMain(
   projectId: string,
   userId: string,
   sql: string,
-  opts: { agentSurface?: boolean; workspaceSchema: string },
+  opts: {
+    agentSurface?: boolean
+    workspaceSchema: string
+    /**
+     * A merge a person approved: the endpoints Backenly generates that each
+     * created table may register, by table (lib/branches/engine.ts). Handed to
+     * its CREATE_TABLE, which registers exactly those or fails.
+     */
+    approvedEndpoints?: Record<string, string[]>
+  },
 ): Promise<MigrationOutcome> {
   const plan = planMigration(sql)
   if (!plan.ok) return plan as MigrationRefusal
   const planned = (plan as { ok: true; planned: PlannedAction[] }).planned
   // Production is live: every index it loses goes CONCURRENTLY, whoever asked.
   for (const step of planned) if (step.tool === 'drop_index') step.args = { ...step.args, online: true }
+  if (opts.approvedEndpoints) {
+    for (const step of planned) {
+      if (step.tool !== 'create_table') continue
+      const table = String(step.args.tableName ?? '').toLowerCase().trim()
+      step.args = { ...step.args, approvedEndpoints: opts.approvedEndpoints[table] ?? [] }
+    }
+  }
   const existing = await existingTables(projectId, opts.workspaceSchema, tablesNamed(planned))
   const checked = checkPlan(planned, existing)
   if (!checked.ok) return checked as MigrationRefusal

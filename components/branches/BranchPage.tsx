@@ -39,6 +39,7 @@ import {
   REQUESTS_CAP,
   changeLines,
   requestCount,
+  stagedCount,
   statements,
   type Branch,
   type BranchFacts,
@@ -140,6 +141,8 @@ export function BranchPage({
   if (branch.status !== 'active' || merge?.outcome) {
     const outcome = merge?.outcome
     const applied = outcome?.applied.length ?? 0
+    // Staged row security and functions read "row security on …" and "function …"; a statement never does.
+    const stepsApplied = outcome?.applied.filter((a) => /^Applied to production: (row security on|function) /.test(a)).length ?? 0
     return (
       <div>
         <PageHeader
@@ -157,7 +160,11 @@ export function BranchPage({
           <div className="space-y-[6px] px-[20px] py-[14px] text-[13px] leading-[20px] text-zinc-400">
             {outcome && (
               <p className="text-zinc-200">
-                {applied > 0 ? `${statements(applied)} applied to production.` : 'Merged. Production did not change.'}
+                {applied > 0
+                  ? stepsApplied > 0
+                    ? `${statements(applied - stepsApplied)} and ${stagedCount(stepsApplied)} applied to production.`
+                    : `${statements(applied)} applied to production.`
+                  : 'Merged. Production did not change.'}
               </p>
             )}
             {outcome?.review.map((r, i) => (
@@ -185,6 +192,11 @@ export function BranchPage({
   const detail = facts?.detail ?? null
   const requests = facts?.requests ?? null
   const migrations = detail?.migrations ?? []
+  const staged = detail?.staged ?? []
+  // The endpoints creating the merge's new tables registers on production, and,
+  // for a branch from before its changes were recorded, the tables its merge creates.
+  const generated = detail?.generated ?? []
+  const legacyLines = detail?.legacy?.lines ?? []
   const conflicts = detail?.conflicts ?? []
   const lines = changeLines(detail?.diff)
   const copyAll = migrations.map((m) => `${m.replace(/;\s*$/, '')};`).join('\n\n')
@@ -193,6 +205,7 @@ export function BranchPage({
     <span className="flex flex-wrap items-center gap-x-[16px] gap-y-[4px] text-[12.5px] leading-[18px] text-faint">
       <Time iso={branch.createdAt} prefix="Created" />
       {detail && <span>{migrations.length > 0 ? statements(migrations.length) : 'No schema changes'}</span>}
+      {detail && staged.length > 0 && <span>{stagedCount(staged.length)}</span>}
       {requests && <span>{requests.length > 0 ? requestCount(requests.length) : 'No requests yet'}</span>}
       {requests && requests[0] && <Time iso={requests[0].timestamp} prefix="Last request" />}
       {conflicts.length > 0 && <span className="font-medium text-zinc-50">Production changed since this branch was cut</span>}
@@ -287,7 +300,7 @@ export function BranchPage({
         <Section
           id="branch-merge"
           title="A merge runs"
-          count={migrations.length}
+          count={migrations.length + legacyLines.length + generated.length + staged.length}
           aside={migrations.length > 0 ? <CopyButton value={copyAll} label="Copy statements" showLabel /> : undefined}
         >
           <Panel>
@@ -304,14 +317,70 @@ export function BranchPage({
               <RowSkeleton rows={2} lead="none" />
             ) : !detail ? (
               <ErrorRow things="the statements" onRetry={onRetryDetail} />
-            ) : migrations.length === 0 ? (
+            ) : migrations.length === 0 && legacyLines.length === 0 && staged.length === 0 ? (
               <EmptyLine>No statements. A merge only closes the branch.</EmptyLine>
             ) : (
               <ol className="divide-y divide-white/[0.06]">
-                {migrations.map((m, i) => (
+                {[...migrations, ...legacyLines].map((m, i) => (
                   <li key={i} className="flex gap-[12px] px-[16px] py-[10px] font-mono text-[12px] leading-[19px] sm:px-[20px]">
                     <span className="w-[14px] flex-shrink-0 text-right tabular-nums text-faint">{i + 1}</span>
                     <span className="min-w-0 text-zinc-300 [overflow-wrap:anywhere]">{m}</span>
+                  </li>
+                ))}
+                {/* The endpoints Backenly generates for the tables the merge creates: functions the branch never ran. */}
+                {!detail?.legacy && generated.map((g, i) => (
+                  <li key={`g${g.table}/${g.name}`} className="flex gap-[12px] px-[16px] py-[10px] sm:px-[20px]">
+                    <span className="w-[14px] flex-shrink-0 text-right font-mono text-[12px] leading-[19px] tabular-nums text-faint">
+                      {migrations.length + i + 1}
+                    </span>
+                    <div className="min-w-0 space-y-[2px]">
+                      <p className="text-[12.5px] leading-[19px] text-zinc-200 [overflow-wrap:anywhere]">
+                        Generated for {g.table} when the merge creates it
+                      </p>
+                      <p className="font-mono text-[12px] leading-[19px] text-zinc-300 [overflow-wrap:anywhere]">{g.line}</p>
+                      <details className="pt-[2px]">
+                        <summary className="cursor-pointer text-[12px] leading-[18px] text-zinc-400 hover:text-zinc-200">Show the code</summary>
+                        <pre className="mt-[6px] max-h-[360px] overflow-auto rounded-[6px] bg-white/[0.03] p-[10px] font-mono text-[12px] leading-[18px] text-zinc-300">
+                          {g.code}
+                        </pre>
+                        {g.replaces && (
+                          <>
+                            <p className="mt-[6px] text-[12px] leading-[18px] text-zinc-400">The code it replaces</p>
+                            <pre className="mt-[4px] max-h-[360px] overflow-auto rounded-[6px] bg-white/[0.03] p-[10px] font-mono text-[12px] leading-[18px] text-zinc-300">
+                              {g.replaces.code}
+                            </pre>
+                          </>
+                        )}
+                      </details>
+                    </div>
+                  </li>
+                ))}
+                {/* Then the row security and functions staged on the branch, in the order the merge applies them. */}
+                {staged.map((s, i) => (
+                  <li key={`s${s.seq}`} className="flex gap-[12px] px-[16px] py-[10px] sm:px-[20px]">
+                    <span className="w-[14px] flex-shrink-0 text-right font-mono text-[12px] leading-[19px] tabular-nums text-faint">
+                      {migrations.length + (detail?.legacy ? 0 : generated.length) + i + 1}
+                    </span>
+                    <div className="min-w-0 space-y-[2px]">
+                      <p className="text-[12.5px] leading-[19px] text-zinc-200 [overflow-wrap:anywhere]">
+                        {s.kind === 'rls' ? 'Row security' : 'Function'}, staged{s.apiKeyId ? ' by an agent' : ''}{' '}
+                        <Time iso={s.stagedAt} />
+                      </p>
+                      {s.lines.map((l, j) => (
+                        <p key={j} className="font-mono text-[12px] leading-[19px] text-zinc-300 [overflow-wrap:anywhere]">
+                          {l}
+                        </p>
+                      ))}
+                      {/* The code the merge deploys, not only its digest. */}
+                      {s.kind === 'function' && s.code !== undefined && (
+                        <details className="pt-[2px]">
+                          <summary className="cursor-pointer text-[12px] leading-[18px] text-zinc-400 hover:text-zinc-200">Show the code</summary>
+                          <pre className="mt-[6px] max-h-[360px] overflow-auto rounded-[6px] bg-white/[0.03] p-[10px] font-mono text-[12px] leading-[18px] text-zinc-300">
+                            {s.code}
+                          </pre>
+                        </details>
+                      )}
+                    </div>
                   </li>
                 ))}
               </ol>
