@@ -14,9 +14,10 @@
 import * as runtime from './runtime'
 
 /**
- * The claims of an end user's session token, as Backenly signs them. Sign-up,
- * sign-in and createSession all issue this one token: HS256, signed with the
- * project's secret, valid for seven days.
+ * The claims of an end user's session token, as Backenly signs them: HS256,
+ * signed with the project's secret, valid for seven days. Sign-up, sign-in,
+ * createSession, a password reset and a social sign-in each issue one; a
+ * social sign-in adds `name` and `provider`.
  *
  * The user's id is `userId`. There is no `sub` claim.
  */
@@ -26,8 +27,12 @@ export interface TokenClaims {
   email: string | null
   /** The project that signed the token. */
   projectId: string
-  /** The users table's `role` column, or 'user' when it has none. */
+  /** The user's role. A password sign-in carries the users table's `role`; a social sign-in and a password reset sign 'user'. */
   role: string
+  /** A social sign-in's display name. */
+  name?: string | null
+  /** A social sign-in's provider, such as 'google' or 'github'. */
+  provider?: string
   /** The token's own id, which sign-out revokes. Absent from an owner's test run. */
   jti?: string
   /** A preview branch's sessions carry their branch. They are signed with that branch's own secret, so verifyToken is null for them. */
