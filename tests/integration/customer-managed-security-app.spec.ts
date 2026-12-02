@@ -412,6 +412,24 @@ describe('choosing who manages a project\'s security', () => {
     expect(row.c).toBe(false)
   })
 
+  it('asks too before writing managed to a database that still says customer', async () => {
+    // A switch that failed half way, or a restore: the row says managed, the database customer.
+    expect(await getSecurityMode(own)).toBe('managed')
+    await on(withHelpers, `SELECT public.backenly_pgrst_set_security_mode($1, 'customer')`, [`workspace_${own}`])
+    expect(await securityModeMirrorAgrees(own)).toBe(false)
+    Object.assign(session, { projectId: own, userId: ownerId })
+
+    const unconfirmed = await PUT_MODE(request(own, 'PUT', { mode: 'managed' }))
+    expect(unconfirmed.status).toBe(409)
+    expect((await unconfirmed.json()).code).toBe('CONFIRM_REQUIRED')
+    const [still] = await on<{ c: boolean }>(withHelpers, `SELECT public.backenly_pgrst_is_customer_managed($1) AS c`, [`workspace_${own}`])
+    expect(still.c).toBe(true)
+
+    const confirmed = await PUT_MODE(request(own, 'PUT', { mode: 'managed', confirm: true }))
+    expect(confirmed.status).toBe(200)
+    expect(await securityModeMirrorAgrees(own)).toBe(true)
+  })
+
   it('refuses an unknown mode', async () => {
     Object.assign(session, { projectId: own, userId: ownerId })
     const res = await PUT_MODE(request(own, 'PUT', { mode: 'open' }))
