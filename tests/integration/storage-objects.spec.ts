@@ -26,7 +26,9 @@
  */
 
 process.env.STORAGE_DRIVER = 'local'
-process.env.STORAGE_SECRET = process.env.STORAGE_SECRET || 'storage-objects-suite-secret'
+// Long enough to sign links (lib/auth/jwt-secret.ts). process.env is shared by the
+// suites of one worker, so one an earlier suite set too short is replaced too.
+if ((process.env.STORAGE_SECRET ?? '').length < 32) process.env.STORAGE_SECRET = `storage-objects-suite-${'s'.repeat(32)}`
 
 import '@/tests/helpers/real-web-standard'
 import fs from 'fs'
