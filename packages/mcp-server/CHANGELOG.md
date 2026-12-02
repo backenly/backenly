@@ -2,9 +2,10 @@
 
 All notable changes to `@backenly/mcp-server` are documented here. Follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.1] — Unreleased
 
 ### Changed
+- **A refused key says why.** When Backenly refuses the key, the server prints Backenly's own code and reason (a key that was never issued or was revoked, one that has expired, an SDK key, or one issued by someone who is no longer an admin). It used to say the key was "invalid, revoked, or scoped to a different project" whatever the cause. It also says that a host keeps one Backenly entry per folder (Claude Code keeps them in `~/.claude.json`), so an old entry for another project is the first thing to check, and that connecting through the browser keeps the key off the command line.
 - **A deleted project's refusal says where its owner restores it.** A deleted project answers `410 PROJECT_DELETED` (it was `503 PROJECT_PAUSED`), and the error now ends with the Projects page its owner restores it from, as a paused project's ends with where to resume it. Neither is retried.
 - **A failure that names `next` says to make that call.** A request Backenly stopped with work still waiting (a build out of steps, for one) carries `next`: the call that carries it on, usually `backend_chat { "message": "continue" }`. The guidance block told the agent the identical request would fail and to change it, so it rephrased or gave up; it now says to make the `next` call. The body carries `next` on every version of this package.
 
