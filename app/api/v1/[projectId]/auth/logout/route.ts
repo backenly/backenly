@@ -34,7 +34,9 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     : typeof body?.token === 'string'
       ? body.token
       : null
-  const scope = parseLogoutScope(body?.scope ?? request.nextUrl.searchParams.get('scope'))
+  // Read from the URL itself: a standard Request, which the route is also
+  // handed, has no nextUrl.
+  const scope = parseLogoutScope(body?.scope ?? new URL(request.url).searchParams.get('scope'))
   if (!scope) {
     return NextResponse.json(
       { error: { code: 'VALIDATION_ERROR', message: 'scope must be "local", "others" or "global".' } },
