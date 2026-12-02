@@ -39,9 +39,6 @@ const WHY =
 const str = (args: Record<string, unknown>, key: string) =>
   typeof args[key] === 'string' && (args[key] as string).trim() ? (args[key] as string).trim() : null
 
-/** Backenly's model writes the code these call for when they run: nothing can be shown before. */
-const MODEL_WRITTEN = new Set(['generate_function', 'create_cron_job'])
-
 /**
  * The card for `tool` called with `args` on production. `deploy` is a
  * deploy_code call its caller has just checked (checkLiveChange); left out, it
