@@ -151,15 +151,23 @@ export interface QueryRunner {
  * lives only in the trigger, so it belongs to the history.
  */
 export const CAPTURE_TRIGGER = 'backenly_webhook_capture'
+/**
+ * Tables Backenly keeps under a name a project may also choose for one of its
+ * own, so each is Backenly's only when it carries Backenly's comment: a
+ * customer-managed project's record of its files (lib/storage/object-metadata.ts).
+ * A project's own table of the same name is the project's, captured like any
+ * other, and never written by Backenly.
+ */
+export const MARKED_PLATFORM_TABLES = [{ name: 'storage_objects', marker: 'backenly:storage_objects' }] as const
+
 export const PLATFORM_OBJECTS = {
   // End users' sessions and the helpers that read them (lib/auth/end-user-sessions.ts,
   // ensureSessionsTable and ensureSessionHelpers) are made on a schema's first
   // sign-in, outside any change, and kept by that code; so is the per-user time
   // a sign-out everywhere ended their tokens from before sessions (revokeUserSessions),
-  // emailed sign-in codes (lib/services/end-user-email-codes.ts), on a schema's
-  // first request, and a customer-managed project's record of its files, kept by
-  // the storage service (lib/storage/object-metadata.ts).
-  tables: ['_backenly_webhook_outbox', '_backenly_presence', '_sessions', '_session_cutoffs', '_email_codes', 'storage_objects'],
+  // and emailed sign-in codes (lib/services/end-user-email-codes.ts), on a schema's
+  // first request.
+  tables: ['_backenly_webhook_outbox', '_backenly_presence', '_sessions', '_session_cutoffs', '_email_codes'],
   triggers: [CAPTURE_TRIGGER, 'backenly_presence_notify'],
   functions: [
     'backenly_capture_webhook_event',
@@ -270,6 +278,9 @@ FROM (
   JOIN pg_namespace n ON n.oid = c.relnamespace
   WHERE n.nspname = $1 AND c.relkind IN ('r', 'p') AND NOT c.relispartition
     AND c.relname <> ALL (${sqlNames(PLATFORM_OBJECTS.tables)})
+    AND NOT (${MARKED_PLATFORM_TABLES.map(
+      (m) => `(c.relname = '${m.name}' AND obj_description(c.oid, 'pg_class') IS NOT DISTINCT FROM '${m.marker}')`,
+    ).join(' OR ')})
 ) t) AS tables,
 (SELECT coalesce(json_agg(o ORDER BY o.identity), '[]'::json)
 FROM (

@@ -16,6 +16,8 @@
  *   - a customer-managed project keeps storage_objects in its own schema,
  *     matching every upload, delete, restore and removal, reconciled when it
  *     drifts, with row-level security on and its rows lockable by a function;
+ *     a storage_objects table the project made itself is never written or
+ *     reconciled, and is captured like any of its tables;
  *   - owner_only refuses other users.
  *
  * Real routes, a real database, the local storage driver.
@@ -33,6 +35,7 @@ import jwt from 'jsonwebtoken'
 import { prisma } from '@/lib/db/prisma'
 import { hashApiKey } from '@/server/lib/end-user-identity'
 import { clearStorageObjectsCache, reconcileStorageObjects } from '@/lib/storage/object-metadata'
+import { readCatalog } from '@/lib/changes/catalog'
 import { directAccessRoleNames } from '@/lib/services/direct-access'
 
 jest.setTimeout(120_000)
@@ -44,6 +47,7 @@ process.env.STORAGE_DIR = STORAGE_DIR
 let ownerId = ''
 let projectId = ''
 let customerProjectId = ''
+let foreignProjectId = ''
 let serviceKey = ''
 let publicKey = ''
 let customerServiceKey = ''
@@ -180,7 +184,7 @@ afterEach(() => {
 })
 
 afterAll(async () => {
-  for (const id of [projectId, customerProjectId]) {
+  for (const id of [projectId, customerProjectId, foreignProjectId].filter(Boolean)) {
     await prisma.$executeRawUnsafe(`DROP SCHEMA IF EXISTS "workspace_${id}" CASCADE`).catch(() => {})
     // The owner role the lock test made, once nothing of the schema depends on it.
     if (id) await prisma.$executeRawUnsafe(`DROP ROLE IF EXISTS "${directAccessRoleNames(id).owner}"`).catch(() => {})
@@ -416,6 +420,39 @@ describe('storage_objects, for a customer-managed project', () => {
       { policyname: 'storage_objects_owner_reads', roles: [owner] },
       { policyname: 'storage_objects_owner_updates', roles: [owner] },
     ])
+  })
+
+  it("leaves a storage_objects table the project made itself alone, and captures it like any of the project's tables", async () => {
+    foreignProjectId = (
+      await prisma.project.create({ data: { name: 'storage-objects-own-table', userId: ownerId, jwtSecret: PROJECT_SECRET, securityMode: 'customer' } })
+    ).id
+    const schema = `workspace_${foreignProjectId}`
+    await prisma.$executeRawUnsafe(`CREATE SCHEMA IF NOT EXISTS "${schema}"`)
+    await prisma.storageBucket.create({ data: { name: 'reviews', projectId: foreignProjectId, isPublic: false, accessPolicy: 'private', uploadPolicy: 'signed_in' } })
+    const key = await makeKey(foreignProjectId, true)
+    await prisma.$executeRawUnsafe(`CREATE TABLE "${schema}".storage_objects (id uuid PRIMARY KEY, note text NOT NULL)`)
+    const mine = randomUUID()
+    await prisma.$executeRawUnsafe(`INSERT INTO "${schema}".storage_objects (id, note) VALUES ($1::uuid, 'the app keeps this')`, mine)
+
+    // An upload still succeeds; nothing is written to the project's table.
+    expect((await upload({ project: foreignProjectId, key, path: `own-${randomBytes(4).toString('hex')}.txt` })).status).toBe(200)
+    const theirs = await prisma.$queryRawUnsafe<Array<{ id: string; note: string }>>(`SELECT id::text AS id, note FROM "${schema}".storage_objects`)
+    expect(theirs).toEqual([{ id: mine, note: 'the app keeps this' }])
+    const [comment] = await prisma.$queryRawUnsafe<Array<{ note: string | null }>>(
+      `SELECT obj_description(to_regclass($1), 'pg_class') AS note`,
+      `"${schema}".storage_objects`,
+    )
+    expect(comment.note).toBeNull()
+
+    // The reconciliation, which deletes rows it does not know, refuses the table.
+    await expect(reconcileStorageObjects(foreignProjectId)).rejects.toMatchObject({ code: 'STORAGE_OBJECTS_TABLE_TAKEN' })
+    expect(await prisma.$queryRawUnsafe(`SELECT id::text AS id FROM "${schema}".storage_objects`)).toEqual([{ id: mine }])
+
+    // The change history sees the project's table, and not Backenly's.
+    const runner = { query: async <T,>(sql: string, values: unknown[] = []) => prisma.$queryRawUnsafe<T[]>(sql, ...values) }
+    expect(Object.keys((await readCatalog(runner, schema)).tables)).toContain('storage_objects')
+    await reconcileStorageObjects(customerProjectId)
+    expect(Object.keys((await readCatalog(runner, `workspace_${customerProjectId}`)).tables)).not.toContain('storage_objects')
   })
 
   it('is not kept for a project Backenly manages', async () => {
