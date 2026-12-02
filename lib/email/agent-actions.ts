@@ -85,7 +85,10 @@ function policyLine(policy: AuthEmailPolicyView): string {
     (policy.allowSignUps
       ? 'anyone may sign up; '
       : 'sign-up is closed, so only the app\'s server creates accounts (service-role key, /auth/admin/users); ') +
-    `a session lasts ${policy.sessionLifetimeDays} day${policy.sessionLifetimeDays === 1 ? '' : 's'} from its sign-in.`
+    `a session lasts ${policy.sessionLifetimeDays} day${policy.sessionLifetimeDays === 1 ? '' : 's'} from its sign-in; ` +
+    (policy.emailCodesEnabled
+      ? `six-digit email codes are on, each lasting ${policy.emailCodeMinutes} minutes.`
+      : 'six-digit email codes are off.')
   )
 }
 
@@ -103,7 +106,8 @@ export async function emailSettings(actor: EmailActor): Promise<EmailActionResul
     summary:
       `${senderLine(smtp, policy)} ${policy ? `${policyLine(policy)} ` : ''}` +
       `Templates: ${customised.length ? `customised ${customised.join(', ')}` : 'all defaults'}. ` +
-      `A template may use {{${templates.variables.join('}}, {{')}}}, and must include {{${templates.requiredVariables.join('}}, {{')}}}.`,
+      `A link email's template may use {{appName}}, {{email}}, {{ctaUrl}} and {{expiry}}, and must include {{${templates.requiredVariables.join('}}, {{')}}}; ` +
+      'the email_code template may also use {{code}}, and must include it.',
     data: { smtp, policy, ...templates },
   }
 }
@@ -117,11 +121,16 @@ export async function setEmailPolicy(
     magicLinksEnabled?: unknown
     allowSignUps?: unknown
     sessionLifetimeDays?: unknown
+    emailCodesEnabled?: unknown
+    emailCodeMinutes?: unknown
   },
 ): Promise<EmailActionResult> {
   const denied = await refused(actor, 'write')
   if (denied) return denied
-  const fields = ['appName', 'appUrl', 'requireEmailVerification', 'magicLinksEnabled', 'allowSignUps', 'sessionLifetimeDays'] as const
+  const fields = [
+    'appName', 'appUrl', 'requireEmailVerification', 'magicLinksEnabled', 'allowSignUps', 'sessionLifetimeDays',
+    'emailCodesEnabled', 'emailCodeMinutes',
+  ] as const
   const input = Object.fromEntries(fields.filter((k) => args[k] !== undefined).map((k) => [k, args[k]]))
   if (Object.keys(input).length === 0) {
     return {

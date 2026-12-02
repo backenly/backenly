@@ -154,8 +154,9 @@ export const CAPTURE_TRIGGER = 'backenly_webhook_capture'
 export const PLATFORM_OBJECTS = {
   // End users' sessions and the helpers that read them (lib/auth/end-user-sessions.ts,
   // ensureSessionsTable and ensureSessionHelpers) are made on a schema's first
-  // sign-in, outside any change, and kept by that code.
-  tables: ['_backenly_webhook_outbox', '_backenly_presence', '_sessions'],
+  // sign-in, outside any change, and kept by that code. So are emailed sign-in
+  // codes (lib/services/end-user-email-codes.ts), on a schema's first request.
+  tables: ['_backenly_webhook_outbox', '_backenly_presence', '_sessions', '_email_codes'],
   triggers: [CAPTURE_TRIGGER, 'backenly_presence_notify'],
   functions: [
     'backenly_capture_webhook_event',

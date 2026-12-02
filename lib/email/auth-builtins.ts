@@ -29,14 +29,19 @@ export interface BuiltInAuthEmail {
   bodyHtml: string
 }
 
-/** The values one send fills in. `expiry` is prose ("24 hours"), written by the code that knows the lifetime. */
-export type AuthEmailValues = Record<TemplateVariable, string>
+/**
+ * The values one send fills in. `expiry` is prose ("24 hours"), written by the
+ * code that knows the lifetime. `code` is the sign-in code's own, and only its
+ * email has one.
+ */
+export type AuthEmailValues = Record<Exclude<TemplateVariable, 'code'>, string> & { code?: string }
 
-/** How long each kind's link lasts, as its email says it. */
+/** How long each kind's link lasts, as its email says it. A code's is the project's own, filled in per send. */
 export const BUILT_IN_EXPIRY: Record<TemplateKind, string> = {
   verification: '24 hours',
   password_reset: '1 hour',
   magic_link: '15 minutes',
+  email_code: '10 minutes',
 }
 
 function esc(text: string): string {
@@ -67,6 +72,39 @@ function shell(appName: string, heading: string, body: string, ctaText: string, 
 </tr></table>
 <p style="margin:28px 0 0;padding:20px 0 0;border-top:1px solid #e4e4e7;font-family:${FONT};font-size:13px;line-height:20px;color:#71717a;">${footer}</p>
 <p style="margin:12px 0 0;font-family:${FONT};font-size:13px;line-height:20px;color:#71717a;">If the button doesn’t work, paste this link into your browser:<br><a href="${esc(ctaUrl)}" target="_blank" style="color:#52525b;text-decoration:underline;word-break:break-all;">${esc(ctaUrl)}</a></p>
+</td></tr>
+</table>
+</td></tr>
+</table>`
+}
+
+/**
+ * The frame of the code email: the code first, large, where a person reading
+ * on their phone sees it at once, and the link after it, for whoever reads on
+ * the device they sign in on. With no link to give (a preview branch's code),
+ * the button and its fallback line are left out.
+ */
+function codeShell(appName: string, code: string, body: string, phoneNote: string, ctaUrl: string, footer: string): string {
+  const link = ctaUrl
+    ? `<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:24px 0 0;border-collapse:separate;"><tr>
+<td align="center" bgcolor="#18181b" style="border-radius:8px;background-color:#18181b;"><a href="${esc(ctaUrl)}" target="_blank" style="display:inline-block;padding:12px 22px;font-family:${FONT};font-size:15px;line-height:20px;font-weight:600;color:#ffffff;text-decoration:none;border-radius:8px;">Sign in in this browser</a></td>
+</tr></table>`
+    : ''
+  const fallback = ctaUrl
+    ? `<p style="margin:12px 0 0;font-family:${FONT};font-size:13px;line-height:20px;color:#71717a;">If the button doesn’t work, paste this link into your browser:<br><a href="${esc(ctaUrl)}" target="_blank" style="color:#52525b;text-decoration:underline;word-break:break-all;">${esc(ctaUrl)}</a></p>`
+    : ''
+  return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f4f4f5" style="background-color:#f4f4f5;">
+<tr><td align="center" style="padding:40px 16px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#ffffff" style="max-width:520px;background-color:#ffffff;border:1px solid #e4e4e7;border-radius:12px;border-collapse:separate;">
+<tr><td style="padding:36px 36px 32px;font-family:${FONT};">
+<p style="margin:0;font-family:${FONT};font-size:15px;line-height:22px;font-weight:600;color:#09090b;">${esc(appName)}</p>
+<h1 style="margin:28px 0 0;font-family:${FONT};font-size:22px;line-height:30px;font-weight:600;letter-spacing:-0.01em;color:#09090b;">Your sign-in code</h1>
+<p style="margin:16px 0 0;font-family:'SFMono-Regular',Menlo,Consolas,monospace;font-size:34px;line-height:42px;font-weight:700;letter-spacing:0.18em;color:#09090b;">${esc(code)}</p>
+<p style="margin:16px 0 0;font-family:${FONT};font-size:15px;line-height:24px;color:#52525b;">${body}</p>
+<p style="margin:12px 0 0;font-family:${FONT};font-size:15px;line-height:24px;color:#52525b;">${phoneNote}</p>
+${link}
+<p style="margin:28px 0 0;padding:20px 0 0;border-top:1px solid #e4e4e7;font-family:${FONT};font-size:13px;line-height:20px;color:#71717a;">${footer}</p>
+${fallback}
 </td></tr>
 </table>
 </td></tr>
@@ -113,6 +151,20 @@ export function builtInAuthEmail(kind: TemplateKind, v: AuthEmailValues): BuiltI
           `If you didn’t ask to reset your password, you can ignore this email. Your password won’t change.`,
         ),
       }
+    case 'email_code': {
+      const code = v.code ?? ''
+      return {
+        subject: `${code} is your ${v.appName} sign-in code`,
+        bodyHtml: codeShell(
+          v.appName,
+          code,
+          `Type this code in ${esc(v.appName)} to sign in as ${strong(v.email)}. It works once and expires in ${strong(v.expiry)}.`,
+          `On your phone? Go back to the ${esc(v.appName)} app and type the code there. The button below signs you in in this browser instead.`,
+          v.ctaUrl,
+          `If you didn’t ask for this code, you can ignore this email. Nobody can sign in without it.`,
+        ),
+      }
+    }
   }
 }
 
@@ -127,5 +179,6 @@ export function builtInAuthTemplate(kind: TemplateKind): BuiltInAuthEmail {
     email: '{{email}}',
     ctaUrl: '{{ctaUrl}}',
     expiry: '{{expiry}}',
+    ...(kind === 'email_code' ? { code: '{{code}}' } : {}),
   })
 }

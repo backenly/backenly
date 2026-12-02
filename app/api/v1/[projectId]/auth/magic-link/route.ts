@@ -4,6 +4,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { consume, AUTH_LIMITS, clientIp } from '@/lib/security/auth-rate-limit'
 import { throttledV1Response } from '@/lib/security/rate-limit-response'
 import { requestMagicLink } from '@/lib/services/end-user-auth-flows'
+import { throttleEmailSignIn } from '@/lib/services/end-user-email-codes'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
 
 /**
@@ -41,15 +42,12 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     )
   }
 
-  // And per TARGET address: without it, rotating sources could mail one person
-  // a sign-in link over and over. Answered as a sent link, so the limit says
-  // nothing about whether the address has an account.
-  const target = await consume(
-    `v1:endUserMagicLink:target:${projectId}:${String(email ?? '').trim().toLowerCase().slice(0, 320)}`,
-    AUTH_LIMITS.endUserRecover.ip.limit,
-    AUTH_LIMITS.endUserRecover.ip.windowMs,
-  )
-  if (!target.allowed) {
+  // And per TARGET address, with the code request's numbers (one a minute,
+  // five an hour; lib/services/end-user-email-codes.ts): without it, rotating
+  // sources could mail one person a sign-in link over and over. Answered as a
+  // sent link, so the limit says nothing about whether the address has an account.
+  const target = String(email ?? '').trim().toLowerCase().slice(0, 320)
+  if (target && (await throttleEmailSignIn(projectId, target, ip, 'link'))) {
     // The body requestMagicLink answers a request it sent a link for, exactly.
     return NextResponse.json({ data: { message: 'If that email is valid, a sign-in link has been sent.' } }, { status: 200 })
   }

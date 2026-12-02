@@ -33,6 +33,20 @@ export interface AuthEmailContext {
   appUrl: string | null
   requireEmailVerification: boolean
   magicLinksEnabled: boolean
+  /** Whether six-digit email codes are offered (lib/services/end-user-email-codes.ts). */
+  emailCodesEnabled: boolean
+  /** Minutes an emailed code lasts. */
+  emailCodeMinutes: number
+}
+
+export const DEFAULT_EMAIL_CODE_MINUTES = 10
+export const MIN_EMAIL_CODE_MINUTES = 5
+export const MAX_EMAIL_CODE_MINUTES = 15
+
+/** The minutes a project chose for its codes, kept within 5 to 15; the default when it chose none. */
+export function emailCodeMinutes(chosen: number | null | undefined): number {
+  if (typeof chosen !== 'number' || !Number.isFinite(chosen)) return DEFAULT_EMAIL_CODE_MINUTES
+  return Math.min(MAX_EMAIL_CODE_MINUTES, Math.max(MIN_EMAIL_CODE_MINUTES, Math.floor(chosen)))
 }
 
 export async function getAuthEmailContext(projectId: string): Promise<AuthEmailContext> {
@@ -50,6 +64,8 @@ export async function getAuthEmailContext(projectId: string): Promise<AuthEmailC
     appUrl: linkableAppUrl(cfg?.appUrl),
     requireEmailVerification: cfg?.requireEmailVerification ?? false,
     magicLinksEnabled: magicLinksOffered(cfg),
+    emailCodesEnabled: cfg?.emailCodesEnabled === true,
+    emailCodeMinutes: emailCodeMinutes(cfg?.emailCodeMinutes),
   }
 }
 
@@ -222,5 +238,37 @@ export async function sendEndUserPasswordResetEmail(
     'END-USER PASSWORD RESET EMAIL',
     values,
     builtInAuthEmail('password_reset', values),
+  )
+}
+
+/**
+ * The sign-in code email: the code, and a link to the page that signs the
+ * reader in on the device they read it on (server/routes/auth.ts,
+ * /auth/otp/link). `linkToken` is null where no link can work (a preview
+ * branch's code), and the email then carries the code alone.
+ */
+export async function sendEndUserEmailCode(
+  projectId: string,
+  email: string,
+  code: string,
+  linkToken: string | null,
+  ctx: AuthEmailContext,
+): Promise<boolean> {
+  const linkUrl = linkToken ? hostedAuthUrl(projectId, `otp/link?token=${encodeURIComponent(linkToken)}`) : ''
+  const minutes = ctx.emailCodeMinutes
+  const values: AuthEmailValues = {
+    appName: ctx.appName,
+    email,
+    code,
+    ctaUrl: linkUrl,
+    expiry: `${minutes} minute${minutes === 1 ? '' : 's'}`,
+  }
+  return sendAuthEmail(
+    projectId,
+    'email_code',
+    email,
+    'END-USER SIGN-IN CODE EMAIL',
+    values,
+    builtInAuthEmail('email_code', values),
   )
 }

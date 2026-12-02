@@ -1,9 +1,10 @@
 /**
  * The end-user sign-in settings a project owns: the app name and URL its auth
  * emails link back to, whether sign-in requires a verified address, whether
- * magic links are offered, whether strangers may sign up
- * (lib/services/end-user-signup-policy.ts), and how long a session lives before
- * its user must sign in again (lib/auth/end-user-sessions.ts).
+ * magic links are offered, whether six-digit email codes are offered and how
+ * long one lasts (lib/services/end-user-email-codes.ts), whether strangers may
+ * sign up (lib/services/end-user-signup-policy.ts), and how long a session
+ * lives before its user must sign in again (lib/auth/end-user-sessions.ts).
  *
  * The runtime reads them on every sign-up and sign-in (getAuthEmailContext),
  * and the Auth page and the agent's auth tool both write them through here,
@@ -28,7 +29,13 @@ import { prisma } from '@/lib/db'
 import { getSmtpConfigView } from '@/lib/email/project-smtp'
 import { workspaceSchemaName } from '@/lib/security/workspace-schema'
 import { ensureEmailVerifiedColumn } from '@/lib/services/end-user-auth-flows'
-import { linkableAppUrl, magicLinksOffered } from '@/lib/services/end-user-auth-email'
+import {
+  MAX_EMAIL_CODE_MINUTES,
+  MIN_EMAIL_CODE_MINUTES,
+  emailCodeMinutes as effectiveEmailCodeMinutes,
+  linkableAppUrl,
+  magicLinksOffered,
+} from '@/lib/services/end-user-auth-email'
 import {
   MAX_SESSION_LIFETIME_DAYS,
   MIN_SESSION_LIFETIME_DAYS,
@@ -49,6 +56,10 @@ export interface AuthEmailPolicyView {
   allowSignUps: boolean
   /** Days a session lives from its sign-in before the user must sign in again. */
   sessionLifetimeDays: number
+  /** Whether people may sign in with a six-digit code emailed to them. Off until turned on. */
+  emailCodesEnabled: boolean
+  /** Minutes an emailed code lasts. */
+  emailCodeMinutes: number
   /** What emails actually show, after falling back to the project's own name. */
   effectiveAppName: string
   /**
@@ -80,6 +91,13 @@ export const AUTH_EMAIL_POLICY_INPUT = z.object({
     .min(MIN_SESSION_LIFETIME_DAYS, `must be at least ${MIN_SESSION_LIFETIME_DAYS} day`)
     .max(MAX_SESSION_LIFETIME_DAYS, `must be at most ${MAX_SESSION_LIFETIME_DAYS} days`)
     .optional(),
+  emailCodesEnabled: z.boolean().optional(),
+  emailCodeMinutes: z
+    .number()
+    .int('must be a whole number of minutes')
+    .min(MIN_EMAIL_CODE_MINUTES, `must be at least ${MIN_EMAIL_CODE_MINUTES} minutes`)
+    .max(MAX_EMAIL_CODE_MINUTES, `must be at most ${MAX_EMAIL_CODE_MINUTES} minutes`)
+    .optional(),
 })
 
 export type SaveAuthEmailPolicyResult =
@@ -93,6 +111,10 @@ export type SaveAuthEmailPolicyResult =
 export const NO_SENDER_MESSAGE =
   'Verification was not turned on: no email sender is configured, so a new user would be refused at sign-in ' +
   'waiting for a verification email that is never sent. Save outgoing mail settings and send a successful test first.'
+
+export const NO_SENDER_FOR_CODES_MESSAGE =
+  'Email codes were not turned on: no email sender is configured, so a code would never reach anyone. ' +
+  'Save outgoing mail settings and send a successful test first.'
 
 export const NO_APP_URL_MESSAGE =
   'Magic links were not turned on: no App URL is set, and a magic link signs someone in by sending them to the app at ' +
@@ -114,6 +136,8 @@ export async function getAuthEmailPolicy(projectId: string): Promise<AuthEmailPo
     // but 'open' is closed.
     allowSignUps: (cfg?.signUpMode ?? 'open') === 'open',
     sessionLifetimeDays: effectiveSessionLifetimeDays(cfg?.sessionLifetimeDays),
+    emailCodesEnabled: cfg?.emailCodesEnabled === true,
+    emailCodeMinutes: effectiveEmailCodeMinutes(cfg?.emailCodeMinutes),
     effectiveAppName: cfg?.appName || project.name,
     effectiveAppUrl: linkableAppUrl(cfg?.appUrl),
   }
@@ -137,10 +161,18 @@ async function writeAuthEmailPolicy(projectId: string, raw: unknown): Promise<Sa
       problems,
     }
   }
-  const { appName, appUrl, requireEmailVerification, magicLinksEnabled, allowSignUps, sessionLifetimeDays } = parsed.data
+  const { appName, appUrl, requireEmailVerification, magicLinksEnabled, allowSignUps, sessionLifetimeDays, emailCodesEnabled, emailCodeMinutes } =
+    parsed.data
 
   const current = await getAuthEmailPolicy(projectId)
   if (!current) return { ok: false, code: 'PROJECT_NOT_FOUND', message: 'Project not found.' }
+
+  // Codes need a sender the same way verification does: a code nobody
+  // receives signs nobody in. Saving them while already on does not re-check.
+  if (emailCodesEnabled === true && !current.emailCodesEnabled) {
+    const smtp = await getSmtpConfigView(projectId)
+    if (smtp.activeSource === 'none') return { ok: false, code: 'NO_EMAIL_SENDER', message: NO_SENDER_FOR_CODES_MESSAGE }
+  }
 
   const turningVerificationOn = requireEmailVerification === true && !current.requireEmailVerification
   if (turningVerificationOn) {
@@ -172,6 +204,8 @@ async function writeAuthEmailPolicy(projectId: string, raw: unknown): Promise<Sa
     magicLinksEnabled: nextMagicLinks,
     ...(allowSignUps !== undefined && { signUpMode: allowSignUps ? 'open' : 'closed' }),
     ...(sessionLifetimeDays !== undefined && { sessionLifetimeDays }),
+    ...(emailCodesEnabled !== undefined && { emailCodesEnabled }),
+    ...(emailCodeMinutes !== undefined && { emailCodeMinutes }),
   }
   // history: governed by saveAuthEmailPolicy
   await prisma.projectAuthConfig.upsert({

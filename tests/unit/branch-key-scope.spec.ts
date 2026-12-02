@@ -44,6 +44,9 @@ describe('isBranchScopedRuntimePath', () => {
     // The signed-in user's sessions (lib/auth/end-user-sessions.ts).
     `/api/v1/${ID}/auth/sessions`,
     `/api/v1/${ID}/auth/sessions/0b0e3d0e-3c2a-4a43-9d2b-6a3e5f1d2c11`,
+    // A code typed into the app, which presents its key (lib/services/end-user-email-codes.ts).
+    `/api/v1/${ID}/auth/otp`,
+    `/api/v1/${ID}/auth/otp/verify`,
     // The admin users API, for the key's own environment (lib/services/end-user-admin.ts).
     `/api/v1/${ID}/auth/admin/users`,
     `/api/v1/${ID}/auth/admin/users/0b0e3d0e-3c2a-4a43-9d2b-6a3e5f1d2c11`,
@@ -66,6 +69,8 @@ describe('isBranchScopedRuntimePath', () => {
     `/api/v1/${ID}/auth/google`,
     `/api/v1/${ID}/auth/signup/extra`,
     `/api/v1/${ID}/auth/admin`,
+    // The code email's link is opened from an inbox with no key.
+    `/api/v1/${ID}/auth/otp/link`,
     `/api/v1/${ID}/auth/admin/users/x/other`,
     `/api/v1/${ID}/auth`,
     `/api/v1/${ID}/fn/send-welcome`,
@@ -142,7 +147,7 @@ describe('branchSurfaceRefusal', () => {
     expect(r.body.branchScoped).toEqual([
       '/api/v1/{projectId}/db/*',
       '/api/v2/{projectId}/*',
-      '/api/v1/{projectId}/auth/{signup,signin,refresh-token,logout,sessions}',
+      '/api/v1/{projectId}/auth/{signup,signin,refresh-token,logout,sessions,otp,otp/verify}',
       '/api/v1/{projectId}/auth/admin/users/*',
     ])
   })

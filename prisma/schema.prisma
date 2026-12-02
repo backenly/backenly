@@ -3932,6 +3932,11 @@ model ProjectAuthConfig {
   // sign-up and never creates an account from an email link, code or OAuth
   // sign-in (lib/services/end-user-signup-policy.ts).
   signUpMode               String   @default("open")
+  // Whether people may sign in with a six-digit code emailed to them, typed
+  // into the app (lib/services/end-user-email-codes.ts). Off until turned on.
+  emailCodesEnabled        Boolean  @default(false)
+  // Minutes an emailed code lasts, 5 to 15. Null: 10.
+  emailCodeMinutes         Int?
   createdAt                DateTime @default(now())
   updatedAt                DateTime @updatedAt
   project                  Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)

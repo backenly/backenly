@@ -20,11 +20,11 @@ Call as `auth { action: "<action>", … }`.
 | `unblock_user` | let a blocked user sign in again | `userId or email` | no | no |
 | `enable_teams` | organizations with members and roles | nothing | no | no |
 | `email_settings` | how verification and password-reset emails are sent, whether the last test worked, the templates, and the sign-in email policy | nothing | yes | no |
-| `set_email_policy` | the app name and URL auth emails link to, whether sign-in requires a verified email (needs a working sender first), whether magic links are on (off until turned on; needs the app URL), whether anyone may sign up, and how many days a session lasts | nothing | no | no |
+| `set_email_policy` | the app name and URL auth emails link to, whether sign-in requires a verified email (needs a working sender first), whether magic links are on (off until turned on; needs the app URL), whether six-digit email codes are on (off until turned on; needs a working sender) and how many minutes one lasts, whether anyone may sign up, and how many days a session lasts | nothing | no | no |
 | `set_smtp` | the SMTP server auth emails are sent through (the password is stored encrypted and never returned) | `host`, `port`, `username`, `fromAddress` | no | no |
 | `test_smtp` | send one real test email and record whether it arrived at the server | `to` | no | no |
 | `remove_smtp` | remove the SMTP settings | nothing | no | waits for a human |
-| `set_email_template` | the app's own verification, password_reset or magic_link email; must include {{ctaUrl}} | `kind`, `subject`, `bodyHtml` | no | no |
+| `set_email_template` | the app's own verification, password_reset, magic_link or email_code email; a link email must include {{ctaUrl}}, the email_code email {{code}} | `kind`, `subject`, `bodyHtml` | no | no |
 | `reset_email_template` | go back to the default for one of them | `kind` | no | no |
 <!-- end generated -->
 
@@ -46,7 +46,9 @@ Relative to `https://backenly.com/api/v1/{projectId}`, with `x-api-key: <project
 | POST | `/auth/forgot-password` | `{ email }`, always 200 (no account enumeration) |
 | POST | `/auth/reset-password` | `{ token, password }` |
 | GET | `/auth/{provider}?redirect_to=…` | OAuth start; redirects back to `redirect_to` with `?token=…&user_id=…` |
-| POST | `/auth/magic-link` | `{ email, redirectTo? }` emails a one-time sign-in link. Answers 403 until magic links are turned on with `set_email_policy { magicLinksEnabled: true }`, which needs `appUrl`: the link signs the user in by sending them to the app there |
+| POST | `/auth/magic-link` | `{ email, redirectTo? }` emails a one-time sign-in link. Answers 403 until magic links are turned on with `set_email_policy { magicLinksEnabled: true }`, which needs `appUrl`: the link signs the user in by sending them to the app there. One link a minute and five an hour reach one address |
+| POST | `/auth/otp` | `{ email, createUser? }` emails a six-digit sign-in code, with a link for the device the email is read on. Always the same 200, whether or not the address has an account; 429 with `Retry-After` past one a minute or five an hour per address, or twenty an hour from one client. `createUser` (default true) creates an account for a new address at verification, and is ignored while sign-up is closed. Answers 403 until codes are turned on with `set_email_policy { emailCodesEnabled: true }` |
+| POST | `/auth/otp/verify` | `{ email, code }` (`token` is accepted for `code`) returns `{ data: { token, user } }`, a session whose `amr` method is `otp`. Every failure (unknown address, wrong code, expired, used, or five wrong tries) is the same 400 `INVALID_CODE`. A code lasts 10 minutes unless the project sets 5 to 15 (`emailCodeMinutes`), works once, and a new request replaces it; using the email's link uses the code up too |
 | POST | `/auth/verify-email` | `{ token }` |
 
 Send the access token as `X-User-Token` on data requests; that is what row-level security reads. `/auth/me` says who is signed in; the signup/signin/refresh responses carry the `user` object too, and the token's claims carry `userId`. `users` is never served through `/db/users`.

@@ -124,9 +124,10 @@ describe('POST /auth/magic-link (web)', () => {
       expect(await res.json()).toEqual({ data: { message: 'If that email is valid, a sign-in link has been sent.' } })
     }
     expect(answers.every((s) => s === 200)).toBe(true)
-    await waitForMail(email, 5)
+    // One a minute to one address (five an hour), as for sign-in codes.
+    await waitForMail(email, 1)
     await new Promise((r) => setTimeout(r, 500))
-    expect(mailTo(email).length).toBe(5)
+    expect(mailTo(email).length).toBe(1)
   })
 
   it('limits one requester per project', async () => {

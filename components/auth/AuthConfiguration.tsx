@@ -35,11 +35,18 @@ interface Policy {
   magicLinksEnabled: boolean
   allowSignUps: boolean
   sessionLifetimeDays: number
+  emailCodesEnabled: boolean
+  emailCodeMinutes: number
   effectiveAppName: string
   effectiveAppUrl: string | null
 }
 
-type PolicyPatch = Partial<Pick<Policy, 'appName' | 'appUrl' | 'requireEmailVerification' | 'magicLinksEnabled' | 'allowSignUps' | 'sessionLifetimeDays'>>
+type PolicyPatch = Partial<
+  Pick<
+    Policy,
+    'appName' | 'appUrl' | 'requireEmailVerification' | 'magicLinksEnabled' | 'allowSignUps' | 'sessionLifetimeDays' | 'emailCodesEnabled' | 'emailCodeMinutes'
+  >
+>
 
 interface Hooks {
   functions: string[]
@@ -62,6 +69,7 @@ export function SignInMethods({ projectId, canWrite, canAdminister, userCount }:
   const [appName, setAppName] = useState('')
   const [appUrl, setAppUrl] = useState('')
   const [lifetime, setLifetime] = useState('')
+  const [codeMinutes, setCodeMinutes] = useState('')
 
   const load = useCallback(async () => {
     try {
@@ -77,6 +85,7 @@ export function SignInMethods({ projectId, canWrite, canAdminister, userCount }:
       setAppName(pol.settings.appName ?? '')
       setAppUrl(pol.settings.appUrl ?? '')
       setLifetime(String(pol.settings.sessionLifetimeDays))
+      setCodeMinutes(String(pol.settings.emailCodeMinutes))
       setNoSender(smtp?.smtp?.activeSource === 'none')
       setState('ready')
     } catch {
@@ -134,6 +143,8 @@ export function SignInMethods({ projectId, canWrite, canAdminister, userCount }:
           magicLinksEnabled: patch.magicLinksEnabled ?? policy.magicLinksEnabled,
           allowSignUps: patch.allowSignUps ?? policy.allowSignUps,
           sessionLifetimeDays: patch.sessionLifetimeDays ?? policy.sessionLifetimeDays,
+          emailCodesEnabled: patch.emailCodesEnabled ?? policy.emailCodesEnabled,
+          emailCodeMinutes: patch.emailCodeMinutes ?? policy.emailCodeMinutes,
         }),
       })
       const data = await res.json().catch(() => ({}))
@@ -146,6 +157,7 @@ export function SignInMethods({ projectId, canWrite, canAdminister, userCount }:
       setAppName(data.settings.appName ?? '')
       setAppUrl(data.settings.appUrl ?? '')
       setLifetime(String(data.settings.sessionLifetimeDays))
+      setCodeMinutes(String(data.settings.emailCodeMinutes))
     } catch (err) {
       setRefused({ row, text: err instanceof Error ? err.message : 'That change was not saved.' })
     } finally {
@@ -157,7 +169,11 @@ export function SignInMethods({ projectId, canWrite, canAdminister, userCount }:
   const base = `/app/projects/${projectId}`
   const refusedOn = (row: string) => (refused?.row === row ? <RefusedLine className="mt-[6px]">{refused.text}</RefusedLine> : null)
   const detailsDirty =
-    !!policy && ((policy.appName ?? '') !== appName || (policy.appUrl ?? '') !== appUrl || String(policy.sessionLifetimeDays) !== lifetime)
+    !!policy &&
+    ((policy.appName ?? '') !== appName ||
+      (policy.appUrl ?? '') !== appUrl ||
+      String(policy.sessionLifetimeDays) !== lifetime ||
+      String(policy.emailCodeMinutes) !== codeMinutes)
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
@@ -226,6 +242,30 @@ export function SignInMethods({ projectId, canWrite, canAdminister, userCount }:
                     {refusedOn('magic')}
                   </Row>
                 )}
+                {policy && (
+                  <Row
+                    lead="glyph"
+                    glyph={policy.emailCodesEnabled ? 'live' : 'idle'}
+                    glyphLabel={policy.emailCodesEnabled ? 'On' : 'Off'}
+                    title={<span className={ROW_TITLE}>Email codes</span>}
+                    actions={
+                      canWrite ? (
+                        <KitSwitch
+                          checked={policy.emailCodesEnabled}
+                          onChange={(next) => void savePolicy('codes', { emailCodesEnabled: next })}
+                          label="Email codes"
+                          disabled={saving !== null || (noSender && !policy.emailCodesEnabled)}
+                        />
+                      ) : undefined
+                    }
+                  >
+                    <Facts className="!mt-[2px]">
+                      <Fact>Sign in with a six-digit code typed into the app</Fact>
+                      {noSender && !policy.emailCodesEnabled && <Fact>Needs a sender in Email first</Fact>}
+                    </Facts>
+                    {refusedOn('codes')}
+                  </Row>
+                )}
               </RowList>
             )}
           </Panel>
@@ -284,7 +324,13 @@ export function SignInMethods({ projectId, canWrite, canAdminister, userCount }:
                       e.preventDefault()
                       // Not a whole number: sent as typed, so the server's words say why.
                       const days = Number(lifetime)
-                      void savePolicy('details', { appName, appUrl, sessionLifetimeDays: lifetime.trim() === '' ? undefined : days })
+                      const minutes = Number(codeMinutes)
+                      void savePolicy('details', {
+                        appName,
+                        appUrl,
+                        sessionLifetimeDays: lifetime.trim() === '' ? undefined : days,
+                        emailCodeMinutes: codeMinutes.trim() === '' ? undefined : minutes,
+                      })
                     }}
                   >
                     <KitField label="App URL" hint="Where reset and magic links open.">
@@ -295,6 +341,9 @@ export function SignInMethods({ projectId, canWrite, canAdminister, userCount }:
                     </KitField>
                     <KitField label="Session lifetime (days)" hint="How long someone stays signed in before signing in again. 1 to 365.">
                       <KitInput type="number" inputMode="numeric" min={1} max={365} step={1} value={lifetime} onChange={(e) => setLifetime(e.target.value)} disabled={!canWrite} />
+                    </KitField>
+                    <KitField label="Code lifetime (minutes)" hint="How long an emailed sign-in code works. 5 to 15.">
+                      <KitInput type="number" inputMode="numeric" min={5} max={15} step={1} value={codeMinutes} onChange={(e) => setCodeMinutes(e.target.value)} disabled={!canWrite} />
                     </KitField>
                     {canWrite && (
                       <div className="flex items-center gap-[12px] sm:col-span-2">

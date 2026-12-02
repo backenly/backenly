@@ -2740,3 +2740,11 @@ tests/integration/session-claims-in-sql.spec.ts
 # and deletes accounts. Provisioned project, users table and sessions, so it
 # needs a real Postgres.
 tests/integration/closed-signup-admin-users.spec.ts
+# Six-digit email codes for an app's users: off until turned on; the same
+# answer for every address and mail only to one that may sign in, the code and
+# its link in one email read off a real SMTP server; one use, bound to its
+# address, dead after five wrong tries or expiry, replaced by a new request,
+# one session from parallel verifies; the link asks before it signs in; closed
+# sign-up never creates an account by code; throttles answer 429. Provisioned
+# project, codes table and sessions, so it needs a real Postgres.
+tests/integration/email-codes.spec.ts

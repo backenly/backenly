@@ -599,7 +599,7 @@ export async function revokeEndUserSession(
  * 2026-11-09) while an unknown address answered in 0.24 s, so the response
  * time said which addresses have accounts. Failures are logged, never shown.
  */
-function afterAnswering(label: string, work: () => Promise<unknown>): void {
+export function afterAnswering(label: string, work: () => Promise<unknown>): void {
   void Promise.resolve()
     .then(work)
     .catch((error: any) => console.warn(`[${label}] failed after answering:`, error?.message ?? error))

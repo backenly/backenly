@@ -39,6 +39,8 @@ import {
   type AdminContext,
 } from '@/lib/services/end-user-admin'
 import { checkCapability, v1AuthMiddleware } from '../lib/auth'
+import { requestEmailCode, throttleEmailSignIn, verifyEmailCode } from '@/lib/services/end-user-email-codes'
+import { codeLinkPage, submitCodeLink } from '@/lib/services/end-user-code-link-page'
 import { getAuthEmailContext } from '@/lib/services/end-user-auth-email'
 import { startSessionFor } from '@/lib/auth/end-user-session'
 import { SIGNUP_CLOSED_CODE, SIGNUP_CLOSED_MESSAGE, signUpsAllowed } from '@/lib/services/end-user-signup-policy'
@@ -718,8 +720,70 @@ async function handleMagicLinkRequest(req: Request, res: Response) {
     sendError(res, ErrorCodes.RATE_LIMIT_EXCEEDED, 'Too many sign-in links requested. Try again later.', 429)
     return
   }
+  // And per TARGET address, with the code request's numbers
+  // (lib/services/end-user-email-codes.ts). Answered as a sent link, so the
+  // limit says nothing about whether the address has an account.
+  const target = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase().slice(0, 320) : ''
+  if (target && (await throttleEmailSignIn(projectId, target, ip, 'link'))) {
+    res.status(200).json({ data: { message: 'If that email is valid, a sign-in link has been sent.' } })
+    return
+  }
   const result = await requestMagicLink(projectId, req.body?.email)
   res.status(result.status).json(result.body)
+}
+
+/** POST /auth/otp: email a six-digit sign-in code and its link (lib/services/end-user-email-codes.ts). */
+async function handleEmailCodeRequest(req: Request, res: Response) {
+  const env = await authEnvironment(req, res)
+  if (!env) return
+  const result = await requestEmailCode(
+    req.params.projectId,
+    { email: req.body?.email, createUser: req.body?.createUser },
+    { ip: ipFrom(req), env },
+  )
+  if (result.throttled) {
+    sendThrottled(res, result.throttled)
+    return
+  }
+  res.status(result.status).json(result.body)
+}
+
+/** POST /auth/otp/verify: sign in with the emailed code; one neutral 400 for every failure. */
+async function handleEmailCodeVerify(req: Request, res: Response) {
+  const env = await authEnvironment(req, res)
+  if (!env) return
+  const result = await verifyEmailCode(
+    req.params.projectId,
+    // `token` is Supabase's name for the code in verifyOtp.
+    { email: req.body?.email, code: req.body?.code ?? req.body?.token },
+    { ip: ipFrom(req), env, userAgent: req.get('user-agent') ?? null },
+  )
+  if (result.throttled) {
+    sendThrottled(res, result.throttled)
+    return
+  }
+  res.status(result.status).json(result.body)
+}
+
+/** GET /auth/otp/link?token=…: the code email's link asks before it signs in (lib/services/end-user-code-link-page.ts). */
+async function handleCodeLinkPage(req: Request, res: Response) {
+  const page = await codeLinkPage(req.params.projectId, req.query.token)
+  res.set(page.headers)
+  res.status(page.status).type('html').send(page.html)
+}
+
+/** POST /auth/otp/link: sign in on this device, then back to the app. */
+async function handleCodeLinkSubmit(req: Request, res: Response) {
+  const page = await submitCodeLink(req.params.projectId, (req.body ?? {}) as Record<string, unknown>, {
+    ip: ipFrom(req),
+    userAgent: req.get('user-agent') ?? null,
+  })
+  res.set(page.headers)
+  if (page.redirect) {
+    res.redirect(303, page.redirect)
+    return
+  }
+  res.status(page.status).type('html').send(page.html)
 }
 
 async function handleMagicLinkVerify(req: Request, res: Response) {
@@ -858,6 +922,10 @@ router.post('/:projectId/auth/resend-verification', asyncRoute(handleResendVerif
 router.post('/:projectId/auth/magic-link', asyncRoute(handleMagicLinkRequest))
 router.post('/:projectId/auth/magic-link/verify', asyncRoute(handleMagicLinkVerify))
 router.get('/:projectId/auth/magic', asyncRoute(handleMagicPage))
+router.post('/:projectId/auth/otp', asyncRoute(handleEmailCodeRequest))
+router.post('/:projectId/auth/otp/verify', asyncRoute(handleEmailCodeVerify))
+router.get('/:projectId/auth/otp/link', asyncRoute(handleCodeLinkPage))
+router.post('/:projectId/auth/otp/link', asyncRoute(handleCodeLinkSubmit))
 router.post('/:projectId/auth/forgot-password', asyncRoute(handleForgotPassword))
 router.post('/:projectId/auth/reset-password', asyncRoute(handleResetPassword))
 router.get('/:projectId/auth/reset', asyncRoute(handleResetPage))

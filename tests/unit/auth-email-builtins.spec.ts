@@ -36,11 +36,12 @@ const SAMPLE = { appName: 'Movie Night', email: 'tomas.rivera@example.com', ctaU
 
 describe.each(TEMPLATE_KINDS)('the built-in %s email', (kind) => {
   const template = builtInAuthTemplate(kind)
-  const values = { ...SAMPLE, expiry: BUILT_IN_EXPIRY[kind] }
+  const values = { ...SAMPLE, expiry: BUILT_IN_EXPIRY[kind], ...(kind === 'email_code' ? { code: '042317' } : {}) }
 
   it('is a template the editor can save unchanged', () => {
-    expect(validateTemplate(template.subject, template.bodyHtml)).toEqual([])
+    expect(validateTemplate(template.subject, template.bodyHtml, kind)).toEqual([])
     expect(template.bodyHtml).toContain('{{ctaUrl}}')
+    if (kind === 'email_code') expect(template.bodyHtml).toContain('{{code}}')
   })
 
   it('renders to exactly the email the send path builds', () => {

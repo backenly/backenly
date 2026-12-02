@@ -67,6 +67,8 @@ interface TemplateRow {
   updatedAt: string | null
   /** What is sent while there is no override, as a template. */
   builtIn?: { subject: string; bodyHtml: string }
+  /** The values this kind may use (only the code email has a code). */
+  variables?: string[]
 }
 
 interface FieldProblem {
@@ -478,7 +480,7 @@ export function EmailSettingsPanel({ projectId, canWrite = false, canAdminister 
         <TemplateEditor
           projectId={projectId}
           template={editing}
-          variables={variables}
+          variables={editing.variables ?? variables}
           onClose={() => setEditing(null)}
           onSaved={async () => {
             const kind = editing.kind
