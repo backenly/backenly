@@ -8,9 +8,10 @@
  *   todo-list  ○ Not published
  *
  *   Connect your coding agent
- *   ✳ Claude Code  ◩ Cursor  ◎ Codex  ⋀ Antigravity  Other         [Local|Remote]
- *   claude mcp add backenly -- npx -y @backenly/mcp-server --project … --key …
- *   Run it in a terminal, then start a new Claude Code session.    [Generate key]
+ *   ✳ Claude Code  ◩ Cursor  ◎ Codex  ⋀ Antigravity  Other  [Sign in|Local|Remote]
+ *   claude mcp add --transport http backenly https://backenly.com/api/mcp  [Copy]
+ *   Run it, start a new session, /mcp → Authenticate, choose todo-list.
+ *   (Local and Remote carry a key, with Generate key.)
  *   Destructive changes wait for your approval.  Setup guide
  *
  *   Then ask it to build
