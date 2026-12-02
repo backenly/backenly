@@ -13,6 +13,7 @@
  *     the error; its code does not change underneath it.
  */
 
+import type { AiFunction } from '@prisma/client'
 import { previousCodeNote } from '@/lib/services/ai-functions/previous-code'
 import { createHash } from 'crypto'
 import { prisma } from '@/lib/db/prisma'
@@ -364,7 +365,7 @@ export interface PreparedDeploy {
   method: string | null
   isHttp: boolean
   /** Production's function of that name (or functionId), whose code a deploy replaces. */
-  existing: Awaited<ReturnType<typeof prisma.aiFunction.findFirst>>
+  existing: AiFunction | null
 }
 
 type DeployArgs = {
