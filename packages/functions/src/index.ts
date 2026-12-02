@@ -105,7 +105,8 @@ export function asService<R>(fn: (tx: Db) => Promise<R> | R): Promise<R> {
 
 /**
  * The token's claims when this project signed it and it has not expired, else
- * null. Synchronous. The caller's id is `payload.userId`.
+ * null. Deployed, an end user's session must also be live: not signed out,
+ * and its user not blocked. Synchronous. The caller's id is `payload.userId`.
  */
 export function verifyToken(token: string | null | undefined): TokenClaims | null {
   return runtime.verifyToken(token)

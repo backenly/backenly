@@ -15,7 +15,7 @@ npm install --save-dev pg   # only for running db, asService and createSession i
 | --- | --- |
 | `db` | The project's database, as the caller. `$queryRawUnsafe(sql, ...values)` answers the rows, `$executeRawUnsafe(sql, ...values)` how many rows changed; `$queryRaw` and `$executeRaw` take a tagged template; `$transaction(fn)` runs all of fn's SQL in one transaction. Row-level security applies to the caller the request carries. |
 | `asService(fn)` | fn's SQL in one transaction as the service role, so row-level security does not apply to it. The run's logs record each use. |
-| `verifyToken(token)` | Synchronous. The token's claims when this project signed it and it has not expired, else `null`. |
+| `verifyToken(token)` | Synchronous. The token's claims when this project signed it and it has not expired, else `null`. Deployed, an end user's session must also be live: not signed out, and its user not blocked. |
 | `isAdminRequest(request)` | Whether the request carries the project's admin key, in `x-admin-key` or as `Authorization: Bearer`. |
 | `createSession(userId)` | Resolves `{ token, user: { id, email, name, role } }`: the session password sign-in issues, valid for seven days, for a user in the project's `users` table who is not suspended. |
 | `Response`, `Request`, `Headers` | The Web classes, which are also globals where functions run. |
@@ -91,7 +91,7 @@ Unconfigured, every helper throws `@backenly/functions is not configured, so it 
 ### Where a local run differs from Backenly
 
 - Row-level security applies only when `databaseUrl`'s user owns none of the tables and is not a superuser. Backenly's function login is neither, and it reaches only the project's schema.
-- `verifyToken` accepts any token signed with `jwtSecret`. Deployed, it answers only for a token the request itself carries, in a header, a cookie or a top-level body or query field.
+- `verifyToken` accepts any token signed with `jwtSecret`. Deployed, it answers only for a token the request itself carries, in a header, a cookie or a top-level body or query field, and only while that session is live: not signed out, its user not blocked. Backenly checks the caller's own session and at most four others a request carries.
 - `asCaller` does not check whether a token was revoked by sign-out or its user was blocked. Backenly treats either as no user.
 - A deployed handler receives Backenly's own request object, with `url`, `method`, `headers`, `cookies`, `nextUrl`, `json()`, `text()` and `formData()`, and `{ params: { projectId, ...query } }` as its second argument. A test passes what its handler reads.
 
