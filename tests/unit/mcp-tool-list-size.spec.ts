@@ -26,9 +26,12 @@
  * the latest run of the behavioral checks, which write test rows and sign a
  * test user up, unless asked to run them; the deploy docs say the rest): 119
  * bytes on every list, its description cut to one line (2026-12-02). Then the
- * auth email policy's allowSignUps and sessionLifetimeDays arguments (closed
- * sign-up and the session lifetime; the auth docs say the rest): 153 bytes on a
- * read-write key, with no text beyond the action that takes them (2026-12-02).
+ * auth email policy's sessionLifetimeDays argument (how many days a session
+ * lasts; the auth docs say the rest): 62 bytes on a read-write key's list and
+ * 69 handed to the model, nothing on a read-only one (2026-12-02). Then its
+ * allowSignUps argument (closed sign-up; the auth docs say the rest): 91 bytes
+ * on a read-write key's list and 84 handed to the model, with no text beyond
+ * the action that takes it (2026-12-02).
  */
 import { mcpTools } from '@/lib/mcp/protocol/remote-server'
 
