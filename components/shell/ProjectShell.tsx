@@ -15,6 +15,11 @@
  *
  * The autonomy toaster and welcome-back row ride along here so they persist
  * across section navigation (the row hides itself on Overview and Autonomy).
+ *
+ * The spotlight tour that mounted here (ConsoleTour) is retired (onboarding,
+ * 2026-12-02): a new project's Overview teaches in place, as the rows of its
+ * first build. Its seen-id `console` stays in lib/tours/seen.ts, so the
+ * people who saw it keep their record.
  */
 
 import { type ReactNode } from 'react'
@@ -27,7 +32,6 @@ import AutonomyToaster from '@/components/autonomy/AutonomyToaster'
 import AutonomyWelcomeBackBanner from '@/components/autonomy/AutonomyWelcomeBackBanner'
 import { ProjectAvailabilityGate } from '@cloud/project-availability'
 import { ProjectActivityBeacon } from './ProjectActivityBeacon'
-import { ConsoleTour } from '@/components/tour/ConsoleTour'
 
 export function ProjectShell({ children }: { children: ReactNode }) {
   const assistantOpen = useAssistantStore((s) => s.open)
@@ -45,7 +49,6 @@ export function ProjectShell({ children }: { children: ReactNode }) {
 
       {/* Assistant — chrome, not a place. Renders nothing while closed. */}
       <AssistantPanel />
-      <ConsoleTour />
     </>
   )
 }

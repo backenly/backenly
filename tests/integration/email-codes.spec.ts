@@ -363,6 +363,29 @@ describe('with codes on', () => {
     }
   })
 
+  it("counts only codes it mails against the project's hourly ceiling", async () => {
+    const { consume } = await import('@/lib/security/auth-rate-limit')
+    const { projectCodeCeilingKey } = await import('@/lib/services/end-user-email-codes')
+    const { AUTH_LIMITS } = await import('@/lib/security/auth-rate-limit')
+    const { limit, windowMs } = AUTH_LIMITS.endUserEmailSignIn.project
+    const left = async () => (await consume(projectCodeCeilingKey(projectId), limit, windowMs)).remaining
+    const before = await left()
+    // Five addresses with no account, from five clients: each answered 200, none mailed.
+    const strangers = [1, 2, 3, 4, 5].map((i) => address(`ceiling-${i}`))
+    for (const [i, stranger] of strangers.entries()) {
+      expect((await requestCode(stranger, { createUser: false }, `10.96.0.${i + 1}`)).status).toBe(200)
+    }
+    for (const stranger of strangers) expect(await settledMailCount(stranger)).toBe(0)
+    // Only this check's own unit is gone, not the five requests'.
+    expect(await left()).toBe(before - 1)
+
+    // A code that is mailed counts.
+    const known = await member('ceiling-known')
+    expect((await requestCode(known, {}, '10.96.0.9')).status).toBe(200)
+    await codeMail(known)
+    expect(await left()).toBe(before - 3)
+  })
+
   it('answers a second request to one address within the minute with 429 and Retry-After', async () => {
     const email = await member('cooldown')
     expect((await requestCode(email)).status).toBe(200)
