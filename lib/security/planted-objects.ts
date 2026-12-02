@@ -140,6 +140,17 @@ const BACKENLY_FUNCTIONS = new Set<string>([
 const BACKENLY_FUNCTION_PREFIXES = [DUAL_WRITE_PREFIX, DERIVED_PREFIX, LADDER_OBJECT_PREFIX]
 
 /**
+ * Whether `name` is one Backenly gives a routine it installs in a workspace
+ * schema: an exact name, a teams rules' function, or one of its own families
+ * (bkn_dw_, bkn_sync_, the maintenance ladder's). A name alone proves nothing,
+ * since a project can make a routine called anything; it says only which
+ * routines are worth comparing with what Backenly installed.
+ */
+export function namedLikeBackenlysRoutine(name: string): boolean {
+  return BACKENLY_FUNCTIONS.has(name) || teamsTriggerTable(name) !== null || BACKENLY_FUNCTION_PREFIXES.some((p) => name.startsWith(p))
+}
+
+/**
  * A trigger Backenly installs, by name: the function it runs (the same name for
  * the per-column bkn_dw_ and bkn_sync_ objects), whether it may carry a WHEN
  * condition, and, for the teams rules' triggers, the one table it belongs on.
