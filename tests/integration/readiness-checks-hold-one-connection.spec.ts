@@ -25,6 +25,11 @@ import { prisma } from '@/lib/db/prisma'
 import { createProvisionedProject } from '@/lib/projects/provision'
 import { isDatabaseBusy, runBehavioralVerification, type BehavioralVerificationResult } from '@/lib/ai/behavioral-verifier'
 import { behavioralReadiness } from '@/lib/deployment/readiness-scorer'
+import {
+  forgetBehavioralVerifications,
+  freshBehavioralVerification,
+  keptBehavioralVerification,
+} from '@/lib/deployment/verification-reuse'
 import { stopsPublish } from '@/components/deploy/readiness-headline'
 import { disconnectRegionalClients, workspaceRawClient } from '@/lib/data-plane/regional'
 import { closeChangeLockPool } from '@/lib/changes/lock'
@@ -252,10 +257,12 @@ describe('when no connection comes free', () => {
   let result: BehavioralVerificationResult
   beforeAll(async () => {
     await reopenPool({ connection_limit: '1', pool_timeout: '2' })
+    forgetBehavioralVerifications()
     // Held through both of the first check's tries (2 s each, 1.5 s apart).
     const { held } = await holdTheConnection(12)
     try {
-      result = await runBehavioralVerification(projectId)
+      // As go-live runs it: a run now, kept for the reads that follow.
+      result = await freshBehavioralVerification(projectId)
     } finally {
       await held
     }
@@ -274,7 +281,26 @@ describe('when no connection comes free', () => {
     }
     expect(check(result, 'crud_lifecycle').skipReason).toMatch(/^Could not run: no database connection came free in time/)
     expect(check(result, 'auth_flow').skipReason).toMatch(/^Not run: the check before it/)
-    expect(result.verdict).not.toBe('failed')
+    // Review of #931: verdict and summary counted these as not applicable.
+    expect(result.verdict).toBe('incomplete')
+  })
+
+  // The live HTTP check's requests are served from the same database: after a
+  // database check got no connection, it would wait for one too, and time out
+  // as a failure the backend did not have.
+  it('does not try the live HTTP check after a database check found no connection', () => {
+    const c = check(result, 'live_api_endpoints')
+    expect({ passed: c.passed, skipped: c.skipped, notRun: c.notRun, error: c.error }).toEqual({
+      passed: false,
+      skipped: true,
+      notRun: 'database_busy',
+      error: undefined,
+    })
+    expect(c.skipReason).toMatch(/^Not run: the check before it/)
+  })
+
+  it('keeps no such run for later reads, so the next readiness check runs them as it says', async () => {
+    expect(await keptBehavioralVerification(projectId)).toBeNull()
   })
 
   it('is a warning that does not stop a publish, and blames nothing on the backend', () => {

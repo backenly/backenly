@@ -10,7 +10,8 @@
  * /readiness twice (production QA, 2026-11-09: 5.0–8.4 s and 3.4–4.2 s each).
  *
  * A result is reused while the project's latest governed change is still the
- * one it was taken after, and for at most five minutes. Every change to the
+ * one it was taken after, and for at most five minutes, unless a check in it
+ * could not run (no database connection came free). Every change to the
  * backend is a governed change, so a new one means a new run. Requests that
  * arrive together share one run. An agent's readiness read reuses it too,
  * unless it asks for a re-run; a read-only key's read only ever reuses it.
@@ -60,10 +61,15 @@ function startRun(projectId: string, version: string): Promise<BehavioralVerific
     const oldest = kept.keys().next().value
     if (oldest !== undefined) kept.delete(oldest)
   }
-  // A run that could not finish is not kept: the next read tries again.
-  result.catch(() => {
+  // A run that could not finish is not kept: the next read tries again. Nor is
+  // one with a check that could not run (no database connection came free):
+  // it says that check runs again on the next readiness check, and it does.
+  const drop = () => {
     if (kept.get(projectId)?.result === result) kept.delete(projectId)
-  })
+  }
+  result.then((r) => {
+    if (r.checks.some((c) => c.notRun)) drop()
+  }, drop)
   return result
 }
 

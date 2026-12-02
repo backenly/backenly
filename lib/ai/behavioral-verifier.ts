@@ -83,15 +83,20 @@ export interface BehavioralVerificationResult {
   passed: boolean
   /** Checks that actually executed (not skipped). */
   checksRun: number
-  /** Checks that were not applicable to this project. */
+  /** Checks that did not execute: not applicable to this project, or not run (`notRun` says which). */
   checksSkipped: number
   /**
    * What was actually established:
-   *   'passed'             — at least one check ran and none failed
+   *   'passed'             — at least one check ran, none failed, and every
+   *                          applicable check ran
    *   'failed'             — at least one check ran and failed
-   *   'nothing_to_verify'  — every check skipped; NOT evidence of correctness
+   *   'incomplete'         — none failed, but at least one could not run (no
+   *                          database connection came free): NOT evidence of
+   *                          correctness for those
+   *   'nothing_to_verify'  — every check skipped as not applicable; NOT
+   *                          evidence of correctness
    */
-  verdict: 'passed' | 'failed' | 'nothing_to_verify'
+  verdict: 'passed' | 'failed' | 'incomplete' | 'nothing_to_verify'
   checks: BehavioralCheck[]
   executedAt: string
 }
@@ -133,7 +138,7 @@ const DATABASE_CHECKS: ReadonlyArray<[CheckId, (projectId: string) => Promise<Be
 
 /**
  * Run all behavioral checks for a project: the database checks one after
- * another, the webhook and live HTTP checks beside them.
+ * another with the webhook check beside them, then the live HTTP check.
  * Always resolves (never throws) — failures are captured inside BehavioralCheck.
  */
 export async function runBehavioralVerification(
@@ -157,23 +162,32 @@ export async function runBehavioralVerification(
     return results
   })()
 
-  const [[crud, auth, rls, trigger], webhook, httpEndpoints] = await Promise.all([
-    databaseChecks,
-    runCheck('webhook_hmac', () => checkWebhookHmac(projectId)),
-    runCheck('live_api_endpoints', () => checkLiveApiEndpoints(projectId)),   // 3.6 — full HTTP stack: routing + auth + handler
-  ])
+  const webhookCheck = runCheck('webhook_hmac', () => checkWebhookHmac(projectId))
+  const [crud, auth, rls, trigger] = await databaseChecks
+  // 3.6, the full HTTP stack (routing, auth, handler), after the database
+  // checks and not beside them: the requests it sends are served from the same
+  // project database, and beside the checks they waited for its few
+  // connections, timing out (8 s, under the pool's 10 s wait) as a failure the
+  // backend did not have. After a database check that found no connection
+  // free, it is not tried.
+  const httpEndpoints = [crud, auth, rls, trigger].some((c) => c.notRun === 'database_busy')
+    ? notTriedWhileBusy('live_api_endpoints')
+    : await runCheck('live_api_endpoints', () => checkLiveApiEndpoints(projectId))
 
-  const checks: BehavioralCheck[] = [crud, auth, rls, trigger, webhook, httpEndpoints]
+  const checks: BehavioralCheck[] = [crud, auth, rls, trigger, await webhookCheck, httpEndpoints]
 
   const passed = checks.every(c => c.skipped || c.passed)
 
   // A skipped check satisfies `every` above, so an all-skipped run reports
   // passed=true having asserted nothing. Count what ran and say which of the
-  // three states this actually is.
+  // four states this actually is.
   const checksRun = checks.filter(c => !c.skipped).length
   const checksSkipped = checks.length - checksRun
   const verdict: BehavioralVerificationResult['verdict'] =
-    checksRun === 0 ? 'nothing_to_verify' : passed ? 'passed' : 'failed'
+    !passed ? 'failed'
+      : checks.some(c => c.notRun) ? 'incomplete'
+        : checksRun === 0 ? 'nothing_to_verify'
+          : 'passed'
 
   return {
     projectId,
@@ -217,6 +231,16 @@ const BUSY_REASON =
 
 function databaseBusy(id: CheckId): BehavioralCheck {
   return { id, name: CHECK_NAMES[id], passed: false, skipped: true, notRun: 'database_busy', skipReason: BUSY_REASON, details: [] }
+}
+
+/** A project route's answer when its server had no connection to the project's database free (lib/api/v1/errors.ts). */
+function busyAnswer(status: number, body: string): boolean {
+  return status === 503 && body.includes('PROJECT_DATABASE_BUSY')
+}
+
+/** What runCheck reads as a busy database (isDatabaseBusy). */
+function busyError(): Error {
+  return Object.assign(new Error('The project database had no connection free.'), { code: 'PROJECT_DATABASE_BUSY' })
 }
 
 function notTriedWhileBusy(id: CheckId): BehavioralCheck {
@@ -1725,6 +1749,8 @@ async function checkLiveApiEndpoints(projectId: string): Promise<BehavioralCheck
 
     if (!signupRes.ok) {
       const body = await signupRes.text().catch(() => '')
+      // The route had no database connection free: nothing about the backend.
+      if (busyAnswer(signupRes.status, body)) throw busyError()
       // Verifier accounts may use end-user auth but never provision it, so a
       // project with no users table answers them 503 AUTH_NOT_CONFIGURED. That
       // is "auth is not set up here", not "auth is broken".
@@ -1775,6 +1801,7 @@ async function checkLiveApiEndpoints(projectId: string): Promise<BehavioralCheck
     }
     if (listRes.status >= 500) {
       const body = await listRes.text().catch(() => '')
+      if (busyAnswer(listRes.status, body)) throw busyError()
       return {
         ...base,
         error: `GET /db/${tableName} server error ${listRes.status}: ${body.slice(0, 150)}`,
@@ -1797,6 +1824,7 @@ async function checkLiveApiEndpoints(projectId: string): Promise<BehavioralCheck
     }
     if (createRes.status >= 500) {
       const body = await createRes.text().catch(() => '')
+      if (busyAnswer(createRes.status, body)) throw busyError()
       return {
         ...base,
         error: `POST /db/${tableName} server error ${createRes.status}: ${body.slice(0, 150)}`,
@@ -1807,6 +1835,8 @@ async function checkLiveApiEndpoints(projectId: string): Promise<BehavioralCheck
 
     return { ...base, passed: true }
   } catch (err: any) {
+    // A busy database is reported as such, not as this check failing (runCheck).
+    if (isDatabaseBusy(err)) throw err
     return { ...base, error: `HTTP endpoint check error: ${sanitizeDiagnostic(err)}`, details: base.details }
   } finally {
     // Clean up the synthetic account AND every side-effect row the real signup
