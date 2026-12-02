@@ -401,6 +401,9 @@ describe('the SQL a call runs, as PostgREST runs it', () => {
       `CREATE POLICY own ON "${sql}".photos FOR ALL TO authenticated USING (owner = "${sql}".backenly_jwt_claim('sub')) WITH CHECK (owner = "${sql}".backenly_jwt_claim('sub'))`,
     )
     await prisma.$executeRawUnsafe(`GRANT SELECT, INSERT ON "${sql}".photos TO authenticated`)
+    // anon may read the table, as a public listing would, but no policy admits it:
+    // row-level security, not a missing grant, is what shows it no rows.
+    await prisma.$executeRawUnsafe(`GRANT SELECT ON "${sql}".photos TO anon`)
     await prisma.$executeRawUnsafe(`GRANT USAGE ON SEQUENCE "${sql}".photos_id_seq TO authenticated`)
     await prisma.$executeRawUnsafe(`INSERT INTO "${sql}".photos (owner, path) VALUES ($1, 'a/1.jpg'), ($1, 'a/2.jpg'), ($2, 'b/1.jpg')`, alice, bob)
 
