@@ -18,9 +18,16 @@
  * Loading draws the final shapes once: the header, then the sections. The
  * live summary waits for the waiting-on-you count (one shared /health read),
  * so "Waiting on you" never pops in above the rest a moment later.
+ *
+ * Once the first build has rendered in this visit, `hasContent` alone does
+ * not swap it for the live summary (onboarding D12, 2026-12-02): enabling
+ * auth on main sets it before the agent's tables are merged (state/route.ts
+ * hasContent), and the page would jump mid-build. The first build's end sits
+ * above the live summary; Done, or the next load, leaves the summary alone. A
+ * project already built when the page loads shows the summary, as before.
  */
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { PageHeader, Skeleton, StatusGlyph, type GlyphState } from '@/components/inspector/kit'
 import { PAGE_GUTTER, PAGE_WIDTH } from '@/components/console/tokens'
 import { Panel, RowSkeleton } from '@/components/autonomy/rows'
@@ -30,8 +37,9 @@ import { sharedRead } from '@/lib/client/shared-read'
 import { getProject, type Project } from '@/lib/api/projects'
 import { useAgentConnection } from '@/lib/hooks/useAgentConnection'
 import { useWaitingCount } from '@/lib/hooks/useWaitingCount'
-import { WorkspaceHome, type BlockedItem } from './WorkspaceHome'
+import { WorkspaceHome, type BlockedItem, type HealthData } from './WorkspaceHome'
 import { WorkspaceSetup } from './WorkspaceSetup'
+import { overviewView } from './FirstBuildStage'
 
 interface MainWorkspaceProps {
   projectId: string
@@ -70,6 +78,11 @@ export function MainWorkspace({ projectId, projectName = null }: MainWorkspacePr
   const [stateStatus, setStateStatus] = useState<'loading' | 'ready' | 'error'>('loading')
   const [retrying, setRetrying] = useState(false)
   const [blocked, setBlocked] = useState<BlockedItem[]>([])
+  // The first build, held for this visit (D12): it rendered, it reached its end, Done.
+  const [setupSeen, setSetupSeen] = useState(false)
+  const [ended, setEnded] = useState(false)
+  const [done, setDone] = useState(false)
+  const home = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     let cancelled = false
@@ -170,7 +183,23 @@ export function MainWorkspace({ projectId, projectName = null }: MainWorkspacePr
 
   const name = project?.name ?? projectName
   const fact = latest === undefined && !project ? null : publishFact(project, latest ?? null)
-  const liveReady = stateStatus === 'ready' && hasContent === true && !waiting.loading
+  if (stateStatus === 'ready' && hasContent === false && !setupSeen) setSetupSeen(true)
+  const view = overviewView({ ready: stateStatus === 'ready', hasContent, setupSeen, ended, done })
+  const liveReady = view.home && !waiting.loading
+
+  const onEnd = useCallback(() => {
+    setEnded(true)
+    // The merge put tables on production: read /state now rather than at the next 10 s.
+    void fetchBackendState(true)
+  }, [fetchBackendState])
+  const [handoff, setHandoff] = useState<HealthData | null>(null)
+  const onDone = useCallback((health: HealthData | null) => {
+    // The first build's loop hands its last read to Overview's own, so the values carry over.
+    setHandoff(health)
+    setDone(true)
+    // Done's button goes with the setup: focus stays on the page, at the live summary.
+    requestAnimationFrame(() => home.current?.focus({ preventScroll: true }))
+  }, [])
 
   return (
     <div className="pb-16">
@@ -200,10 +229,25 @@ export function MainWorkspace({ projectId, projectName = null }: MainWorkspacePr
               retrying={retrying}
             />
           </Panel>
-        ) : stateStatus === 'ready' && hasContent === false ? (
-          <WorkspaceSetup projectId={projectId} />
-        ) : liveReady ? (
-          <WorkspaceHome projectId={projectId} blocked={blocked} />
+        ) : view.setup || liveReady ? (
+          <>
+            {view.setup && (
+              <WorkspaceSetup
+                projectId={projectId}
+                projectName={name}
+                region={project?.region ?? null}
+                hasContent={hasContent === true}
+                onEnd={onEnd}
+                onDone={onDone}
+              />
+            )}
+            {liveReady && (
+              <div ref={home} tabIndex={-1} className={`outline-none ${view.setup ? 'mt-[36px]' : ''}`}>
+                {/* One loop on the page: the first build's, until Done (onboarding R9). */}
+                <WorkspaceHome projectId={projectId} blocked={blocked} selfHealing={!view.setup} handoff={handoff} />
+              </div>
+            )}
+          </>
         ) : (
           <OverviewSkeleton />
         )}

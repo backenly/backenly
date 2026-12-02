@@ -43,7 +43,7 @@ export async function runInit(flags: InitFlags) {
   let apiKey = flags.apiKey
   if (!apiKey) {
     write('  1. Open  https://backenly.com/app  → pick your project → Connect → Agents.\n')
-    write('  2. Click "Generate MCP key" and copy the mcp_live_… key.\n')
+    write('  2. Click "Generate key" and copy the mcp_live_… key.\n')
     write('\n')
     apiKey = (await rl.question('  Paste your MCP key here: ')).trim()
   }
