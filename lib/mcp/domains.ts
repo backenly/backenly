@@ -143,7 +143,7 @@ export const DOMAIN_TOOLS: DomainTool[] = [
       code: 'A route module for trigger "http" (helpers from @backenly/functions, answers with Response.json), a sandbox body for any other.',
       columns: 'on_update: run only when one of these changes.',
       schedule: '"every 15 minutes" or 5-field cron.',
-      branchId: 'A preview branch: check the code and stage it for that branch\'s merge, not production.',
+      branchId: 'A preview branch id: check the code and stage it there, for its merge.',
     },
   },
   {
