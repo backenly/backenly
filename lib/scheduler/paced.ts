@@ -1,0 +1,152 @@
+/**
+ * A per-minute fleet pass starts its projects across the minute, not at :00.
+ *
+ * The autonomy reconciler, the infrastructure scan and the contract sweep
+ * (instrumentation.ts) each run every minute in the web process that answers
+ * requests, and each started every project at :00, five at a time. Production
+ * QA measured it with nothing else running (2026-12-02, 08:49-08:53 UTC, a
+ * probe a second): in the first 15 s of every minute the data API answered in
+ * 359 ms median and up to 2.4 s, against 84 ms in the rest of the minute,
+ * /api/health/live, which reads no database, took up to 1.7 s, and switching
+ * a function off over MCP took 9.5 s. Started together, the passes grow with
+ * the fleet too: five at a time at about a second each, a few hundred projects
+ * would keep them busy the whole minute.
+ *
+ * allSettledPaced gives each project its own start inside the first
+ * `windowMs` of the pass, evenly spaced, in an order fixed by a hash of the
+ * pass's name and the project. A project is still seen once a minute, at about
+ * the same second each minute, and the three passes interleave instead of
+ * piling up. With more projects than the window spaces at `concurrency`, it
+ * runs as allSettledBounded does (lib/scheduler/bounded.ts): `concurrency` at
+ * a time, back to back.
+ *
+ * A project whose run from an earlier tick of the same pass has not finished
+ * is skipped this tick rather than run twice at once, and once this process
+ * no longer leads its region's scheduler nothing more is started: the rest is
+ * the new leader's.
+ *
+ * The passes still run in the web process. Moving them to a process of their
+ * own is the larger fix; this removes the spike until then.
+ */
+
+import { createHash } from 'crypto'
+
+/**
+ * How long a per-minute pass spreads its starts over: half the minute, so the
+ * last project started has the other half to finish before the next tick.
+ */
+export const FLEET_PASS_WINDOW_MS = 30_000
+
+/** A project not run this tick: still running from an earlier one, or this process stopped leading. */
+export interface PacedSkip {
+  status: 'skipped'
+}
+
+export type PacedResult<R> = PromiseSettledResult<R> | PacedSkip
+
+export interface PaceOptions<T> {
+  /**
+   * The pass's name. It orders the starts, and within one pass a project is
+   * never run twice at once.
+   */
+  pass: string
+  /** The project an item is. */
+  key: (item: T) => string
+  /** Spread the starts over this long. Default FLEET_PASS_WINDOW_MS; 0 starts them as slots free. */
+  windowMs?: number
+  /** At most this many runs at once. Default 5, what each pass ran before. */
+  concurrency?: number
+  /** Whether this process still leads its region's scheduler. Once false, nothing more starts. */
+  isLeader?: () => boolean
+  now?: () => number
+  sleep?: (ms: number) => Promise<void>
+}
+
+/** The keys each pass has running now, across ticks. */
+const running = new Map<string, Set<string>>()
+
+const realSleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => {
+    // Never what keeps a stopping process alive.
+    setTimeout(resolve, ms).unref?.()
+  })
+
+/**
+ * The order a pass starts `items` in, as indexes into `items`: by a hash of the
+ * pass's name and each item's key, so it holds from one minute to the next and
+ * differs from pass to pass.
+ */
+export function pacedOrder<T>(items: readonly T[], pass: string, key: (item: T) => string): number[] {
+  return items
+    .map((item, index) => ({ index, rank: createHash('sha256').update(`${pass}\n${key(item)}`).digest('hex') }))
+    .sort((a, b) => (a.rank < b.rank ? -1 : a.rank > b.rank ? 1 : a.index - b.index))
+    .map((x) => x.index)
+}
+
+/**
+ * Promise.allSettled over `items`, each started at its own moment in the
+ * window and at most `concurrency` running at once. Results are in the order
+ * of `items`; a skipped item answers { status: 'skipped' }. One failure never
+ * stops the rest, and a synchronous throw from `fn` is a rejection.
+ */
+export async function allSettledPaced<T, R>(
+  items: readonly T[],
+  fn: (item: T) => Promise<R>,
+  options: PaceOptions<T>,
+): Promise<PacedResult<R>[]> {
+  const windowMs = Math.max(0, options.windowMs ?? FLEET_PASS_WINDOW_MS)
+  const concurrency = Math.max(1, Math.floor(options.concurrency ?? 5) || 1)
+  const now = options.now ?? Date.now
+  const sleep = options.sleep ?? realSleep
+  const isLeader = options.isLeader ?? (() => true)
+  const busy = running.get(options.pass) ?? new Set<string>()
+  running.set(options.pass, busy)
+
+  const results: PacedResult<R>[] = new Array(items.length)
+  const order = pacedOrder(items, options.pass, options.key)
+  const spacing = items.length > 0 ? windowMs / items.length : 0
+  const start = now()
+
+  let active = 0
+  const waiting: Array<() => void> = []
+  const runs: Promise<void>[] = []
+
+  for (let n = 0; n < order.length; n++) {
+    const index = order[n]
+    const item = items[index]
+
+    const wait = start + n * spacing - now()
+    if (wait > 0) await sleep(wait)
+    while (active >= concurrency) await new Promise<void>((resolve) => waiting.push(resolve))
+
+    if (!isLeader()) {
+      for (let m = n; m < order.length; m++) results[order[m]] = { status: 'skipped' }
+      break
+    }
+    // No await between this check and the add, so two ticks of one pass can
+    // never both start the same project.
+    const key = options.key(item)
+    if (busy.has(key)) {
+      results[index] = { status: 'skipped' }
+      continue
+    }
+    busy.add(key)
+    active++
+    runs.push(
+      (async () => {
+        try {
+          results[index] = { status: 'fulfilled', value: await fn(item) }
+        } catch (reason) {
+          results[index] = { status: 'rejected', reason }
+        } finally {
+          busy.delete(key)
+          active--
+          waiting.shift()?.()
+        }
+      })(),
+    )
+  }
+
+  await Promise.all(runs)
+  return results
+}

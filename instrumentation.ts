@@ -79,7 +79,7 @@ export async function register() {
       // lock runs the jobs, so two instances (or an overlapping deploy) never
       // run a job twice. Every job below goes through this gate.
       // lib/scheduler/leader.ts.
-      const { startSchedulerLeadership, leaderOnly } = await import('./lib/scheduler/leader')
+      const { startSchedulerLeadership, leaderOnly, isSchedulerLeader } = await import('./lib/scheduler/leader')
       const { serviceRegion } = await import('./lib/data-plane/serving')
       const { HOME_REGION } = await import('./lib/regions')
 
@@ -375,13 +375,17 @@ export async function register() {
       // happens (five projects in parallel, ~1s each); under enough load to
       // matter it degrades to "as often as it can finish" instead of piling
       // overlapping sweeps onto the same projects. A guard, not a quota.
+      //
+      // Its probes start across the first half of the minute, as the
+      // reconciler's and the infrastructure scan's do (lib/scheduler/paced.ts),
+      // not all at :00 in this process that also answers requests.
       cron.schedule('* * * * *', async () => {
         const g = globalThis as any
         if (g.__contractSweepRunning) return
         g.__contractSweepRunning = true
         try {
           const { runContractSweep } = await import('./lib/services/workspace-observer')
-          await runContractSweep()
+          await runContractSweep({ pace: { isLeader: isSchedulerLeader } })
         } catch (err: any) {
           console.error('[ContractSweep] Cron error:', err?.message)
         } finally {
@@ -449,15 +453,16 @@ export async function register() {
           const { getFleetScheduler } = await import('./lib/edition')
           const loadedProjects = await getFleetScheduler().activeTargets()
 
-          const CONCURRENCY = 5
-          for (let i = 0; i < loadedProjects.length; i += CONCURRENCY) {
-            const batch = loadedProjects.slice(i, i + CONCURRENCY)
-            await Promise.allSettled(
-              batch.map(p => runAndStoreInfraIntelligence(p.id, p.userId ?? '').catch((err: any) =>
-                console.error(`[InfraIntelligence] project=${p.id} error:`, err?.message)
-              ))
-            )
-          }
+          // Each project at its own moment in the first half of the minute,
+          // five at most at once (lib/scheduler/paced.ts).
+          const { allSettledPaced } = await import('./lib/scheduler/paced')
+          await allSettledPaced(
+            loadedProjects,
+            (p) => runAndStoreInfraIntelligence(p.id, p.userId ?? '').catch((err: any) =>
+              console.error(`[InfraIntelligence] project=${p.id} error:`, err?.message)
+            ),
+            { pass: 'infra-intelligence', key: (p) => p.id, isLeader: isSchedulerLeader },
+          )
         } catch (err: any) {
           console.error('[InfraIntelligence] Cron error:', err?.message)
         } finally {
@@ -570,24 +575,34 @@ export async function register() {
         // whole tick. Concurrency 5; the reconciler is deterministic (no model
         // calls), so an every-minute pass costs DB work and audit rows rather
         // than tokens.
-        const CONCURRENCY = 5
+        //
+        // Each project starts at its own moment in the first half of the
+        // minute rather than all at :00 (lib/scheduler/paced.ts): together with
+        // the infrastructure scan and the contract sweep, the :00 start held up
+        // every request this process answered for the first ~15 s of each
+        // minute. A project whose pass from the last minute is still running is
+        // skipped, not run twice at once.
+        const { allSettledPaced } = await import('./lib/scheduler/paced')
+        const results = await allSettledPaced(activeProjects, (p) => runReconciler(p.id), {
+          pass: 'autonomy-reconciler',
+          key: (p) => p.id,
+          isLeader: isSchedulerLeader,
+        })
         let applied = 0
         let frozen = 0
-        for (let i = 0; i < activeProjects.length; i += CONCURRENCY) {
-          const batch = activeProjects.slice(i, i + CONCURRENCY)
-          const results = await Promise.allSettled(
-            batch.map(p => runReconciler(p.id))
-          )
-          for (const r of results) {
-            if (r.status === 'fulfilled' && r.value && 'applied' in r.value) {
-              applied += r.value.applied
-              if (r.value.frozen) frozen++
-            }
+        let skipped = 0
+        for (const r of results) {
+          if (r.status === 'fulfilled' && r.value && 'applied' in r.value) {
+            applied += r.value.applied
+            if (r.value.frozen) frozen++
+          } else if (r.status === 'skipped') {
+            skipped++
           }
         }
         console.log(
           `[AutonomyReconciler] Cron run complete — ${activeProjects.length} projects, ` +
-          `${applied} fixes applied, ${frozen} frozen (mid-incident).`
+          `${applied} fixes applied, ${frozen} frozen (mid-incident)` +
+          (skipped ? `, ${skipped} skipped (still running from the last minute, or no longer leading).` : '.')
         )
       })
 
