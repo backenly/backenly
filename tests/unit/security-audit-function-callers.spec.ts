@@ -357,6 +357,43 @@ export async function POST(req) {
   await db.$executeRawUnsafe('DELETE FROM sessions WHERE user_id = $1', target)
   return Response.json({})
 }`],
+  // A check counts for the handler that has it and the module's own functions that handler calls.
+  ['a helper that verifies the token, called by the handler', `function requireUser(request) {
+  const raw = request.headers.get('authorization') || ''
+  const payload = verifyToken(raw.replace(/^Bearer /i, ''))
+  if (!payload) throw new Error('Unauthorized')
+  return payload
+}
+export async function POST(request) {
+  const me = requireUser(request)
+  const { user_id, item_id } = await request.json()
+  if (user_id !== me.sub) return Response.json({ error: 'Forbidden' }, { status: 403 })
+  await asService((tx) => tx.$executeRawUnsafe('INSERT INTO bookings (renter_id, item_id) VALUES ($1, $2)', user_id, item_id))
+  return Response.json({})
+}`],
+  ['a handler wrapped in a function that verifies the token', `function withUser(handler) {
+  return async (request) => {
+    const raw = request.headers.get('authorization') || ''
+    const payload = verifyToken(raw.replace(/^Bearer /i, ''))
+    if (!payload) return Response.json({ error: 'Unauthorized' }, { status: 401 })
+    return handler(request, payload)
+  }
+}
+export const POST = withUser(async (request, me) => {
+  const { owner_id, title } = await request.json()
+  if (owner_id !== me.sub) return Response.json({ error: 'Forbidden' }, { status: 403 })
+  await asService((tx) => tx.$executeRawUnsafe('INSERT INTO notes (owner_id, title) VALUES ($1, $2)', owner_id, title))
+  return Response.json({})
+})`],
+  ['every method handed to one function that verifies the token', `async function handle(request) {${TOKEN}
+  if (!payload) return Response.json({ error: 'Unauthorized' }, { status: 401 })
+  const { user_id } = await request.json()
+  if (user_id !== payload.sub) return Response.json({ error: 'Forbidden' }, { status: 403 })
+  await asService((tx) => tx.$executeRawUnsafe('INSERT INTO pings (user_id) VALUES ($1)', user_id))
+  return Response.json({})
+}
+export const POST = (request) => handle(request)
+export const PUT = (request) => handle(request)`],
 ]
 
 // The same shapes one step over: each still lets a request without a token choose.
@@ -395,6 +432,42 @@ const stillCaught: Array<[string, 'critical' | 'high', string]> = [
   const body = await request.json()
   const target = payload ? body.user_id : payload?.sub
   await asService((tx) => tx.$executeRawUnsafe('UPDATE profiles SET verified = true WHERE user_id = $1', target))
+  return Response.json({})
+}`],
+  // Review of #931: read module-wide, the neighbour's check excused these.
+  ['a POST taking the user from the body beside a GET that verifies a token', 'high', `export async function GET(request) {${TOKEN}
+  if (!payload) return Response.json({ error: 'Unauthorized' }, { status: 401 })
+  const rows = await db.$queryRawUnsafe('SELECT * FROM bookings WHERE renter_id = $1', payload.sub)
+  return Response.json(rows)
+}
+export async function POST(request) {
+  const { user_id, item_id } = await request.json()
+  await asService((tx) => tx.$executeRawUnsafe('INSERT INTO bookings (renter_id, item_id) VALUES ($1, $2)', user_id, item_id))
+  return Response.json({}, { status: 201 })
+}`],
+  ['a POST falling back to the body beside a DELETE only the admin may call', 'critical', `export async function DELETE(request) {
+  if (!isAdminRequest(request)) return Response.json({ error: 'Forbidden' }, { status: 403 })
+  const { user_id } = await request.json()
+  await asService((tx) => tx.$executeRawUnsafe('DELETE FROM profiles WHERE user_id = $1', user_id))
+  return Response.json({})
+}
+export async function POST(request) {${TOKEN}
+  const body = await request.json()
+  const uid = payload?.sub || body.user_id
+  await asService((tx) => tx.$executeRawUnsafe('INSERT INTO bookings (renter_id) VALUES ($1)', uid))
+  return Response.json({})
+}`],
+  ['a reassignment beside a handler that consults the admin key', 'critical', `export async function PATCH(request) {
+  const body = await request.json()
+  const ownerId = isAdminRequest(request) ? body.owner_id : null
+  await asService((tx) => tx.$executeRawUnsafe('UPDATE items SET owner_id = $1 WHERE id = $2', ownerId, body.id))
+  return Response.json({})
+}
+export async function POST(request) {${TOKEN}
+  const body = await request.json()
+  let uid = body.user_id
+  if (payload) uid = payload.sub
+  await asService((tx) => tx.$executeRawUnsafe('DELETE FROM bookings WHERE renter_id = $1', uid))
   return Response.json({})
 }`],
 ]
