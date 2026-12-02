@@ -230,6 +230,17 @@ export async function describeApproval(
         confirmPhrase: 'Confirm — remove the SMTP settings',
       }
     }
+    // An agent's change to a protected production's access rules or function
+    // code (lib/branches/protection.ts). The request's card is built from the
+    // exact call when it is parked (lib/branches/live-change-request.ts); this
+    // names it for the brain's own account of what it stopped.
+    case 'set_rls':
+    case 'add_rls':
+      return { tool, target: `row security on \`${tableName ?? 'unknown'}\` in production`, rowCount: null, reversible: kept, confirmPhrase: 'Confirm — set the row security' }
+    case 'deploy_function_code':
+      return { tool, target: `new code for the function \`${namedThing ?? 'unknown'}\` in production`, rowCount: null, reversible: kept, confirmPhrase: 'Confirm — deploy the function' }
+    case 'generate_function':
+      return { tool, target: `a new function \`${namedThing ?? 'unknown'}\` in production, its code written by Backenly's model`, rowCount: null, reversible: kept, confirmPhrase: 'Confirm — create the function' }
     case 'merge_branch':
     case 'discard_branch': {
       // The approval card is the only thing the human reads before a branch
@@ -239,6 +250,7 @@ export async function describeApproval(
       const branchId = str('branchId') ?? str('branch')
       let branchName: string | null = null
       let statementCount: number | null = null
+      let stagedCount = 0
       if (branchId) {
         try {
           const { diffBranch } = await import('@/lib/branches/engine')
@@ -246,12 +258,14 @@ export async function describeApproval(
           if (diff.ok) {
             branchName = diff.branch
             statementCount = diff.migrations.length
+            stagedCount = (diff as { staged?: unknown[] }).staged?.length ?? 0
           }
         } catch { /* keep the id-based target */ }
       }
       const label = branchName ? `\`${branchName}\`` : `\`${branchId ?? 'unknown'}\``
       if (tool === 'merge_branch') {
-        const count = statementCount === null ? '' : ` (${statementCount} statement${statementCount === 1 ? '' : 's'} reach production)`
+        const staged = stagedCount ? ` and ${stagedCount} staged row-security or function step${stagedCount === 1 ? '' : 's'}` : ''
+        const count = statementCount === null ? '' : ` (${statementCount} statement${statementCount === 1 ? '' : 's'}${staged} reach production)`
         return { tool, target: `merge of preview branch ${label} into production${count}`, rowCount: null, reversible: false, confirmPhrase: `Confirm — merge ${branchName ?? branchId ?? 'the branch'} into production`.trim() }
       }
       return { tool, target: `the preview branch ${label} and every unmerged change on it`, rowCount: null, reversible: false, confirmPhrase: `Confirm — discard ${branchName ?? branchId ?? 'the branch'}`.trim() }

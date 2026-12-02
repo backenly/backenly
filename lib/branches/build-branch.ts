@@ -28,12 +28,22 @@
  * name, so a key is declared with `fkTo` and a unique column with
  * `unique: true`.
  *
+ * ── Row security rides the merge ────────────────────────────────────────────
+ *
+ * set_rls and add_rls are installed on the branch too, whether or not their
+ * table is new, and staged for the merge (./staged-steps.ts): the person
+ * approving it reads every rule, and the merge installs them on production
+ * after the schema, as one change. Rules for a new table used to be saved for
+ * after the merge, and ran on production once someone said "continue", with no
+ * person reading them; rules for a table production already had were applied
+ * to production at once.
+ *
  * ── What waits for the merge ────────────────────────────────────────────────
  *
  * Steps that are not schema changes but act on a table only the branch has
- * (its REST API, row security, realtime, triggers, seed rows) cannot run on
- * production before the table is there. They are saved, and run on production
- * when the agent says "continue" after the merge.
+ * (its REST API, realtime, triggers, seed rows) cannot run on production
+ * before the table is there. They are saved, and run on production when the
+ * agent says "continue" after the merge.
  */
 
 import { prisma } from '@/lib/db/prisma'
@@ -218,11 +228,13 @@ export function schemaCallSql(
 
 // ── The turn's branch ───────────────────────────────────────────────────────
 
-/** Steps that act on a table only the branch has: run on production after the merge. */
+/**
+ * Steps that act on a table only the branch has: run on production after the
+ * merge. Row security is not among them: it is staged on the branch and rides
+ * the merge itself (BuildBranch.stage).
+ */
 export const AFTER_MERGE_TOOLS: ReadonlySet<string> = new Set([
   'generate_api',
-  'add_rls',
-  'set_rls',
   'enable_realtime',
   'create_trigger',
   'seed_rows',
@@ -293,6 +305,8 @@ export class BuildBranch {
   private opening: Promise<TurnBranch | { error: string }> | null = null
   /** Statements this turn applied to the branch, in order. */
   readonly statements: string[] = []
+  /** Row security this turn staged on the branch for the merge, by label. */
+  readonly staged: string[] = []
   /** Steps this turn saved for after the merge. */
   readonly afterMerge: AfterMergeStep[] = []
 
@@ -301,6 +315,8 @@ export class BuildBranch {
     readonly userId: string,
     /** The words a new branch is named after: the request, or the plan it runs. */
     private nameHint: string,
+    /** The agent key the turn came through, recorded with what it stages. */
+    readonly apiKeyId?: string,
   ) {}
 
   /** Name a branch this turn has yet to open after `words` (a plan's title) rather than the message. */
@@ -369,15 +385,17 @@ export class BuildBranch {
 
   /**
    * The branch this build has been building on, this turn or an earlier one
-   * that stopped part-way, with every statement logged on it: what its merge
-   * would bring. Null when there is none, or nothing is on it yet.
+   * that stopped part-way, with every statement logged on it and the steps
+   * staged on it: what its merge would bring. Null when there is none, or
+   * nothing is on it yet.
    */
-  async buildInProgress(): Promise<{ branch: TurnBranch; statements: string[] } | null> {
+  async buildInProgress(): Promise<{ branch: TurnBranch; statements: string[]; staged: number } | null> {
     const branch = this.branch ?? (await this.earlierBranch())
     if (!branch) return null
     const { branchStatements } = await import('./migrate')
     const statements = await branchStatements(branch.id)
-    return statements.length > 0 ? { branch, statements } : null
+    const staged = await prisma.workspaceBranchStep.count({ where: { branchId: branch.id } })
+    return statements.length > 0 || staged > 0 ? { branch, statements, staged } : null
   }
 
   /** An earlier turn's branch that is still being built (open, not waiting on a merge). */
@@ -454,6 +472,28 @@ export class BuildBranch {
       String(args.tableName ?? '').trim(),
     )
     return rows.length > 0
+  }
+
+  /**
+   * Row security (set_rls, add_rls), on the branch: installed on its table by
+   * the installer production uses and staged for the merge, which replays it
+   * after the schema (./staged-steps.ts). The table may be one production
+   * already has: the branch has a copy of it.
+   */
+  async stage(tool: string, args: Record<string, unknown>): Promise<{ ok: boolean; summary: string; code?: string; data?: Record<string, unknown> }> {
+    const branch = await this.open()
+    if ('error' in branch) {
+      return {
+        ok: false,
+        code: 'BRANCH_UNAVAILABLE',
+        summary: `Nothing was changed: this project's production is protected, so its row security is set on a preview branch, and ${branch.error.replace(/^\w/, (c) => c.toLowerCase()).replace(/\.$/, '')}.`,
+      }
+    }
+    const { stageOnBranch } = await import('./staged-steps')
+    const outcome = await stageOnBranch(this.projectId, branch.id, tool, args, { userId: this.userId, apiKeyId: this.apiKeyId ?? null })
+    const label = (outcome.data?.staged as { label?: string } | undefined)?.label
+    if (outcome.ok && label) this.staged.push(label)
+    return outcome
   }
 
   /** Save a step for after the merge, and say so. */

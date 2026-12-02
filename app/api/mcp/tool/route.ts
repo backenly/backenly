@@ -850,8 +850,15 @@ async function handleCall(request: NextRequest, auth: McpGuardAuth, startedAt: n
     // (agent-native ergonomics). Explicit code from the tool wins; otherwise a
     // generic TOOL_ERROR marks the failure. Success carries none.
     const code = result.ok ? undefined : (result.code ?? 'TOOL_ERROR')
+    // A change to a protected production's access rules or function code that
+    // waits for a person (lib/branches/live-change-request.ts) is answered as
+    // every parked call is: `status` and `approval` at the top, nothing changed.
+    const parked = result.ok && result.code === 'AWAITING_APPROVAL'
+      ? (result.data as { approval?: { id: string; status: string; poll: string } } | undefined)?.approval ?? null
+      : null
     const body = {
       ok: result.ok,
+      ...(parked ? { status: 'awaiting_approval' as const, approval: parked } : {}),
       summary: result.summary,
       data: result.data ?? null,
       needsUser: !!result.needsUser,
@@ -881,8 +888,9 @@ async function handleCall(request: NextRequest, auth: McpGuardAuth, startedAt: n
       {
         statusCode: result.ok ? 200 : 400,
         tool: callLabel,
-        mutation: isMutation,
-        summary: result.summary,
+        // A parked call changed nothing.
+        mutation: isMutation && !parked,
+        summary: parked ? `awaiting approval ${parked.id}` : result.summary,
         error: code,
         data: result.data,
       },
@@ -1301,13 +1309,24 @@ async function parkBranchMerge(auth: McpGuardAuth, branchId: string, startedAt: 
       toolArgs: m.toolArgs,
     })
     recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 200, tool: callLabel, mutation: false, summary: `awaiting approval ${row.id}` })
+    // The row security and functions staged on the branch ride the same merge,
+    // after the statements, and are pinned with them.
+    const rls = m.staged.filter((s) => s.kind === 'rls').length
+    const functions = m.staged.length - rls
+    const steps = m.staged.length
+      ? `, then ${[rls ? `${rls} staged row-security step(s)` : '', functions ? `${functions} staged function(s)` : ''].filter(Boolean).join(' and ')}`
+      : ''
     return NextResponse.json({
       ok: true,
       status: 'awaiting_approval',
       summary:
         `${target} needs a human's approval and is waiting on the project's Autonomy page. ` +
-        `${m.migrations.length} statement(s) will reach production when it is approved. Nothing has changed yet.`,
-      data: { branch: m.branch, migrations: m.migrations },
+        `${m.migrations.length} statement(s)${steps} will reach production when it is approved. Nothing has changed yet.`,
+      data: {
+        branch: m.branch,
+        migrations: m.migrations,
+        ...(m.staged.length ? { staged: m.staged.map((s) => ({ seq: s.seq, kind: s.kind, label: s.label, lines: s.lines, digest: s.digest })) } : {}),
+      },
       approval: {
         id: row.id,
         status: 'pending',

@@ -132,6 +132,7 @@ const FORWARD_MIGRATIONS = [
   '20261117150000_database_credential_stopped_for_pause',
   '20261117160000_bucket_upload_policy',
   '20261121120000_project_database_tenancy',
+  '20261202120000_branch_staged_steps',
 ]
 
 describe('the assembled migration workspace', () => {

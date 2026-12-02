@@ -10,10 +10,18 @@
  * parked with the branch id alone, so they replayed whatever the branch held
  * at approval, read or not. The card says what the merge does to rows already
  * in production and what Backenly adds to the new tables (./merge-impact.ts).
+ *
+ * The row security and functions staged on the branch (./staged-steps.ts) are
+ * listed after the statements, in the order the merge replays them: every
+ * rule with its USING and WITH CHECK as it will be installed, and every
+ * function with its trigger, the sha256 of its code and its size. They are
+ * pinned the same way (`approvedSteps`, each step's digest), so what executes
+ * is exactly what the person read.
  */
 
 import { prisma } from '@/lib/db/prisma'
 import { impactText, mergeImpact } from './merge-impact'
+import { pinnedDigests, stepLines, stepView, type StagedStepView } from './staged-steps'
 
 export type MergeRequest =
   | {
@@ -22,7 +30,9 @@ export type MergeRequest =
       target: string
       message: string
       migrations: string[]
-      toolArgs: { branchId: string; approvedMigrations: string[] }
+      /** The row security and functions the merge replays after the statements, in that order. */
+      staged: StagedStepView[]
+      toolArgs: { branchId: string; approvedMigrations: string[]; approvedSteps: string[] }
     }
   | { kind: 'refused'; status: number; code: string; error: string; hint?: string }
 
@@ -41,8 +51,8 @@ export async function mergeRequest(projectId: string, branchId: string, requeste
       status: 409,
       code: 'MERGE_CONFLICT',
       error:
-        `Main has changed ${d.conflicts.join(', ')} since branch "${d.branch}" was cut, and its migrations touch ` +
-        `${d.conflicts.length === 1 ? 'it' : 'them'}. Nothing was requested.`,
+        `Main has changed ${d.conflicts.join(', ')} since branch "${d.branch}" was cut, and its ` +
+        `${d.staged.length ? 'changes' : 'migrations'} touch ${d.conflicts.length === 1 ? 'it' : 'them'}. Nothing was requested.`,
       hint: 'Create a new branch from main as it is now and apply the change there.',
     }
   }
@@ -72,16 +82,46 @@ export async function mergeRequest(projectId: string, branchId: string, requeste
     : { existingRows: [], added: [] }
   const what = impactText(impact)
   const target = `Merge preview branch "${d.branch}" into production`
-  const statements = d.migrations.length
-    ? d.migrations.map((s) => `  ${s}`).join('\n')
-    : '  (no schema changes: the merge only closes the branch)'
+  const staged = d.staged.map(stepView)
+  const toolArgs = { branchId, approvedMigrations: d.migrations, approvedSteps: pinnedDigests(d.staged) }
+
+  if (staged.length === 0) {
+    const statements = d.migrations.length
+      ? d.migrations.map((s) => `  ${s}`).join('\n')
+      : '  (no schema changes: the merge only closes the branch)'
+    return {
+      kind: 'ok',
+      branch: d.branch,
+      target,
+      // The statements come last: the card sets every line after "in order:" as code.
+      message: `${requestedBy}: ${target}.${what ? `\n${what}\n` : ' '}These statements will be applied to production, in order:\n${statements}`,
+      migrations: d.migrations,
+      staged,
+      toolArgs,
+    }
+  }
+
+  // The statements, then the row security, then the functions: the order the
+  // merge runs them in, as one governed change.
+  const rls = d.staged.filter((s) => s.kind === 'rls').length
+  const functions = d.staged.length - rls
+  const parts = [
+    d.migrations.length ? `${d.migrations.length} schema statement${d.migrations.length === 1 ? '' : 's'}` : '',
+    rls ? `${rls} row-security step${rls === 1 ? '' : 's'}` : '',
+    functions ? `${functions} function${functions === 1 ? '' : 's'}, deployed last` : '',
+  ].filter(Boolean)
+  const lines = [...d.migrations, ...d.staged.flatMap((s) => stepLines(s))].map((l) => `  ${l}`).join('\n')
   return {
     kind: 'ok',
     branch: d.branch,
     target,
-    // The statements come last: the card sets every line after "in order:" as code.
-    message: `${requestedBy}: ${target}.${what ? `\n${what}\n` : ' '}These statements will be applied to production, in order:\n${statements}`,
+    message:
+      `${requestedBy}: ${target}.${what ? `\n${what}\n` : ' '}` +
+      `As one change, production receives ${parts.join(', then ')}. Each rule is installed exactly as listed, and each ` +
+      `function's code is the code with that sha256 and size, staged on the branch. ` +
+      `These will be applied to production, in order:\n${lines}`,
     migrations: d.migrations,
-    toolArgs: { branchId, approvedMigrations: d.migrations },
+    staged,
+    toolArgs,
   }
 }

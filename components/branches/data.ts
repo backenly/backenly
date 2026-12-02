@@ -5,7 +5,8 @@
  *
  * Every fact comes from a route that already exists:
  *   GET    /branches              the list (active, merged), each active one with its preview endpoint
- *   GET    /branches/[id]         what changed, the statements a merge runs, conflicts with production
+ *   GET    /branches/[id]         what changed, the statements a merge runs and the row security and
+ *                                 functions staged after them, conflicts with production
  *   GET    /api/monitoring/request-logs?branchId=   the requests the branch served (newest first, at most 100)
  *   GET    /agent-approvals       a merge the coding agent asked for (tool merge_branch), still waiting
  *   GET    /protection            protected production
@@ -65,11 +66,31 @@ export interface SchemaDiff {
   identical: boolean
 }
 
+/**
+ * Row security or function code staged on a branch, which a merge applies
+ * after the statements (lib/branches/staged-steps.ts StagedStepView).
+ */
+export interface StagedStep {
+  seq: number
+  kind: 'rls' | 'function'
+  /** "row security on orders (SELECT, UPDATE)", "function notify-owner (on_insert on orders)". */
+  label: string
+  /** What a merge applies for it, one line per rule: USING and WITH CHECK as installed, or the code's sha256 and size. */
+  lines: string[]
+  /** What an approval of the merge is pinned to. */
+  digest: string
+  stagedAt: string
+  /** Staged by an agent's key rather than a person. */
+  apiKeyId: string | null
+}
+
 /** GET /branches/[id]: what a merge would do. */
 export interface BranchDetail {
   diff: SchemaDiff
   /** The statements a merge applies to production, in order. */
   migrations: string[]
+  /** Then the staged row security, then the staged functions, in that order. */
+  staged: StagedStep[]
   /** Tables production changed since the branch was cut that the statements touch: a merge is refused. */
   conflicts: string[]
 }
@@ -321,7 +342,17 @@ async function readDetail(projectId: string, branchId: string): Promise<BranchDe
   const res = await fetch(`/api/projects/${projectId}/branches/${branchId}`, { credentials: 'include' })
   const j = await json(res)
   if (!res.ok || !j?.success || !j.diff) throw new Error(refusal(j, 'Could not read the branch.'))
-  return { diff: j.diff as SchemaDiff, migrations: Array.isArray(j.migrations) ? j.migrations : [], conflicts: Array.isArray(j.conflicts) ? j.conflicts : [] }
+  return {
+    diff: j.diff as SchemaDiff,
+    migrations: Array.isArray(j.migrations) ? j.migrations : [],
+    staged: Array.isArray(j.staged) ? (j.staged as StagedStep[]) : [],
+    conflicts: Array.isArray(j.conflicts) ? j.conflicts : [],
+  }
+}
+
+/** "3 staged steps", "1 staged step". */
+export function stagedCount(n: number): string {
+  return `${n.toLocaleString('en-US')} staged ${n === 1 ? 'step' : 'steps'}`
 }
 
 async function readRequests(projectId: string, branchId: string): Promise<RequestRow[]> {

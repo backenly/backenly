@@ -10565,9 +10565,11 @@ async function executeRenameColumn(params: any, projectId: string, target: Schem
  * would, so the branch's schema comes out exactly as main's will after the
  * merge replays the statement, but with the handler in branch mode (see
  * SchemaTarget): DDL into the branch schema, nothing keyed by the project.
+ * Row security staged on a branch (lib/branches/staged-steps.ts) comes here
+ * too, as SET_PERMISSION.
  *
- * Only the actions the parser emits are accepted. Anything else is refused
- * rather than run against main by the default path.
+ * Only the actions the parser emits, and SET_PERMISSION, are accepted.
+ * Anything else is refused rather than run against main by the default path.
  */
 export async function executeBranchSchemaAction(
   action: { action: string; params: any },
@@ -10592,6 +10594,9 @@ export async function executeBranchSchemaAction(
     case 'DROP_CONSTRAINT': return executeDropConstraint(action.params, projectId, target)
     case 'DROP_COLUMN':    return executeDropColumn(action.params, projectId, target)
     case 'ALTER_COLUMN_TYPE': return executeAlterColumnType(action.params, projectId, target)
+    // Row security staged for the merge (lib/branches/staged-steps.ts): the
+    // installer main's set_rls and add_rls use, into the branch's table.
+    case 'SET_PERMISSION': return executeSetPermission(action.params, projectId, target)
     default:
       return {
         success: false,
@@ -11662,9 +11667,14 @@ async function executeRemoveSyncColumn(params: any, projectId: string): Promise<
 const SIGNED_OUT_ROLES = new Set(['anon', 'anonymous', 'public'])
 
 /**
- * SET_PERMISSION: Apply a Row-Level Security policy to a workspace table
+ * SET_PERMISSION: Apply a Row-Level Security policy to a workspace table.
+ *
+ * With `targetSchema` (executeBranchSchemaAction), a preview branch's table:
+ * the same validation and the same installer, into the branch's schema, read
+ * back from the branch's pg_policies, and nothing recorded for main.
  */
-async function executeSetPermission(params: any, projectId: string): Promise<ExecutionResult> {
+async function executeSetPermission(params: any, projectId: string, schemaTarget: SchemaTarget = {}): Promise<ExecutionResult> {
+  const branchSchema = schemaTarget.targetSchema
   // Accept both naming conventions:
   //   AGENT_SYSTEM_PROMPT uses: { table, policy }
   //   build-runtime node-executor uses: { tableName, template }
@@ -11766,7 +11776,7 @@ async function executeSetPermission(params: any, projectId: string): Promise<Exe
     let via: RelatedRowsVia | undefined
     if (template === 'related_rows' && typeof params.via === 'string' && params.via) {
       const { resolveOwnershipPath } = await import('@/lib/services/rls-ownership')
-      const path = await resolveOwnershipPath(projectId, tableName, params.via)
+      const path = await resolveOwnershipPath(projectId, tableName, params.via, branchSchema)
       if ('error' in path) {
         return { success: false, message: `No policy was applied to "${tableName}". ${path.error}`, code: 'RLS_NOT_APPLIED' }
       }
@@ -11787,7 +11797,7 @@ async function executeSetPermission(params: any, projectId: string): Promise<Exe
       // the policy, which names no role). The argument used to be accepted and
       // dropped here.
       ...(SIGNED_OUT_ROLES.has(role) ? { role: 'anon' } : role === 'authenticated' ? { role } : {}),
-    })
+    }, branchSchema ? { schemaName: branchSchema } : {})
 
     if (!result.success) {
       return {
@@ -11816,8 +11826,10 @@ async function executeSetPermission(params: any, projectId: string): Promise<Exe
         `✅ **Permission policy applied to \`${tableName}\`.**\n\n` +
         `${result.message}\n\n` +
         `This is enforced at the PostgreSQL level — no app-layer code needed. ` +
-        `Confirm with get_table_schema { tableName: "${tableName}" }, which lists the live policies ` +
-        `including the roles they apply to.`,
+        (branchSchema
+          ? `It is on the preview branch only: production's rules are unchanged.`
+          : `Confirm with get_table_schema { tableName: "${tableName}" }, which lists the live policies ` +
+            `including the roles they apply to.`),
       data: {
         tableName,
         requestedTemplate: template,

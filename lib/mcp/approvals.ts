@@ -30,6 +30,11 @@
  *     changes it would undo, and approving runs exactly that list or nothing.
  *   • Deciding a restore of either kind takes admin rights on the project, as
  *     running one from the console does.
+ *   • A merge pins the statements and the staged row security and functions
+ *     its card lists (lib/branches/merge-request.ts), and an agent's change to
+ *     a protected production's access rules or function code is parked with
+ *     Backenly's card for the exact call (lib/branches/live-change-request.ts):
+ *     every rule as it will be installed, or the code's digest and size.
  *   • Requests expire (default 24h). Expired requests cannot be approved.
  *   • A request executes at most once (atomic pending → approved claim).
  *   • Execution happens server-side at decision time, by the approver's
@@ -47,6 +52,7 @@ import { NOT_QUOTED, quotesKeptHere } from '@/lib/data-plane/residency'
 import { dispatchTool, type ToolDispatchContext, type ToolResult } from '@/lib/ai/brain/tools'
 import type { RestoreRequest } from '@/lib/changes/recovery'
 import type { VersionRestoreRequest } from '@/lib/changes/range'
+import type { LiveChangeCard } from '@/lib/branches/live-change-request'
 import { restoreRequestChangeId } from '@/lib/changes/types'
 import {
   forgetApprovalRequests,
@@ -162,6 +168,13 @@ export async function createApprovalRequest(input: {
    * measured here.
    */
   versionRestore?: VersionRestoreRequest
+  /**
+   * For an agent's change to a protected production's access rules or function
+   * code (lib/branches/protection.ts GATED_LIVE_TOOLS): Backenly's card for the
+   * exact call, when the caller has just built one
+   * (lib/branches/live-change-request.ts). Left out, it is built here.
+   */
+  liveChange?: LiveChangeCard
 }) {
   // A restore is parked with what Backenly measured it would do, whichever door
   // asked: a brain run's parked call carries the model's own arguments, counts
@@ -202,6 +215,19 @@ export async function createApprovalRequest(input: {
     danger = { ...danger, target: m.target, reversible: true }
     toolArgs = { ...m.toolArgs }
     message = m.message
+  }
+
+  // An agent's change to a protected production's access rules or function
+  // code (set_rls, add_rls, deploy_code, generate_function) is parked with
+  // Backenly's card for the exact call, whichever door asked: every rule as it
+  // will be installed, or the code's digest and size. Words the door passed (a
+  // backend_chat turn's message) are quoted as the agent's.
+  const { GATED_LIVE_TOOLS } = await import('@/lib/branches/protection')
+  if (GATED_LIVE_TOOLS.has(danger.tool)) {
+    const { liveChangeMessage, liveChangeRequest } = await import('@/lib/branches/live-change-request')
+    const card = input.liveChange ?? (await liveChangeRequest(input.projectId, danger.tool, toolArgs, { userId: input.userId }))
+    danger = { ...danger, target: card.target, rowCount: null, reversible: true }
+    message = liveChangeMessage(card, input.liveChange ? undefined : input.message)
   }
 
   // The request's words, its target and its exact call are what the approver
@@ -584,16 +610,29 @@ export async function decideApproval(input: {
   // on the requester's call (lib/changes/attribution.ts), so the change history
   // can say both.
   const { withChangeAttribution } = await import('@/lib/changes/attribution')
+  // A call that writes with Backenly's model (a generate_function parked on a
+  // protected production) holds and is charged the project's AI credits, as
+  // the same call is on the MCP tool route. Any other approved call makes no
+  // model call and is charged nothing.
+  const { createTokenScope, runInTokenScope } = await import('@/lib/ai/token-meter')
+  const tokenScope = createTokenScope({ projectId: input.projectId })
   const outcome = await withChangeAttribution(
     { source: 'approval', actorUserId: input.approverUserId, apiKeyId: row.apiKeyId },
-    () => runApprovedCall(row.tool, exactArgs as Record<string, unknown>, {
+    () => runInTokenScope(tokenScope, () => runApprovedCall(row.tool, exactArgs as Record<string, unknown>, {
       projectId: input.projectId,
       userId: input.approverUserId,
       sessionToken: undefined,
       destructiveConfirmed: true,
       createdThisTurn: new Set<string>(),
-    }),
+    })),
   )
+  if (tokenScope.tokens > 0 || tokenScope.holds.length > 0) {
+    Promise.all([import('@/lib/entitlements/credit-holds'), import('@/lib/usage/account')])
+      .then(async ([{ closeCreditTurn }, { creditAccountOf }]) =>
+        closeCreditTurn(await creditAccountOf(input.projectId), tokenScope, tokenScope.tokens),
+      )
+      .catch(() => {})
+  }
   // The approver gets the full result now. What is stored for later readers is
   // the status alone for a project kept in another region, whose result can
   // quote its rows (lib/data-plane/residency.ts).

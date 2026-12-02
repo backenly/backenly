@@ -51,6 +51,7 @@ import {
   BRANCH_LIMIT,
   refusal,
   requestCount,
+  stagedCount,
   statements,
   useBranchFacts,
   useBranchList,
@@ -92,7 +93,7 @@ export function BranchesPanel({ projectId, branchId = null }: { projectId: strin
     void reloadAsks()
   }
 
-  // The confirm lists the statements a merge runs, so they are read again first: the agent may have added one.
+  // The confirm lists the statements and staged steps a merge runs, so they are read again first: the agent may have added one.
   const askMerge = async (b: Branch) => {
     setPreparing(b.id)
     setMerges((m) => ({ ...m, [b.id]: {} }))
@@ -111,8 +112,17 @@ export function BranchesPanel({ projectId, branchId = null }: { projectId: strin
     if (!b) return
     setMerging(true)
     let next: MergeState
+    // The merge runs exactly what the confirm listed: a branch that changed
+    // since is refused (MERGE_STALE), and is read again.
+    const shown = facts[b.id]?.detail
+    const pin = shown ? { approvedMigrations: shown.migrations, approvedSteps: shown.staged.map((s) => s.digest) } : {}
     try {
-      const res = await fetch(`/api/projects/${projectId}/branches/${b.id}`, { method: 'POST', credentials: 'include' })
+      const res = await fetch(`/api/projects/${projectId}/branches/${b.id}`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(pin),
+      })
       let j: { success?: boolean; applied?: unknown; review?: unknown; fullyMerged?: unknown; error?: string } | null = null
       try {
         j = await res.json()
@@ -180,6 +190,7 @@ export function BranchesPanel({ projectId, branchId = null }: { projectId: strin
       <MergeDialog
         branchName={mergeFor?.name ?? null}
         migrations={(mergeFor && facts[mergeFor.id]?.detail?.migrations) || []}
+        staged={(mergeFor && facts[mergeFor.id]?.detail?.staged) || []}
         busy={merging}
         onCancel={() => {
           if (!merging) setMergeFor(null)
@@ -426,6 +437,7 @@ function ActiveRow({
                 <Time iso={branch.createdAt} prefix="Created" />
               </Fact>
               {detail && <Fact>{detail.migrations.length > 0 ? statements(detail.migrations.length) : 'No schema changes'}</Fact>}
+              {detail && detail.staged.length > 0 && <Fact>{stagedCount(detail.staged.length)}</Fact>}
               {requests && <Fact>{requests.length > 0 ? requestCount(requests.length) : 'No requests yet'}</Fact>}
               {requests && requests[0] && (
                 <Fact>

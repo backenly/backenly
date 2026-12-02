@@ -1898,6 +1898,17 @@ tests/integration/branch-merge-governed.spec.ts
 # Real provisioned project, branch, migrations and approval rows.
 tests/integration/merge-cards-say-what-lands.spec.ts
 
+# Row security and function code ride a branch's merge (field report P3):
+# set_rls { branchId } installs and enforces the rules on the branch only,
+# deploy_code { branchId } checks and stages the code, the merge's card lists
+# every rule and function and pins them, the merge replays statements, then
+# rules, then functions as one governed change, a step staged after approval
+# refuses MERGE_STALE, a merge that stops at a function is recovered, and on a
+# protected production an agent's set_rls / deploy_code / create without a
+# branch waits for a person's approval of the exact call. Real provisioned
+# project, branches, policies, function rows, changes and approvals.
+tests/integration/branch-staged-rls-and-functions.spec.ts
+
 # A merge that would fail on production's rows (NOT NULL over empty values, a
 # UNIQUE over duplicates, a CHECK some rows break, a foreign key to nothing, a
 # NOT NULL column with no default) is refused before anyone is asked, through

@@ -1,7 +1,22 @@
 /**
  * Protected production: on a protected project, a coding agent changes the
- * schema on a preview branch, and production receives it only through a merge
- * a human approved.
+ * schema, the row-level security and the function code on a preview branch,
+ * and production receives them only through a merge a human approved. A change
+ * to access rules or function code an agent makes without a branch waits for
+ * a human instead.
+ *
+ * What the coding agent's door does there:
+ *   - a schema tool (GATED_SCHEMA_TOOLS), or apply_migration, without a branch
+ *     is refused with BRANCH_REQUIRED, naming the branch to use;
+ *   - set_rls and functions deploy_code take a branchId: the rules are
+ *     installed on the branch and the code is checked there, both are logged,
+ *     and the merge replays them after the schema, as one governed change
+ *     (lib/branches/staged-steps.ts). backend_chat stages its own set_rls and
+ *     add_rls on its turn's branch (lib/branches/build-branch.ts);
+ *   - set_rls, add_rls, deploy_code and generate_function (GATED_LIVE_TOOLS)
+ *     without a branch are not applied: each is parked for a person with its
+ *     exact arguments (lib/mcp/approvals.ts), and a person's approval runs that
+ *     call verbatim. Unprotected projects run them as before.
  *
  * The gate is the coding agent's door, not every door:
  *   - a human in the dashboard is the reviewer, so their changes are not gated;
@@ -22,6 +37,9 @@ import { isCloudEdition } from '@/lib/edition/cloud-only'
 
 export const BRANCH_REQUIRED = 'BRANCH_REQUIRED'
 
+/** The answer a call parked for a person gives, so an agent can branch on it. */
+export const AWAITING_APPROVAL = 'AWAITING_APPROVAL'
+
 /** Brain tools that change the schema without waiting for a human. */
 export const GATED_SCHEMA_TOOLS: ReadonlySet<string> = new Set([
   'create_table',
@@ -33,6 +51,21 @@ export const GATED_SCHEMA_TOOLS: ReadonlySet<string> = new Set([
   'run_data_migration',
   'enable_teams',
 ])
+
+/**
+ * Brain tools that change production's access rules or the code its functions
+ * run without waiting for a human. On a protected production an agent's call
+ * to one of them without a branch waits for a person.
+ */
+export const GATED_LIVE_TOOLS: ReadonlySet<string> = new Set([
+  'set_rls',
+  'add_rls',
+  'deploy_function_code',
+  'generate_function',
+])
+
+/** The row-security tools among them, which backend_chat stages on its turn's branch. */
+const RLS_TOOLS: ReadonlySet<string> = new Set(['set_rls', 'add_rls'])
 
 const CACHE_TTL_MS = 15_000
 const cache = new Map<string, { protectedProduction: boolean; at: number }>()
@@ -66,4 +99,22 @@ export function branchRequired(what: string): { code: typeof BRANCH_REQUIRED; er
       'apply_migration { "sql": "…", "branchId": "<id>" }, test it against the branch\'s preview endpoint, ' +
       'then branch { "action": "merge", "branchId": "<id>" } to request the merge.',
   }
+}
+
+/**
+ * Whether this call, on this door, waits for a person rather than changing
+ * production: an agent's set_rls, add_rls, deploy_code or generate_function on
+ * a protected production, sent without a branch to stage it on. A call with a
+ * branchId stages on that branch instead, and backend_chat's row security
+ * stages on its turn's branch (`buildBranch`), so neither waits here.
+ */
+export async function liveChangeWaits(
+  name: string,
+  args: Record<string, unknown>,
+  ctx: { projectId: string; agentSurface?: boolean; buildBranch?: unknown },
+): Promise<boolean> {
+  if (!ctx.agentSurface || !GATED_LIVE_TOOLS.has(name)) return false
+  if (typeof args.branchId === 'string' && args.branchId.trim()) return false
+  if (ctx.buildBranch && RLS_TOOLS.has(name)) return false
+  return isProductionProtected(ctx.projectId)
 }

@@ -9,19 +9,29 @@ Preview branches, on Backenly Cloud: a copy of the project's schema in an isolat
 - `list`: every branch and its state.
 - `create`: a new branch, returned with its preview endpoint and a client key. It starts **empty**: the schema is copied with its row-level security and its own sequences, the rows are not, unless you pass `includeData: true`.
 - `connect`: another key for an active branch, with its preview endpoint. `serviceRole: true` issues a server-side key that bypasses row-level security on the branch only.
-- `diff`: the migrations applied on the branch, in order (exactly what a merge replays), what they changed, and any conflict with production.
-- `merge`: replay the branch's migrations onto production. **Waits for a human**: you get an approval id to poll with `check_approval`. Refused with `MERGE_CONFLICT` while production has changed a table the migrations touch. When it runs, the branch is closed and its schema dropped.
+- `diff`: the migrations applied on the branch, in order (exactly what a merge replays), what they changed, the row security and functions staged on it, and any conflict with production.
+- `merge`: replay the branch's migrations onto production, then its staged row security, then its staged functions, as one governed change. **Waits for a human**: you get an approval id to poll with `check_approval`. Refused with `MERGE_CONFLICT` while production has changed a table the migrations touch or the staged row security sets. When it runs, the branch is closed and its schema dropped.
 - `discard`: drop the branch, its rows and its keys at once. No approval and no undo; production is untouched.
 
 ## Building on a branch
 
 1. `branch` `create` with a name. Keep the `branchId` and the preview key it returns.
 2. `apply_migration { sql, branchId }`. Same grammar and checks as on production, applied to the branch only; production is untouched. Each statement that applies is logged for the merge. A branch enforces foreign keys: it starts with every key production has, and a key a migration declares is created on it.
-3. Seed rows with `db_insert { table, row, branchId }`, or with the preview key over the data API.
-4. Test against the preview endpoint (below). Read the branch's schema with `read_backend_state { section: "schema", branchId }` and its rows with `db_query { table, branchId }`. `run_query` reads production only.
-5. `branch` `diff`, then `branch` `merge`, and tell your human it is waiting for their approval.
+3. Set the row security the change needs with `set_rls { tableName, …, branchId }`, and stage its functions with `functions { action: "deploy_code", name, trigger, code, branchId }` (below).
+4. Seed rows with `db_insert { table, row, branchId }`, or with the preview key over the data API.
+5. Test against the preview endpoint (below). Read the branch's schema with `read_backend_state { section: "schema", branchId }` and its rows with `db_query { table, branchId }`. `run_query` reads production only.
+6. `branch` `diff`, then `branch` `merge`, and tell your human it is waiting for their approval.
 
-On a project whose production is protected (the default for new Backenly Cloud projects), `apply_migration` without a `branchId` is refused with `BRANCH_REQUIRED`: use the steps above. `backend_chat` takes them itself: it builds the schema on a preview branch, saves what needs the new tables on production (their APIs, row security, realtime, seed rows) for after the merge, and returns the one merge request in `approval`. Once `check_approval` says it is executed, send `backend_chat { "message": "continue" }` to run what was saved.
+On a project whose production is protected (the default for new Backenly Cloud projects), `apply_migration` without a `branchId` is refused with `BRANCH_REQUIRED`: use the steps above. `set_rls` and `functions` `deploy_code` without a `branchId`, and `functions` `create`, do not change production there either: each waits for a person (`status: "awaiting_approval"`, with an approval id to poll), who approves the exact call. `backend_chat` takes the steps itself: it builds the schema on a preview branch and stages its row security there, saves what needs the new tables on production (their APIs, realtime, seed rows) for after the merge, and returns the one merge request in `approval`. Once `check_approval` says it is executed, send `backend_chat { "message": "continue" }` to run what was saved.
+
+## Row security and functions on a branch
+
+A branch carries more than schema. Row security and function code are logged with who staged them, listed on the merge's approval card, and replayed by the merge after the schema statements: row security first, then functions, as one governed change with one checkpoint.
+
+- `set_rls { tableName, select, insert, update, delete, branchId }` installs the rules on the branch's table with the same engine production uses, and reads them back from the branch's catalog. The branch's preview endpoint enforces them, so test who can read and write what with a branch key and an end user signed in on the branch before you merge. The table may be one the branch created.
+- `functions { action: "deploy_code", name, trigger, code, branchId }` checks the code exactly as a deploy to production does (the runtime that will run it accepts it, its size, no credential written into it, a row trigger's table exists, which may be one only the branch has) and stages it. It is **not deployed**: functions do not run on a branch, and `/fn` with a branch key answers `BRANCH_SURFACE_UNAVAILABLE`. It deploys to production with the merge, last, once the schema and row security it depends on are in place.
+- The merge's approval card lists every staged rule with its `USING` and `WITH CHECK` exactly as they will be installed, and every staged function with its name, trigger, the sha256 of its code and its size. The approval is pinned to them: a step staged after the person read the card refuses the merge with `MERGE_STALE`, so nothing reaches production unread. Ask for the merge once you are done staging.
+- If a step fails when the merge runs, the merge stops there and says what reached production and what did not, and the change is restored to its checkpoint when that is lossless, function code included, as for a failed statement. Functions after a failure are never deployed. The branch stays open.
 
 ## The preview endpoint
 

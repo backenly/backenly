@@ -10,7 +10,7 @@ import { useState } from 'react'
 import { KitButton, KitCheckbox, KitConfirmDialog, KitField, KitInput, KitModal } from '@/components/inspector/kit'
 import { RefusedLine } from '@/components/console/states'
 import { EDGE, WELL } from '@/components/console/tokens'
-import { BRANCH_LIMIT, refusal } from './data'
+import { BRANCH_LIMIT, refusal, type StagedStep } from './data'
 
 /** "New branch": a name, and rows only when asked. At the limit it says so instead of asking. */
 export function NewBranchDialog({
@@ -136,12 +136,15 @@ export function NewBranchDialog({
 }
 
 /**
- * Merging applies the branch's statements to production. The confirm lists
- * them exactly, in order, because they are what the person is agreeing to.
+ * Merging applies the branch's statements to production, then the row
+ * security and functions staged on it. The confirm lists them exactly, in
+ * order, because they are what the person is agreeing to, and the merge is
+ * pinned to them: a branch that changed since it was read is refused.
  */
 export function MergeDialog({
   branchName,
   migrations,
+  staged,
   busy,
   onCancel,
   onConfirm,
@@ -149,11 +152,12 @@ export function MergeDialog({
   /** Null while closed. */
   branchName: string | null
   migrations: readonly string[]
+  staged: readonly StagedStep[]
   busy: boolean
   onCancel: () => void
   onConfirm: () => void
 }) {
-  const none = migrations.length === 0
+  const none = migrations.length === 0 && staged.length === 0
   return (
     <KitConfirmDialog
       open={branchName !== null}
@@ -162,7 +166,9 @@ export function MergeDialog({
       description={
         none
           ? 'This branch has no schema changes. Merging closes it and drops its copy; production does not change.'
-          : 'These statements are applied to production, in order. The branch then closes and its keys stop working.'
+          : staged.length
+            ? 'These are applied to production, in order, as one change: the statements, then the row security, then the functions. The branch then closes and its keys stop working.'
+            : 'These statements are applied to production, in order. The branch then closes and its keys stop working.'
       }
       undoable={none ? undefined : true}
       confirmLabel="Merge into production"
@@ -175,6 +181,18 @@ export function MergeDialog({
             <li key={i} className="flex gap-[10px] font-mono text-[12px] leading-[18px]">
               <span className="flex-shrink-0 tabular-nums text-faint">{i + 1}</span>
               <span className="min-w-0 text-zinc-300 [overflow-wrap:anywhere]">{m}</span>
+            </li>
+          ))}
+          {staged.map((s, i) => (
+            <li key={`s${s.seq}`} className="flex gap-[10px] font-mono text-[12px] leading-[18px]">
+              <span className="flex-shrink-0 tabular-nums text-faint">{migrations.length + i + 1}</span>
+              <span className="min-w-0 space-y-[2px] text-zinc-300 [overflow-wrap:anywhere]">
+                {s.lines.map((l, j) => (
+                  <span key={j} className="block">
+                    {l}
+                  </span>
+                ))}
+              </span>
             </li>
           ))}
         </ol>

@@ -25,6 +25,13 @@ it('reads a merge and a held migration as the sentences they are', () => {
   expect(approvalTitle('apply_migration', 'Apply a migration to production')).toBe('Apply a migration to production')
 })
 
+it('reads a protected production\'s held access rules and function code as the sentences they are', () => {
+  expect(approvalTitle('set_rls', 'Set row security on orders in production (UPDATE, DELETE)')).toBe('Set row security on orders in production (UPDATE, DELETE)')
+  expect(approvalTitle('deploy_function_code', 'Deploy function notify-owner to production')).toBe('Deploy function notify-owner to production')
+  expect(approvalTitle('generate_function', 'Create function greet in production (on_signup), its code written by Backenly\'s model'))
+    .toBe('Create function greet in production (on_signup), its code written by Backenly\'s model')
+})
+
 it('names the tool only for a call it has no verb for', () => {
   expect(approvalTitle('something_new', '`something_new`')).toBe('Run something_new on `something_new`')
 })

@@ -2148,6 +2148,7 @@ model WorkspaceBranch {
   project      Project                    @relation(fields: [projectId], references: [id], onDelete: Cascade)
   apiKeys      ApiKey[]
   migrations   WorkspaceBranchMigration[]
+  steps        WorkspaceBranchStep[]
 
   @@index([projectId, name])
   @@index([schemaName])
@@ -2169,6 +2170,41 @@ model WorkspaceBranchMigration {
 
   @@unique([branchId, seq])
   @@map("workspace_branch_migrations")
+}
+
+// A change other than schema, staged on a preview branch for its merge: row
+// security that set_rls or add_rls installed on the branch, or function code
+// that deploy_code checked and kept here (functions do not run on a branch).
+// A merge replays them after the branch's schema statements, row security
+// first and then functions, each in the order staged, inside the merge's one
+// governed change. An approved merge is pinned to every step's digest, so a
+// step staged after a person read the request refuses with MERGE_STALE
+// (lib/branches/staged-steps.ts). Rows are write-once: a trigger the migration
+// installs refuses an UPDATE.
+model WorkspaceBranchStep {
+  id       String          @id @default(uuid())
+  branchId String
+  seq      Int
+  // rls | function
+  kind     String
+  // The brain tool the merge replays: set_rls, add_rls or deploy_function_code.
+  tool     String
+  // The exact arguments the merge replays, branchId left out.
+  args     Json
+  // What the merge's approval card lists for it: the rules, or the function's
+  // name, trigger, code digest and size.
+  shown    Json
+  // sha256 of the tool and its arguments: what an approved merge is pinned to.
+  digest   String
+  // Who staged it: the person on whose authority, and the agent's key or
+  // connection when an agent did.
+  stagedBy String
+  apiKeyId String?
+  stagedAt DateTime        @default(now())
+  branch   WorkspaceBranch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@unique([branchId, seq])
+  @@map("workspace_branch_steps")
 }
 
 // One governed change to a project's production backend: the checkpoint taken

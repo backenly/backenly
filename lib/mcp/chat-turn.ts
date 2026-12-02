@@ -104,6 +104,8 @@ export async function executeRun(
         // brain's gate and queued for the Review Queue below, never confirmed
         // by message.
         door: 'mcp',
+        // Recorded with what the turn stages on a preview branch.
+        apiKeyId: ctx.caller.keyId,
         // ── Verification is budgeted, not hoped for ─────────────────────────
         //
         // The brain stops taking new steps while a verification reserve remains
@@ -282,7 +284,7 @@ export async function turnBody(
     (escalated && branchMerge
       ? `${result.summary}\n\n⏸ The merge of preview branch "${result.branchBuild!.branch}" into production needs a ` +
         `person's approval and is waiting in the project's Review Queue (Autonomy page), listing exactly the ` +
-        `statements it will apply. Poll \`check_approval\` with id "${approval!.id}" until the status is executed, ` +
+        `statements${result.branchBuild!.staged?.length ? ' and row security' : ''} it will apply. Poll \`check_approval\` with id "${approval!.id}" until the status is executed, ` +
         `rejected or expired. Production has not changed yet.`
       : escalated
       ? `${result.summary}\n\n⏸ This operation needs a human's approval, so Backenly did not run it. ` +

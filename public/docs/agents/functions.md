@@ -15,7 +15,7 @@ Call as `functions { action: "<action>", … }`.
 | Action | What it does | Needs | Read-only key | Approval |
 | --- | --- | --- | --- | --- |
 | `create` | a function from a plain-English spec, fired by sign-up, a table event, HTTP or manually | `name`, `description`, `trigger` | no | no |
-| `deploy_code` | your own source: a route module for trigger http, a ctx sandbox body for every other trigger; replaces the code of a function with the same name | `name`, `code`, `trigger` | no | no |
+| `deploy_code` | your own source: a route module for trigger http, a ctx sandbox body for every other trigger; replaces the code of a function with the same name; with branchId, checked and staged for that preview branch's merge instead of deployed | `name`, `code`, `trigger` | no | no |
 | `list` | every function with its trigger and on/off state | nothing | yes | no |
 | `get` | one function in full: its code, trigger, endpoint, state and last error | nothing | yes | no |
 | `invoke` | run it once now and get its answer, return value and log lines; a failure is reported, never auto-repaired | nothing | no | no |
@@ -88,6 +88,14 @@ It runs in an isolated worker with no `process`, no `require`, no dynamic `impor
 - a row trigger's `table` exists in this project.
 
 The name is lowercased to kebab-case, because it is a URL path segment, and the receipt says when it changed. Deploying a name that exists replaces that function's code, and the change history keeps the code it replaced. The receipt names that change in `change` and carries `codeSha256` and `previousCodeSha256`. Restoring the change in History brings the earlier code back; an agent asks with `deploy { action: "revert_change", changeId }`, which a person approves. A function someone switched off stays off. The receipt never echoes the code.
+
+### On a preview branch
+
+With `branchId`, `deploy_code` runs the same checks, looks for a row trigger's `table` on that branch (it may be a table only the branch has so far), and stages the code for the branch's merge instead of deploying it. Functions do not run on a branch: `/fn` with a branch key answers `BRANCH_SURFACE_UNAVAILABLE`. The receipt says it was staged, with `codeSha256` and `codeBytes`. The merge deploys it to production after the branch's schema and row security, as part of the same governed change, and its approval card lists the function by name, trigger, sha256 and size ([branches](https://backenly.com/docs/agents/branches.md)).
+
+### On a protected production
+
+On a project whose production is protected (the default for new Backenly Cloud projects), a `deploy_code` without a `branchId` does not deploy: it is checked as above, then waits for a person with its exact arguments (`status: "awaiting_approval"`, with an approval id to poll with `check_approval`), and approving deploys exactly the code you sent. A `create` waits the same way before Backenly's model writes anything; approving it has the model write the code then. A person deploying from the dashboard is not held.
 
 ## Running and reading runs
 

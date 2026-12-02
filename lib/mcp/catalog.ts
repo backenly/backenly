@@ -223,7 +223,9 @@ const MCP_TEXT: Record<string, { description: string; args: Record<string, strin
       'predicate may use this table\'s columns, backenly_jwt_claim(\'sub\') (the end-user\'s id), comparisons, ' +
       'AND/OR/NOT, IN, IS NULL, casts and pure functions, and reach a parent row only via EXISTS (SELECT 1 FROM parent ' +
       'p WHERE p.id = this_table.parent_id AND …), which may nest the same form, three deep. USING: rows a command ' +
-      'may target; CHECK: rows it may produce. Give CHECK whenever writing is narrower than reading. ' +
+      'may target; CHECK: rows it may produce. Give CHECK whenever writing is narrower than reading. With branchId ' +
+      'the rules go on that preview branch only, where its preview endpoint enforces them, and are staged for its ' +
+      'merge; on a protected production a call without one waits for a person (status "awaiting_approval"). ' +
       `${docsPointer('database')}`,
     args: {
       tableName: 'The table.',
@@ -234,6 +236,7 @@ const MCP_TEXT: Record<string, { description: string; args: Record<string, strin
         'rewrite its owner column to themselves.',
       delete: 'DELETE rule: { using }.',
       role: 'authenticated (default) or anon. With anon, select only: a signed-out caller never writes.',
+      branchId: 'A preview branch id: install the rules there and stage them for its merge, not production.',
     },
   },
 }
@@ -769,14 +772,15 @@ export function buildDispatchable(): McpToolDescriptor[] {
     tier: 'build',
     description:
       'Preview branches: a copy of this project\'s schema to build and test a change on while production keeps ' +
-      'serving. It starts EMPTY unless includeData. Change it with apply_migration { sql, branchId }. ' +
+      'serving. It starts EMPTY unless includeData. Change it with apply_migration { sql, branchId }; stage row ' +
+      'security with set_rls { …, branchId } and function code with functions deploy_code { …, branchId }. ' +
       `${docsPointer('branches')}\n` +
       'Required arguments in parentheses:\n' +
       '- create (name): kebab-case; at most 5 active\n' +
       '- connect (branchId): a preview key\n' +
       '- diff (branchId): what a merge would replay\n' +
-      '- merge (branchId): replays its migrations onto production; refused while production changed a table they ' +
-      'touch [waits for approval]\n' +
+      '- merge (branchId): replays its migrations, then its staged row security and functions, onto production as ' +
+      'one change; refused while production changed a table they touch [waits for approval]\n' +
       '- discard (branchId): drops the branch, its rows and keys at once; no approval, no undo',
     inputSchema: {
       type: 'object',

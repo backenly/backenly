@@ -38,6 +38,7 @@ const ROOT = process.cwd()
 const INTERNAL: Record<string, Record<string, string>> = {
   merge_branch: {
     approvedMigrations: 'the statements a person approved, frozen when the merge was parked (lib/branches/merge-request.ts)',
+    approvedSteps: 'the digests of the staged row security and functions a person approved, frozen with the statements (lib/branches/merge-request.ts)',
   },
   revert_schema_change: {
     acknowledged: 'what a person approved, measured by Backenly when the restore was parked; the parked call carries nothing the agent sent',

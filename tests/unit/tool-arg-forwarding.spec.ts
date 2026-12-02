@@ -96,6 +96,12 @@ const TRANSFORMS: Record<string, Record<string, string>> = {
     kind: 'selects the actionType and the field mappings',
     tableName: 'becomes sourceTable and part of the generated name',
   },
+  set_rls: {
+    // Not an executor parameter: dispatchTool reads it before the mapper runs,
+    // and a call that carries one is staged on that preview branch
+    // (lib/branches/staged-steps.ts), never mapped to this executor action.
+    branchId: 'read by dispatchTool, which stages the call on that preview branch instead',
+  },
   generate_function: {
     trigger: 'selects the function shape (http vs event-driven)',
     // The two branches take disjoint fields, and that is correct: `method` is

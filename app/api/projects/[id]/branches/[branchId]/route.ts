@@ -5,9 +5,12 @@ export const dynamic = 'force-dynamic'
  *
  * GET    /api/projects/[id]/branches/[branchId]        → what changed, the
  *                                                        migrations a merge
- *                                                        replays, conflicts
+ *                                                        replays, the row
+ *                                                        security and functions
+ *                                                        staged, conflicts
  * POST   /api/projects/[id]/branches/[branchId]        → merge (replays the
- *                                                        migrations onto main)
+ *                                                        migrations, then the
+ *                                                        staged steps, onto main)
  * DELETE /api/projects/[id]/branches/[branchId]        → discard (drops the clone)
  *
  * Explicit Extract<> casts throughout — this tsconfig doesn't narrow boolean
@@ -40,11 +43,16 @@ export const GET = withProjectAccess(async (req: NextRequest, { projectId }) => 
     return NextResponse.json({ success: false, error: fail.error }, { status: 404 })
   }
   const ok = result as Extract<typeof result, { ok: true }>
+  const { stepView } = await import('@/lib/branches/staged-steps')
   return NextResponse.json({
     success: true,
     branch: ok.branch,
     diff: ok.diff,
     migrations: ok.migrations,
+    // The row security and functions a merge applies after the statements, in
+    // that order: each rule as it will be installed, each function's code by
+    // its digest and size (never the code itself).
+    staged: ok.staged.map(stepView),
     conflicts: ok.conflicts,
     mainChanged: ok.mainChanged,
     recorded: ok.recorded,
@@ -65,10 +73,17 @@ export const POST = withProjectAccess(async (req: NextRequest, { user, projectId
     )
   }
 
-  const result = await mergeBranch(projectId, user.userId, branchIdFrom(req))
+  // What the confirm listed, when it sends it: the merge then runs exactly that
+  // or refuses with MERGE_STALE, as an approved agent request does. Without a
+  // pin it runs the branch as it is now.
+  const body = (await Promise.resolve().then(() => req.json()).catch(() => null)) as { approvedMigrations?: unknown; approvedSteps?: unknown } | null
+  const strings = (v: unknown) => (Array.isArray(v) && v.every((s) => typeof s === 'string') ? (v as string[]) : undefined)
+  const approvedMigrations = strings(body?.approvedMigrations)
+  const approvedSteps = strings(body?.approvedSteps)
+  const result = await mergeBranch(projectId, user.userId, branchIdFrom(req), approvedMigrations, approvedSteps)
   if (!result.ok) {
     const fail = result as { ok: false; error: string; code?: string; applied?: string[]; remaining?: string[] }
-    const status = fail.code === 'MERGE_CONFLICT' ? 409 : fail.code === 'MERGE_FAILED' ? 400 : 404
+    const status = fail.code === 'MERGE_CONFLICT' || fail.code === 'MERGE_STALE' ? 409 : fail.code === 'MERGE_FAILED' ? 400 : 404
     return NextResponse.json(
       { success: false, error: fail.error, code: fail.code, applied: fail.applied ?? [], remaining: fail.remaining ?? [] },
       { status },

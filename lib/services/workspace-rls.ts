@@ -304,6 +304,26 @@ const CLAUSES: Record<RlsCommand, { using: boolean; check: boolean }> = {
 }
 
 /**
+ * The USING and WITH CHECK one command's rule installs, as the caller wrote
+ * them and before validation: what a merge's approval card lists for a staged
+ * set_rls (lib/branches/staged-steps.ts). Resolved as resolveCustomCommands
+ * resolves a command named in `commands`: a bare string is the rule for
+ * whichever clause the command has, and an UPDATE without `check` writes with
+ * its `using`.
+ */
+export function commandClauses(
+  command: RlsCommand,
+  value: string | CommandRule | undefined,
+): { using: string | null; check: string | null } {
+  const explicit = pickRule(value)
+  const clause = CLAUSES[command]
+  return {
+    using: clause.using ? explicit?.using ?? null : null,
+    check: clause.check ? explicit?.check ?? explicit?.using ?? null : null,
+  }
+}
+
+/**
  * Turn a caller's request into one independent rule PER COMMAND.
  *
  * ── Why `withCheck` governs USING and not only WITH CHECK ───────────────────
@@ -527,6 +547,62 @@ export interface PolicyInstallResult {
 }
 
 /**
+ * The validator a custom rule's predicates are checked with on `tableName`.
+ *
+ * ── Why the catalog is loaded before validating ──────────────────────────────
+ *
+ * A predicate may reach the parent table through `EXISTS (SELECT 1 FROM …)`,
+ * and that clause is only safe if the parent and every column it names are
+ * checked against the live schema. Without it the grammar refused SELECT
+ * outright, so the one genuinely two-table rule — a message belongs to the
+ * participants of its conversation — could not be written as a custom
+ * policy. Callers fell back to whatever single-column rule the templates
+ * could express, which is how a correct cross-table predicate turned into
+ * `sender_id = sub` and stayed that way through three attempts to restore it.
+ */
+async function customRuleValidator(
+  projectId: string,
+  schemaName: string,
+  tableName: string,
+): Promise<(expr: string) => PredicateCheck> {
+  const { validateBooleanExpression } = await import('@/lib/db/sql-expression')
+  const existsCtx = await loadExistsContext(projectId, schemaName, tableName)
+  return (expr: string) => {
+    const r = validateBooleanExpression(expr, { requireColumn: false, exists: existsCtx })
+    return r.kind === 'ok'
+      ? ({ ok: true, expression: r.expression } as const)
+      : ({
+          ok: false,
+          reason:
+            `${r.reason} ${r.hint} Write it against this table's columns, using ` +
+            `backenly_jwt_claim('sub') for the calling end-user's id — e.g. ` +
+            `"owner_id::text = backenly_jwt_claim('sub') OR is_public". ` +
+            `To depend on a parent row, use ` +
+            `"EXISTS (SELECT 1 FROM parent p WHERE p.id = ${tableName}.parent_id AND …)", ` +
+            `whose WHERE may hold another EXISTS of the same form.`,
+        } as const)
+  }
+}
+
+/**
+ * Whether set_rls's rules for `tableName` would be accepted as the table is
+ * now, without installing anything: the predicate grammar, EXISTS checked
+ * against the live schema, and the guards resolveCustomCommands applies. A
+ * call parked for a person on a protected production is checked with it
+ * (lib/branches/live-change-request.ts), so nobody is asked to approve rules
+ * the installer would refuse; the installer checks them again when it runs.
+ */
+export async function checkCustomRules(
+  projectId: string,
+  config: Pick<PolicyConfig, 'tableName' | 'using' | 'withCheck' | 'commands'>,
+  target: RlsTarget = {},
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const schemaName = target.schemaName ?? `workspace_${projectId}`
+  const plan = resolveCustomCommands(config, await customRuleValidator(projectId, schemaName, config.tableName))
+  return plan.kind === 'refused' ? { ok: false, reason: (plan as { reason: string }).reason } : { ok: true }
+}
+
+/**
  * Enable RLS on a workspace table and install the policy.
  */
 export async function applyPermissionPolicy(
@@ -615,41 +691,11 @@ async function installPermissionPolicy(
 
   // ── The custom escape hatch ────────────────────────────────────────────────
   if (template === 'custom') {
-    const { validateBooleanExpression } = await import('@/lib/db/sql-expression')
-
-    // ── Why the catalog is loaded before validating ──────────────────────────
-    //
-    // A predicate may reach the parent table through `EXISTS (SELECT 1 FROM …)`,
-    // and that clause is only safe if the parent and every column it names are
-    // checked against the live schema. Without it the grammar refused SELECT
-    // outright, so the one genuinely two-table rule — a message belongs to the
-    // participants of its conversation — could not be written as a custom
-    // policy. Callers fell back to whatever single-column rule the templates
-    // could express, which is how a correct cross-table predicate turned into
-    // `sender_id = sub` and stayed that way through three attempts to restore it.
-    const existsCtx = await loadExistsContext(projectId, schemaName, tableName)
-
-    const validate = (expr: string) => {
-      const r = validateBooleanExpression(expr, { requireColumn: false, exists: existsCtx })
-      return r.kind === 'ok'
-        ? ({ ok: true, expression: r.expression } as const)
-        : ({
-            ok: false,
-            reason:
-              `${r.reason} ${r.hint} Write it against this table's columns, using ` +
-              `backenly_jwt_claim('sub') for the calling end-user's id — e.g. ` +
-              `"owner_id::text = backenly_jwt_claim('sub') OR is_public". ` +
-              `To depend on a parent row, use ` +
-              `"EXISTS (SELECT 1 FROM parent p WHERE p.id = ${tableName}.parent_id AND …)", ` +
-              `whose WHERE may hold another EXISTS of the same form.`,
-          } as const)
-    }
-
-    const plan = resolveCustomCommands(config, validate)
+    const plan = resolveCustomCommands(config, await customRuleValidator(projectId, schemaName, tableName))
     if (plan.kind === 'refused') {
       return { success: false, message: `No policy was changed on "${tableName}". ${plan.reason}` }
     }
-    return installCustomPolicySet(projectId, tableName, schemaName, plan, role)
+    return installCustomPolicySet(projectId, tableName, schemaName, plan, role, branchMode)
   }
 
   // ── teams: the three tables enable_teams creates, as one model ─────────────
@@ -1485,6 +1531,13 @@ async function installCustomPolicySet(
   schemaName: string,
   requested: Extract<CustomPolicyPlan, { kind: 'ok' }>,
   role: string,
+  /**
+   * A preview branch's table (RlsTarget): its rules live only in the branch's
+   * catalog, so main's policy records are left as they are, as the template
+   * path leaves them. Written, they would describe production's table with
+   * rules only the branch has.
+   */
+  branchMode = false,
 ): Promise<{ success: boolean; message: string }> {
   let plan = requested
   const preState = await readRlsState(projectId, schemaName, tableName)
@@ -1582,7 +1635,7 @@ async function installCustomPolicySet(
       )
     }
 
-    await recordCustomPolicyMetadata(projectId, tableName, plan.rules, role, plan.scoped)
+    if (!branchMode) await recordCustomPolicyMetadata(projectId, tableName, plan.rules, role, plan.scoped)
 
     // ── The message describes the LIVE set, not the request ──────────────────
     const lines: string[] = [

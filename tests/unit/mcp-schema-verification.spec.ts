@@ -64,6 +64,8 @@ jest.mock('@/lib/branches/protection', () => ({
   GATED_SCHEMA_TOOLS: new Set(['add_column']),
   isProductionProtected: async () => false,
   branchRequired: jest.fn(),
+  // Unprotected here, so no access rule or function code waits for a person.
+  liveChangeWaits: async () => false,
 }))
 
 const { dispatchTool } = require('@/lib/ai/brain/tools') as typeof import('@/lib/ai/brain/tools')
