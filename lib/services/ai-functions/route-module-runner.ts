@@ -278,7 +278,7 @@ type LiveSessions = Map<string, Promise<EndUserIdentity | 'blocked' | null>>
  * counts as active this month: only the caller's own session does.
  *
  * The resolver accepts a session whose revocation or blocked status cannot be
- * read, and logs that, as every data door does; that file explains the trade.
+ * read, as the data doors do, and logs it; that file explains the trade.
  * A failure before those reads (the project, its secret or its database
  * cannot be reached) is no session here, logged so a function's 401s during
  * an outage can be traced.
