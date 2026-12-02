@@ -118,12 +118,28 @@ export async function ensureStorageObjectsTable(db: WorkspaceRawClient, projectI
   await db.$executeRawUnsafe(`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`)
   await db.$executeRawUnsafe(`REVOKE ALL ON ${table} FROM PUBLIC`)
   // The project's own functions read it and lock its rows as the owner role.
+  // Row-level security is on, so the grant alone is not enough: the owner role
+  // passes it while it owns the table, which the direct-access sync arranges
+  // for every table that exists when it runs, but a table made after the sync
+  // (the first upload after the read-write login was armed) belongs to the
+  // platform until the next one, and showed the owner role no rows. The two
+  // policies admit that role, and only it: the API roles have no grant.
   const owner = directAccessRoleNames(projectId).owner
+  const tableLiteral = table.replace(/'/g, "''")
+  const schemaLiteral = schema.replace(/'/g, "''")
   await db
     .$executeRawUnsafe(
       `DO $$ BEGIN
          IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${owner}') THEN
-           EXECUTE format('GRANT SELECT, UPDATE (metadata) ON %s TO %I', '${table.replace(/'/g, "''")}', '${owner}');
+           EXECUTE format('GRANT SELECT, UPDATE (metadata) ON %s TO %I', '${tableLiteral}', '${owner}');
+           IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = '${schemaLiteral}'
+                            AND tablename = '${STORAGE_OBJECTS_TABLE}' AND policyname = 'storage_objects_owner_reads') THEN
+             EXECUTE format('CREATE POLICY storage_objects_owner_reads ON %s FOR SELECT TO %I USING (true)', '${tableLiteral}', '${owner}');
+           END IF;
+           IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = '${schemaLiteral}'
+                            AND tablename = '${STORAGE_OBJECTS_TABLE}' AND policyname = 'storage_objects_owner_updates') THEN
+             EXECUTE format('CREATE POLICY storage_objects_owner_updates ON %s FOR UPDATE TO %I USING (true) WITH CHECK (true)', '${tableLiteral}', '${owner}');
+           END IF;
          END IF;
        END $$`,
     )

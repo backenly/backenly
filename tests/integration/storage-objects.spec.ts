@@ -33,6 +33,7 @@ import jwt from 'jsonwebtoken'
 import { prisma } from '@/lib/db/prisma'
 import { hashApiKey } from '@/server/lib/end-user-identity'
 import { clearStorageObjectsCache, reconcileStorageObjects } from '@/lib/storage/object-metadata'
+import { directAccessRoleNames } from '@/lib/services/direct-access'
 
 jest.setTimeout(120_000)
 
@@ -181,6 +182,8 @@ afterEach(() => {
 afterAll(async () => {
   for (const id of [projectId, customerProjectId]) {
     await prisma.$executeRawUnsafe(`DROP SCHEMA IF EXISTS "workspace_${id}" CASCADE`).catch(() => {})
+    // The owner role the lock test made, once nothing of the schema depends on it.
+    if (id) await prisma.$executeRawUnsafe(`DROP ROLE IF EXISTS "${directAccessRoleNames(id).owner}"`).catch(() => {})
     await prisma.storageFile.deleteMany({ where: { projectId: id } }).catch(() => {})
     await prisma.storageBucket.deleteMany({ where: { projectId: id } }).catch(() => {})
     await prisma.apiKey.deleteMany({ where: { projectId: id } }).catch(() => {})
@@ -374,8 +377,17 @@ describe('storage_objects, for a customer-managed project', () => {
     )
     expect(rls.on).toBe(true)
 
-    const stored = await upload({ project: customerProjectId, key: customerServiceKey, path: `lock-${randomBytes(4).toString('hex')}.txt` })
+    // The function runs as the project's owner role, as one created over the
+    // read-write login does after the direct-access sync, on a table the
+    // platform made: not as this suite's superuser, which row-level security
+    // never applies to and which hid that the owner role saw no rows.
     const schema = `workspace_${customerProjectId}`
+    const owner = directAccessRoleNames(customerProjectId).owner
+    await prisma.$executeRawUnsafe(`DO $$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${owner}') THEN CREATE ROLE "${owner}" NOLOGIN; END IF;
+    END $$`)
+    await prisma.$executeRawUnsafe(`GRANT USAGE ON SCHEMA "${schema}" TO "${owner}"`)
+    const stored = await upload({ project: customerProjectId, key: customerServiceKey, path: `lock-${randomBytes(4).toString('hex')}.txt` })
     await prisma.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION "${schema}".publish_object(p_id uuid) RETURNS text
       LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, "${schema}" AS $$
       DECLARE found_path text;
@@ -383,12 +395,27 @@ describe('storage_objects, for a customer-managed project', () => {
         SELECT path INTO found_path FROM storage_objects WHERE id = p_id AND deleted_at IS NULL FOR UPDATE;
         IF found_path IS NULL THEN RAISE EXCEPTION 'no such object' USING ERRCODE = 'P0002'; END IF;
         UPDATE storage_objects SET metadata = metadata || '{"published": true}'::jsonb WHERE id = p_id;
-        RETURN found_path;
+        RETURN found_path || ' as ' || current_user;
       END $$`)
+    await prisma.$executeRawUnsafe(`ALTER FUNCTION "${schema}".publish_object(uuid) OWNER TO "${owner}"`)
+    const [tableOwner] = await prisma.$queryRawUnsafe<Array<{ owner: string }>>(
+      `SELECT pg_get_userbyid(relowner) AS owner FROM pg_class WHERE oid = to_regclass($1)`,
+      `"${schema}".storage_objects`,
+    )
+    expect(tableOwner.owner).not.toBe(owner)
     const [published] = await prisma.$queryRawUnsafe<Array<{ path: string }>>(`SELECT "${schema}".publish_object($1::uuid) AS path`, stored.body.data.id)
-    expect(published.path).toMatch(/^lock-/)
+    expect(published.path).toMatch(new RegExp(`^lock-.* as ${owner}$`))
     const [meta] = await prisma.$queryRawUnsafe<Array<{ metadata: any }>>(`SELECT metadata FROM "${schema}".storage_objects WHERE id = $1::uuid`, stored.body.data.id)
     expect(meta.metadata).toMatchObject({ published: true })
+    // The policies admit the owner role and nobody else.
+    const policies = await prisma.$queryRawUnsafe<Array<{ policyname: string; roles: string[] }>>(
+      `SELECT policyname, roles::text[] AS roles FROM pg_policies WHERE schemaname = $1 AND tablename = 'storage_objects' ORDER BY policyname`,
+      schema,
+    )
+    expect(policies).toEqual([
+      { policyname: 'storage_objects_owner_reads', roles: [owner] },
+      { policyname: 'storage_objects_owner_updates', roles: [owner] },
+    ])
   })
 
   it('is not kept for a project Backenly manages', async () => {

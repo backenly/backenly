@@ -52,7 +52,7 @@ Relative to `https://backenly.com/api/v1/{projectId}`:
 
 A bucket whose overwrite rule is `deny` treats every upload as `exact`, on every one of these paths.
 
-A project whose security its own migrations manage also keeps a record of every file in its own schema, `storage_objects` (`id`, `bucket_id`, `bucket_name`, `path`, `size`, `mime_type`, `checksum_sha256`, `etag`, `version`, `uploaded_by`, `created_at`, `updated_at`, `deleted_at`, `metadata`), written before an upload reports success, updated on delete and restore, removed with the file, and reconciled with Backenly's own records by the daily storage sweep. It has row-level security on and no policies; the project's owner role may read it and lock a row (`SELECT … FOR UPDATE` in a function that publishes a file).
+A project whose security its own migrations manage also keeps a record of every file in its own schema, `storage_objects` (`id`, `bucket_id`, `bucket_name`, `path`, `size`, `mime_type`, `checksum_sha256`, `etag`, `version`, `uploaded_by`, `created_at`, `updated_at`, `deleted_at`, `metadata`), written before an upload reports success, updated on delete and restore, removed with the file, and reconciled with Backenly's own records by the daily storage sweep. It has row-level security on and is closed to the API roles; the project's owner role, which owns the functions you create over the read-write connection, may read it and lock a row (`SELECT … FOR UPDATE` in a `SECURITY DEFINER` function that publishes a file) and change a row's `metadata`.
 
 Patterns:
 
