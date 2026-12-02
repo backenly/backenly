@@ -39,8 +39,11 @@ test('every helper refuses with the one error that says where it runs and how to
   await assert.rejects(local.asCaller(null, () => 1), isNotConfigured)
 })
 
+// Names Node adds to a CommonJS module's namespace ('module.exports' on Node 24), not exports of this one.
+const INTEROP = new Set(['default', '__esModule', 'module.exports'])
+
 test('it exports what the runtime hands a route module, with the Web classes as the globals', () => {
-  const exported = Object.keys(functions).filter((name) => name !== 'default' && name !== '__esModule')
+  const exported = Object.keys(functions).filter((name) => !INTEROP.has(name))
   assert.deepEqual(exported.sort(), ['Headers', 'Request', 'Response', 'asService', 'createSession', 'db', 'isAdminRequest', 'verifyToken'])
   assert.equal(functions.Response, globalThis.Response)
   assert.equal(functions.Request, globalThis.Request)
