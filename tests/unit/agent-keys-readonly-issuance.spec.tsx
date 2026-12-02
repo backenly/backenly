@@ -106,6 +106,8 @@ it('with no agent yet, Generate key names the key after the chosen agent', async
   listedKeys = []
   render(<AgentKeysPanel projectId="p1" />)
   await act(async () => {})
+  // Claude Code leads with its browser sign-in, which makes no key: a key form first.
+  fireEvent.click(screen.getByRole('radio', { name: 'Local' }))
   fireEvent.click(screen.getByRole('button', { name: 'Generate key' }))
   await act(async () => {})
   expect(posted[0]).toMatchObject({ label: 'Claude Code', readOnly: false })

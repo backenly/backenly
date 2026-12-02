@@ -20,9 +20,11 @@
  * (AgentSetup.tsx), replacing "Generate key", the old "New key" dialog and
  * the reveal box, which all made the same request.
  *
- * With no agent yet the tab is the setup itself (AgentSetup), and it stays the
- * setup until the new key's first call, even though the key now exists, so
- * the command does not vanish the moment it is made.
+ * With no agent yet the tab is the setup itself (AgentSetup), leading with
+ * Claude Code's browser sign-in. A key made there keeps the setup up until the
+ * key's first call, even though the key now exists, so the command does not
+ * vanish the moment it is made; a sign-in makes its own row when approved, and
+ * the list is fetched when the agent connects.
  *
  * Creating and revoking keys is ADMIN (mcp/keys). Everyone else reads the list
  * and one sentence saying who can change it.
@@ -278,6 +280,8 @@ export function AgentKeysPanel({ projectId, refreshSignal = 0 }: { projectId: st
               void fetchAll()
             }}
             onTested={() => setSetupTested(true)}
+            // A browser sign-in makes its own row when approved: fetch it, so the tab moves on to the list.
+            onConnected={() => void fetchAll()}
           />
         </Section>
       )

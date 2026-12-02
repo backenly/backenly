@@ -48,7 +48,12 @@ export async function resolveEndUserFromToken(
   projectId: string,
   rawTokenInput: string | undefined,
   branch: EndUserBranch | null = null,
-  caller: { carriesProbeToken?: boolean } = {},
+  /**
+   * countActivity: false checks a session without counting its user active
+   * this month, for a token that is not the caller's own (a function's
+   * verifyToken reads every session a request carries, lib/services/ai-functions/route-module-runner.ts).
+   */
+  caller: { carriesProbeToken?: boolean; countActivity?: boolean } = {},
 ): Promise<EndUserIdentity | 'blocked' | null> {
   if (!rawTokenInput) return null
   const rawToken = bareToken(rawTokenInput)
@@ -133,7 +138,7 @@ export async function resolveEndUserFromToken(
   // An authenticated data request is use: count the end user active this month
   // (throttled to one write a day, never blocks). A preview branch's test users
   // are not the month's active users.
-  if (!branch) {
+  if (!branch && caller.countActivity !== false) {
     const email = typeof payload.email === 'string' ? payload.email : null
     // Backenly's signed probe using its own check account is not the month's
     // active user (lib/security/platform-probe.ts); everyone else is.

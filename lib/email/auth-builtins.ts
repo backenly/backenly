@@ -43,26 +43,39 @@ function esc(text: string): string {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 }
 
+/**
+ * The frame of every built-in: the app's own name over a white card, in the
+ * neutral, light style most apps' mail has, since the reader is the app's user
+ * and the app, not Backenly, is who they know. Tables and inline styles, so it
+ * survives the mail clients that drop a <style> block, and a button made of a
+ * padded link, so it still works with images off. Values are only ever placed
+ * through `esc`, which is what makes rendering the editor's template with a
+ * send's values give that send's email.
+ */
+const FONT = "-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif"
+
 function shell(appName: string, heading: string, body: string, ctaText: string, ctaUrl: string, footer: string): string {
-  return `
-    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; max-width: 480px; margin: 0 auto; padding: 32px 24px; background: #0e0f13; color: #f0f0f5; border-radius: 16px;">
-      <p style="color: #8b5cf6; font-weight: 700; font-size: 13px; letter-spacing: 0.08em; text-transform: uppercase; margin: 0 0 16px;">${esc(appName)}</p>
-      <h1 style="font-size: 22px; font-weight: 800; margin: 0 0 8px; color: #ffffff;">${heading}</h1>
-      <p style="color: #9ca3af; margin: 0 0 24px; font-size: 15px;">${body}</p>
-      <a href="${esc(ctaUrl)}" style="display: inline-block; background: #8b5cf6; color: #ffffff; font-weight: 700; font-size: 15px; text-decoration: none; padding: 12px 28px; border-radius: 12px; margin-bottom: 24px;">${ctaText}</a>
-      <p style="color: #6b7280; font-size: 13px; margin: 0;">
-        ${footer}
-        <br/><br/>
-        Or copy this URL into your browser:<br/>
-        <span style="color: #a78bfa; word-break: break-all;">${esc(ctaUrl)}</span>
-      </p>
-    </div>
-  `
+  return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f4f4f5" style="background-color:#f4f4f5;">
+<tr><td align="center" style="padding:40px 16px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#ffffff" style="max-width:520px;background-color:#ffffff;border:1px solid #e4e4e7;border-radius:12px;border-collapse:separate;">
+<tr><td style="padding:36px 36px 32px;font-family:${FONT};">
+<p style="margin:0;font-family:${FONT};font-size:15px;line-height:22px;font-weight:600;color:#09090b;">${esc(appName)}</p>
+<h1 style="margin:28px 0 0;font-family:${FONT};font-size:22px;line-height:30px;font-weight:600;letter-spacing:-0.01em;color:#09090b;">${heading}</h1>
+<p style="margin:12px 0 0;font-family:${FONT};font-size:15px;line-height:24px;color:#52525b;">${body}</p>
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:28px 0 0;border-collapse:separate;"><tr>
+<td align="center" bgcolor="#18181b" style="border-radius:8px;background-color:#18181b;"><a href="${esc(ctaUrl)}" target="_blank" style="display:inline-block;padding:12px 22px;font-family:${FONT};font-size:15px;line-height:20px;font-weight:600;color:#ffffff;text-decoration:none;border-radius:8px;">${ctaText}</a></td>
+</tr></table>
+<p style="margin:28px 0 0;padding:20px 0 0;border-top:1px solid #e4e4e7;font-family:${FONT};font-size:13px;line-height:20px;color:#71717a;">${footer}</p>
+<p style="margin:12px 0 0;font-family:${FONT};font-size:13px;line-height:20px;color:#71717a;">If the button doesn’t work, paste this link into your browser:<br><a href="${esc(ctaUrl)}" target="_blank" style="color:#52525b;text-decoration:underline;word-break:break-all;">${esc(ctaUrl)}</a></p>
+</td></tr>
+</table>
+</td></tr>
+</table>`
 }
 
 /** One kind's built-in subject and body, for these values. */
 export function builtInAuthEmail(kind: TemplateKind, v: AuthEmailValues): BuiltInAuthEmail {
-  const strong = (text: string) => `<strong style="color:#e5e7eb;">${esc(text)}</strong>`
+  const strong = (text: string) => `<strong style="font-weight:600;color:#18181b;">${esc(text)}</strong>`
   switch (kind) {
     case 'verification':
       return {
@@ -70,10 +83,10 @@ export function builtInAuthEmail(kind: TemplateKind, v: AuthEmailValues): BuiltI
         bodyHtml: shell(
           v.appName,
           'Verify your email',
-          `Confirm ${strong(v.email)} to finish setting up your ${esc(v.appName)} account. This link expires in ${strong(v.expiry)}.`,
+          `Confirm ${strong(v.email)} to finish setting up your ${esc(v.appName)} account. The link expires in ${strong(v.expiry)}.`,
           'Verify email',
           v.ctaUrl,
-          `If you didn't create a ${esc(v.appName)} account, you can safely ignore this email.`,
+          `If you didn’t create a ${esc(v.appName)} account, you can ignore this email.`,
         ),
       }
     case 'magic_link':
@@ -82,10 +95,10 @@ export function builtInAuthEmail(kind: TemplateKind, v: AuthEmailValues): BuiltI
         bodyHtml: shell(
           v.appName,
           `Sign in to ${esc(v.appName)}`,
-          `Click the button below to sign in as ${strong(v.email)}. This link can be used once and expires in ${strong(v.expiry)}.`,
+          `Use the button below to sign in as ${strong(v.email)}. The link works once and expires in ${strong(v.expiry)}.`,
           'Sign in',
           v.ctaUrl,
-          `If you didn't request this link, you can safely ignore this email — no one can sign in without it.`,
+          `If you didn’t ask for this link, you can ignore this email. Nobody can sign in without it.`,
         ),
       }
     case 'password_reset':
@@ -94,10 +107,10 @@ export function builtInAuthEmail(kind: TemplateKind, v: AuthEmailValues): BuiltI
         bodyHtml: shell(
           v.appName,
           'Reset your password',
-          `We received a request to reset the password for your ${esc(v.appName)} account (${strong(v.email)}). This link expires in ${strong(v.expiry)}.`,
+          `Someone asked to reset the password for your ${esc(v.appName)} account, ${strong(v.email)}. Use the button below to choose a new one. The link expires in ${strong(v.expiry)}.`,
           'Reset password',
           v.ctaUrl,
-          `If you didn't request a password reset, you can safely ignore this email — your password won't change.`,
+          `If you didn’t ask to reset your password, you can ignore this email. Your password won’t change.`,
         ),
       }
   }
