@@ -2999,7 +2999,9 @@ async function resolveDependencies(
         where: { projectId, name: tableName }
       })
       
-      if (!table) {
+      // Never for a call that may change only the endpoints it registers: it
+      // records an existing table and creates none (executeGenerateAPI).
+      if (!table && !generateApiRegistryOnly(action.params)) {
         console.log(`🤖 [Auto-Repair] Table "${tableName}" missing - adding CREATE_TABLE`)
         actions.push({
           action: 'CREATE_TABLE',
@@ -4994,6 +4996,9 @@ async function executeCreateTable(
     }
 
     // ── Domain endpoint generation ────────────────────────────────────────────
+    // Pinned by a merge a person approved: exactly the endpoints its card listed.
+    const endpointsPinned = Array.isArray(params.approvedEndpoints)
+    let endpointsRefused: ExecutionResult | null = null
     // The table's CRUD surface needs no registration step: under PostgREST the
     // `/db/{tableName}` is served from PostgREST's schema cache, which reloads
     // after DDL. The runtime retries requests that arrive during that reload.
@@ -5017,9 +5022,11 @@ async function executeCreateTable(
       if (!tableRow) {
         console.warn(`[AI Executor] Skipping domain endpoints for "${tableName}" — table metadata row missing`)
       } else {
-        const apiResult = await executeGenerateAPI({ tableName }, projectId, apiKey)
+        const apiResult = await executeGenerateAPI({ tableName, ...(endpointsPinned ? { approvedEndpoints: params.approvedEndpoints } : {}) }, projectId, apiKey)
         if (apiResult.success) {
           console.log(`🚀 [AI Executor] REST API live for "${tableName}"`)
+        } else if (endpointsPinned && apiResult.code === 'ENDPOINTS_CHANGED_SINCE_APPROVAL') {
+          endpointsRefused = apiResult
         } else {
           console.warn(`[AI Executor] Domain endpoint generation failed (non-fatal): ${apiResult.message}`)
         }
@@ -5028,6 +5035,20 @@ async function executeCreateTable(
       // Non-fatal — the table and its CRUD routes are served from the catalog
       // either way; only the domain endpoints are missing.
       console.warn(`[AI Executor] Domain endpoint generation failed (non-fatal):`, apiErr?.message)
+    }
+    // A merge a person approved pins the endpoints its card listed for this
+    // table (lib/branches/engine.ts). Registering anything else would run code
+    // nobody read: nothing was registered, and the call fails, so the merge
+    // stops and its change is restored.
+    if (endpointsRefused) {
+      return {
+        success: false,
+        message:
+          `Created "${tableName}", but registered none of the endpoints Backenly generates for it: they are not the ` +
+          `ones the approved merge listed, because the project changed since. ${endpointsRefused.message}`,
+        error: endpointsRefused.error ?? 'Generated endpoints changed since approval',
+        code: 'ENDPOINTS_CHANGED_SINCE_APPROVAL',
+      }
     }
 
     // ── Integration awareness: payment, email, video ──────────────────────────
@@ -5380,6 +5401,18 @@ async function executeCreateJunctionTable(
 }
 
 /**
+ * Whether a GENERATE_API may change only the endpoints it registers: one a
+ * person approved from a card listing them (approvedEndpoints), or a coding
+ * agent's on a protected production (registryOnly, set by lib/ai/brain/tools.ts
+ * runExecutor from the door and the project, never from an argument). Such a
+ * call never creates its table, nor runs create_table on one production has
+ * that the registry does not: it records it in the registry and nothing else.
+ */
+function generateApiRegistryOnly(params: any): boolean {
+  return params?.registryOnly === true || Array.isArray(params?.approvedEndpoints)
+}
+
+/**
  * REAL BACKEND CALL: Generate API
  * DIRECT SERVICE CALL (bypasses HTTP layer)
  */
@@ -5398,7 +5431,26 @@ async function executeGenerateAPI(
       message: 'Table name is required',
     }
   }
-  
+
+  // A call a person approved from a card listing the endpoints it writes
+  // (lib/branches/live-change-request.ts) carries them, by name and code
+  // sha256. When the generator would now write anything else, the code is not
+  // what the person read, so nothing is registered.
+  if (Array.isArray(params.approvedEndpoints)) {
+    const { endpointPins, planDomainEndpoints } = await import('@/lib/services/domain-endpoints')
+    const now = endpointPins(await planDomainEndpoints(projectId, tableName))
+    if (now.join('\n') !== (params.approvedEndpoints as unknown[]).map(String).sort().join('\n')) {
+      return {
+        success: false,
+        message:
+          `No endpoint was registered for "${tableName}": the code Backenly would generate for it now is not what was ` +
+          `approved, because the project changed since. Ask for it again so a person reads what it would register now.`,
+        error: 'Generated endpoints changed since approval',
+        code: 'ENDPOINTS_CHANGED_SINCE_APPROVAL',
+      }
+    }
+  }
+
   try {
     const { prisma } = await import('@/lib/db')
 
@@ -5410,6 +5462,41 @@ async function executeGenerateAPI(
       },
     })
     
+    // A table the registry does not have, for a call that may change only the
+    // endpoints its card listed (generateApiRegistryOnly): recorded in the
+    // registry as it is, never created, and never given the rules, trigger,
+    // indexes or keys create_table adds. On a protected production an agent's
+    // generate_api, and one a person approved from an agent's card, came here
+    // for a table production has but the registry did not (the end-user users
+    // table, or one made in SQL) and ran create_table on it: rules inferred for
+    // it and, through the reconcile after it, for every table without any, an
+    // updatedAt trigger, none of it on the card.
+    if (!table && generateApiRegistryOnly(params)) {
+      const { getWorkspaceDatabaseNames } = await import('@/lib/services/databaseProvisioning')
+      const { productionHasTable } = await import('@/lib/branches/live-change-request')
+      if (!(await productionHasTable(projectId, tableName))) {
+        return {
+          success: false,
+          message: `There is no table "${tableName}" in production, so no endpoint was registered and nothing was created.`,
+          error: 'TABLE_NOT_FOUND',
+          code: 'TABLE_NOT_FOUND',
+        }
+      }
+      await prisma.table.createMany({
+        data: [{
+          projectId,
+          name: tableName,
+          schema: getWorkspaceDatabaseNames(projectId).postgresSchema,
+          description: `${tableName} table (recorded by generate_api)`,
+        }],
+        skipDuplicates: true,
+      })
+      table = await prisma.table.findFirst({ where: { projectId, name: tableName } })
+      if (!table) {
+        return { success: false, message: `"${tableName}" could not be recorded, so no endpoint was registered.`, error: 'Table not recorded' }
+      }
+    }
+
     // 🎯 FIX #1: Auto-create table if it doesn't exist
     if (!table) {
       console.log(`🤖 [AI Auto-Repair] Table "${tableName}" not found. Creating it now...`)
@@ -5468,9 +5555,10 @@ async function executeGenerateAPI(
     // OpenAI call) so they are fast and deterministic.
     // Registered in one place (lib/services/domain-endpoints.ts), because a
     // restore or reapply registers and removes them as well.
-    const _allProjectTables = await prisma.table.findMany({ where: { projectId }, select: { name: true } })
-      .then(rows => rows.map(r => r.name)).catch(() => [])
-    const { registerDomainEndpoints } = await import('@/lib/services/domain-endpoints')
+    // In one order every plan of them reads too (registryTables): some code
+    // the generator writes depends on it.
+    const { registerDomainEndpoints, registryTables } = await import('@/lib/services/domain-endpoints')
+    const _allProjectTables = await registryTables(projectId).catch(() => [] as string[])
     const domainEndpoints = await registerDomainEndpoints(projectId, tableName, _allProjectTables)
     if (domainEndpoints.length > 0) {
       console.log(`[AI Executor] 🎯 Registered ${domainEndpoints.length} domain endpoints for "${tableName}"`)
@@ -7572,7 +7660,9 @@ async function executeTriggerDeploy(params: any, projectId: string): Promise<Exe
     // returns the preview.
     const force = !!(params?.force || params?.confirmed)
     const { actorUserId, actorVia } = deployActor(params, project.userId)
-    const result = await goLive(projectId, actorUserId, { confirmedBy: actorVia, force })
+    // An agent's publish on a protected production (runExecutor sets it from the
+    // door and the project, never from an argument) changes no rule or function.
+    const result = await goLive(projectId, actorUserId, { confirmedBy: actorVia, force, ...(params?.rulesHeld === true ? { rulesHeld: true } : {}) })
 
     if (result.kind === 'error') {
       if (result.readinessReport) {
@@ -10565,9 +10655,11 @@ async function executeRenameColumn(params: any, projectId: string, target: Schem
  * would, so the branch's schema comes out exactly as main's will after the
  * merge replays the statement, but with the handler in branch mode (see
  * SchemaTarget): DDL into the branch schema, nothing keyed by the project.
+ * Row security staged on a branch (lib/branches/staged-steps.ts) comes here
+ * too, as SET_PERMISSION.
  *
- * Only the actions the parser emits are accepted. Anything else is refused
- * rather than run against main by the default path.
+ * Only the actions the parser emits, and SET_PERMISSION, are accepted.
+ * Anything else is refused rather than run against main by the default path.
  */
 export async function executeBranchSchemaAction(
   action: { action: string; params: any },
@@ -10592,6 +10684,9 @@ export async function executeBranchSchemaAction(
     case 'DROP_CONSTRAINT': return executeDropConstraint(action.params, projectId, target)
     case 'DROP_COLUMN':    return executeDropColumn(action.params, projectId, target)
     case 'ALTER_COLUMN_TYPE': return executeAlterColumnType(action.params, projectId, target)
+    // Row security staged for the merge (lib/branches/staged-steps.ts): the
+    // installer main's set_rls and add_rls use, into the branch's table.
+    case 'SET_PERMISSION': return executeSetPermission(action.params, projectId, target)
     default:
       return {
         success: false,
@@ -11366,7 +11461,9 @@ async function executeGetReadiness(params: any, projectId: string): Promise<Exec
     const recentOnly = params?.recentOnly === true
     const autoFix = params?.autoFix === true && !recentOnly
     const verification = recentOnly ? 'recent' : autoFix || params?.rerun === true ? 'fresh' : 'reuse'
-    const report = await scoreReadiness(projectId, { autoFix, verification })
+    // An agent's fix on a protected production leaves the rules for a person
+    // (`rulesHeld`, set by runExecutor from the door and the project).
+    const report = await scoreReadiness(projectId, { autoFix, verification, rulesHeld: params?.rulesHeld === true })
     const summary = formatReadinessReport(report)
 
     return {
@@ -11670,22 +11767,33 @@ async function executeRemoveSyncColumn(params: any, projectId: string): Promise<
 const SIGNED_OUT_ROLES = new Set(['anon', 'anonymous', 'public'])
 
 /**
- * SET_PERMISSION: Apply a Row-Level Security policy to a workspace table
+ * A SET_PERMISSION call as the policy installer takes it (PolicyConfig), or
+ * the executor's refusal of it before anything is installed: a template it
+ * does not have, a custom rule with no predicate, a write opened to signed-out
+ * callers, an ownership path the catalog does not have. Shared with the card
+ * Backenly builds for a parked add_rls (lib/branches/live-change-request.ts),
+ * so the card resolves a template from the very config the approved call
+ * installs.
  */
-async function executeSetPermission(params: any, projectId: string): Promise<ExecutionResult> {
+export async function setPermissionConfig(
+  params: any,
+  projectId: string,
+  branchSchema?: string,
+): Promise<{ ok: true; config: import('@/lib/services/workspace-rls').PolicyConfig } | { ok: false; refused: ExecutionResult }> {
   // Accept both naming conventions:
   //   AGENT_SYSTEM_PROMPT uses: { table, policy }
   //   build-runtime node-executor uses: { tableName, template }
   const tableName = params.tableName || params.table
   const template  = params.template  || params.policy
   const userIdColumn = params.userIdColumn
+  const refuse = (refused: ExecutionResult) => ({ ok: false as const, refused })
 
   if (!tableName || !template) {
-    return {
+    return refuse({
       success: false,
       message: 'table/tableName and policy/template are required',
       code: 'VALIDATION',
-    }
+    })
   }
 
   // `auto` reads the schema and picks; `party_rows` covers a table owned by TWO
@@ -11702,7 +11810,7 @@ async function executeSetPermission(params: any, projectId: string): Promise<Exe
     // A REFUSAL, not a fallback to `auto`. Silently resolving an unrecognised
     // template to "read the schema and pick" is what let three requests to
     // replace a policy report success while changing nothing (defect #3).
-    return {
+    return refuse({
       success: false,
       message:
         `Unknown RLS template "${template}" — no policy was applied to "${tableName}".\n` +
@@ -11711,7 +11819,7 @@ async function executeSetPermission(params: any, projectId: string): Promise<Exe
         `a boolean expression over this table's columns where backenly_jwt_claim('sub') is the calling ` +
         `end-user's id.`,
       code: 'UNKNOWN_TEMPLATE',
-    }
+    })
   }
 
   const hasCommands =
@@ -11721,7 +11829,7 @@ async function executeSetPermission(params: any, projectId: string): Promise<Exe
     Object.keys(params.commands).length > 0
 
   if (template === 'custom' && !params.using && !params.withCheck && !hasCommands) {
-    return {
+    return refuse({
       success: false,
       message:
         `template "custom" needs a predicate. The four commands are independent, so the usual form names ` +
@@ -11732,7 +11840,7 @@ async function executeSetPermission(params: any, projectId: string): Promise<Exe
         `Naming only SOME commands scopes the edit to those and leaves the rest untouched. ` +
         `A single \`using\` applies one rule to all four, and \`withCheck\` overrides it for the writes.`,
       code: 'VALIDATION',
-    }
+    })
   }
 
   // ── A rule cannot let a signed-out caller write ────────────────────────────
@@ -11755,7 +11863,7 @@ async function executeSetPermission(params: any, projectId: string): Promise<Exe
   const role = typeof params.role === 'string' ? params.role.trim().toLowerCase() : ''
   if (SIGNED_OUT_ROLES.has(role) && namedWrites.length > 0) {
     const verbs = namedWrites.join(', ')
-    return {
+    return refuse({
       success: false,
       message:
         `No policy was applied to "${tableName}". A rule for signed-out callers (role "${role}") can cover select only: ` +
@@ -11767,26 +11875,29 @@ async function executeSetPermission(params: any, projectId: string): Promise<Exe
         `To let every signed-in user ${verbs}, send the same rule without role "${role}".`,
       error: 'Signed-out callers cannot write',
       code: 'SIGNED_OUT_CANNOT_WRITE',
+    })
+  }
+
+  // An ownership path named by its foreign-key column, checked against the
+  // live catalog. Without one, related_rows infers it, and refuses when two
+  // parents could own the row.
+  let via: RelatedRowsVia | undefined
+  if (template === 'related_rows' && typeof params.via === 'string' && params.via) {
+    try {
+      const { resolveOwnershipPath } = await import('@/lib/services/rls-ownership')
+      const path = await resolveOwnershipPath(projectId, tableName, params.via, branchSchema)
+      if ('error' in path) {
+        return refuse({ success: false, message: `No policy was applied to "${tableName}". ${path.error}`, code: 'RLS_NOT_APPLIED' })
+      }
+      via = path.via
+    } catch (error: any) {
+      return refuse({ success: false, message: `Failed to set permission: ${error.message}`, error: error.message, code: 'RLS_FAILED' })
     }
   }
 
-  try {
-    const { applyPermissionPolicy } = await import('@/lib/services/workspace-rls')
-
-    // An ownership path named by its foreign-key column, checked against the
-    // live catalog. Without one, related_rows infers it, and refuses when two
-    // parents could own the row.
-    let via: RelatedRowsVia | undefined
-    if (template === 'related_rows' && typeof params.via === 'string' && params.via) {
-      const { resolveOwnershipPath } = await import('@/lib/services/rls-ownership')
-      const path = await resolveOwnershipPath(projectId, tableName, params.via)
-      if ('error' in path) {
-        return { success: false, message: `No policy was applied to "${tableName}". ${path.error}`, code: 'RLS_NOT_APPLIED' }
-      }
-      via = path.via
-    }
-
-    const result = await applyPermissionPolicy(projectId, {
+  return {
+    ok: true,
+    config: {
       tableName,
       template,
       userIdColumn,
@@ -11800,14 +11911,42 @@ async function executeSetPermission(params: any, projectId: string): Promise<Exe
       // the policy, which names no role). The argument used to be accepted and
       // dropped here.
       ...(SIGNED_OUT_ROLES.has(role) ? { role: 'anon' } : role === 'authenticated' ? { role } : {}),
-    })
+    },
+  }
+}
+
+/**
+ * SET_PERMISSION: Apply a Row-Level Security policy to a workspace table.
+ *
+ * With `targetSchema` (executeBranchSchemaAction), a preview branch's table:
+ * the same validation and the same installer, into the branch's schema, read
+ * back from the branch's pg_policies, and nothing recorded for main.
+ */
+async function executeSetPermission(params: any, projectId: string, schemaTarget: SchemaTarget = {}): Promise<ExecutionResult> {
+  const branchSchema = schemaTarget.targetSchema
+  const prepared = await setPermissionConfig(params, projectId, branchSchema)
+  if (!prepared.ok) return (prepared as { refused: ExecutionResult }).refused
+  const { config } = prepared as { config: import('@/lib/services/workspace-rls').PolicyConfig }
+  const { tableName, template } = config
+  const hasCommands = !!config.commands
+
+  try {
+    const { applyPermissionPolicy } = await import('@/lib/services/workspace-rls')
+    // A call Backenly parked or staged with a card listing what its template
+    // installs carries the digest of that plan (`expectedPlan`): the installer
+    // refuses, changing nothing, when the table resolves to another plan by now.
+    const result = await applyPermissionPolicy(
+      projectId,
+      typeof params.expectedPlan === 'string' ? { ...config, expectedPlan: params.expectedPlan } : config,
+      branchSchema ? { schemaName: branchSchema } : {},
+    )
 
     if (!result.success) {
       return {
         success: false,
         message: `No policy was applied to "${tableName}". ${result.message}`,
         error: result.message,
-        code: 'RLS_NOT_APPLIED',
+        code: result.code ?? 'RLS_NOT_APPLIED',
       }
     }
 
@@ -11829,8 +11968,10 @@ async function executeSetPermission(params: any, projectId: string): Promise<Exe
         `✅ **Permission policy applied to \`${tableName}\`.**\n\n` +
         `${result.message}\n\n` +
         `This is enforced at the PostgreSQL level — no app-layer code needed. ` +
-        `Confirm with get_table_schema { tableName: "${tableName}" }, which lists the live policies ` +
-        `including the roles they apply to.`,
+        (branchSchema
+          ? `It is on the preview branch only: production's rules are unchanged.`
+          : `Confirm with get_table_schema { tableName: "${tableName}" }, which lists the live policies ` +
+            `including the roles they apply to.`),
       data: {
         tableName,
         requestedTemplate: template,
@@ -12880,6 +13021,8 @@ async function executeDeleteAiFunction(params: any, projectId: string): Promise<
     const found = await findAiFunctionForAction(projectId, functionId, name)
     if ('result' in found) return found.result
     const fn = found
+    const disagree = await idAndNameDisagree(projectId, fn, 'functionId', functionId, name)
+    if (disagree) return disagree
 
     // history: GOVERNED_ACTIONS (DELETE_AI_FUNCTION)
     await prisma.aiFunction.delete({ where: { id: fn.id } })
@@ -12943,6 +13086,33 @@ async function findAiFunctionForAction(
     }
   }
   return found.fn
+}
+
+/**
+ * A delete names its function by id first (findAiFunctionForAction). One whose
+ * id and name name different functions is refused, deleting nothing: its card
+ * named the function by its name while this deleted the one its id named
+ * (lib/branches/live-change-request.ts functionToDelete refuses it before
+ * anyone is asked; this refuses one parked before that).
+ */
+async function idAndNameDisagree(
+  projectId: string,
+  found: { id: string; name: string },
+  idKey: 'functionId' | 'jobId',
+  id: unknown,
+  name: unknown,
+  where: Record<string, unknown> = {},
+): Promise<ExecutionResult | null> {
+  if (typeof id !== 'string' || !id || typeof name !== 'string' || !name.trim()) return null
+  const { resolveFunctionByName } = await import('@/lib/services/ai-functions/names')
+  const byName = await resolveFunctionByName(projectId, name, where as any)
+  if (byName && 'fn' in byName && byName.fn.id === found.id) return null
+  return {
+    success: false,
+    message:
+      `${idKey} "${id}" is ${found.name}, but name "${name}" does not name it. Nothing was deleted: send one of them.`,
+    error: 'INVALID_ARGUMENT',
+  }
 }
 
 /** "18,512 queued runs from row changes were dropped and will not run." */
@@ -13236,8 +13406,17 @@ async function executeStoreIntegrationKey(params: any, projectId: string): Promi
       notWired.push(`\`${fn}\`: ${reason}`)
     }
 
+    // ── A protected production wires nothing for a coding agent ────────────
+    // The functions below are written by Backenly's model, and Stripe's also
+    // adds columns: on a protected production a coding agent changes neither
+    // function code nor the schema there without a person
+    // (lib/branches/protection.ts). The key is stored; the receipt says what
+    // was not wired and how to get it. Set by runExecutor from the door and the
+    // project, never from an argument.
+    const wiringHeld = params.wiringHeld === true
+
     // ── PROMPT 2.1: Stripe auto-wiring ─────────────────────────────────────
-    if (integrationId === 'stripe') {
+    if (!wiringHeld && integrationId === 'stripe') {
       const { prisma } = await import('@/lib/db')
 
       // Detect orders or payments table
@@ -13313,7 +13492,7 @@ async function executeStoreIntegrationKey(params: any, projectId: string): Promi
     }
 
     // ── PROMPT 2.2: Email triggers ──────────────────────────────────────────
-    if (integrationId === 'resend' || integrationId === 'sendgrid') {
+    if (!wiringHeld && (integrationId === 'resend' || integrationId === 'sendgrid')) {
       const graph = await getActiveGraph(projectId)
       const authEnabled = graph?.auth?.providers?.email?.enabled === true
 
@@ -13361,7 +13540,7 @@ async function executeStoreIntegrationKey(params: any, projectId: string): Promi
     }
 
     // ── PROMPT 2.3: AI route generation ────────────────────────────────────
-    if (integrationId === 'openai' || integrationId === 'anthropic') {
+    if (!wiringHeld && (integrationId === 'openai' || integrationId === 'anthropic')) {
       // Sandbox functions: ctx.integrations.<id>.complete/embed only exist in
       // the sandbox runtime (see the Stripe note above).
       const chatResult = await executeCreateAiFunction(
@@ -13467,6 +13646,43 @@ async function executeStoreIntegrationKey(params: any, projectId: string): Promi
     const autoWiredMsg = autoWiredSteps.length > 0
       ? `\n\n**Auto-wired:**\n${autoWiredSteps.join('\n')}`
       : ''
+    // What a held connect would have wired, each function with the trigger it
+    // would have run on, under the same conditions the wiring above applies,
+    // and the way each can still be made. The Functions page's New function
+    // takes every one of these triggers, Stripe's deliveries included; an
+    // agent's functions create takes the manual, sign-up and row ones but not
+    // Stripe's, and Stripe's columns are a schema change, made on a branch.
+    const heldWiring: string[] = []
+    if (wiringHeld) {
+      const { prisma: db } = await import('@/lib/db')
+      if (integrationId === 'stripe') {
+        const ordersTable = await db.table.findFirst({ where: { projectId, name: { in: ['orders', 'order', 'payments', 'payment'] } } })
+        if (ordersTable) heldWiring.push(`columns "stripeSessionId" and "status" on ${ordersTable.name}`)
+        heldWiring.push('`stripe-checkout-session` (run on request)', '`stripe-webhook` (on each verified Stripe delivery)')
+      } else if (integrationId === 'resend' || integrationId === 'sendgrid') {
+        const graph = await getActiveGraph(projectId)
+        if (graph?.auth?.providers?.email?.enabled === true) {
+          heldWiring.push(`\`${integrationId}-welcome-email\` (on each sign-up)`)
+          const resetTable = await db.table.findFirst({
+            where: { projectId, name: { in: ['password_reset', 'password_resets', 'reset_tokens'] } },
+          })
+          if (resetTable) heldWiring.push(`\`${integrationId}-password-reset-email\` (on each row inserted into ${resetTable.name})`)
+        }
+      } else if (integrationId === 'openai' || integrationId === 'anthropic') {
+        heldWiring.push(`\`${integrationId}-chat\` (run on request)`)
+        if (integrationId === 'openai') heldWiring.push('`openai-embed` (run on request)')
+      }
+    }
+    const heldMsg = heldWiring.length > 0
+      ? `\n\n**Not wired:** this project's production is protected, so what this connection wires was not made: ` +
+        `${heldWiring.join('; ')}. Backenly's model writes their code, and a change to a protected production's ` +
+        `function code waits for a person. A person makes each function on the Functions page (New function, with ` +
+        `the trigger named here)` +
+        (integrationId === 'stripe'
+          ? '; the Stripe delivery trigger is only there. Stripe\'s columns are a schema change: ' +
+            'apply_migration with a branchId, then the branch\'s merge.'
+          : '. An agent can ask for each with functions { "action": "create" }, which waits for approval.')
+      : ''
     const notWiredMsg = notWired.length > 0
       ? `\n\n**Not wired:**\n${notWired.map((line) => `⚠ ${line}`).join('\n')}\n` +
         'Connect again once that is resolved to wire them; what is already wired is kept.'
@@ -13497,7 +13713,7 @@ async function executeStoreIntegrationKey(params: any, projectId: string): Promi
 
     return {
       success: true,
-      message: `${integrationId} connected. Key stored securely (${status.maskedKey}).${storedAsNote}${keyValidationNote}${fromNote}${webhookUrl}${webhookGap}${appIdGap}${senderEmailGap}${autoWiredMsg}${notWiredMsg}\n\n${functionCapabilityNote}`,
+      message: `${integrationId} connected. Key stored securely (${status.maskedKey}).${storedAsNote}${keyValidationNote}${fromNote}${webhookUrl}${webhookGap}${appIdGap}${senderEmailGap}${autoWiredMsg}${heldMsg}${notWiredMsg}\n\n${functionCapabilityNote}`,
       data: {
         integrationId,
         maskedKey: status.maskedKey,
@@ -13509,6 +13725,9 @@ async function executeStoreIntegrationKey(params: any, projectId: string): Promi
         fromEmail: trimmedFromEmail ?? undefined,
         autoWired: autoWiredSteps,
         notWired,
+        // Nothing was wired because production is protected: what would have
+        // been, each with the trigger it would have run on (heldMsg).
+        ...(heldMsg ? { wiringHeld: true, heldWiring } : {}),
       },
     }
   } catch (error: any) {
@@ -13785,6 +14004,8 @@ async function executeDeleteCronJob(params: any, projectId: string): Promise<Exe
       }
     }
     const job = found
+    const disagree = await idAndNameDisagree(projectId, job, 'jobId', jobId, name, { triggerType: 'cron' })
+    if (disagree) return disagree
 
     // history: GOVERNED_ACTIONS (DELETE_CRON_JOB)
     await db.aiFunction.delete({ where: { id: job.id } })

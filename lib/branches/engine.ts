@@ -12,16 +12,19 @@
  *                keys replicated; rows are copied only with includeData, all
  *                from one snapshot of main. Main's schema at this moment is
  *                kept as the branch's base.
- *   • diff     — the migrations applied on the branch, what they changed
- *                against the base, and any table main changed since.
- *   • merge    — replays the branch's migrations onto main through the
- *                governed kernel, refused when main changed a table they
+ *   • diff     — the migrations applied on the branch, the row security and
+ *                functions staged on it, what they changed against the base,
+ *                and any table main changed since.
+ *   • merge    — replays the branch's migrations, then its staged row
+ *                security, then its staged functions onto main, as one
+ *                governed change, refused when main changed a table they
  *                touch; the branch's schema is then dropped.
  *   • discard  — DROP SCHEMA CASCADE, registry-guarded.
  *
- * Schema changes ON a branch go through lib/branches/migrate.ts, which logs
- * them; a branch with a log merges by replaying it onto main (replayMerge),
- * and one created before logging merges the older additive way.
+ * Schema changes ON a branch go through lib/branches/migrate.ts, and row
+ * security and function code through lib/branches/staged-steps.ts, both of
+ * which log them; a branch with a log merges by replaying it onto main
+ * (replayMerge), and one created before logging merges the older additive way.
  */
 
 import { projectDatabase, projectPool, workspaceRawClient } from '@/lib/data-plane/regional'
@@ -35,6 +38,7 @@ import { isolateBranchSequences, verifySequenceIsolation } from './sequence-isol
 import { replicateForeignKeys, verifyForeignKeyParity, type ForeignKeyCloneResult } from './fk-clone'
 import { registerSchemaByName } from '@/lib/postgrest/registration'
 import { BranchCreateBusyError, withBranchCreateLock } from './create-lock'
+import type { StagedStep } from './staged-steps'
 
 /** How many branches a project may have active at once. */
 export const MAX_ACTIVE_BRANCHES = 5
@@ -322,9 +326,21 @@ export interface BranchDiff {
   branch: string
   /** The statements applied on the branch, in order: exactly what a merge replays. */
   migrations: string[]
+  /**
+   * Row security and functions staged on the branch, in the order a merge
+   * replays them after the statements: row security, then functions
+   * (lib/branches/staged-steps.ts).
+   */
+  staged: StagedStep[]
   /** Tables main has changed since the branch was cut. */
   mainChanged: string[]
-  /** Of those, the ones the branch's migrations touch: a merge is refused while any remain. */
+  /**
+   * Of those, the ones the branch's migrations touch or its staged row
+   * security sets; "row security on <table>" for staged rules whose table's
+   * rules production changed since they were staged; and "function <name>"
+   * for a staged function whose production function changed since it was
+   * staged: a merge is refused while any remain.
+   */
   conflicts: string[]
   /** False for a branch created before migrations were recorded: it merges the old, additive way. */
   recorded: boolean
@@ -341,21 +357,25 @@ export async function diffBranch(projectId: string, branchId: string): Promise<
   if (!branch) return { ok: false, error: 'Branch not found or not active' }
 
   const { branchStatements, tablesTouched } = await import('./migrate')
-  const [main, br, migrations] = await Promise.all([
+  const { branchSteps, stagedTables } = await import('./staged-steps')
+  const [main, br, migrations, staged] = await Promise.all([
     readSchemaSnapshot(projectId, `workspace_${projectId}`),
     readSchemaSnapshot(projectId, branch.schemaName),
     branchStatements(branch.id),
+    branchSteps(branch.id),
   ])
   const base = fromBaseSnapshot(branch.baseSnapshot)
 
   // A branch from before baseSnapshot existed can only be compared with main
   // as it is now, which is the old two-way diff and cannot see main's changes.
+  // Nothing can be staged on one (staged-steps.ts refuses it).
   if (!base) {
     return {
       ok: true,
       branch: branch.name,
       diff: computeSchemaDiff(main as any, br as any),
       migrations,
+      staged,
       mainChanged: [],
       conflicts: [],
       recorded: false,
@@ -363,15 +383,25 @@ export async function diffBranch(projectId: string, branchId: string): Promise<
   }
 
   const mainChanged = touchedTables(computeSchemaDiff(base as any, main as any))
-  const touched = new Set(tablesTouched(migrations))
+  // Row security staged for a table main has changed since was tested against
+  // a table production no longer has, as a statement touching it would be.
+  const touched = new Set([...tablesTouched(migrations), ...stagedTables(staged)])
+  // So is a staged function whose production function changed since it was
+  // staged: its card said what it replaces, and production runs other code now.
+  const { functionConflicts, rlsConflicts } = await import('./staged-steps')
+  const changedFunctions = await functionConflicts(projectId, staged)
+  // And staged row security whose table's rules production changed since it
+  // was staged: the merge would replace them, unread.
+  const changedRules = await rlsConflicts(projectId, staged)
   const { withRenames } = await import('./renames')
   return {
     ok: true,
     branch: branch.name,
     diff: withRenames(computeSchemaDiff(base as any, br as any), migrations, base as any, br as any),
     migrations,
+    staged,
     mainChanged,
-    conflicts: mainChanged.filter((t) => touched.has(t)),
+    conflicts: [...mainChanged.filter((t) => touched.has(t)), ...changedRules, ...changedFunctions],
     recorded: true,
   }
 }
@@ -406,6 +436,36 @@ async function dropBranchSchema(projectId: string, schemaName: string): Promise<
   await pool.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`)
 }
 
+/** Who asked for a merge (mergeBranch). */
+export interface MergeOptions {
+  /**
+   * `person` (the default): a person merging the branch themselves, in the
+   * dashboard (app/api/projects/[id]/branches/[branchId]/route.ts). They are
+   * the reviewer (./protection.ts): their merge runs on any project, a branch
+   * from before Backenly recorded its changes included.
+   * `agent`: an agent's merge request, run once a person approved it
+   * (lib/ai/brain/tools.ts merge_branch). On a protected production such a
+   * request for a branch from before Backenly recorded its changes that adds
+   * tables is refused (BRANCH_TOO_OLD): its card cannot list the row security
+   * creating them installs.
+   */
+  requestedBy?: 'person' | 'agent'
+}
+
+/**
+ * Merge a branch into production.
+ *
+ * What runs, whoever asks:
+ *   - without a pin (no approvedMigrations): the branch as it is now;
+ *   - with one: exactly the statements, staged steps and, on a protected
+ *     production, generated endpoints it names, or nothing (MERGE_STALE). The
+ *     dashboard's confirm and every agent request send the pin of what they
+ *     listed (./merge-mark.ts mergePin);
+ *   - a branch cut before Backenly recorded what a branch changes, with steps
+ *     staged on it, is refused (BRANCH_TOO_OLD); one that adds tables is
+ *     refused too on a protected production when an agent asked for it
+ *     (MergeOptions.requestedBy).
+ */
 export async function mergeBranch(
   projectId: string,
   userId: string,
@@ -420,6 +480,30 @@ export async function mergeBranch(
    * reordered log refuses with MERGE_STALE instead of running unread DDL.
    */
   approvedMigrations?: string[],
+  /**
+   * The staged row security and functions a human approved, as the digests of
+   * their exact calls in replay order (lib/branches/merge-request.ts). Pinned
+   * like the statements: a step staged, or a call that differs, after the
+   * approval refuses with MERGE_STALE. An approval pinned to statements alone
+   * (one requested before steps could be staged) approved none, so it refuses
+   * a branch that holds any.
+   */
+  approvedSteps?: string[],
+  /**
+   * The endpoints Backenly generates for the tables the merge creates, as the
+   * approval lists them (lib/services/domain-endpoints.ts mergeEndpointPins).
+   * Creating a table on production registers them as functions, and the
+   * branch never had them, so a person reads their code on the merge's card.
+   * Pinned like the statements: an approval whose list is not what the merge
+   * would register now refuses with MERGE_STALE, and each table's CREATE_TABLE
+   * registers its own pinned list or nothing (it fails, and the merge is
+   * restored). An approval pinned to statements alone approved none, so it
+   * refuses a merge that would register any. Only on a protected production:
+   * elsewhere the endpoints register as generated when the merge runs, as
+   * they did before merges listed them, and a pin of them is not checked.
+   */
+  approvedEndpoints?: string[],
+  opts: MergeOptions = {},
 ) {
   assertCloudEdition('Preview branches')
   const result = await diffBranch(projectId, branchId)
@@ -431,57 +515,228 @@ export async function mergeBranch(
   }
   const d = result as Extract<Awaited<ReturnType<typeof diffBranch>>, { ok: true }>
 
-  if (approvedMigrations) {
+  // An approval of a merge that carries staged steps marks its statements
+  // (./merge-request.ts MERGE_CARRIES_STEPS), so that a server from before
+  // steps could be staged, which replays the statements alone and closes the
+  // branch, refuses it as stale instead of dropping the rules and functions a
+  // person approved. The mark is set aside here, and such an approval must
+  // carry the steps it pins.
+  const { MERGE_CARRIES_STEPS } = await import('./merge-request')
+  const marked = approvedMigrations?.[0] === MERGE_CARRIES_STEPS
+  const approvedStatements = marked ? approvedMigrations!.slice(1) : approvedMigrations
+  if (marked && !approvedSteps) {
+    return {
+      ok: false as const,
+      code: 'MERGE_STALE' as const,
+      error: 'This merge was approved with staged steps, but the approval names none. Nothing was applied. Ask for a new merge.',
+    }
+  }
+
+  if (approvedStatements) {
     const now = d.migrations.join('\n')
-    const approved = approvedMigrations.join('\n')
+    const approved = approvedStatements.join('\n')
     if (now !== approved) {
       return {
         ok: false as const,
         code: 'MERGE_STALE' as const,
         error:
           `The branch's migration log changed after the merge was approved ` +
-          `(approved ${approvedMigrations.length} statement(s), the log now holds ${d.migrations.length}). ` +
+          `(approved ${approvedStatements.length} statement(s), the log now holds ${d.migrations.length}). ` +
           `Nothing was applied. Ask for a new merge so a human reads the statements that would actually run.`,
       }
     }
   }
 
-  if (d.recorded) return replayMerge(projectId, userId, branchId, d)
-  return legacyAdditiveMerge(projectId, userId, branchId, d)
+  // A branch cut before Backenly recorded what a branch changes merges the
+  // older additive way, which replays no staged step. Nothing can be staged on
+  // one (./staged-steps.ts refuses it), so steps found on one are refused here,
+  // whoever asks for the merge, rather than dropped while the branch closes.
+  if (!d.recorded && d.staged.length > 0) {
+    return {
+      ok: false as const,
+      code: 'BRANCH_TOO_OLD' as const,
+      error:
+        `Preview branch "${d.branch}" was cut before Backenly recorded what a branch changes, so its merge cannot ` +
+        `carry the ${d.staged.length} row-security or function step(s) staged on it. Nothing was applied. Create a ` +
+        `new branch with branch { "action": "create" }, and apply and stage the change there.`,
+    }
+  }
+
+  const { isProductionProtected } = await import('./protection')
+  const guarded = await isProductionProtected(projectId)
+
+  // A branch from before Backenly recorded what a branch changes creates each
+  // table it added with Backenly's create_table, which installs the row
+  // security Backenly infers from the table's columns: rules no card can list
+  // exactly, since production does not have the table yet. On a protected
+  // production an agent's request for such a merge is refused
+  // (./merge-request.ts does not put it to a person), and so is one approved
+  // before protection was turned on: the change is made on a new branch. A
+  // person merging it themselves is the reviewer (./protection.ts), and their
+  // confirm lists each table it creates (./merge-request.ts legacyLines), so
+  // their merge runs.
+  if (!d.recorded && d.diff.addedTables.length > 0 && guarded && opts.requestedBy === 'agent') return legacyRefused(d)
+
+  const pinnedSteps = approvedSteps ?? (approvedStatements ? [] : undefined)
+  if (pinnedSteps) {
+    const { pinnedDigests } = await import('./staged-steps')
+    // From each step's exact call, as it would run now, never from a stored digest.
+    if (pinnedDigests(d.staged).join('\n') !== pinnedSteps.join('\n')) {
+      return {
+        ok: false as const,
+        code: 'MERGE_STALE' as const,
+        error:
+          `The row security and functions staged on the branch changed after the merge was approved ` +
+          `(approved ${pinnedSteps.length} staged step(s), the branch now holds ${d.staged.length}). ` +
+          `Nothing was applied. Ask for a new merge so a human reads what would actually run.`,
+      }
+    }
+  }
+
+  // The endpoints Backenly generates for the tables the merge creates, pinned
+  // the same way on a protected production, and handed to each table's
+  // CREATE_TABLE so that it registers only what was approved. Elsewhere they
+  // register as generated when the merge runs, as before merges listed them: a
+  // table added to production between the confirm and the merge does not
+  // refuse a person's merge there (./merge-request.ts says which on the card).
+  const pinnedEndpoints = guarded ? (approvedEndpoints ?? (approvedStatements ? [] : undefined)) : undefined
+  let endpointPins: Record<string, string[]> | undefined
+  if (pinnedEndpoints) {
+    const { endpointPinsByTable, mergeEndpointPins, planEndpointsForNewTables } = await import('@/lib/services/domain-endpoints')
+    const created = await tablesTheMergeCreates(d)
+    const planned = await planEndpointsForNewTables(projectId, created)
+    const now = mergeEndpointPins(planned)
+    if (now.join('\n') !== [...pinnedEndpoints].sort().join('\n')) {
+      return {
+        ok: false as const,
+        code: 'MERGE_STALE' as const,
+        error:
+          `The functions Backenly generates for the tables this merge creates are not the ones approved ` +
+          `(approved ${pinnedEndpoints.length}, the merge would register ${now.length}): the project changed since. ` +
+          `Nothing was applied. Ask for a new merge so a human reads the code that would actually register.`,
+      }
+    }
+    endpointPins = endpointPinsByTable(created, planned)
+  }
+
+  if (d.recorded) return replayMerge(projectId, userId, branchId, d, endpointPins)
+  return legacyAdditiveMerge(projectId, userId, branchId, d, endpointPins)
+}
+
+/** The tables a merge creates on production, in the order it creates them (lower case, as CREATE_TABLE records them). */
+export async function tablesTheMergeCreates(d: Pick<BranchDiff, 'recorded' | 'migrations' | 'diff'>): Promise<string[]> {
+  if (d.recorded) {
+    const { tablesCreated } = await import('./migrate')
+    return tablesCreated(d.migrations).map((t) => t.toLowerCase().trim())
+  }
+  return d.diff.addedTables.map((t) => t.tableName.toLowerCase().trim())
+}
+
+/** A branch too old to merge on a protected production: it would create tables with rules no card can list. */
+export function legacyRefused(d: Pick<BranchDiff, 'branch' | 'diff'>) {
+  const tables = d.diff.addedTables.map((t) => t.tableName)
+  return {
+    ok: false as const,
+    code: 'BRANCH_TOO_OLD' as const,
+    error:
+      `Preview branch "${d.branch}" was cut before Backenly recorded what a branch changes, so its merge would create ` +
+      `${tables.join(', ')} with Backenly's create_table, which installs the row security Backenly infers from each ` +
+      `table's columns: rules the merge's card cannot list, since production does not have the table yet. This ` +
+      `project's production is protected, so such a merge is not run. Nothing was applied. Create a new branch with ` +
+      `branch { "action": "create" }, and create the tables there with apply_migration, so that their merge lists ` +
+      `every statement and rule.`,
+  }
+}
+
+/** The columns the merge of a branch from before Backenly recorded its changes creates a new table with. */
+export function legacyTableColumns(t: { columns?: unknown[] }): Array<{ name: string; type: string }> {
+  return (t.columns ?? [])
+    .filter((c: any) => !['id', 'createdAt', 'updatedAt'].includes(c.columnName))
+    .map((c: any) => {
+      const mapped = mapPgType({
+        name: c.columnName,
+        dataType: c.dataType,
+        udtName: c.udtName,
+        isNullable: c.isNullable,
+        isPrimaryKey: false,
+        referencedTable: null,
+        referencedColumn: null,
+        hasDefault: false,
+      })
+      return { name: c.columnName, type: mapped.type }
+    })
 }
 
 /**
- * Merge a branch by replaying its migrations onto main.
+ * Merge a branch by replaying its migrations onto main, then the row security
+ * and functions staged on it.
  *
  * Production receives exactly the statements that were built and tested on the
- * branch, through the same governed path a direct apply_migration takes. It is
- * refused while main has changed a table those statements touch, because the
- * replay would land on a schema nobody tested it against.
+ * branch, through the same governed path a direct apply_migration takes, then
+ * each staged step through the path an approved set_rls or deploy_code takes:
+ * row security first, then functions, so code is deployed only once the
+ * schema and rules it runs against are in place. It is refused while main has
+ * changed a table those statements touch or that staged row security sets,
+ * because the replay would land on a schema nobody tested it against.
  */
-async function replayMerge(projectId: string, userId: string, branchId: string, d: BranchDiff) {
+async function replayMerge(
+  projectId: string,
+  userId: string,
+  branchId: string,
+  d: BranchDiff,
+  /** Each new table's approved endpoints (lib/services/domain-endpoints.ts endpointPinsByTable), when the merge is pinned. */
+  endpointPins?: Record<string, string[]>,
+) {
   if (d.conflicts.length > 0) {
     return {
       ok: false as const,
       code: 'MERGE_CONFLICT',
       error:
         `Main has changed ${d.conflicts.join(', ')} since branch "${d.branch}" was cut, and the branch's ` +
-        `migrations touch ${d.conflicts.length === 1 ? 'it' : 'them'}. Nothing was applied. Create a new branch ` +
+        `${d.staged.length ? 'changes' : 'migrations'} touch ${d.conflicts.length === 1 ? 'it' : 'them'}. Nothing was applied. Create a new branch ` +
         `from main as it is now and apply the change there.`,
     }
   }
 
   const branch = await prisma.workspaceBranch.findFirst({ where: { id: branchId, projectId }, select: { schemaName: true } })
   const { replayOntoMain } = await import('./migrate')
+  const { replayStepsOntoMain, stepLabel } = await import('./staged-steps')
   // One merge is one governed change with one checkpoint. A merge that fails
   // part-way, or applies and then fails protected verification, is restored to
   // the checkpoint when that is provably lossless: production gets all of the
-  // branch, verified, or none of it. lib/changes/ledger.ts.
+  // branch, verified, or none of it. The checkpoint covers the staged steps as
+  // well: policies are in the catalog it reads, and function code is one of
+  // the resources it records (lib/changes/resources/functions.ts).
+  // lib/changes/ledger.ts.
   const { withChangeAttribution, withGovernedChange } = await import('@/lib/changes/ledger')
   const count = d.migrations.length
+  const staged = d.staged.length
+  const rlsSteps = d.staged.filter((s) => s.kind === 'rls').length
+  const functionSteps = staged - rlsSteps
+  const counted = [
+    `${count} statement${count === 1 ? '' : 's'}`,
+    ...(rlsSteps ? [`${rlsSteps} row-security step${rlsSteps === 1 ? '' : 's'}`] : []),
+    ...(functionSteps ? [`${functionSteps} function${functionSteps === 1 ? '' : 's'}`] : []),
+  ]
+  const replayBranch = async (): Promise<
+    { ok: true; applied: string[] } | { ok: false; applied: string[]; failedAt: string; detail: string; remaining: string[] }
+  > => {
+    const schema = await replayOntoMain(projectId, userId, d.migrations, endpointPins ? { approvedEndpoints: endpointPins } : {})
+    if (!schema.ok) {
+      const fail = schema as Extract<typeof schema, { ok: false }>
+      return { ...fail, remaining: [...fail.remaining, ...d.staged.map(stepLabel)] }
+    }
+    const steps = await replayStepsOntoMain(projectId, userId, d.staged)
+    if (!steps.ok) {
+      const fail = steps as Extract<typeof steps, { ok: false }>
+      return { ...fail, applied: [...schema.applied, ...fail.applied] }
+    }
+    return { ok: true, applied: [...schema.applied, ...steps.applied] }
+  }
   const { result: replay, change } = await withChangeAttribution({ source: 'branch_merge', actorUserId: userId }, () =>
     withGovernedChange(
-      { projectId, title: `Merge branch "${d.branch}" (${count} statement${count === 1 ? '' : 's'})` },
-      () => replayOntoMain(projectId, userId, d.migrations),
+      { projectId, title: `Merge branch "${d.branch}" (${counted.join(', ')})` },
+      replayBranch,
       (r) => {
         const fail = r as Extract<typeof r, { ok: false }>
         return {
@@ -497,11 +752,13 @@ async function replayMerge(projectId: string, userId: string, branchId: string, 
   )
   const recorded = change ? { change: { id: change.id, seq: change.seq, status: change.status } } : {}
   const recovered = change?.status === 'recovered'
+  // A branch with staged steps applies steps, not only statements.
+  const done = staged ? 'step(s)' : 'statement(s)'
 
   if (replay.ok && change?.recovery) {
     const failing = change.verification?.checks.find((c) => c.outcome === 'contradicted')
     await audit(projectId, userId, 'BRANCH_MERGE_FAILED', {
-      branch: d.branch, applied: replay.applied.length, verificationFailed: true, recovered,
+      branch: d.branch, applied: replay.applied.length, staged, verificationFailed: true, recovered,
     })
     return {
       ok: false as const,
@@ -510,7 +767,7 @@ async function replayMerge(projectId: string, userId: string, branchId: string, 
         `Merge of "${d.branch}" applied, then failed production verification` +
         `${failing ? ` (${failing.label.toLowerCase()}: ${failing.detail})` : ''}. ` +
         (recovered
-          ? `Nothing reached production: Backenly restored the state before it and verified it (change #${change.seq}). `
+          ? `Nothing reached production: Backenly restored the state before it${staged ? ', its row security and functions included,' : ''} and verified it (change #${change.seq}). `
           : `It is still in effect: ${change.recovery.explanation} `) +
         'The branch stays open.',
       applied: recovered ? [] : replay.applied,
@@ -522,7 +779,7 @@ async function replayMerge(projectId: string, userId: string, branchId: string, 
   if (!replay.ok) {
     const fail = replay as Extract<typeof replay, { ok: false }>
     await audit(projectId, userId, 'BRANCH_MERGE_FAILED', {
-      branch: d.branch, applied: fail.applied.length, failedAt: fail.failedAt, recovered,
+      branch: d.branch, applied: fail.applied.length, staged, failedAt: fail.failedAt, recovered,
     })
     return {
       ok: false as const,
@@ -532,10 +789,12 @@ async function replayMerge(projectId: string, userId: string, branchId: string, 
         (fail.applied.length === 0
           ? 'Nothing reached production. '
           : recovered
-            ? `Nothing reached production: the ${fail.applied.length} statement(s) applied before it were restored ` +
+            ? `Nothing reached production: the ${fail.applied.length} ${done} applied before it were restored ` +
               `to the checkpoint automatically (change #${change!.seq}). `
-            : `${fail.applied.length} statement(s) before it DID reach production: ${fail.applied.join('; ')}. ` +
+            : `${fail.applied.length} ${done} before it DID reach production: ${fail.applied.join('; ')}. ` +
               (change?.recovery ? `${change.recovery.explanation} ` : '')) +
+        // What never ran, functions included: nothing after a failure is deployed.
+        (staged && fail.remaining.length ? `Not run: ${fail.remaining.join('; ')}. ` : '') +
         'The branch stays open.',
       applied: recovered ? [] : fail.applied,
       remaining: fail.remaining,
@@ -547,23 +806,37 @@ async function replayMerge(projectId: string, userId: string, branchId: string, 
     where: { id: branchId },
     data: { status: 'merged', mergedAt: new Date() },
   })
+  // A step staged while this merge ran (a dashboard merge, which no request
+  // pins; a waiting request refuses new steps) was not replayed. Said, never
+  // dropped silently: the branch is closed, so it is staged again on a new one.
+  const replayed = new Set(d.staged.map((s) => s.id))
+  const late = (await stagedOn(branchId)).filter((s) => !replayed.has(s.id))
   await endBranchKeys(branchId)
   // The branch's work now lives on main; its schema is dropped and its keys,
   // already refused as inactive, can never fall back to anything.
   if (branch) await dropBranchSchema(projectId, branch.schemaName).catch((e: any) =>
     console.warn(`[Branch] could not drop merged branch schema ${branch.schemaName}:`, e?.message))
-  await audit(projectId, userId, 'BRANCH_MERGED', { branch: d.branch, applied: replay.applied.length, replayed: true })
+  await audit(projectId, userId, 'BRANCH_MERGED', {
+    branch: d.branch, applied: replay.applied.length, staged, replayed: true, ...(late.length ? { notReplayed: late.length } : {}),
+  })
   const { tablesCreated } = await import('./migrate')
   const realtime = await newTablesRealtime(projectId, tablesCreated(d.migrations))
   return {
     ok: true as const,
     branch: d.branch,
     applied: replay.applied.map((s) => `Applied to production: ${s}`),
-    review: [] as string[],
+    review: late.map((s) => `Not merged: ${s.label}, staged while the merge ran. Stage it again on a new branch.`),
     fullyMerged: true,
     ...(realtime ? { realtime } : {}),
     ...recorded,
   }
+}
+
+/** The steps staged on a branch now, by id and the label a merge reports them by. */
+async function stagedOn(branchId: string): Promise<Array<{ id: string; label: string }>> {
+  const { branchSteps, stepLabel } = await import('./staged-steps')
+  const steps: StagedStep[] = await branchSteps(branchId).catch(() => [] as StagedStep[])
+  return steps.map((s) => ({ id: s.id, label: stepLabel(s) }))
 }
 
 /**
@@ -581,33 +854,42 @@ async function newTablesRealtime(projectId: string, created: string[]) {
  * The merge for a branch created before its migrations were recorded: new
  * tables come over through the governed kernel, everything else is a review item.
  */
-async function legacyAdditiveMerge(projectId: string, userId: string, branchId: string, d: BranchDiff) {
+async function legacyAdditiveMerge(
+  projectId: string,
+  userId: string,
+  branchId: string,
+  d: BranchDiff,
+  /** Each new table's approved endpoints (lib/services/domain-endpoints.ts endpointPinsByTable), when the merge is pinned. */
+  endpointPins?: Record<string, string[]>,
+) {
   const applied: string[] = []
   const review: string[] = []
   const created: string[] = []
 
   // Additive: new tables go to main through the governed kernel.
   for (const t of d.diff.addedTables) {
-    const columns = t.columns
-      .filter((c: any) => !['id', 'createdAt', 'updatedAt'].includes(c.columnName))
-      .map((c: any) => {
-        const mapped = mapPgType({
-          name: c.columnName,
-          dataType: c.dataType,
-          udtName: c.udtName,
-          isNullable: c.isNullable,
-          isPrimaryKey: false,
-          referencedTable: null,
-          referencedColumn: null,
-          hasDefault: false,
-        })
-        return { name: c.columnName, type: mapped.type }
-      })
-    const result: any = await executeAction(
-      { type: 'CREATE_TABLE', params: { tableName: t.tableName, columns } } as any,
-      projectId,
-      undefined,
-    )
+    const columns = legacyTableColumns(t)
+    // Registering the endpoints Backenly generates for the table only if they
+    // are the ones the merge's card listed: otherwise CREATE_TABLE fails, and
+    // the table's governed change is restored.
+    const pinned = endpointPins ? { approvedEndpoints: endpointPins[t.tableName.toLowerCase().trim()] ?? [] } : {}
+    // The executor dispatches on `action`. This passed `type`, so the executor
+    // saw no action at all: it created nothing and, allowed to replan, handed
+    // the failure to a model to choose another action. Every new table became
+    // a review item, and the branch never closed. Now the table is created as
+    // the branch has it, through the governed kernel, and never replanned: a
+    // model's substitute is not what the person approved. Recorded as the
+    // merge it is, under the person who merged it, as a replayed merge is.
+    const { withChangeAttribution } = await import('@/lib/changes/ledger')
+    const result: any = await withChangeAttribution({ source: 'branch_merge', actorUserId: userId }, () =>
+      executeAction(
+        { action: 'CREATE_TABLE', params: { tableName: t.tableName, columns, ...pinned } },
+        projectId,
+        undefined,
+        0,
+        undefined,
+        false,
+      ))
     if (result?.success === false) {
       review.push(`Table "${t.tableName}" could not be created: ${result.error ?? 'unknown'} — bring it over via chat`)
     } else {

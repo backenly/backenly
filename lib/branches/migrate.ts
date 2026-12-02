@@ -222,13 +222,23 @@ export async function replayOntoMain(
   projectId: string,
   userId: string,
   statements: string[],
+  /**
+   * The endpoints a person approved for each table the statements create, by
+   * table (lib/services/domain-endpoints.ts endpointPinsByTable): each
+   * CREATE TABLE registers exactly those, or fails and the merge stops.
+   */
+  opts: { approvedEndpoints?: Record<string, string[]> } = {},
 ): Promise<{ ok: true; applied: string[] } | { ok: false; applied: string[]; failedAt: string; detail: string; remaining: string[] }> {
   const { workspaceSchemaName } = await import('@/lib/security/workspace-schema')
   const workspaceSchema = workspaceSchemaName(projectId)
   const applied: string[] = []
   for (let i = 0; i < statements.length; i++) {
     const stmt = statements[i]
-    const outcome = await applyMigrationToMain(projectId, userId, stmt, { agentSurface: false, workspaceSchema })
+    const outcome = await applyMigrationToMain(projectId, userId, stmt, {
+      agentSurface: false,
+      workspaceSchema,
+      ...(opts.approvedEndpoints ? { approvedEndpoints: opts.approvedEndpoints } : {}),
+    })
     if (!outcome.ok) {
       // This tsconfig does not narrow on a boolean discriminant, so the failure
       // arms are named explicitly.

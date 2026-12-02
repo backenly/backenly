@@ -13,6 +13,7 @@
  *     the error; its code does not change underneath it.
  */
 
+import type { AiFunction } from '@prisma/client'
 import { previousCodeNote } from '@/lib/services/ai-functions/previous-code'
 import { createHash } from 'crypto'
 import { prisma } from '@/lib/db/prisma'
@@ -345,6 +346,40 @@ const runnerUnavailable = (err: FunctionRunnerUnavailableError): FunctionActionR
   summary: `The function was not deployed: ${err.message}`,
 })
 
+/** A deploy that passed every check deploy_code makes, ready to be written. */
+export interface PreparedDeploy {
+  /** The name as the agent sent it. */
+  rawName: string
+  /** Lowercase kebab-case, as a new function is stored. */
+  name: string
+  /** The name it is deployed under: an existing function keeps its own. */
+  deployedName: string
+  trigger: string
+  code: string
+  bytes: number
+  /** A row trigger's table. */
+  table: string | null
+  /** on_update only: the columns whose change runs it. */
+  columns: string[] | null
+  /** http only: the method its endpoint serves. */
+  method: string | null
+  isHttp: boolean
+  /** Production's function of that name (or functionId), whose code a deploy replaces. */
+  existing: AiFunction | null
+}
+
+type DeployArgs = {
+  name?: unknown
+  code?: unknown
+  trigger?: unknown
+  table?: unknown
+  method?: unknown
+  description?: unknown
+  functionId?: unknown
+  projectId?: unknown
+  columns?: unknown
+}
+
 export async function deployFunctionCode(
   actor: FunctionActor,
   args: {
@@ -357,26 +392,72 @@ export async function deployFunctionCode(
     functionId?: unknown
     projectId?: unknown
     columns?: unknown
+    /**
+     * Backenly's pin on a deploy it parked for a person on a protected
+     * production (lib/branches/live-change-request.ts): the sha256 of the code
+     * production's function of that name ran when the card was built, null
+     * when it had none. Never an agent's: the MCP door refuses it as an
+     * argument deploy_code does not take.
+     */
+    replacesSha256?: unknown
   },
 ): Promise<FunctionActionResult> {
+  const prepared = await prepareFunctionDeploy(actor, args)
+  if (!prepared.ok) return (prepared as { ok: false; refused: FunctionActionResult }).refused
+  const deploy = (prepared as { ok: true; deploy: PreparedDeploy }).deploy
+  // The card a person approved said what this deploy replaces. When
+  // production's function runs other code now, or appeared, or went, the code
+  // being deployed was approved against something else, so nothing is deployed.
+  if (args.replacesSha256 !== undefined) {
+    const now = deploy.existing ? createHash('sha256').update(deploy.existing.generatedCode ?? '', 'utf8').digest('hex') : null
+    if (now !== args.replacesSha256) {
+      return {
+        ok: false,
+        code: 'PRODUCTION_CHANGED',
+        summary:
+          `Nothing was deployed: production's function ${deploy.deployedName} ` +
+          (now === null ? 'is gone' : args.replacesSha256 === null ? 'exists now' : 'runs other code now') +
+          ', so the request a person approved no longer says what this deploy replaces. Ask for it again so a person ' +
+          'reads it against production as it is.',
+      }
+    }
+  }
+  return writeFunctionDeploy(actor, args, deploy)
+}
+
+/**
+ * Every check deploy_code makes before anything is stored: the caller's own
+ * arguments, the runtime that will run the code, write access, and the row
+ * trigger's table. `tableSchema` is where that table must be: production's,
+ * or a preview branch's when the deploy is staged for the branch's merge
+ * (lib/branches/staged-steps.ts), where the table may exist only so far. A
+ * staged deploy is checked here again, against production, when the merge
+ * replays it.
+ */
+export async function prepareFunctionDeploy(
+  actor: FunctionActor,
+  args: DeployArgs,
+  opts: { tableSchema?: string } = {},
+): Promise<{ ok: true; deploy: PreparedDeploy } | { ok: false; refused: FunctionActionResult }> {
+  const refuse = (refused: FunctionActionResult) => ({ ok: false as const, refused })
   // The project is the one the key is bound to. A different one named in the
   // arguments is refused rather than ignored, so the call cannot look as though
   // it went somewhere it did not.
   if (args.projectId !== undefined && args.projectId !== actor.projectId) {
-    return {
+    return refuse({
       ok: false,
       code: 'PROJECT_MISMATCH',
       summary: 'This connection deploys to its own project only. Leave projectId out, or connect with a key for the other project.',
-    }
+    })
   }
 
   const rawName = typeof args.name === 'string' ? args.name.trim() : ''
   const name = rawName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60)
-  if (!name) return invalid('name is required: a short name such as "send-welcome-email". It becomes a URL path segment.')
+  if (!name) return refuse(invalid('name is required: a short name such as "send-welcome-email". It becomes a URL path segment.'))
 
   const trigger = typeof args.trigger === 'string' ? args.trigger.trim().toLowerCase() : ''
   if (!(trigger in DEPLOY_TRIGGERS)) {
-    return invalid(`trigger is required, one of: ${Object.keys(DEPLOY_TRIGGERS).join(', ')}. "http" takes a route module; the others take a sandbox function body.`)
+    return refuse(invalid(`trigger is required, one of: ${Object.keys(DEPLOY_TRIGGERS).join(', ')}. "http" takes a route module; the others take a sandbox function body.`))
   }
 
   // A row-update function may name the columns it watches: it then runs only
@@ -384,44 +465,44 @@ export async function deployFunctionCode(
   let columns: string[] | null = null
   if (args.columns !== undefined && args.columns !== null) {
     if (trigger !== 'on_update') {
-      return invalid('columns applies to trigger "on_update" only: the columns whose change runs the function.')
+      return refuse(invalid('columns applies to trigger "on_update" only: the columns whose change runs the function.'))
     }
     const named = Array.isArray(args.columns) ? args.columns.map((c) => (typeof c === 'string' ? c.trim() : '')) : []
     if (named.length === 0 || named.some((c) => !/^[A-Za-z_][A-Za-z0-9_$]{0,62}$/.test(c))) {
-      return invalid('columns is a list of column names, e.g. ["status"]. Leave it out to run on every update.')
+      return refuse(invalid('columns is a list of column names, e.g. ["status"]. Leave it out to run on every update.'))
     }
     columns = [...new Set(named)]
   }
 
-  if (typeof args.code !== 'string' || !args.code.trim()) return invalid('code is required: the complete source to deploy.')
+  if (typeof args.code !== 'string' || !args.code.trim()) return refuse(invalid('code is required: the complete source to deploy.'))
   const code = args.code
   const bytes = Buffer.byteLength(code, 'utf8')
   if (bytes > MAX_FUNCTION_CODE_BYTES) {
-    return {
+    return refuse({
       ok: false,
       code: 'CODE_TOO_LARGE',
       summary: `The code is ${bytes} bytes; the limit is ${MAX_FUNCTION_CODE_BYTES}. Split it into smaller functions.`,
       data: { bytes, limit: MAX_FUNCTION_CODE_BYTES },
-    }
+    })
   }
 
   const credential = literalCredential(code)
   if (credential) {
-    return {
+    return refuse({
       ok: false,
       code: 'SECRET_IN_CODE',
       summary:
         `The code contains what looks like ${credential}, so it was not deployed: stored code is readable by anyone who can read this project. ` +
         'Store provider keys with integrations { action: "connect" } and read them as ctx.integrations.<provider>, and other values with ' +
         'connect { action: "set_env" } and read them as ctx.env.KEY. Both are available to sandbox (non-http) functions.',
-    }
+    })
   }
 
   let table: string | null = null
   if (TABLE_TRIGGERS.has(trigger)) {
     table = typeof args.table === 'string' ? args.table.trim() : ''
     if (!/^[a-z_][a-z0-9_]{0,62}$/i.test(table)) {
-      return invalid(`trigger "${trigger}" needs table: the table whose rows fire it.`)
+      return refuse(invalid(`trigger "${trigger}" needs table: the table whose rows fire it.`))
     }
   }
 
@@ -429,83 +510,85 @@ export async function deployFunctionCode(
   const isHttp = trigger === 'http'
   if (isHttp) {
     if (!isRouteModuleFunction(code)) {
-      return {
+      return refuse({
         ok: false,
         code: 'INVALID_CODE',
         summary:
           'An http function is a route module: `export async function POST(request) { … return Response.json(body) }` ' +
           '(or GET/PUT/PATCH/DELETE), importing db, asService, verifyToken, isAdminRequest and createSession from \'@backenly/functions\' as it needs them. ' +
           'For a sandbox body using ctx.db and ctx.integrations, use trigger "manual" or an event trigger.',
-      }
+      })
     }
     const requested = typeof args.method === 'string' ? args.method.trim().toUpperCase() : ''
-    if (requested && !HTTP_METHODS.includes(requested)) return invalid(`method must be one of ${HTTP_METHODS.join(', ')}.`)
+    if (requested && !HTTP_METHODS.includes(requested)) return refuse(invalid(`method must be one of ${HTTP_METHODS.join(', ')}.`))
     // The module's top level is evaluated in a runner process of its own, never here.
     let check: Awaited<ReturnType<typeof validateRouteModule>>
     try {
       check = await validateRouteModule(code, requested || null)
     } catch (err) {
-      if (err instanceof FunctionRunnerUnavailableError) return runnerUnavailable(err)
+      if (err instanceof FunctionRunnerUnavailableError) return refuse(runnerUnavailable(err))
       throw err
     }
     if (!check.valid) {
-      return {
+      return refuse({
         ok: false,
         code: 'INVALID_CODE',
         summary: `The route module was not deployed: ${check.error}.`,
         data: { error: check.error, methods: check.methods },
-      }
+      })
     }
     if (!requested && check.methods.length > 1) {
-      return invalid(`The module exports ${check.methods.join(', ')}; pass method to say which one the endpoint serves.`)
+      return refuse(invalid(`The module exports ${check.methods.join(', ')}; pass method to say which one the endpoint serves.`))
     }
     method = requested || check.methods[0]
   } else {
     if (isRouteModuleFunction(code)) {
-      return {
+      return refuse({
         ok: false,
         code: 'INVALID_CODE',
         summary:
           `A "${trigger}" function is a sandbox body, not a route module: plain statements that use ctx.db, ctx.http, ctx.log, ` +
           'ctx.integrations and ctx.env, receive `event`, and may return a value. Deploy a route module with trigger "http".',
-      }
+      })
     }
     let check: Awaited<ReturnType<typeof validateSandboxFunction>>
     try {
       check = await validateSandboxFunction(code)
     } catch (err) {
-      if (err instanceof FunctionRunnerUnavailableError) return runnerUnavailable(err)
+      if (err instanceof FunctionRunnerUnavailableError) return refuse(runnerUnavailable(err))
       throw err
     }
     if (!check.valid) {
-      return { ok: false, code: 'INVALID_CODE', summary: `The function was not deployed: ${check.error}`, data: { error: check.error } }
+      return refuse({ ok: false, code: 'INVALID_CODE', summary: `The function was not deployed: ${check.error}`, data: { error: check.error } })
     }
   }
 
   const denied = await refused(actor, true)
-  if (denied) return denied
+  if (denied) return refuse(denied)
 
   if (table) {
-    // The catalog of the project's database, in its region.
+    // The catalog of the project's database, in its region: production's
+    // schema, or the preview branch's a staged deploy is checked against.
+    const schema = opts.tableSchema ?? workspaceSchemaName(actor.projectId)
     const db = await workspaceRawClient(actor.projectId)
     const found = await db.$queryRaw<Array<{ n: number }>>`
       SELECT count(*)::int AS n FROM information_schema.tables
-      WHERE table_schema = ${workspaceSchemaName(actor.projectId)} AND table_name = ${table}`
+      WHERE table_schema = ${schema} AND table_name = ${table}`
     if (!found[0]?.n) {
-      return { ok: false, code: 'TABLE_NOT_FOUND', summary: `There is no table ${table} in this project, so a ${trigger} function on it would never run.` }
+      return refuse({ ok: false, code: 'TABLE_NOT_FOUND', summary: `There is no table ${table} in this project, so a ${trigger} function on it would never run.` })
     }
     if (columns) {
       const present = await db.$queryRaw<Array<{ column_name: string }>>`
         SELECT column_name FROM information_schema.columns
-        WHERE table_schema = ${workspaceSchemaName(actor.projectId)} AND table_name = ${table}`
+        WHERE table_schema = ${schema} AND table_name = ${table}`
       const have = new Set(present.map((r) => r.column_name))
       const missing = columns.filter((c) => !have.has(c))
       if (missing.length > 0) {
-        return {
+        return refuse({
           ok: false,
           code: 'COLUMN_NOT_FOUND',
           summary: `${table} has no column ${missing.join(', ')}, so a change to it could never run the function. Nothing was deployed.`,
-        }
+        })
       }
     }
   }
@@ -516,17 +599,23 @@ export async function deployFunctionCode(
   const found = args.functionId !== undefined
     ? await findFunction(actor.projectId, { functionId: args.functionId })
     : await findFunction(actor.projectId, { name: rawName })
-  if (found && 'ambiguous' in found) return ambiguousName(found.ambiguous)
+  if (found && 'ambiguous' in found) return refuse(ambiguousName(found.ambiguous))
   const existing = found && !('ambiguous' in found) ? found : null
   if (args.functionId !== undefined) {
-    if (!existing) return notFound({ functionId: args.functionId })
+    if (!existing) return refuse(notFound({ functionId: args.functionId }))
     if (!functionNameForms(existing.name).includes(name)) {
-      return invalid(`Function ${args.functionId} is named ${existing.name}; pass that name. Renaming is not supported.`)
+      return refuse(invalid(`Function ${args.functionId} is named ${existing.name}; pass that name. Renaming is not supported.`))
     }
   }
   // An existing function keeps its own name, and with it its endpoint.
   const deployedName = existing?.name ?? name
 
+  return { ok: true, deploy: { rawName, name, deployedName, trigger, code, bytes, table, columns, method, isHttp, existing } }
+}
+
+/** Write a deploy prepareFunctionDeploy cleared, as one governed change, and say what it did. */
+async function writeFunctionDeploy(actor: FunctionActor, args: DeployArgs, deploy: PreparedDeploy): Promise<FunctionActionResult> {
+  const { rawName, name, deployedName, trigger, code, bytes, table, columns, method, isHttp, existing } = deploy
   const endpoint = method ? `/api/v1/${actor.projectId}/fn/${deployedName}` : null
   const fields = {
     description: typeof args.description === 'string' && args.description.trim()
