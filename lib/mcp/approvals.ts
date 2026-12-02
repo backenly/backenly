@@ -650,31 +650,52 @@ export async function listApprovals(projectId: string) {
 async function functionCodeOf(r: { projectId: string; tool: string; toolArgs: unknown }): Promise<Array<{ name: string; sha256: string; code: string }>> {
   if (r.tool !== 'deploy_function_code' && r.tool !== 'merge_branch' && r.tool !== 'generate_api') return []
   const args = (r.toolArgs ?? {}) as Record<string, unknown>
+  const { endpointPin } = await import('@/lib/services/domain-endpoints')
+  // An endpoint's code, and for a rewrite the code it replaces, which the card names by sha256 too.
+  const endpointCode = (p: import('@/lib/services/domain-endpoints').PlannedEndpoint) => [
+    { name: p.name, sha256: p.sha256, code: p.code },
+    ...(p.effect === 'refresh' && p.replaces ? [{ name: `${p.name}, the code it replaces`, sha256: p.replaces.sha256, code: p.replaces.code }] : []),
+  ]
   if (r.tool === 'generate_api') {
     if (typeof args.tableName !== 'string' || !Array.isArray(args.approvedEndpoints)) return []
     const pinned = new Set((args.approvedEndpoints as unknown[]).map(String))
     const { planDomainEndpoints } = await import('@/lib/services/domain-endpoints')
     return (await planDomainEndpoints(r.projectId, args.tableName))
-      .filter((p) => pinned.has(`${p.name}:${p.sha256}`))
-      .map((p) => ({ name: p.name, sha256: p.sha256, code: p.code }))
+      .filter((p) => pinned.has(endpointPin(p)))
+      .flatMap(endpointCode)
   }
   const { codeDigest, stepDigest } = await import('@/lib/branches/staged-steps')
   if (r.tool === 'deploy_function_code' && typeof args.code === 'string') {
     return [{ name: String(args.name ?? ''), sha256: codeDigest(args.code), code: args.code }]
   }
-  if (r.tool === 'merge_branch' && typeof args.branchId === 'string' && Array.isArray(args.approvedSteps)) {
-    const pinned = new Set((args.approvedSteps as unknown[]).map(String))
-    const steps = await prisma.workspaceBranchStep.findMany({
-      where: { branchId: args.branchId, kind: 'function' },
-      orderBy: { seq: 'asc' },
-    })
-    return steps
+  if (r.tool === 'merge_branch' && typeof args.branchId === 'string') {
+    const pinned = new Set(Array.isArray(args.approvedSteps) ? (args.approvedSteps as unknown[]).map(String) : [])
+    const steps = pinned.size
+      ? await prisma.workspaceBranchStep.findMany({ where: { branchId: args.branchId, kind: 'function' }, orderBy: { seq: 'asc' } })
+      : []
+    const staged = steps
       .filter((s) => pinned.has(stepDigest(s.tool, (s.args ?? {}) as Record<string, unknown>)))
       .map((s) => {
         const a = (s.args ?? {}) as Record<string, unknown>
         const code = typeof a.code === 'string' ? a.code : ''
         return { name: String((s.shown as { name?: unknown } | null)?.name ?? a.name ?? ''), sha256: codeDigest(code), code }
       })
+    // The endpoints Backenly generates for the tables the merge creates, as
+    // its approval pins them (lib/branches/merge-request.ts), generated again
+    // from the branch's statements: only those whose code is the code pinned.
+    const endpoints = Array.isArray(args.approvedEndpoints)
+      ? await (async () => {
+          const wanted = new Set((args.approvedEndpoints as unknown[]).map(String))
+          const { diffBranch, tablesTheMergeCreates } = await import('@/lib/branches/engine')
+          const diff = await diffBranch(r.projectId, args.branchId as string)
+          if (!diff.ok) return []
+          const created = await tablesTheMergeCreates(diff as Extract<typeof diff, { ok: true }>)
+          const { planEndpointsForNewTables } = await import('@/lib/services/domain-endpoints')
+          const planned = await planEndpointsForNewTables(r.projectId, created)
+          return planned.filter((p) => wanted.has(`${p.table}/${endpointPin(p)}`)).flatMap(endpointCode)
+        })().catch(() => [])
+      : []
+    return [...staged, ...endpoints]
   }
   return []
 }

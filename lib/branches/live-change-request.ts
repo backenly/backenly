@@ -35,6 +35,7 @@
 import type { PreparedDeploy } from '@/lib/services/ai-functions/agent-actions'
 import type { ApprovalCard, ApprovalCardGiven } from '@/lib/mcp/approval-card'
 import type { StepShown } from './staged-steps'
+import { scheduleToCron } from '@/lib/services/cron-expression'
 
 /** Backenly's words for one parked change: its title, why it waits, and the lines it applies. */
 export interface LiveChangeCard {
@@ -75,6 +76,177 @@ const LINES_TITLE = 'These will be applied to production, in order:'
 
 const str = (args: Record<string, unknown>, key: string) =>
   typeof args[key] === 'string' && (args[key] as string).trim() ? (args[key] as string).trim() : null
+
+// ── The arguments a card is built from, as the call that runs reads them ─────
+//
+// A card used to read an argument only when it was a string, while the
+// executor turned any value into one: `functions create` with
+// `trigger: ["on_signup"]` showed "(http)" on its card and, approved, created
+// an on_signup function. Nothing checks a call's argument types on the way in,
+// so every argument a parked call's card or run reads is checked here, on
+// every door that parks one (checkLiveChange), and a call carrying any other
+// kind is refused, before anyone is asked. Where the executor normalises a
+// value (a function's name, a trigger's case, a sync's compute), the card shows
+// it as normalised, and a value the executor would refuse or quietly replace
+// is refused here too.
+
+/** What kind each argument a parked call's card or run reads must be: absent or null, or this. */
+type ArgumentKind = 'text' | 'rule' | 'rules' | 'texts' | 'switch'
+
+const ARGUMENT_KINDS: Record<string, Record<string, ArgumentKind>> = {
+  set_rls: { tableName: 'text', select: 'rule', insert: 'rule', update: 'rule', delete: 'rule', role: 'text', branchId: 'text' },
+  add_rls: {
+    tableName: 'text', policy: 'text', using: 'text', withCheck: 'text', commands: 'rules', partyColumns: 'texts', via: 'text',
+    branchId: 'text',
+  },
+  deploy_function_code: { name: 'text', trigger: 'text', table: 'text', method: 'text', code: 'text', columns: 'texts', branchId: 'text' },
+  generate_function: { name: 'text', description: 'text', trigger: 'text', table: 'text', method: 'text', branchId: 'text' },
+  create_cron_job: { description: 'text', schedule: 'text', branchId: 'text' },
+  toggle_ai_function: { functionId: 'text', name: 'text', active: 'switch' },
+  sync_column: { sourceTable: 'text', targetTable: 'text', targetColumn: 'text', via: 'text', compute: 'text', sourceColumn: 'text' },
+  generate_api: { tableName: 'text' },
+}
+
+function kindOf(v: unknown): string {
+  if (Array.isArray(v)) return 'a list'
+  if (typeof v === 'object') return 'an object'
+  return `a ${typeof v}`
+}
+
+const isPlainObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
+
+/** Why one argument is not of its kind, or null when it is (or is absent). */
+function wrongKind(key: string, v: unknown, kind: ArgumentKind): string | null {
+  if (v === undefined || v === null) return null
+  switch (kind) {
+    case 'text':
+      return typeof v === 'string' ? null : `${key} must be a string, not ${kindOf(v)}`
+    case 'switch':
+      return typeof v === 'boolean' || v === 'true' || v === 'false' ? null : `${key} must be true or false, not ${kindOf(v)}`
+    case 'texts':
+      return Array.isArray(v) && v.every((x) => typeof x === 'string') ? null : `${key} must be a list of strings`
+    case 'rule': {
+      if (typeof v === 'string') return null
+      if (!isPlainObject(v)) return `${key} must be a predicate string or { using, check }, not ${kindOf(v)}`
+      for (const clause of ['using', 'check'] as const) {
+        const c = v[clause]
+        if (c !== undefined && c !== null && typeof c !== 'string') return `${key}.${clause} must be a string, not ${kindOf(c)}`
+      }
+      return null
+    }
+    case 'rules': {
+      if (!isPlainObject(v)) return `${key} must be an object of rules by command, not ${kindOf(v)}`
+      for (const [command, rule] of Object.entries(v)) {
+        const wrong = wrongKind(`${key}.${command}`, rule, 'rule')
+        if (wrong) return wrong
+      }
+      return null
+    }
+  }
+  return null
+}
+
+/**
+ * Why a parked call's arguments are not of the kinds its card and its run
+ * both read them as, or null when they are. Refused as INVALID_ARGUMENT.
+ */
+export function refusedArgumentKinds(tool: string, args: Record<string, unknown>): string | null {
+  const kinds = ARGUMENT_KINDS[tool]
+  if (!kinds) return null
+  for (const [key, kind] of Object.entries(kinds)) {
+    const wrong = wrongKind(key, args[key], kind)
+    if (wrong) return `${wrong}: the card a person approves and the call that runs must read it the same way.`
+  }
+  return null
+}
+
+/** The triggers generate_function maps (lib/ai/brain/tools.ts TOOL_TO_ACTION.generate_function). */
+const FUNCTION_TRIGGERS = ['on_signup', 'on_insert', 'on_update', 'on_delete', 'http', 'manual']
+const ROW_TRIGGERS = new Set(['on_insert', 'on_update', 'on_delete'])
+const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']
+/** Names lib/ai/function-generator.ts replaces with one made from the description. */
+const PROMPT_LIKE_NAMES = [/^describe[_-]ai[_-]function/i, /[_-]trigger[_-]type$/i, /^generate[_-]function[_-]/i, /^ai[_-]function[_-]prompt/i]
+const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/
+
+/** A functions create as it runs: the name, trigger, table and method the executor uses. */
+export type FunctionCreateAsRun =
+  | { ok: true; name: string; trigger: string; table: string | null; method: string | null; description: string }
+  | { ok: false; summary: string }
+
+/**
+ * generate_function's arguments as the call that runs uses them, or why it
+ * would be refused or would run as something else. The mapper lower-cases the
+ * trigger as sent and maps anything it does not know to manual; an http
+ * function's name becomes kebab-case (lib/ai/function-generator.ts) and any
+ * other's snake-case (lib/ai/minimal-executor.ts executeCreateAiFunction).
+ */
+export function functionCreateAsRun(args: Record<string, unknown>): FunctionCreateAsRun {
+  const rawTrigger = typeof args.trigger === 'string' && args.trigger !== '' ? args.trigger : 'http'
+  const trigger = rawTrigger.toLowerCase()
+  if (!FUNCTION_TRIGGERS.includes(trigger)) {
+    return { ok: false, summary: `trigger "${rawTrigger}" is not one of ${FUNCTION_TRIGGERS.join(', ')}.` }
+  }
+  const description = typeof args.description === 'string' ? args.description : ''
+  if (description.trim().length < 12) {
+    return { ok: false, summary: 'description must say, in at least 12 characters, what the function does and the tables it touches.' }
+  }
+  const rawName = typeof args.name === 'string' ? args.name : ''
+  if (!rawName.trim()) return { ok: false, summary: 'name is required: the name the function is created with, such as "send-welcome-email".' }
+  let name: string
+  let method: string | null = null
+  if (trigger === 'http') {
+    if (PROMPT_LIKE_NAMES.some((p) => p.test(rawName))) {
+      return { ok: false, summary: `name "${rawName}" reads as an instruction, so the function would be named from its description instead. Send the name it should have.` }
+    }
+    name = rawName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+    const rawMethod = typeof args.method === 'string' && args.method !== '' ? args.method : 'POST'
+    method = rawMethod.toUpperCase()
+    if (!HTTP_METHODS.includes(method)) return { ok: false, summary: `method "${rawMethod}" is not one of ${HTTP_METHODS.join(', ')}.` }
+  } else {
+    name = rawName.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_').replace(/__+/g, '_').replace(/^[_-]|[_-]$/g, '').slice(0, 50)
+  }
+  if (!name) return { ok: false, summary: `name "${rawName}" has no letters or digits to name a function with.` }
+  let table: string | null = null
+  if (ROW_TRIGGERS.has(trigger)) {
+    table = typeof args.table === 'string' ? args.table : ''
+    if (!IDENTIFIER.test(table)) {
+      return {
+        ok: false,
+        summary: `trigger "${trigger}" needs table: the name of the table whose rows fire it, exactly as it is named${table ? `, not "${table}"` : ''}.`,
+      }
+    }
+  }
+  return { ok: true, name, trigger, table, method, description }
+}
+
+/** A functions schedule's schedule as it runs: what was sent, and the cron expression Backenly runs it on. */
+export function scheduleAsRun(args: Record<string, unknown>): { ok: true; schedule: string; cron: string } | { ok: false; summary: string } {
+  const schedule = typeof args.schedule === 'string' ? args.schedule : ''
+  if (!schedule.trim()) return { ok: false, summary: 'schedule is required: "every 15 minutes", "every day at 9am" or a five-field cron expression.' }
+  const cron = scheduleToCron(schedule)
+  if (!cron) {
+    return {
+      ok: false,
+      summary:
+        `schedule "${schedule}" is not one Backenly understands, so approving it would create nothing. Send a five-field ` +
+        'cron expression ("0 2 * * *" for 02:00 UTC daily) or a phrase like "every 10 minutes" or "every weekday at 8am".',
+    }
+  }
+  return { ok: true, schedule, cron }
+}
+
+/** A sync_column as it runs (lib/ai/minimal-executor.ts executeSyncColumn): each name trimmed, the compute lower-cased. */
+export function syncAsRun(args: Record<string, unknown>) {
+  const t = (k: string) => (typeof args[k] === 'string' ? (args[k] as string).trim() : '')
+  return {
+    sourceTable: t('sourceTable'),
+    targetTable: t('targetTable'),
+    targetColumn: t('targetColumn'),
+    via: t('via'),
+    compute: t('compute').toLowerCase(),
+    sourceColumn: t('sourceColumn') || undefined,
+  }
+}
 
 interface AddRlsParams {
   template: string
@@ -270,12 +442,14 @@ export async function liveChangeRequest(
   }
 
   if (tool === 'sync_column') {
-    const source = str(args, 'sourceTable') ?? 'a table'
-    const target = str(args, 'targetTable') ?? 'a table'
-    const column = str(args, 'targetColumn') ?? 'a column'
-    const via = str(args, 'via') ?? 'a column'
-    const compute = str(args, 'compute') ?? 'latest'
-    const of = str(args, 'sourceColumn')
+    // As the executor reads them: checkLiveChange refused any it would not take.
+    const sync = syncAsRun(args)
+    const source = sync.sourceTable || 'a table'
+    const target = sync.targetTable || 'a table'
+    const column = sync.targetColumn || 'a column'
+    const via = sync.via || 'a column'
+    const compute = sync.compute || 'latest'
+    const of = sync.sourceColumn ?? null
     const value = compute === 'count'
       ? `the number of ${source} rows`
       : compute === 'latest'
@@ -296,23 +470,32 @@ export async function liveChangeRequest(
   }
 
   if (tool === 'generate_api') {
-    const { endpointPins, planDomainEndpoints } = await import('@/lib/services/domain-endpoints')
+    const { endpointLine, endpointPins, planDomainEndpoints } = await import('@/lib/services/domain-endpoints')
     const planned = await planDomainEndpoints(projectId, str(args, 'tableName') ?? '')
     const changes = planned.filter((p) => p.effect === 'create' || p.effect === 'refresh')
     const taken = planned.filter((p) => p.effect === 'taken')
+    const refreshed = changes.filter((p) => p.effect === 'refresh')
     return {
       target: `Register the endpoints Backenly generates for ${table} in production`,
       prose:
         `${WHY} These are functions Backenly writes for a ${table} table, served at /fn/<name>; approving registers ` +
         `exactly the code listed, which the Review Queue shows. ` +
+        // A function Backenly's model wrote for an agent's functions create is
+        // stored as a generated endpoint is, so a rewrite is said as a rewrite
+        // of whatever runs now, with that code shown too.
+        (refreshed.length
+          ? `${refreshed.map((p) => p.name).join(', ')} ${refreshed.length === 1 ? 'exists' : 'exist'} with the name and ` +
+            `route Backenly generates, and ${refreshed.length === 1 ? 'its code is' : 'their code is'} replaced: the code ` +
+            `${refreshed.length === 1 ? 'it runs' : 'they run'} now is shown beside the new code, since Backenly cannot ` +
+            `tell an endpoint it generated from a function its model wrote under the same name and route. `
+          : '') +
         (taken.length
           ? `${taken.map((t) => t.name).join(', ')} ${taken.length === 1 ? 'is a function' : 'are functions'} of the project's own and ` +
             `${taken.length === 1 ? 'keeps its' : 'keep their'} code. `
           : '') +
-        `If the code generated for ${table} differs by then, nothing is registered and the request fails, to be asked for again.`,
-      lines: changes.map((p) =>
-        `function ${p.name} (http ${p.method}, ${p.effect === 'create' ? 'new' : 'replaces the code Backenly generated before'}): ` +
-        `code sha256 ${p.sha256}, ${p.bytes} bytes`),
+        `If the code generated for ${table}, or the code it replaces, differs by then, nothing is registered and the ` +
+        `request fails, to be asked for again.`,
+      lines: changes.map((p) => endpointLine(p)),
       pins: { approvedEndpoints: endpointPins(planned) },
     }
   }
@@ -327,7 +510,12 @@ export async function liveChangeRequest(
     text: description,
   }]
   if (tool === 'create_cron_job') {
-    const schedule = str(args, 'schedule') ?? 'a schedule'
+    // The schedule as sent and the cron expression it runs on: a phrase
+    // Backenly does not understand was refused before this card (checkLiveChange).
+    const run = scheduleAsRun(args)
+    const schedule = run.ok
+      ? `${(run as { schedule: string }).schedule}, cron "${(run as { cron: string }).cron}" UTC`
+      : str(args, 'schedule') ?? 'a schedule'
     return {
       target: `Schedule a job in production (${schedule}), its code written by Backenly's model`,
       prose:
@@ -338,11 +526,16 @@ export async function liveChangeRequest(
     }
   }
 
-  // generate_function.
-  const name = str(args, 'name') ?? 'a function'
-  const trigger = str(args, 'trigger') ?? 'http'
-  const on = str(args, 'table')
-  const method = trigger === 'http' ? (str(args, 'method') ?? 'POST').toUpperCase() : null
+  // generate_function, as it runs: the name the executor gives the function,
+  // the trigger the mapper maps, the table only for a row trigger, and the
+  // method only for http. A call that would be refused or would run as
+  // something else was refused before this card (checkLiveChange).
+  const run = functionCreateAsRun(args)
+  const asRun = run.ok ? (run as Extract<FunctionCreateAsRun, { ok: true }>) : null
+  const name = asRun?.name ?? str(args, 'name') ?? 'a function'
+  const trigger = asRun?.trigger ?? str(args, 'trigger') ?? 'http'
+  const on = asRun ? asRun.table : str(args, 'table')
+  const method = asRun ? asRun.method : trigger === 'http' ? (str(args, 'method') ?? 'POST').toUpperCase() : null
   return {
     target: `Create function ${name} in production (${trigger}${on ? ` on ${on}` : ''}), its code written by Backenly's model`,
     prose:
@@ -487,6 +680,20 @@ export async function checkLiveChange(
   userId?: string,
 ): Promise<LiveChangeCheck> {
   const call = withoutPins(args)
+  // Every argument its card or its run reads, of the kind both read it as.
+  const wrong = refusedArgumentKinds(tool, call)
+  if (wrong) return { ok: false, code: 'INVALID_ARGUMENT', summary: wrong }
+  if (tool === 'generate_function') return checkFunctionCreate(projectId, call)
+  if (tool === 'create_cron_job') {
+    const run = scheduleAsRun(call)
+    if (!run.ok) return { ok: false, code: 'INVALID_ARGUMENT', summary: (run as { summary: string }).summary }
+    const description = typeof call.description === 'string' ? call.description : ''
+    const { isPlaceholderDescription } = await import('@/lib/ai/function-validation')
+    if (!description.trim() || isPlaceholderDescription(description)) {
+      return { ok: false, code: 'INVALID_ARGUMENT', summary: "description must say what the job does: Backenly's model writes its code from it." }
+    }
+    return { ok: true }
+  }
   if (tool === 'set_rls' || tool === 'add_rls') {
     const refused = await refusedRules(projectId, tool, call)
     return refused ? { ok: false, ...refused } : { ok: true }
@@ -520,7 +727,53 @@ export async function checkLiveChange(
         return { ok: false, code: 'TABLE_NOT_FOUND', summary: `There is no table "${t}" in production.` }
       }
     }
+    if (tool === 'sync_column') {
+      // Every name a column of its table, a compute Backenly has, a
+      // sourceColumn exactly when the compute takes one: what the trigger is
+      // built from, checked as the executor checks it before any DDL.
+      const { checkDerivedColumn } = await import('@/lib/services/derived-columns')
+      const sync = syncAsRun(call)
+      const checked = await checkDerivedColumn(projectId, { ...sync, compute: sync.compute as import('@/lib/services/derived-columns').DerivedCompute })
+      if (!checked.ok) return { ok: false, code: 'INVALID_ARGUMENT', summary: (checked as { message: string }).message }
+    }
     return { ok: true }
+  }
+  return { ok: true }
+}
+
+/**
+ * Refuse now a functions create that approving would refuse, or run as
+ * something its card did not say: an unknown trigger or method, a name with
+ * nothing to name a function with or one that reads as an instruction, a row
+ * trigger's table production does not have, a description too thin to write
+ * code from, or a name a function already has (an agent's create never
+ * replaces one).
+ */
+async function checkFunctionCreate(projectId: string, call: Record<string, unknown>): Promise<LiveChangeCheck> {
+  const run = functionCreateAsRun(call)
+  if (!run.ok) return { ok: false, code: 'INVALID_ARGUMENT', summary: (run as { summary: string }).summary }
+  const asRun = run as Extract<FunctionCreateAsRun, { ok: true }>
+  const { isPlaceholderDescription } = await import('@/lib/ai/function-validation')
+  if (isPlaceholderDescription(asRun.description)) {
+    return { ok: false, code: 'INVALID_ARGUMENT', summary: 'description is a placeholder: say what the function does and the tables it touches.' }
+  }
+  if (asRun.table && !(await productionHasTable(projectId, asRun.table))) {
+    return {
+      ok: false,
+      code: 'TABLE_NOT_FOUND',
+      summary: `There is no table "${asRun.table}" in production, so a ${asRun.trigger} function on it would never run.`,
+    }
+  }
+  const { resolveFunctionByName } = await import('@/lib/services/ai-functions/names')
+  const taken = await resolveFunctionByName(projectId, asRun.name)
+  if (taken) {
+    return {
+      ok: false,
+      code: 'ALREADY_EXISTS',
+      summary:
+        `A function named ${'fn' in taken ? taken.fn.name : asRun.name} already exists, and an agent's create never replaces ` +
+        'one. Pick another name, or replace its code with functions { "action": "deploy_code" }.',
+    }
   }
   return { ok: true }
 }

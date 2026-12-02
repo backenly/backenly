@@ -4994,6 +4994,9 @@ async function executeCreateTable(
     }
 
     // ── Domain endpoint generation ────────────────────────────────────────────
+    // Pinned by a merge a person approved: exactly the endpoints its card listed.
+    const endpointsPinned = Array.isArray(params.approvedEndpoints)
+    let endpointsRefused: ExecutionResult | null = null
     // The table's CRUD surface needs no registration step: under PostgREST the
     // `/db/{tableName}` is served from PostgREST's schema cache, which reloads
     // after DDL. The runtime retries requests that arrive during that reload.
@@ -5017,9 +5020,11 @@ async function executeCreateTable(
       if (!tableRow) {
         console.warn(`[AI Executor] Skipping domain endpoints for "${tableName}" — table metadata row missing`)
       } else {
-        const apiResult = await executeGenerateAPI({ tableName }, projectId, apiKey)
+        const apiResult = await executeGenerateAPI({ tableName, ...(endpointsPinned ? { approvedEndpoints: params.approvedEndpoints } : {}) }, projectId, apiKey)
         if (apiResult.success) {
           console.log(`🚀 [AI Executor] REST API live for "${tableName}"`)
+        } else if (endpointsPinned && apiResult.code === 'ENDPOINTS_CHANGED_SINCE_APPROVAL') {
+          endpointsRefused = apiResult
         } else {
           console.warn(`[AI Executor] Domain endpoint generation failed (non-fatal): ${apiResult.message}`)
         }
@@ -5028,6 +5033,20 @@ async function executeCreateTable(
       // Non-fatal — the table and its CRUD routes are served from the catalog
       // either way; only the domain endpoints are missing.
       console.warn(`[AI Executor] Domain endpoint generation failed (non-fatal):`, apiErr?.message)
+    }
+    // A merge a person approved pins the endpoints its card listed for this
+    // table (lib/branches/engine.ts). Registering anything else would run code
+    // nobody read: nothing was registered, and the call fails, so the merge
+    // stops and its change is restored.
+    if (endpointsRefused) {
+      return {
+        success: false,
+        message:
+          `Created "${tableName}", but registered none of the endpoints Backenly generates for it: they are not the ` +
+          `ones the approved merge listed, because the project changed since. ${endpointsRefused.message}`,
+        error: endpointsRefused.error ?? 'Generated endpoints changed since approval',
+        code: 'ENDPOINTS_CHANGED_SINCE_APPROVAL',
+      }
     }
 
     // ── Integration awareness: payment, email, video ──────────────────────────
@@ -7591,7 +7610,9 @@ async function executeTriggerDeploy(params: any, projectId: string): Promise<Exe
     // returns the preview.
     const force = !!(params?.force || params?.confirmed)
     const { actorUserId, actorVia } = deployActor(params, project.userId)
-    const result = await goLive(projectId, actorUserId, { confirmedBy: actorVia, force })
+    // An agent's publish on a protected production (runExecutor sets it from the
+    // door and the project, never from an argument) changes no rule or function.
+    const result = await goLive(projectId, actorUserId, { confirmedBy: actorVia, force, ...(params?.rulesHeld === true ? { rulesHeld: true } : {}) })
 
     if (result.kind === 'error') {
       if (result.readinessReport) {

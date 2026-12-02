@@ -10,7 +10,7 @@ import { useState } from 'react'
 import { KitButton, KitCheckbox, KitConfirmDialog, KitField, KitInput, KitModal } from '@/components/inspector/kit'
 import { RefusedLine } from '@/components/console/states'
 import { EDGE, WELL } from '@/components/console/tokens'
-import { BRANCH_LIMIT, refusal, type StagedStep } from './data'
+import { BRANCH_LIMIT, refusal, type GeneratedEndpoint, type StagedStep } from './data'
 
 /** "New branch": a name, and rows only when asked. At the limit it says so instead of asking. */
 export function NewBranchDialog({
@@ -137,14 +137,19 @@ export function NewBranchDialog({
 
 /**
  * Merging applies the branch's statements to production, then the row
- * security and functions staged on it. The confirm lists them exactly, in
- * order, because they are what the person is agreeing to, and the merge is
- * pinned to them: a branch that changed since it was read is refused.
+ * security and functions staged on it. Creating a table there also registers
+ * the endpoints Backenly generates for it, as functions the branch never ran.
+ * The confirm lists them exactly, in order, because they are what the person
+ * is agreeing to, and the merge is pinned to them: a branch that changed since
+ * it was read is refused. A branch from before Backenly recorded its changes
+ * replays no statement: its confirm lists the tables its merge creates.
  */
 export function MergeDialog({
   branchName,
   migrations,
   staged,
+  generated = [],
+  legacy = null,
   busy,
   onCancel,
   onConfirm,
@@ -153,11 +158,25 @@ export function MergeDialog({
   branchName: string | null
   migrations: readonly string[]
   staged: readonly StagedStep[]
+  generated?: readonly GeneratedEndpoint[]
+  legacy?: { lines: readonly string[]; leftUndone: readonly string[] } | null
   busy: boolean
   onCancel: () => void
   onConfirm: () => void
 }) {
-  const none = migrations.length === 0 && staged.length === 0
+  // What the merge applies, one entry each, in the order it applies them: the
+  // statements and the endpoints creating its tables registers, then the
+  // staged steps. A branch from before its changes were recorded lists the
+  // tables its merge creates instead of statements.
+  const applied: Array<{ key: string; lines: readonly string[] }> = legacy
+    ? legacy.lines.map((l, i) => ({ key: `l${i}`, lines: [l] }))
+    : [
+        ...migrations.map((m, i) => ({ key: `m${i}`, lines: [m] })),
+        ...generated.map((g) => ({ key: `g${g.table}/${g.name}`, lines: [g.line] })),
+        ...staged.map((s) => ({ key: `s${s.seq}`, lines: s.lines })),
+      ]
+  const left = legacy?.leftUndone ?? []
+  const none = applied.length === 0
   return (
     <KitConfirmDialog
       open={branchName !== null}
@@ -165,10 +184,19 @@ export function MergeDialog({
       title={branchName ? `Merge ${branchName} into production?` : 'Merge branch'}
       description={
         none
-          ? 'This branch has no schema changes. Merging closes it and drops its copy; production does not change.'
-          : staged.length
-            ? 'These are applied to production, in order, as one change: the statements, then the row security, then the functions. The branch then closes and its keys stop working.'
-            : 'These statements are applied to production, in order. The branch then closes and its keys stop working.'
+          ? left.length
+            ? `Nothing is applied: ${left.join('; ')} each need a change of their own, and the branch stays open.`
+            : 'This branch has no schema changes. Merging closes it and drops its copy; production does not change.'
+          : legacy
+            ? 'This branch was cut before Backenly recorded what a branch changes. Merging creates each table it added with ' +
+              "Backenly's create_table, which adds the row security Backenly infers from its columns and the endpoints " +
+              'listed with it.' +
+              (left.length ? ` Not applied, and the branch stays open: ${left.join('; ')}.` : ' The branch then closes and its keys stop working.')
+            : staged.length || generated.length
+              ? 'These are applied to production as one change: the statements, in order (creating a table registers the ' +
+                'endpoints Backenly generates for it, listed after them), then the row security, then the functions. The ' +
+                'branch then closes and its keys stop working.'
+              : 'These statements are applied to production, in order. The branch then closes and its keys stop working.'
       }
       undoable={none ? undefined : true}
       confirmLabel="Merge into production"
@@ -177,17 +205,11 @@ export function MergeDialog({
     >
       {!none && (
         <ol className={`max-h-[240px] space-y-[6px] overflow-auto rounded-[7px] border ${EDGE} ${WELL} px-[14px] py-[10px]`}>
-          {migrations.map((m, i) => (
-            <li key={i} className="flex gap-[10px] font-mono text-[12px] leading-[18px]">
+          {applied.map((a, i) => (
+            <li key={a.key} className="flex gap-[10px] font-mono text-[12px] leading-[18px]">
               <span className="flex-shrink-0 tabular-nums text-faint">{i + 1}</span>
-              <span className="min-w-0 text-zinc-300 [overflow-wrap:anywhere]">{m}</span>
-            </li>
-          ))}
-          {staged.map((s, i) => (
-            <li key={`s${s.seq}`} className="flex gap-[10px] font-mono text-[12px] leading-[18px]">
-              <span className="flex-shrink-0 tabular-nums text-faint">{migrations.length + i + 1}</span>
               <span className="min-w-0 space-y-[2px] text-zinc-300 [overflow-wrap:anywhere]">
-                {s.lines.map((l, j) => (
+                {a.lines.map((l, j) => (
                   <span key={j} className="block">
                     {l}
                   </span>

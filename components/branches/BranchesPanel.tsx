@@ -45,6 +45,7 @@ import { EmptyPanel, ErrorRow, RefusedLine } from '@/components/console/states'
 import { RefreshButton } from '@/components/console/InstrumentBar'
 import { Fact, Facts, Panel, ROW_TITLE, RowSkeleton, Section } from '@/components/autonomy/rows'
 import { useProjectRole } from '@/lib/hooks/useProjectRole'
+import { mergePin } from '@/lib/branches/merge-mark'
 import { BranchPage, type MergeState } from './BranchPage'
 import { DiscardDialog, MergeDialog, NewBranchDialog } from './BranchDialogs'
 import {
@@ -115,7 +116,10 @@ export function BranchesPanel({ projectId, branchId = null }: { projectId: strin
     // The merge runs exactly what the confirm listed: a branch that changed
     // since is refused (MERGE_STALE), and is read again.
     const shown = facts[b.id]?.detail
-    const pin = shown ? { approvedMigrations: shown.migrations, approvedSteps: shown.staged.map((s) => s.digest) } : {}
+    // The server's own pin when it sends one. Otherwise built here, marked when
+    // steps are staged, so a task from before steps could be staged refuses the
+    // merge (MERGE_STALE) instead of replaying the statements alone.
+    const pin = shown ? shown.pin ?? mergePin(shown.migrations, shown.staged.map((s) => s.digest)) : {}
     try {
       const res = await fetch(`/api/projects/${projectId}/branches/${b.id}`, {
         method: 'POST',
@@ -191,6 +195,8 @@ export function BranchesPanel({ projectId, branchId = null }: { projectId: strin
         branchName={mergeFor?.name ?? null}
         migrations={(mergeFor && facts[mergeFor.id]?.detail?.migrations) || []}
         staged={(mergeFor && facts[mergeFor.id]?.detail?.staged) || []}
+        generated={(mergeFor && facts[mergeFor.id]?.detail?.generated) || []}
+        legacy={(mergeFor && facts[mergeFor.id]?.detail?.legacy) || null}
         busy={merging}
         onCancel={() => {
           if (!merging) setMergeFor(null)

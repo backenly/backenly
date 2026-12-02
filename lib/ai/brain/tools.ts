@@ -1710,7 +1710,16 @@ export const TOOL_TO_ACTION: Record<string, (args: any) => AIAction> = {
   create_table: (a) => ({
     action: 'CREATE_TABLE',
     // `asWritten`: from SQL (lib/mcp/migration-parser.ts), so nothing is inferred.
-    params: { tableName: a.tableName, columns: a.columns, ...(a.asWritten === true ? { asWritten: true } : {}) },
+    params: {
+      tableName: a.tableName,
+      columns: a.columns,
+      ...(a.asWritten === true ? { asWritten: true } : {}),
+      // Backenly's pin on a merge a person approved (lib/branches/engine.ts):
+      // the endpoints, by name and code sha256, its card listed for this table.
+      // Never an agent's: the MCP door refuses it as an argument create_table
+      // does not take, and it can only make the call refuse.
+      ...(Array.isArray(a.approvedEndpoints) ? { approvedEndpoints: (a.approvedEndpoints as unknown[]).map(String) } : {}),
+    },
   }),
   add_column: (a) => ({
     action: 'ADD_COLUMN',
@@ -3110,7 +3119,12 @@ export async function dispatchTool(
         const approvedSteps = Array.isArray((args as any).approvedSteps)
           ? ((args as any).approvedSteps as unknown[]).map(String)
           : undefined
-        const res = await engine.mergeBranch(ctx.projectId, ctx.userId ?? '', branchId, approvedMigrations, approvedSteps)
+        // And the endpoints Backenly generates for the tables it creates, which
+        // the card lists with their code (lib/branches/merge-request.ts).
+        const approvedEndpoints = Array.isArray((args as any).approvedEndpoints)
+          ? ((args as any).approvedEndpoints as unknown[]).map(String)
+          : undefined
+        const res = await engine.mergeBranch(ctx.projectId, ctx.userId ?? '', branchId, approvedMigrations, approvedSteps, approvedEndpoints)
         if (!res.ok) return finalize({ ok: false, summary: (res as any).error, code: (res as any).code })
         const r: any = res
         const applied = r.applied?.length ? `Applied: ${r.applied.join('; ')}.` : 'Nothing was applied automatically.'
@@ -4289,12 +4303,23 @@ async function runExecutor(
   // connected integration stores its key but wires no function (their code is
   // written by Backenly's model), each saying so. Also from the door and the
   // project, never from an argument.
+  //
+  // A publish runs readiness with its fixes, which add rules to tables that
+  // have none and switch off placeholder functions, before anything else: none
+  // of that is on the card a person approves for an agent's deploy, so on a
+  // protected production an agent's publish, and one a person approved from an
+  // agent's request (every approved call is one), applies neither.
   const mayHold =
-    ctx.agentSurface === true &&
-    ((action.action === 'GET_READINESS' && confirmedParams?.autoFix === true) || action.action === 'STORE_INTEGRATION_KEY')
+    (ctx.agentSurface === true &&
+      ((action.action === 'GET_READINESS' && confirmedParams?.autoFix === true) || action.action === 'STORE_INTEGRATION_KEY')) ||
+    (action.action === 'TRIGGER_DEPLOY' && (ctx.agentSurface === true || ctx.destructiveConfirmed === true))
   const held = mayHold && (await import('@/lib/branches/protection').then((m) => m.isProductionProtected(ctx.projectId)))
-  const params = action.action === 'GET_READINESS'
-    ? { ...(audited || {}), recentOnly: ctx.keyReadOnly === true, ...(held ? { rulesHeld: true } : {}) }
+  const params = action.action === 'GET_READINESS' || action.action === 'TRIGGER_DEPLOY'
+    ? {
+        ...(audited || {}),
+        ...(action.action === 'GET_READINESS' ? { recentOnly: ctx.keyReadOnly === true } : {}),
+        ...(held ? { rulesHeld: true } : {}),
+      }
     : held
       ? { ...(audited || {}), wiringHeld: true }
       : audited
