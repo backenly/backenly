@@ -136,6 +136,8 @@ const CREATE_INPUT = z
     name: name.optional(),
     role: role.optional(),
     emailVerified: z.boolean({ invalid_type_error: 'emailVerified must be true or false.' }).optional(),
+    // Created blocked (Supabase's ban_duration): it cannot sign in until unblocked.
+    blocked: z.boolean({ invalid_type_error: 'blocked must be true or false.' }).optional(),
     metadata: metadata.optional(),
     // Supabase's names for the same things, so a port keeps working.
     email_confirm: z.boolean({ invalid_type_error: 'email_confirm must be true or false.' }).optional(),
@@ -328,6 +330,8 @@ export async function adminCreateUser(ctx: AdminContext, raw: unknown): Promise<
       password_hash: hashed,
       ...(input.role !== undefined && { role: input.role }),
       ...(verified !== undefined && { email_verified: verified }),
+      // In the same insert: never a moment when it could sign in.
+      ...(input.blocked !== undefined && { is_blocked: input.blocked }),
       // As JSON text: the insert binds a json column as $n::jsonb.
       ...(meta !== undefined && { metadata: JSON.stringify(meta) }),
     })

@@ -65,7 +65,7 @@ With `set_email_policy { allowSignUps: false }` (or the Auth page's "Allow new s
 
 | Method | Path | Body / notes |
 | --- | --- | --- |
-| POST | `/auth/admin/users` | `{ email, password?, name?, role?, emailVerified?, metadata? }` returns 201 `{ data: { user } }`. With no password the account signs in by emailed link, or sets one through `/auth/forgot-password`. 409 when the address has an account. Runs on-sign-up functions and `auth.user.created` webhooks like a sign-up |
+| POST | `/auth/admin/users` | `{ email, password?, name?, role?, emailVerified?, blocked?, metadata? }` returns 201 `{ data: { user } }`. With no password the account signs in by emailed link, or sets one through `/auth/forgot-password`. 409 when the address has an account. Runs on-sign-up functions and `auth.user.created` webhooks like a sign-up |
 | GET | `/auth/admin/users?page=1&perPage=50&email=` | `{ data: { users, page, perPage, total } }`, newest first, at most 200 a page; `email` finds one address |
 | GET | `/auth/admin/users/{userId}` | `{ data: { user } }`, 404 when there is no such user |
 | PATCH | `/auth/admin/users/{userId}` | any of `{ email, password, name, role, emailVerified, blocked, metadata }`; `blocked: true` also ends all their sessions, as does a new `password`, `email` or `role` (the same value sent again ends none), so the user signs in again with what changed; `metadata` is merged into what is kept (a key sent as `null` is removed). 500 `SESSIONS_NOT_ENDED` when the change was saved but the sign-out failed: sign them out with the sessions DELETE below |

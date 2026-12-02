@@ -57,7 +57,9 @@ const { user } = await backend.auth.verifyEmailCode({ email, code })
 ```
 
 A code lasts 10 minutes (5 to 15, set per project) and stops working after
-five wrong tries.
+five wrong tries. A new address gets an account when its code is verified,
+unless sign-up is closed; `requestEmailCode({ email, createUser: false })`
+sends codes only to addresses that already have one.
 
 ### Sessions
 
@@ -67,6 +69,10 @@ await backend.auth.revokeSession(sessions[1].id)    // sign one device out
 await backend.auth.logout({ scope: 'others' })      // every other device; this one stays signed in
 await backend.auth.logout({ scope: 'global' })      // every device
 ```
+
+A plain `logout()` never throws: this device is signed out whatever the server
+answers. `'others'` and `'global'` throw when the server did not sign the other
+devices out, since they are then still signed in.
 
 ### Managing accounts from your server
 
@@ -80,6 +86,7 @@ const admin = createClient({ projectId, apiKey: process.env.BACKENLY_SERVICE_ROL
 const user = await admin.auth.admin.createUser({ email, password, role: 'staff', emailVerified: true })
 const { users, total } = await admin.auth.admin.listUsers({ page: 1, perPage: 50 })
 await admin.auth.admin.updateUser(user.id, { blocked: true }) // also ends their sessions
+await admin.auth.admin.createUser({ email: 'pending@example.com', blocked: true }) // cannot sign in until unblocked
 await admin.auth.admin.revokeSessions(user.id)
 await admin.auth.admin.deleteUser(user.id)
 ```
@@ -192,12 +199,15 @@ const supabase = createClient('https://backenly.com/api/v1/<PROJECT_ID>', '<BACK
 `.from().select().eq()`, `.or()`, embedded resources (`select('*, author(*)')`),
 `.overlaps()`, `upsert(..., { onConflict })`, `rpc(fn, args)`,
 `auth.signInWithPassword`, `auth.signInWithOtp` / `auth.verifyOtp` (an
-emailed code), `auth.admin` and channel subscriptions all work. The
+emailed code, with `options.shouldCreateUser`), `auth.signOut({ scope })`,
+`auth.admin` and channel subscriptions all work. `signOut()` with no scope
+signs out this device only. The
 `{ data, error }` contract is preserved and nothing throws.
 
 `rpc()` resolves a promise rather than a filter builder. `auth.admin` takes
 `email_confirm`, `user_metadata`, `app_metadata.role` and `ban_duration`
-(`'none'` unblocks; any other value blocks until unblocked), and answers users
+(`'none'` unblocks; any other value blocks until unblocked, on `createUser`
+too), and answers users
 with `user_metadata`, `app_metadata`, `created_at` and `email_confirmed_at`
 (Backenly records whether an address is verified, not when, so that is the
 account's last change).
@@ -213,7 +223,9 @@ addresses a stored file by its id, so the `data.path` that `upload()` resolves
 is that id: pass it, not your own path, to `getPublicUrl()`, `createSignedUrl()`
 and `remove()`. As in Supabase, that URL serves the file to anyone only when its
 bucket is public. `upload(path, file, { upsert: false })` stores the file under
-exactly `path` or answers an error. `createSignedUrls(paths, expiresIn)` signs up
+exactly `path`, or answers an error when another file holds it, for a path of
+letters, digits, `.`, `_`, `-` and `/`; any other path (a space, an accent)
+is stored as it is without `upsert: false`. `createSignedUrls(paths, expiresIn)` signs up
 to 100 files by id, or by name in the bucket, with a service-role key.
 
 ## Typed clients

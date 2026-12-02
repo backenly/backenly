@@ -1,6 +1,6 @@
 import type { BackenlyClient } from './client.js'
 import type { StorageUploadResponse } from './types.js'
-import { BackenlyError, errorFromResponse, normalizeError } from './errors.js'
+import { BackenlyError, errorFromResponse, normalizeError, pathSegment } from './errors.js'
 
 export interface StorageUploadOptions {
   /** Bucket name to upload into. Defaults to 'default'. */
@@ -155,7 +155,7 @@ export class StorageModule {
     try {
       const projectId = this.client.getProjectId()
       const response = await this.client.request(
-        `/api/v1/${projectId}/storage/files/${fileId}`,
+        `/api/v1/${projectId}/storage/files/${pathSegment(fileId, 'A file id')}`,
         { method: 'DELETE' }
       )
       const data = response?.data ?? response
@@ -194,7 +194,7 @@ export class StorageModule {
       const projectId = this.client.getProjectId()
       const query = expiresIn !== undefined ? `?expiresIn=${encodeURIComponent(String(expiresIn))}` : ''
       const response = await this.client.request(
-        `/api/v1/${projectId}/storage/files/${encodeURIComponent(fileId)}${query}`,
+        `/api/v1/${projectId}/storage/files/${pathSegment(fileId, 'A file id')}${query}`,
         { method: 'GET' },
       )
       const data = response?.data ?? response
@@ -260,11 +260,15 @@ export class StorageModule {
   async uploadToSignedUrl(signed: SignedUpload, file: Blob): Promise<StorageUploadResponse> {
     try {
       if (signed.method === 'POST') {
-        // A deployment storing files on its own disk takes the file through upload().
+        // A deployment storing files on its own disk takes the file through
+        // upload(), with what the link was signed for: the name, whether it
+        // must not be written over, whether it is public, and its checksum.
         const fields = signed.fields ?? {}
         return await this.upload(file as File, fields.path ?? signed.name, {
           bucket: fields.bucket,
           exact: fields.exact === 'true',
+          ...(fields.isPublic !== undefined ? { isPublic: fields.isPublic === 'true' } : {}),
+          ...(fields.checksumSha256 ? { checksumSha256: fields.checksumSha256 } : {}),
         })
       }
       const put = await fetch(signed.uploadUrl, { method: 'PUT', headers: signed.headers ?? {}, body: file })

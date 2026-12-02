@@ -369,6 +369,17 @@ describe('the admin users API', () => {
     expect((await runtimeSignIn(email, 'any-password-at-all')).status).toBe(401)
   }, 60_000)
 
+  it('creates an account blocked, which cannot sign in until it is unblocked', async () => {
+    const email = address('created-blocked')
+    const r = await admin('POST', '', { email, password: PASSWORD, blocked: true })
+    expect(r.status).toBe(201)
+    expect(r.body.data.user).toMatchObject({ email, blocked: true })
+    expect((await runtimeSignIn(email)).status).toBe(403)
+    expect((await admin('PATCH', `/${r.body.data.user.id}`, { blocked: false })).status).toBe(200)
+    expect((await runtimeSignIn(email)).status).toBe(200)
+    expect((await admin('POST', '', { email: address('blocked-text'), blocked: 'yes' })).status).toBe(400)
+  }, 60_000)
+
   it('refuses a duplicate, a bad address, a reserved address and a field it does not take', async () => {
     const email = address('duplicate')
     expect((await admin('POST', '', { email })).status).toBe(201)

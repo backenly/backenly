@@ -1,5 +1,5 @@
 import type { BackenlyClient } from './client.js'
-import { normalizeError } from './errors.js'
+import { normalizeError, pathSegment } from './errors.js'
 
 /** An account as the admin users API returns it. The password is never returned. */
 export interface AdminUser {
@@ -26,6 +26,8 @@ export interface AdminCreateUserInput {
   name?: string
   role?: string
   emailVerified?: boolean
+  /** Created blocked: the user cannot sign in until unblocked. */
+  blocked?: boolean
   metadata?: Record<string, unknown>
 }
 
@@ -115,13 +117,13 @@ export class AdminAuthModule {
 
   /** One account; throws a 404 BackenlyError when there is no such user. */
   async getUser(userId: string): Promise<AdminUser> {
-    const data = await this.call(this.path(`/${encodeURIComponent(userId)}`), { method: 'GET' })
+    const data = await this.call(this.path(`/${pathSegment(userId, 'A user id')}`), { method: 'GET' })
     return data.user
   }
 
   /** Change an account. A new role reaches the user's token at its next refresh. */
   async updateUser(userId: string, input: AdminUpdateUserInput): Promise<AdminUser> {
-    const data = await this.call(this.path(`/${encodeURIComponent(userId)}`), {
+    const data = await this.call(this.path(`/${pathSegment(userId, 'A user id')}`), {
       method: 'PATCH',
       body: JSON.stringify(input),
     })
@@ -133,18 +135,18 @@ export class AdminAuthModule {
    * tables still reference the user: delete those first, or block the user.
    */
   async deleteUser(userId: string): Promise<{ id: string; deleted: true }> {
-    return this.call(this.path(`/${encodeURIComponent(userId)}`), { method: 'DELETE' })
+    return this.call(this.path(`/${pathSegment(userId, 'A user id')}`), { method: 'DELETE' })
   }
 
   /** The user's live sessions. */
   async listSessions(userId: string): Promise<EndUserSession[]> {
-    const data = await this.call(this.path(`/${encodeURIComponent(userId)}/sessions`), { method: 'GET' })
+    const data = await this.call(this.path(`/${pathSegment(userId, 'A user id')}/sessions`), { method: 'GET' })
     return data.sessions
   }
 
   /** Sign the user out everywhere. Resolves to how many sessions ended. */
   async revokeSessions(userId: string): Promise<number> {
-    const data = await this.call(this.path(`/${encodeURIComponent(userId)}/sessions`), { method: 'DELETE' })
+    const data = await this.call(this.path(`/${pathSegment(userId, 'A user id')}/sessions`), { method: 'DELETE' })
     return data.revoked
   }
 }
