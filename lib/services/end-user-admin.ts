@@ -76,6 +76,8 @@ export interface AdminUser {
   blocked: boolean
   /** 'email', or the OAuth provider they signed in with. */
   provider: string
+  /** What the app's server keeps about the user (Supabase's user_metadata); {} when nothing. */
+  metadata: Record<string, unknown>
   createdAt: string | null
   updatedAt: string | null
   lastSignInAt: string | null
@@ -83,6 +85,8 @@ export interface AdminUser {
 
 const DEFAULT_PER_PAGE = 50
 const MAX_PER_PAGE = 200
+/** The most metadata one user may carry, as JSON text. */
+const MAX_METADATA_BYTES = 16 * 1024
 const RESERVED_ADDRESS = 'This email address is reserved for Backenly\'s own checks. Use another one.'
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -118,6 +122,13 @@ const role = z
   .trim()
   .regex(/^[A-Za-z0-9_.:-]{1,64}$/, 'role must be 1 to 64 letters, digits or _ . : -')
 
+// A JSON object of the app's own, at most MAX_METADATA_BYTES as JSON.
+const metadata = z
+  .record(z.unknown(), { invalid_type_error: 'metadata must be a JSON object.' })
+  .refine((value) => Buffer.byteLength(JSON.stringify(value), 'utf8') <= MAX_METADATA_BYTES, {
+    message: `metadata must be at most ${MAX_METADATA_BYTES / 1024} KB as JSON.`,
+  })
+
 const CREATE_INPUT = z
   .object({
     email,
@@ -125,8 +136,10 @@ const CREATE_INPUT = z
     name: name.optional(),
     role: role.optional(),
     emailVerified: z.boolean({ invalid_type_error: 'emailVerified must be true or false.' }).optional(),
-    // Supabase's name for the same switch, so a port keeps working.
+    metadata: metadata.optional(),
+    // Supabase's names for the same things, so a port keeps working.
     email_confirm: z.boolean({ invalid_type_error: 'email_confirm must be true or false.' }).optional(),
+    user_metadata: metadata.optional(),
   })
   .strict()
 
@@ -137,8 +150,10 @@ const UPDATE_INPUT = z
     name: name.nullable().optional(),
     role: role.optional(),
     emailVerified: z.boolean({ invalid_type_error: 'emailVerified must be true or false.' }).optional(),
-    email_confirm: z.boolean({ invalid_type_error: 'email_confirm must be true or false.' }).optional(),
     blocked: z.boolean({ invalid_type_error: 'blocked must be true or false.' }).optional(),
+    metadata: metadata.optional(),
+    email_confirm: z.boolean({ invalid_type_error: 'email_confirm must be true or false.' }).optional(),
+    user_metadata: metadata.optional(),
   })
   .strict()
 
@@ -161,6 +176,7 @@ function userColumns(schema: AuthUsersSchema): string {
   if (has('email_verified')) cols.push('"email_verified"')
   if (schema.hasIsBlocked) cols.push('"is_blocked"')
   if (has('oauth_provider')) cols.push('"oauth_provider"')
+  if (has('metadata')) cols.push('"metadata"')
   if (schema.createdAtColumn) cols.push(`"${schema.createdAtColumn}"`)
   if (schema.updatedAtColumn) cols.push(`"${schema.updatedAtColumn}"`)
   if (schema.lastLoginColumn) cols.push(`"${schema.lastLoginColumn}"`)
@@ -173,6 +189,33 @@ const iso = (value: unknown): string | null => {
   return Number.isNaN(date.getTime()) ? null : date.toISOString()
 }
 
+/** A stored metadata value as an object: jsonb arrives parsed, a text column of an app's own as JSON text. */
+function metadataOf(value: unknown): Record<string, unknown> {
+  let parsed = value
+  if (typeof value === 'string') {
+    try {
+      parsed = JSON.parse(value)
+    } catch {
+      return {}
+    }
+  }
+  return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {}
+}
+
+/**
+ * The metadata column, added the first time an account is given metadata, so
+ * a project that never uses it keeps its users table as it is. Nullable, with
+ * a constant default: adding it rewrites no row.
+ */
+async function ensureMetadataColumn(ctx: AdminContext, schema: AuthUsersSchema): Promise<AuthUsersSchema> {
+  if (schema.columns.has('metadata')) return schema
+  const db = await workspaceRawClient(ctx.projectId)
+  await db.$executeRawUnsafe(
+    `ALTER TABLE "${ctx.env.schemaName}"."users" ADD COLUMN IF NOT EXISTS "metadata" JSONB DEFAULT '{}'::jsonb`,
+  )
+  return introspectAuthUsersTable(ctx.projectId, ctx.env.schemaName)
+}
+
 function toAdminUser(schema: AuthUsersSchema, row: Record<string, unknown>): AdminUser {
   return {
     id: String(row.id),
@@ -182,6 +225,7 @@ function toAdminUser(schema: AuthUsersSchema, row: Record<string, unknown>): Adm
     emailVerified: schema.columns.has('email_verified') ? row.email_verified === true : null,
     blocked: row.is_blocked === true,
     provider: typeof row.oauth_provider === 'string' && row.oauth_provider ? row.oauth_provider : 'email',
+    metadata: schema.columns.has('metadata') ? metadataOf(row.metadata) : {},
     createdAt: schema.createdAtColumn ? iso(row[schema.createdAtColumn]) : null,
     updatedAt: schema.updatedAtColumn ? iso(row[schema.updatedAtColumn]) : null,
     lastSignInAt: schema.lastLoginColumn ? iso(row[schema.lastLoginColumn]) : null,
@@ -252,6 +296,7 @@ export async function adminCreateUser(ctx: AdminContext, raw: unknown): Promise<
     return err('VALIDATION_ERROR', RESERVED_ADDRESS, 400, { fields: { email: [RESERVED_ADDRESS] } })
   }
   const verified = input.emailVerified ?? input.email_confirm
+  const meta = input.metadata ?? input.user_metadata
 
   try {
     let schema = await ensureAuthUsersTable(ctx.projectId, { email: input.email }, ctx.env.schemaName)
@@ -269,6 +314,7 @@ export async function adminCreateUser(ctx: AdminContext, raw: unknown): Promise<
       await ensureEmailVerifiedColumn(ctx.projectId, ctx.env.schemaName)
       schema = await introspectAuthUsersTable(ctx.projectId, ctx.env.schemaName)
     }
+    if (meta !== undefined) schema = await ensureMetadataColumn(ctx, schema)
 
     // No password: an unguessable one nobody holds, as a first email-link
     // sign-in gets. The account signs in by emailed link, or sets one by reset.
@@ -282,6 +328,8 @@ export async function adminCreateUser(ctx: AdminContext, raw: unknown): Promise<
       password_hash: hashed,
       ...(input.role !== undefined && { role: input.role }),
       ...(verified !== undefined && { email_verified: verified }),
+      // As JSON text: the insert binds a json column as $n::jsonb.
+      ...(meta !== undefined && { metadata: JSON.stringify(meta) }),
     })
 
     let created: Array<Record<string, unknown>>
@@ -380,9 +428,14 @@ export async function adminUpdateUser(ctx: AdminContext, userId: unknown, raw: u
   if (!parsed.success) return invalid(parsed.error)
   const input = parsed.data
   const verified = input.emailVerified ?? input.email_confirm
-  const asked = [input.email, input.password, input.name, input.role, verified, input.blocked].some((v) => v !== undefined)
+  const meta = input.metadata ?? input.user_metadata
+  const asked = [input.email, input.password, input.name, input.role, verified, input.blocked, meta].some((v) => v !== undefined)
   if (!asked) {
-    return err('VALIDATION_ERROR', 'Nothing was changed: send at least one of email, password, name, role, emailVerified or blocked.', 400)
+    return err(
+      'VALIDATION_ERROR',
+      'Nothing was changed: send at least one of email, password, name, role, emailVerified, blocked or metadata.',
+      400,
+    )
   }
   if (input.email !== undefined && isCheckAccountAddress(input.email)) {
     return err('VALIDATION_ERROR', RESERVED_ADDRESS, 400, { fields: { email: [RESERVED_ADDRESS] } })
@@ -403,6 +456,7 @@ export async function adminUpdateUser(ctx: AdminContext, userId: unknown, raw: u
       await ensureEmailVerifiedColumn(ctx.projectId, ctx.env.schemaName)
       schema = await introspectAuthUsersTable(ctx.projectId, ctx.env.schemaName)
     }
+    if (meta !== undefined) schema = await ensureMetadataColumn(ctx, schema)
 
     const sets: string[] = []
     const values: unknown[] = []
@@ -416,6 +470,16 @@ export async function adminUpdateUser(ctx: AdminContext, userId: unknown, raw: u
     if (input.role !== undefined) set('role', input.role)
     if (verified !== undefined) set('email_verified', verified)
     if (input.blocked !== undefined) set('is_blocked', input.blocked)
+    if (meta !== undefined) {
+      // Merged into what is kept, as Supabase merges user_metadata; a key sent
+      // as null is removed.
+      values.push(JSON.stringify(meta))
+      const patch = `$${values.length}::jsonb`
+      sets.push(
+        `"metadata" = (coalesce("metadata"::jsonb, '{}'::jsonb) || ${patch}) - ` +
+          `ARRAY(SELECT key FROM jsonb_each(${patch}) WHERE value = 'null'::jsonb)`,
+      )
+    }
     if (schema.updatedAtColumn) sets.push(`"${schema.updatedAtColumn}" = NOW()`)
 
     values.push(userId)

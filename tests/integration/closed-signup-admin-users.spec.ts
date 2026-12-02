@@ -405,6 +405,24 @@ describe('the admin users API', () => {
     expect((await admin('GET', '/not-an-id')).status).toBe(404)
   }, 60_000)
 
+  it('keeps metadata for an account, merged on change, a key sent as null removed', async () => {
+    const email = address('metadata')
+    const created = await admin('POST', '', { email, metadata: { plan: 'gold', seats: 3 } })
+    expect(created.status).toBe(201)
+    expect(created.body.data.user.metadata).toEqual({ plan: 'gold', seats: 3 })
+    const id = created.body.data.user.id as string
+
+    const merged = await admin('PATCH', `/${id}`, { user_metadata: { seats: null, region: 'eu' } })
+    expect(merged.status).toBe(200)
+    expect(merged.body.data.user.metadata).toEqual({ plan: 'gold', region: 'eu' })
+    expect((await admin('GET', `/${id}`)).body.data.user.metadata).toEqual({ plan: 'gold', region: 'eu' })
+
+    // An account given none reads {}; a value that is not an object, or too large, is refused.
+    expect((await admin('POST', '', { email: address('no-metadata') })).body.data.user.metadata).toEqual({})
+    expect((await admin('POST', '', { email: address('bad-metadata'), metadata: ['not', 'an', 'object'] })).status).toBe(400)
+    expect((await admin('POST', '', { email: address('big-metadata'), metadata: { blob: 'x'.repeat(17 * 1024) } })).status).toBe(400)
+  }, 60_000)
+
   it('changes an account, refusing an address another account has', async () => {
     const email = address('changed')
     const taken = address('taken')

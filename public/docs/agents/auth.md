@@ -63,15 +63,15 @@ With `set_email_policy { allowSignUps: false }` (or the Auth page's "Allow new s
 
 | Method | Path | Body / notes |
 | --- | --- | --- |
-| POST | `/auth/admin/users` | `{ email, password?, name?, role?, emailVerified? }` returns 201 `{ data: { user } }`. With no password the account signs in by emailed link, or sets one through `/auth/forgot-password`. 409 when the address has an account. Runs on-sign-up functions and `auth.user.created` webhooks like a sign-up |
+| POST | `/auth/admin/users` | `{ email, password?, name?, role?, emailVerified?, metadata? }` returns 201 `{ data: { user } }`. With no password the account signs in by emailed link, or sets one through `/auth/forgot-password`. 409 when the address has an account. Runs on-sign-up functions and `auth.user.created` webhooks like a sign-up |
 | GET | `/auth/admin/users?page=1&perPage=50&email=` | `{ data: { users, page, perPage, total } }`, newest first, at most 200 a page; `email` finds one address |
 | GET | `/auth/admin/users/{userId}` | `{ data: { user } }`, 404 when there is no such user |
-| PATCH | `/auth/admin/users/{userId}` | any of `{ email, password, name, role, emailVerified, blocked }`; `blocked: true` also ends all their sessions. A new `role` reaches their token at its next refresh |
+| PATCH | `/auth/admin/users/{userId}` | any of `{ email, password, name, role, emailVerified, blocked, metadata }`; `blocked: true` also ends all their sessions, and `metadata` is merged into what is kept (a key sent as `null` is removed). A new `role` reaches their token at its next refresh |
 | DELETE | `/auth/admin/users/{userId}` | deletes the account and ends its sessions. 409 when rows of your tables still reference the user; delete those first, or block the user instead |
 | GET | `/auth/admin/users/{userId}/sessions` | `{ data: { sessions } }`, their live sessions |
 | DELETE | `/auth/admin/users/{userId}/sessions` | signs them out everywhere: `{ data: { revoked } }` |
 
-A `user` is `{ id, email, name, role, emailVerified, blocked, provider, createdAt, updatedAt, lastSignInAt }`; `emailVerified` is null for a project that has never tracked verification, and the password is never returned. A preview branch's service-role key manages the branch's users.
+A `user` is `{ id, email, name, role, emailVerified, blocked, provider, metadata, createdAt, updatedAt, lastSignInAt }`; `metadata` is a JSON object of your own, at most 16 KB (`user_metadata` and `email_confirm`, Supabase's names, are accepted too); `emailVerified` is null for a project that has never tracked verification, and the password is never returned. A preview branch's service-role key manages the branch's users.
 
 ## Teams
 
