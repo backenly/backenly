@@ -16,7 +16,11 @@
  *   - set_rls, add_rls, deploy_code, generate_function and create_cron_job
  *     (GATED_LIVE_TOOLS) without a branch are not applied: each is parked for a
  *     person with its exact arguments (lib/mcp/approvals.ts), and a person's
- *     approval runs that call verbatim. Unprotected projects run them as before.
+ *     approval runs that call verbatim. Unprotected projects run them as before;
+ *   - integrations connect stores its key and wires no function, and readiness
+ *     with autoFix leaves the rules of tables that have none: runExecutor
+ *     (lib/ai/brain/tools.ts) tells the executor so, from the door and the
+ *     project, and each answer says what was left and how to ask for it.
  *
  * The gate is the coding agent's door, not every door:
  *   - a human in the dashboard is the reviewer, so their changes are not gated;
