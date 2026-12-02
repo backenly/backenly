@@ -465,6 +465,65 @@ export async function POST(request) {${TOKEN}
   await asService((tx) => tx.$executeRawUnsafe('INSERT INTO posts (author_id, title) VALUES ($1, $2)', payload.userId, title))
   return Response.json({}, { status: 201 })
 }`],
+  // Review of #932's units: a top-level const ends its own statement, and every name a statement binds is followed.
+  ['a public GET reading a top-level const beside the user it filters by', `const SORTS = { newest: 'newest', oldest: 'oldest' }
+export async function GET(request) {
+  const url = new URL(request.url)
+  const userId = url.searchParams.get('userId')
+  const sort = url.searchParams.get('sort')
+  const order = sort === SORTS.oldest ? 'ASC' : 'DESC'
+  const rows = await db.$queryRawUnsafe('SELECT * FROM posts WHERE author_id = $1 ORDER BY created_at ' + order, userId)
+  return Response.json(rows)
+}`],
+  ['a guard taken from a factory by destructuring', `function makeAuth() {
+  return {
+    requireUser(request) {${TOKEN}
+      if (!payload) throw new Error('Unauthorized')
+      return payload
+    },
+  }
+}
+const { requireUser } = makeAuth()
+export async function POST(request) {
+  const me = requireUser(request)
+  const { user_id, item_id } = await request.json()
+  if (user_id !== me.userId) return Response.json({ error: 'Forbidden' }, { status: 403 })
+  await asService((tx) => tx.$executeRawUnsafe('INSERT INTO bookings (renter_id, item_id) VALUES ($1, $2)', user_id, item_id))
+  return Response.json({})
+}`],
+  ['a guard declared second in one statement', `function guard(header) {
+  return (request) => {
+    const payload = verifyToken((request.headers.get(header) || '').replace(/^Bearer /i, ''))
+    if (!payload) throw new Error('Unauthorized')
+    return payload
+  }
+}
+const HEADER = 'authorization', requireUser = guard(HEADER)
+export async function POST(request) {
+  const me = requireUser(request)
+  const { user_id, item_id } = await request.json()
+  if (user_id !== me.userId) return Response.json({ error: 'Forbidden' }, { status: 403 })
+  await asService((tx) => tx.$executeRawUnsafe('INSERT INTO bookings (renter_id, item_id) VALUES ($1, $2)', user_id, item_id))
+  return Response.json({})
+}`],
+  ['a guard reached only through a spread', `async function authenticate(request) {${TOKEN}
+  if (!payload) throw new Error('Unauthorized')
+  return payload
+}
+const steps = [authenticate]
+async function run(request, fn, ...checks) {
+  let user = null
+  for (const c of checks) user = await c(request)
+  return fn(user)
+}
+export async function POST(request) {
+  return run(request, async (me) => {
+    const { user_id, item_id } = await request.json()
+    if (user_id !== me.userId) return Response.json({ error: 'Forbidden' }, { status: 403 })
+    await asService((tx) => tx.$executeRawUnsafe('INSERT INTO bookings (renter_id, item_id) VALUES ($1, $2)', user_id, item_id))
+    return Response.json({})
+  }, ...steps)
+}`],
   ['every method handed to one function that verifies the token', `async function handle(request) {${TOKEN}
   if (!payload) return Response.json({ error: 'Unauthorized' }, { status: 401 })
   const { user_id } = await request.json()
@@ -571,6 +630,33 @@ async function POST(request) {
   return Response.json({})
 }
 export { POST }`],
+  // Review of #932's units: what read module-wide caught, read per handler must too.
+  ['a body user id into a write whose SQL is a top-level const', 'high', `const INSERT_BOOKING = 'INSERT INTO bookings (renter_id, item_id) VALUES ($1, $2)'
+export async function POST(request) {
+  const { user_id, item_id } = await request.json()
+  await db.$executeRawUnsafe(INSERT_BOOKING, user_id, item_id)
+  return Response.json({}, { status: 201 })
+}`],
+  ['a method exported from an object the audit cannot see as code', 'high', `export async function GET() {
+  return Response.json([])
+}
+const handlers = {
+  POST: async (request) => {
+    const { user_id, item_id } = await request.json()
+    await asService((tx) => tx.$executeRawUnsafe('INSERT INTO bookings (renter_id, item_id) VALUES ($1, $2)', user_id, item_id))
+    return Response.json({})
+  },
+}
+export const { POST } = handlers`],
+  ['a module-level let set from the query in one handler and written as the service role in another', 'high', `let lastUser = null
+export async function GET(request) {
+  lastUser = new URL(request.url).searchParams.get('user_id')
+  return Response.json({})
+}
+export async function POST(request) {
+  await asService((tx) => tx.$executeRawUnsafe('INSERT INTO visits (user_id) VALUES ($1)', lastUser))
+  return Response.json({})
+}`],
 ]
 
 describe('correct code is not flagged', () => {

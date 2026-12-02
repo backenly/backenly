@@ -1242,8 +1242,11 @@ function tokenLetsIn(src: Source, s: Symbols, at: number, kind: Kind): boolean {
 // refers to, as deep as the references go (a helper it calls, a guard a factory
 // made, a function it hands on, an object or class whose method it calls).
 // Its names, what it writes and what it checks are its own, so one handler's
-// `owner_id` or asService never colours another's. A module with no handler
-// this finds is read whole, as before.
+// `owner_id` or asService never colours another's. Code no handler reaches is
+// never run by a request. A module is read whole, as before, when no handler is
+// found, when an export names a method this cannot map to code (`export const
+// { POST } = handlers`), or when a handler assigns a top-level let or var,
+// state every handler shares.
 
 const HANDLER_EXPORT = [
   /(^|[^\w$.])export\s+(?:async\s+)?function\s+(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s*\(/g,
@@ -1252,10 +1255,12 @@ const HANDLER_EXPORT = [
 /** `export { create as POST, GET }`: which local each method is. */
 const EXPORT_LIST = /(^|[^\w$.])export\s*\{([^}]*)\}/g
 const METHOD_NAME = /^(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/
-/** A top-level declaration's keyword and name: function, class, const, let or var. */
-const TOP_DECLARATION = /(^|[^\w$.])(?:export\s+)?(async\s+function\s*\*?|function\s*\*?|class|const|let|var)\s+([A-Za-z_$][\w$]*)/g
-/** A name read in code: not a property (`a.name`) and not an object key. */
-const NAME_READ = /(^|[^\w$.])([A-Za-z_$][\w$]*)/g
+/** A top-level function or class declaration's keyword and name. */
+const TOP_FUNCTION_OR_CLASS = /(^|[^\w$.])(?:export\s+)?(async\s+function\s*\*?|function\s*\*?|class)\s+([A-Za-z_$][\w$]*)/g
+/** A top-level variable statement: `const a = …, b = …`, `const { a, b: c } = …`, `let [x] = …`. */
+const TOP_VARIABLES = /(^|[^\w$.])(?:export\s+)?(const|let|var)\s+(?=[{[A-Za-z_$])/g
+/** A name read in code, or spread (`...steps`): not a property (`a.name`). */
+const NAME_READ = /(^|\.\.\.|[^\w$.])([A-Za-z_$][\w$]*)/g
 
 /** Bracket depth at each position of the masked code. */
 function depths(m: string): Int32Array {
@@ -1283,10 +1288,36 @@ function declarationEnd(m: string, from: number, paramsOpen: number | null): num
   return expressionEnd(m, from, false)
 }
 
-/** Each top-level declaration by name: [from, to) of the whole of it. */
-function topDeclarations(m: string, depth: Int32Array): Map<string, [number, number]> {
+interface TopLevel {
+  /** Each name a top-level statement binds: [from, to) of the whole statement. */
+  declared: Map<string, [number, number]>
+  /** The names top-level let and var statements bind: state every handler shares. */
+  mutable: Set<string>
+}
+
+/** The names a variable statement's declarators bind: plain names, and every name in a destructuring pattern. */
+function boundNames(m: string, from: number, to: number): string[] {
+  const names: string[] = []
+  let start = from
+  for (const [x, y] of [...topLevel(m, from, to, (k) => (m[k] === ',' ? 1 : 0)), [to, to] as [number, number]]) {
+    // The declarator's target: what stands before its own `=` (not `==` or `=>`).
+    const eq = topLevel(m, start, x, (k) =>
+      m[k] === '=' && m[k + 1] !== '=' && m[k + 1] !== '>' && !'=!<>'.includes(m[k - 1] ?? '') ? 1 : 0,
+    )[0]
+    const target = m.slice(start, eq ? eq[0] : x)
+    // Every name in it but a pattern's keys (`{ a: b }` binds b).
+    for (const n of target.matchAll(/[A-Za-z_$][\w$]*/g)) {
+      if (!/^\s*:/.test(target.slice(n.index! + n[0].length))) names.push(n[0])
+    }
+    start = y
+  }
+  return names
+}
+
+function topDeclarations(m: string, depth: Int32Array): TopLevel {
   const declared = new Map<string, [number, number]>()
-  for (const d of m.matchAll(TOP_DECLARATION)) {
+  const mutable = new Set<string>()
+  for (const d of m.matchAll(TOP_FUNCTION_OR_CLASS)) {
     const from = d.index! + d[1].length
     if (depth[from] !== 0 || declared.has(d[3])) continue
     const after = d.index! + d[0].length
@@ -1294,20 +1325,25 @@ function topDeclarations(m: string, depth: Int32Array): Map<string, [number, num
     if (/function/.test(d[2])) {
       const open = m.indexOf('(', after)
       to = open < 0 ? m.length : declarationEnd(m, after, open)
-    } else if (d[2] === 'class') {
+    } else {
       const body = m.indexOf('{', after)
       const close = body < 0 ? -1 : closing(m, body)
       to = close < 0 ? m.length : close + 1
-    } else {
-      // `const name = …`: to the end of its value (`, next = …` ends it too).
-      let k = after
-      while (k < m.length && /\s/.test(m[k])) k++
-      if (m[k] !== '=' || m[k + 1] === '=') continue
-      to = expressionEnd(m, k + 1, true)
     }
     declared.set(d[3], [from, to])
   }
-  return declared
+  // `const a = …, b = guard(a)` and `const { requireUser } = makeAuth()`: each name it binds, to the whole statement.
+  for (const v of m.matchAll(TOP_VARIABLES)) {
+    const from = v.index! + v[1].length
+    if (depth[from] !== 0) continue
+    const after = v.index! + v[0].length
+    const to = expressionEnd(m, after, false)
+    for (const name of boundNames(m, after, to)) {
+      if (!declared.has(name)) declared.set(name, [from, to])
+      if (v[2] !== 'const') mutable.add(name)
+    }
+  }
+  return { declared, mutable }
 }
 
 /**
@@ -1318,7 +1354,7 @@ function topDeclarations(m: string, depth: Int32Array): Map<string, [number, num
 function handlerUnits(src: Source): Source[] {
   const m = src.masked
   const depth = depths(m)
-  const declared = topDeclarations(m, depth)
+  const { declared, mutable } = topDeclarations(m, depth)
   const handlers: Array<[number, number]> = []
   for (const [i, re] of HANDLER_EXPORT.entries()) {
     for (const h of m.matchAll(re)) {
@@ -1332,11 +1368,23 @@ function handlerUnits(src: Source): Source[] {
   for (const list of m.matchAll(EXPORT_LIST)) {
     for (const entry of list[2].split(',')) {
       const [local, exported = local] = entry.trim().split(/\s+as\s+/).map((x) => x.trim())
-      const range = METHOD_NAME.test(exported) ? declared.get(local) : undefined
-      if (range && !handlers.some(([a, b]) => a === range[0] && b === range[1])) handlers.push(range)
+      if (!METHOD_NAME.test(exported)) continue
+      const range = declared.get(local)
+      // A method exported from something this cannot see as code: read the whole module.
+      if (!range) return [src]
+      if (!handlers.some(([a, b]) => a === range[0] && b === range[1])) handlers.push(range)
     }
   }
+  // export const { POST } = handlers: a method this cannot map to code.
+  for (const e of m.matchAll(/(^|[^\w$.])export\s+(?:const|let|var)\s*([{[][^}\]]*[}\]])/g)) {
+    if (/\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b/.test(e[2])) return [src]
+  }
   if (handlers.length === 0) return [src]
+  // A handler that assigns a top-level let or var shares that state with every other: read the whole module.
+  for (const name of mutable) {
+    const assigned = new RegExp(`(^|[^\\w$.])${escapeName(name)}\\s*(?:[-+*/%&|^]?=(?!=)|\\+\\+|--)|(?:\\+\\+|--)\\s*${escapeName(name)}(?![\\w$])`)
+    if (handlers.some(([a, b]) => assigned.test(m.slice(a, b)))) return [src]
+  }
 
   return handlers.map((handler) => {
     const reached: Array<[number, number]> = [handler]
@@ -1351,9 +1399,11 @@ function handlerUnits(src: Source): Source[] {
       }
     }
     reached.sort((x, y) => x[0] - y[0])
+    // Each piece ends its own statement: a const's range stops before its `;`, and
+    // without one its value would run on into the next piece.
     return {
-      masked: reached.map(([a, b]) => m.slice(a, b)).join('\n'),
-      plain: reached.map(([a, b]) => src.plain.slice(a, b)).join('\n'),
+      masked: reached.map(([a, b]) => m.slice(a, b)).join(';\n'),
+      plain: reached.map(([a, b]) => src.plain.slice(a, b)).join(';\n'),
     }
   })
 }
