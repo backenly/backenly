@@ -11677,27 +11677,33 @@ async function executeRemoveSyncColumn(params: any, projectId: string): Promise<
 const SIGNED_OUT_ROLES = new Set(['anon', 'anonymous', 'public'])
 
 /**
- * SET_PERMISSION: Apply a Row-Level Security policy to a workspace table.
- *
- * With `targetSchema` (executeBranchSchemaAction), a preview branch's table:
- * the same validation and the same installer, into the branch's schema, read
- * back from the branch's pg_policies, and nothing recorded for main.
+ * A SET_PERMISSION call as the policy installer takes it (PolicyConfig), or
+ * the executor's refusal of it before anything is installed: a template it
+ * does not have, a custom rule with no predicate, a write opened to signed-out
+ * callers, an ownership path the catalog does not have. Shared with the card
+ * Backenly builds for a parked add_rls (lib/branches/live-change-request.ts),
+ * so the card resolves a template from the very config the approved call
+ * installs.
  */
-async function executeSetPermission(params: any, projectId: string, schemaTarget: SchemaTarget = {}): Promise<ExecutionResult> {
-  const branchSchema = schemaTarget.targetSchema
+export async function setPermissionConfig(
+  params: any,
+  projectId: string,
+  branchSchema?: string,
+): Promise<{ ok: true; config: import('@/lib/services/workspace-rls').PolicyConfig } | { ok: false; refused: ExecutionResult }> {
   // Accept both naming conventions:
   //   AGENT_SYSTEM_PROMPT uses: { table, policy }
   //   build-runtime node-executor uses: { tableName, template }
   const tableName = params.tableName || params.table
   const template  = params.template  || params.policy
   const userIdColumn = params.userIdColumn
+  const refuse = (refused: ExecutionResult) => ({ ok: false as const, refused })
 
   if (!tableName || !template) {
-    return {
+    return refuse({
       success: false,
       message: 'table/tableName and policy/template are required',
       code: 'VALIDATION',
-    }
+    })
   }
 
   // `auto` reads the schema and picks; `party_rows` covers a table owned by TWO
@@ -11714,7 +11720,7 @@ async function executeSetPermission(params: any, projectId: string, schemaTarget
     // A REFUSAL, not a fallback to `auto`. Silently resolving an unrecognised
     // template to "read the schema and pick" is what let three requests to
     // replace a policy report success while changing nothing (defect #3).
-    return {
+    return refuse({
       success: false,
       message:
         `Unknown RLS template "${template}" — no policy was applied to "${tableName}".\n` +
@@ -11723,7 +11729,7 @@ async function executeSetPermission(params: any, projectId: string, schemaTarget
         `a boolean expression over this table's columns where backenly_jwt_claim('sub') is the calling ` +
         `end-user's id.`,
       code: 'UNKNOWN_TEMPLATE',
-    }
+    })
   }
 
   const hasCommands =
@@ -11733,7 +11739,7 @@ async function executeSetPermission(params: any, projectId: string, schemaTarget
     Object.keys(params.commands).length > 0
 
   if (template === 'custom' && !params.using && !params.withCheck && !hasCommands) {
-    return {
+    return refuse({
       success: false,
       message:
         `template "custom" needs a predicate. The four commands are independent, so the usual form names ` +
@@ -11744,7 +11750,7 @@ async function executeSetPermission(params: any, projectId: string, schemaTarget
         `Naming only SOME commands scopes the edit to those and leaves the rest untouched. ` +
         `A single \`using\` applies one rule to all four, and \`withCheck\` overrides it for the writes.`,
       code: 'VALIDATION',
-    }
+    })
   }
 
   // ── A rule cannot let a signed-out caller write ────────────────────────────
@@ -11767,7 +11773,7 @@ async function executeSetPermission(params: any, projectId: string, schemaTarget
   const role = typeof params.role === 'string' ? params.role.trim().toLowerCase() : ''
   if (SIGNED_OUT_ROLES.has(role) && namedWrites.length > 0) {
     const verbs = namedWrites.join(', ')
-    return {
+    return refuse({
       success: false,
       message:
         `No policy was applied to "${tableName}". A rule for signed-out callers (role "${role}") can cover select only: ` +
@@ -11779,26 +11785,29 @@ async function executeSetPermission(params: any, projectId: string, schemaTarget
         `To let every signed-in user ${verbs}, send the same rule without role "${role}".`,
       error: 'Signed-out callers cannot write',
       code: 'SIGNED_OUT_CANNOT_WRITE',
-    }
+    })
   }
 
-  try {
-    const { applyPermissionPolicy } = await import('@/lib/services/workspace-rls')
-
-    // An ownership path named by its foreign-key column, checked against the
-    // live catalog. Without one, related_rows infers it, and refuses when two
-    // parents could own the row.
-    let via: RelatedRowsVia | undefined
-    if (template === 'related_rows' && typeof params.via === 'string' && params.via) {
+  // An ownership path named by its foreign-key column, checked against the
+  // live catalog. Without one, related_rows infers it, and refuses when two
+  // parents could own the row.
+  let via: RelatedRowsVia | undefined
+  if (template === 'related_rows' && typeof params.via === 'string' && params.via) {
+    try {
       const { resolveOwnershipPath } = await import('@/lib/services/rls-ownership')
       const path = await resolveOwnershipPath(projectId, tableName, params.via, branchSchema)
       if ('error' in path) {
-        return { success: false, message: `No policy was applied to "${tableName}". ${path.error}`, code: 'RLS_NOT_APPLIED' }
+        return refuse({ success: false, message: `No policy was applied to "${tableName}". ${path.error}`, code: 'RLS_NOT_APPLIED' })
       }
       via = path.via
+    } catch (error: any) {
+      return refuse({ success: false, message: `Failed to set permission: ${error.message}`, error: error.message, code: 'RLS_FAILED' })
     }
+  }
 
-    const result = await applyPermissionPolicy(projectId, {
+  return {
+    ok: true,
+    config: {
       tableName,
       template,
       userIdColumn,
@@ -11812,14 +11821,42 @@ async function executeSetPermission(params: any, projectId: string, schemaTarget
       // the policy, which names no role). The argument used to be accepted and
       // dropped here.
       ...(SIGNED_OUT_ROLES.has(role) ? { role: 'anon' } : role === 'authenticated' ? { role } : {}),
-    }, branchSchema ? { schemaName: branchSchema } : {})
+    },
+  }
+}
+
+/**
+ * SET_PERMISSION: Apply a Row-Level Security policy to a workspace table.
+ *
+ * With `targetSchema` (executeBranchSchemaAction), a preview branch's table:
+ * the same validation and the same installer, into the branch's schema, read
+ * back from the branch's pg_policies, and nothing recorded for main.
+ */
+async function executeSetPermission(params: any, projectId: string, schemaTarget: SchemaTarget = {}): Promise<ExecutionResult> {
+  const branchSchema = schemaTarget.targetSchema
+  const prepared = await setPermissionConfig(params, projectId, branchSchema)
+  if (!prepared.ok) return (prepared as { refused: ExecutionResult }).refused
+  const { config } = prepared as { config: import('@/lib/services/workspace-rls').PolicyConfig }
+  const { tableName, template } = config
+  const hasCommands = !!config.commands
+
+  try {
+    const { applyPermissionPolicy } = await import('@/lib/services/workspace-rls')
+    // A call Backenly parked or staged with a card listing what its template
+    // installs carries the digest of that plan (`expectedPlan`): the installer
+    // refuses, changing nothing, when the table resolves to another plan by now.
+    const result = await applyPermissionPolicy(
+      projectId,
+      typeof params.expectedPlan === 'string' ? { ...config, expectedPlan: params.expectedPlan } : config,
+      branchSchema ? { schemaName: branchSchema } : {},
+    )
 
     if (!result.success) {
       return {
         success: false,
         message: `No policy was applied to "${tableName}". ${result.message}`,
         error: result.message,
-        code: 'RLS_NOT_APPLIED',
+        code: result.code ?? 'RLS_NOT_APPLIED',
       }
     }
 

@@ -1855,6 +1855,12 @@ export const TOOL_TO_ACTION: Record<string, (args: any) => AIAction> = {
       ...(a.commands && typeof a.commands === 'object' && !Array.isArray(a.commands)
         ? { commands: a.commands }
         : {}),
+      // Backenly's pin on a call it parked or staged with a card listing what a
+      // named template installs (lib/branches/live-change-request.ts,
+      // lib/branches/staged-steps.ts): the installer refuses, changing nothing,
+      // when the table resolves to another plan by the time it runs. Never an
+      // agent's: the MCP door refuses it as an argument add_rls does not take.
+      ...(typeof a.approvedPolicyPlan === 'string' ? { expectedPlan: a.approvedPolicyPlan } : {}),
     },
   }),
   sync_column: (a) => ({

@@ -52,6 +52,13 @@ const INTERNAL: Record<string, Record<string, string>> = {
   },
   deploy_function_code: {
     projectId: 'read only to refuse another project. Over MCP the route answers it first: the connection’s own id is dropped and any other refused (refuseOtherProject)',
+    replacesSha256: 'the code production’s function ran when Backenly parked the deploy for a person, set by Backenly on the parked call (lib/branches/live-change-request.ts)',
+  },
+  add_rls: {
+    approvedPolicyPlan: 'the plan a named template resolved to on the card a person approved, set by Backenly on the parked or staged call (lib/branches/live-change-request.ts, lib/branches/staged-steps.ts)',
+  },
+  generate_api: {
+    approvedEndpoints: 'the endpoints, by name and code sha256, on the card a person approved, set by Backenly on the parked call (lib/branches/live-change-request.ts)',
   },
   send_push: {
     '(whole)': 'handed whole to the SEND_PUSH executor, which reads title, message, externalUserIds, playerIds, broadcast and data, all declared',

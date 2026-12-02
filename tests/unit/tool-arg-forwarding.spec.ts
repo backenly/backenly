@@ -152,6 +152,15 @@ describe('declared tool arguments reach the executor', () => {
  * addition is the bug re-entering.
  */
 const UNDECLARED_READS: Record<string, Record<string, string>> = {
+  // Backenly's pins on a call it parked or staged for a person on a protected
+  // production (lib/branches/live-change-request.ts): never offered to a
+  // caller, and refused over MCP as arguments these tools do not take.
+  add_rls: {
+    approvedPolicyPlan: 'the plan a named template resolved to on the card a person approved; the installer refuses another',
+  },
+  generate_api: {
+    approvedEndpoints: 'the endpoints, by name and code sha256, on the card a person approved; the executor refuses others',
+  },
   add_column: {
     // The executor's own flat shape. Callers that know the executor still send
     // it through this door (tests/integration/db-doors-agree.spec.ts does), and

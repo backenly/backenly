@@ -336,9 +336,10 @@ export interface BranchDiff {
   mainChanged: string[]
   /**
    * Of those, the ones the branch's migrations touch or its staged row
-   * security sets, and "function <name>" for a staged function whose
-   * production function changed since it was staged: a merge is refused while
-   * any remain.
+   * security sets; "row security on <table>" for staged rules whose table's
+   * rules production changed since they were staged; and "function <name>"
+   * for a staged function whose production function changed since it was
+   * staged: a merge is refused while any remain.
    */
   conflicts: string[]
   /** False for a branch created before migrations were recorded: it merges the old, additive way. */
@@ -387,8 +388,11 @@ export async function diffBranch(projectId: string, branchId: string): Promise<
   const touched = new Set([...tablesTouched(migrations), ...stagedTables(staged)])
   // So is a staged function whose production function changed since it was
   // staged: its card said what it replaces, and production runs other code now.
-  const { functionConflicts } = await import('./staged-steps')
+  const { functionConflicts, rlsConflicts } = await import('./staged-steps')
   const changedFunctions = await functionConflicts(projectId, staged)
+  // And staged row security whose table's rules production changed since it
+  // was staged: the merge would replace them, unread.
+  const changedRules = await rlsConflicts(projectId, staged)
   const { withRenames } = await import('./renames')
   return {
     ok: true,
@@ -397,7 +401,7 @@ export async function diffBranch(projectId: string, branchId: string): Promise<
     migrations,
     staged,
     mainChanged,
-    conflicts: [...mainChanged.filter((t) => touched.has(t)), ...changedFunctions],
+    conflicts: [...mainChanged.filter((t) => touched.has(t)), ...changedRules, ...changedFunctions],
     recorded: true,
   }
 }
