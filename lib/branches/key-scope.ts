@@ -53,7 +53,7 @@ export function environmentHeaderValue(branchName?: string | null): string {
 export const BRANCH_SCOPED_SURFACES = [
   '/api/v1/{projectId}/db/*',
   '/api/v2/{projectId}/*',
-  '/api/v1/{projectId}/auth/{signup,signin,refresh-token,logout}',
+  '/api/v1/{projectId}/auth/{signup,signin,refresh-token,logout,sessions}',
 ] as const
 
 /**
@@ -64,7 +64,7 @@ export const BRANCH_SCOPED_SURFACES = [
  * so nothing could say which branch the token in it belongs to.
  */
 export const BRANCH_SCOPED_AUTH_ACTIONS: ReadonlySet<string> = new Set([
-  'signup', 'register', 'signin', 'login', 'refresh-token', 'refresh', 'logout',
+  'signup', 'register', 'signin', 'login', 'refresh-token', 'refresh', 'logout', 'sessions',
 ])
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -94,7 +94,12 @@ export function isBranchScopedRuntimePath(pathname: string): boolean {
     // /db/{table}/vector-search is served by Next against main, not by the
     // data plane, even though it hangs off the CRUD prefix.
     if (section === 'db') return rest.length >= 3 && rest[3]?.toLowerCase() !== 'vector-search'
-    if (section === 'auth') return rest.length === 3 && BRANCH_SCOPED_AUTH_ACTIONS.has(rest[2].toLowerCase())
+    if (section === 'auth') {
+      const action = rest[2]?.toLowerCase() ?? ''
+      if (rest.length === 3) return BRANCH_SCOPED_AUTH_ACTIONS.has(action)
+      // One of the signed-in user's own sessions, by id (lib/auth/end-user-sessions.ts).
+      return rest.length === 4 && action === 'sessions'
+    }
     return false
   }
 
