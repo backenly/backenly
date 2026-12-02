@@ -20,8 +20,10 @@
  *     person's approval runs that call verbatim. Deleting a function always
  *     waits for a person there (lib/mcp/domains.ts approvalNeededFor).
  *     Unprotected projects run them as before;
- *   - integrations connect stores its key and wires no function, and readiness
- *     with autoFix leaves the rules of tables that have none: runExecutor
+ *   - integrations connect stores its key and wires no function, readiness
+ *     with autoFix leaves the rules of tables that have none, and generate_api
+ *     for a table production has but Backenly's registry does not records it
+ *     there without running create_table on it: runExecutor
  *     (lib/ai/brain/tools.ts) tells the executor so, from the door and the
  *     project, and each answer says what was left and how to ask for it.
  *

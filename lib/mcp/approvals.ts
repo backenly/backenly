@@ -288,6 +288,26 @@ export async function createApprovalRequest(input: {
     composed = true
   }
 
+  // A function or scheduled job delete names what it deletes as the executor
+  // finds it, by id first: the card named the function its `name` gave while
+  // the executor deleted the one its `functionId` gave. The request carries
+  // that function's id, so approving deletes the function on the card or, if
+  // it is gone by then, nothing. A call whose id and name disagree, or that
+  // names nothing or nothing there, is refused, whichever door asked, and
+  // nothing is queued (lib/branches/live-change-request.ts functionToDelete).
+  if (danger.tool === 'delete_ai_function' || danger.tool === 'delete_cron_job') {
+    const { functionDeleteTarget, functionToDelete } = await import('@/lib/branches/live-change-request')
+    const tool = danger.tool as 'delete_ai_function' | 'delete_cron_job'
+    const found = await functionToDelete(input.projectId, tool, toolArgs)
+    if (!found.ok) {
+      const refused = found as Extract<typeof found, { ok: false }>
+      throw new RequestRefusedError(refused.code === 'NOT_FOUND' ? 404 : 400, refused.code, refused.summary)
+    }
+    const fn = found as Extract<typeof found, { ok: true }>
+    danger = { ...danger, target: functionDeleteTarget(tool, fn) }
+    toolArgs = { ...toolArgs, [fn.idKey]: fn.id }
+  }
+
   // An agent's change to a protected production's access rules or function
   // code (lib/branches/protection.ts GATED_LIVE_TOOLS) is parked with
   // Backenly's card for the exact call, whichever door asked: every rule as

@@ -105,6 +105,10 @@ const ARGUMENT_KINDS: Record<string, Record<string, ArgumentKind>> = {
   toggle_ai_function: { functionId: 'text', name: 'text', active: 'switch' },
   sync_column: { sourceTable: 'text', targetTable: 'text', targetColumn: 'text', via: 'text', compute: 'text', sourceColumn: 'text' },
   generate_api: { tableName: 'text' },
+  // Not parked by checkLiveChange: a delete waits as a destructive call does,
+  // and its request names the function it deletes (functionToDelete).
+  delete_ai_function: { functionId: 'text', name: 'text' },
+  delete_cron_job: { jobId: 'text', name: 'text' },
 }
 
 function kindOf(v: unknown): string {
@@ -470,8 +474,13 @@ export async function liveChangeRequest(
   }
 
   if (tool === 'generate_api') {
-    const { endpointLine, endpointPins, planDomainEndpoints } = await import('@/lib/services/domain-endpoints')
+    const { endpointLine, endpointPins, planDomainEndpoints, registryHasTable } = await import('@/lib/services/domain-endpoints')
     const planned = await planDomainEndpoints(projectId, str(args, 'tableName') ?? '')
+    // A table production has that Backenly's list of the project's tables does
+    // not (the end-user users table, one made in SQL) is added to the list
+    // first, and nothing else about it changes (lib/ai/minimal-executor.ts
+    // executeGenerateAPI): it is not created again, and gets no rule or trigger.
+    const unlisted = !(await registryHasTable(projectId, str(args, 'tableName') ?? ''))
     const changes = planned.filter((p) => p.effect === 'create' || p.effect === 'refresh')
     const taken = planned.filter((p) => p.effect === 'taken')
     const refreshed = changes.filter((p) => p.effect === 'refresh')
@@ -494,7 +503,11 @@ export async function liveChangeRequest(
             `${taken.length === 1 ? 'keeps its' : 'keep their'} code. `
           : '') +
         `If the code generated for ${table}, or the code it replaces, differs by then, nothing is registered and the ` +
-        `request fails, to be asked for again.`,
+        `request fails, to be asked for again.` +
+        (unlisted
+          ? ` ${table} is not yet in Backenly's list of this project's tables: approving adds it there, and changes ` +
+            `nothing else about the table (no rule, trigger or column).`
+          : ''),
       lines: changes.map((p) => endpointLine(p)),
       pins: { approvedEndpoints: endpointPins(planned) },
     }
@@ -564,6 +577,77 @@ async function functionNamed(
   const { resolveFunctionByName } = await import('@/lib/services/ai-functions/names')
   const found = await resolveFunctionByName(projectId, name)
   return found && 'fn' in found ? { id: found.fn.id, name: found.fn.name, status: found.fn.status } : null
+}
+
+/** The function or scheduled job a delete removes, as the executor finds it, or why the call is refused. */
+export type FunctionDeleteTarget =
+  | { ok: true; id: string; name: string; idKey: 'functionId' | 'jobId' }
+  | { ok: false; code: string; summary: string }
+
+/**
+ * The function a delete_ai_function, or the scheduled job a delete_cron_job,
+ * removes: found as the executor finds it (lib/ai/minimal-executor.ts
+ * findAiFunctionForAction), by its id first and only then by its name. The
+ * card used to name a function by `name`, never by `functionId`, while the
+ * executor deleted by `functionId`: a call naming one function by id and
+ * another by name showed the second and deleted the first, and a delete by id
+ * alone showed `unknown`. A call whose id and name name different functions,
+ * one that names neither, and one with an argument of another kind are
+ * refused, as is one naming a function that is not there or a name more than
+ * one function answers to.
+ */
+export async function functionToDelete(
+  projectId: string,
+  tool: 'delete_ai_function' | 'delete_cron_job',
+  args: Record<string, unknown>,
+): Promise<FunctionDeleteTarget> {
+  const wrong = refusedArgumentKinds(tool, args)
+  if (wrong) return { ok: false, code: 'INVALID_ARGUMENT', summary: wrong }
+  const idKey = tool === 'delete_cron_job' ? 'jobId' as const : 'functionId' as const
+  const what = tool === 'delete_cron_job' ? 'scheduled job' : 'function'
+  const where = tool === 'delete_cron_job' ? { triggerType: 'cron' } : {}
+  const id = typeof args[idKey] === 'string' && args[idKey] ? (args[idKey] as string) : null
+  const name = typeof args.name === 'string' && args.name.trim() ? args.name : null
+  const { prisma } = await import('@/lib/db/prisma')
+  const { resolveFunctionByName } = await import('@/lib/services/ai-functions/names')
+  if (id) {
+    const byId = await prisma.aiFunction.findFirst({ where: { ...where, id, projectId }, select: { id: true, name: true } })
+    if (!byId) return { ok: false, code: 'NOT_FOUND', summary: `There is no ${what} with ${idKey} "${id}" in this project.` }
+    if (name) {
+      const byName = await resolveFunctionByName(projectId, name, where)
+      if (!byName || !('fn' in byName) || byName.fn.id !== byId.id) {
+        const named = !byName
+          ? `names no ${what}`
+          : 'ambiguous' in byName
+            ? `answers to more than one ${what} (${byName.ambiguous.join(', ')})`
+            : `is the ${what} ${byName.fn.name}`
+        return {
+          ok: false,
+          code: 'INVALID_ARGUMENT',
+          summary:
+            `${idKey} "${id}" is the ${what} ${byId.name}, but name "${name}" ${named}. The delete removes the ${what} ` +
+            `its ${idKey} names, so a card naming it by its name would not be what runs. Send one of them.`,
+        }
+      }
+    }
+    return { ok: true, id: byId.id, name: byId.name, idKey }
+  }
+  if (!name) return { ok: false, code: 'INVALID_ARGUMENT', summary: `Name the ${what} to delete, by ${idKey} or by name.` }
+  const byName = await resolveFunctionByName(projectId, name, where)
+  if (!byName) return { ok: false, code: 'NOT_FOUND', summary: `There is no ${what} named "${name}" in this project.` }
+  if ('ambiguous' in byName) {
+    return {
+      ok: false,
+      code: 'AMBIGUOUS_NAME',
+      summary: `More than one ${what} answers to "${name}" (${byName.ambiguous.join(', ')}). Name it by ${idKey}.`,
+    }
+  }
+  return { ok: true, id: byName.fn.id, name: byName.fn.name, idKey }
+}
+
+/** What a delete's card names: the function or scheduled job it removes. */
+export function functionDeleteTarget(tool: 'delete_ai_function' | 'delete_cron_job', found: Extract<FunctionDeleteTarget, { ok: true }>): string {
+  return `${tool === 'delete_cron_job' ? 'the scheduled job' : 'the function'} \`${found.name}\``
 }
 
 /**

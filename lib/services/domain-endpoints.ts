@@ -37,10 +37,39 @@ export function generatedEndpointRoutes(projectId: string, tables: string[]): Ge
   return routes
 }
 
-/** The same, for the project's tables as registration reads them (the platform's table registry). */
+/**
+ * The project's tables as endpoint generation reads them: the platform's table
+ * registry, in the order the tables were registered, then by name. Some code
+ * the generator writes depends on the order (a parent table's nested endpoint
+ * lists the other tables in it; a job's or the admin endpoints use the first
+ * credits, notifications or jobs table they find), and the registry used to be
+ * read in whatever order the database returned it. A merge's card plans the
+ * endpoints with the new tables after the existing ones (planEndpointsForNewTables)
+ * while the CREATE_TABLE it replays read the registry in that unspecified
+ * order, so a pinned merge could fail with ENDPOINTS_CHANGED_SINCE_APPROVAL,
+ * or another generate_api write other code. Every read that feeds generation,
+ * the plans included, reads it here. A table registered later comes later, so
+ * the order a table was first registered in is the one it keeps; regenerating
+ * an existing table's endpoints (generate_api, or create_table of it) is the
+ * only time their code is written again.
+ */
+export async function registryTables(projectId: string): Promise<string[]> {
+  const rows = await prisma.table.findMany({
+    where: { projectId },
+    select: { name: true },
+    orderBy: [{ createdAt: 'asc' }, { name: 'asc' }],
+  })
+  return rows.map((t) => t.name)
+}
+
+/** Whether the platform's table registry has this table (as GENERATE_API looks it up). */
+export async function registryHasTable(projectId: string, tableName: string): Promise<boolean> {
+  return !!(await prisma.table.findFirst({ where: { projectId, name: tableName }, select: { id: true } }))
+}
+
+/** The same, for the project's tables as registration reads them (registryTables). */
 export async function projectGeneratedRoutes(projectId: string): Promise<GeneratedRoutes> {
-  const tables = await prisma.table.findMany({ where: { projectId }, select: { name: true } })
-  return generatedEndpointRoutes(projectId, tables.map((t) => t.name))
+  return generatedEndpointRoutes(projectId, await registryTables(projectId))
 }
 
 /**
@@ -136,9 +165,15 @@ function planAgainst(projectId: string, tableName: string, tables: string[], byN
   })
 }
 
-/** What GENERATE_API registers for a table now (PlannedEndpoint), from the platform's table registry. */
+/**
+ * What GENERATE_API registers for a table now (PlannedEndpoint), from the
+ * platform's table registry (registryTables). A table the registry does not
+ * have yet is recorded there before its endpoints are registered, so it comes
+ * last, as it is planned here.
+ */
 export async function planDomainEndpoints(projectId: string, tableName: string, allTables?: string[]): Promise<PlannedEndpoint[]> {
-  const tables = allTables ?? (await prisma.table.findMany({ where: { projectId }, select: { name: true } })).map((t) => t.name)
+  const tables = allTables ?? (await registryTables(projectId))
+  if (!allTables && tableName && !tables.includes(tableName)) tables.push(tableName)
   const names = generateDomainEndpoints(tableName, projectId, tables).map((ep) => ep.name)
   if (names.length === 0) return []
   const existing = await prisma.aiFunction.findMany({
@@ -180,7 +215,9 @@ export interface MergeEndpoint extends PlannedEndpoint {
 export async function planEndpointsForNewTables(projectId: string, created: string[]): Promise<MergeEndpoint[]> {
   const order = created.map((t) => t.toLowerCase().trim()).filter(Boolean)
   if (order.length === 0) return []
-  const tables = (await prisma.table.findMany({ where: { projectId }, select: { name: true } })).map((t) => t.name)
+  // In the order CREATE_TABLE will read the registry: the existing tables,
+  // then each new one as it is created (registryTables).
+  const tables = await registryTables(projectId)
   const existing = await prisma.aiFunction.findMany({
     where: { projectId },
     select: { name: true, codeOrigin: true, triggerType: true, triggerTable: true, generatedCode: true },
@@ -398,7 +435,7 @@ export async function removeEndpointsOfDroppedTable(
   table: string,
   changeId: string | null,
 ): Promise<RemovedEndpoint[]> {
-  const remaining = (await prisma.table.findMany({ where: { projectId }, select: { name: true } })).map((t) => t.name)
+  const remaining = await registryTables(projectId)
   const record: RecordRemoved | undefined = changeId
     ? async (functions, tx) => {
         await tx.backendChangeEvent.create({

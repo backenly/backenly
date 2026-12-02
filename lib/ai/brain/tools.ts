@@ -3125,7 +3125,9 @@ export async function dispatchTool(
         const approvedEndpoints = Array.isArray((args as any).approvedEndpoints)
           ? ((args as any).approvedEndpoints as unknown[]).map(String)
           : undefined
-        const res = await engine.mergeBranch(ctx.projectId, ctx.userId ?? '', branchId, approvedMigrations, approvedSteps, approvedEndpoints)
+        // Every merge_branch is an agent's request, run once a person approved
+        // it (DESTRUCTIVE_TOOLS); a person merging themselves uses the dashboard.
+        const res = await engine.mergeBranch(ctx.projectId, ctx.userId ?? '', branchId, approvedMigrations, approvedSteps, approvedEndpoints, { requestedBy: 'agent' })
         if (!res.ok) return finalize({ ok: false, summary: (res as any).error, code: (res as any).code })
         const r: any = res
         const applied = r.applied?.length ? `Applied: ${r.applied.join('; ')}.` : 'Nothing was applied automatically.'
@@ -4323,10 +4325,17 @@ async function runExecutor(
   // of that is on the card a person approves for an agent's deploy, so on a
   // protected production an agent's publish, and one a person approved from an
   // agent's request (every approved call is one), applies neither.
+  //
+  // generate_api, for a table production has but the platform's registry does
+  // not, ran create_table on it first: the rules Backenly infers for it (and,
+  // through the reconcile after it, for every table without any) and an
+  // updatedAt trigger, none of it on a card. On a protected production an
+  // agent's generate_api, and one a person approved from an agent's card,
+  // records the table and registers its endpoints, nothing else.
   const mayHold =
     (ctx.agentSurface === true &&
       ((action.action === 'GET_READINESS' && confirmedParams?.autoFix === true) || action.action === 'STORE_INTEGRATION_KEY')) ||
-    (action.action === 'TRIGGER_DEPLOY' && (ctx.agentSurface === true || ctx.destructiveConfirmed === true))
+    ((action.action === 'TRIGGER_DEPLOY' || action.action === 'GENERATE_API') && (ctx.agentSurface === true || ctx.destructiveConfirmed === true))
   const held = mayHold && (await import('@/lib/branches/protection').then((m) => m.isProductionProtected(ctx.projectId)))
   const params = action.action === 'GET_READINESS' || action.action === 'TRIGGER_DEPLOY'
     ? {
@@ -4334,9 +4343,11 @@ async function runExecutor(
         ...(action.action === 'GET_READINESS' ? { recentOnly: ctx.keyReadOnly === true } : {}),
         ...(held ? { rulesHeld: true } : {}),
       }
-    : held
-      ? { ...(audited || {}), wiringHeld: true }
-      : audited
+    : action.action === 'GENERATE_API'
+      ? { ...(audited || {}), ...(held ? { registryOnly: true } : {}) }
+      : held
+        ? { ...(audited || {}), wiringHeld: true }
+        : audited
   const result = await executeAction(
     { ...action, params },
     ctx.projectId,

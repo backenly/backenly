@@ -32,16 +32,18 @@
  * Creating a table on production registers, as functions, the endpoints
  * Backenly generates for it (lib/services/domain-endpoints.ts); the branch
  * never had them. Each is listed after the statement that creates its table,
- * with the sha256 and size of its code, which the Review Queue shows, and the
- * approval is pinned to them (`approvedEndpoints`): each replayed CREATE TABLE
- * registers exactly those, or the merge stops and is restored.
+ * with the sha256 and size of its code, which the Review Queue shows. On a
+ * protected production the approval is pinned to them (`approvedEndpoints`):
+ * each replayed CREATE TABLE registers exactly those, or the merge stops and
+ * is restored. Elsewhere they register as generated when the merge runs, as
+ * before merges listed them, and the card says so (mergePlan).
  */
 
 import { prisma } from '@/lib/db/prisma'
 import type { ApprovalCard } from '@/lib/mcp/approval-card'
 import { impactText, mergeImpact } from './merge-impact'
 import { pinnedDigests, stepEntries, stepLines, stepView, type StagedStepView } from './staged-steps'
-import { MERGE_CARRIES_STEPS, mergePin } from './merge-mark'
+import { MERGE_CARRIES_STEPS, mergePin, type MergePin } from './merge-mark'
 import type { SchemaDiff } from './diff'
 import {
   endpointLine,
@@ -100,8 +102,35 @@ export async function statementEntries(statements: string[], endpoints: MergeEnd
   return out
 }
 
-/** What a card says of the endpoints a merge registers, or '' when it registers none. */
-export function endpointsSentence(endpoints: MergeEndpoint[]): string {
+/**
+ * The endpoints a merge registers and the pin its approval or the dashboard's
+ * confirm sends back, as every door builds them (this module's mergeRequest,
+ * app/api/projects/[id]/branches/[branchId]/route.ts). The endpoints are
+ * pinned only on a protected production (lib/branches/engine.ts mergeBranch):
+ * elsewhere they register as generated when the merge runs, as before merges
+ * listed them.
+ */
+export async function mergePlan(
+  projectId: string,
+  d: { recorded: boolean; migrations: string[]; diff: SchemaDiff; staged: Parameters<typeof pinnedDigests>[0] },
+): Promise<{ endpoints: MergeEndpoint[]; endpointsPinned: boolean; pin: MergePin }> {
+  const { tablesTheMergeCreates } = await import('./engine')
+  const endpoints = await planEndpointsForNewTables(projectId, await tablesTheMergeCreates(d))
+  const { isProductionProtected } = await import('./protection')
+  const endpointsPinned = await isProductionProtected(projectId)
+  return {
+    endpoints,
+    endpointsPinned,
+    pin: mergePin(d.migrations, pinnedDigests(d.staged), endpointsPinned ? mergeEndpointPins(endpoints) : []),
+  }
+}
+
+/**
+ * What a card says of the endpoints a merge registers, or '' when it registers
+ * none. `pinned`: the merge registers exactly these or nothing (a protected
+ * production); otherwise it registers what is generated when it runs.
+ */
+export function endpointsSentence(endpoints: MergeEndpoint[], pinned = true): string {
   const registered = endpoints.filter(registers)
   if (registered.length === 0) return ''
   const tables = [...new Set(registered.map((p) => p.table))]
@@ -120,7 +149,10 @@ export function endpointsSentence(endpoints: MergeEndpoint[]): string {
       ? ` ${taken.join(', ')} ${taken.length === 1 ? 'is a function' : 'are functions'} of the project's own and ` +
         `${taken.length === 1 ? 'keeps its' : 'keep their'} code.`
       : '') +
-    ` If the code Backenly would generate then differs, nothing is registered, and the merge stops and is restored.`
+    (pinned
+      ? ` If the code Backenly would generate then differs, nothing is registered, and the merge stops and is restored.`
+      : ` They are generated as the project is when the merge runs, so a table or function added to production ` +
+        `before then can change them.`)
   )
 }
 
@@ -200,21 +232,18 @@ export async function mergeRequest(projectId: string, branchId: string, requeste
   const what = impactText(impact)
   const target = `Merge preview branch "${d.branch}" into production`
   const staged = d.staged.map(stepView)
-  const approvedSteps = pinnedDigests(d.staged)
   // The endpoints Backenly generates for the tables the merge creates: the
   // branch never had them (a branch's CREATE TABLE stops before them), and
   // production registers them as functions when the merge creates each table.
-  const { tablesTheMergeCreates } = await import('./engine')
-  const endpoints = await planEndpointsForNewTables(projectId, await tablesTheMergeCreates(d))
-  const approvedEndpoints = mergeEndpointPins(endpoints)
   // The pin every door sends with its approval (./merge-mark.ts): the
-  // statements, marked when steps are staged, the steps, and the endpoints
-  // when there are any.
-  const toolArgs = { branchId, ...mergePin(d.migrations, approvedSteps, approvedEndpoints) }
+  // statements, marked when steps are staged, the steps, and, on a protected
+  // production, the endpoints when there are any.
+  const { endpoints, endpointsPinned, pin } = await mergePlan(projectId, d)
+  const toolArgs = { branchId, ...pin }
 
-  if (!d.recorded) return legacyMergeRequest(d, requestedBy, target, staged, endpoints, toolArgs)
+  if (!d.recorded) return legacyMergeRequest(d, requestedBy, target, staged, endpoints, toolArgs, endpointsPinned)
 
-  if (staged.length === 0 && approvedEndpoints.length === 0) {
+  if (staged.length === 0 && !endpoints.some(registers)) {
     const statements = d.migrations.length
       ? d.migrations.map((s) => `  ${s}`).join('\n')
       : '  (no schema changes: the merge only closes the branch)'
@@ -255,7 +284,7 @@ export async function mergeRequest(projectId: string, branchId: string, requeste
         ? ` Each rule is listed with its predicates as the agent sent them, or as its template installed them on the ` +
           `branch, and each function's code is the code with that sha256 and size, staged on the branch.`
         : ''),
-    endpointsSentence(endpoints),
+    endpointsSentence(endpoints, endpointsPinned),
   ].filter(Boolean).join(' ')
   return {
     kind: 'ok',
@@ -324,11 +353,13 @@ async function legacyMergeRequest(
   staged: StagedStepView[],
   endpoints: MergeEndpoint[],
   toolArgs: Extract<MergeRequest, { kind: 'ok' }>['toolArgs'],
+  /** Whether the merge registers exactly the listed endpoints or nothing (mergePlan). */
+  endpointsPinned: boolean,
 ): Promise<MergeRequest> {
   const lines = await legacyLines(d.diff, endpoints)
   const review = legacyLeftUndone(d.diff)
   const cut = `Preview branch "${d.branch}" was cut before Backenly recorded what a branch changes, so its merge replays no statement.`
-  const more = endpointsSentence(endpoints)
+  const more = endpointsSentence(endpoints, endpointsPinned)
   const creates = d.diff.addedTables.length
     ? ` It creates each table the branch added with Backenly's create_table, as one change per table: each gets ` +
       `Backenly's own columns (id, createdAt, updatedAt) and indexes, the row security Backenly infers from its ` +

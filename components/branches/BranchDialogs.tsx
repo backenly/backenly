@@ -141,8 +141,10 @@ export function NewBranchDialog({
  * the endpoints Backenly generates for it, as functions the branch never ran.
  * The confirm lists them exactly, in order, because they are what the person
  * is agreeing to, and the merge is pinned to them: a branch that changed since
- * it was read is refused. A branch from before Backenly recorded its changes
- * replays no statement: its confirm lists the tables its merge creates.
+ * it was read is refused, and so, on a protected production, is a merge whose
+ * generated endpoints changed (lib/branches/merge-request.ts mergePlan). A
+ * branch from before Backenly recorded its changes replays no statement: its
+ * confirm lists the tables its merge creates.
  */
 export function MergeDialog({
   branchName,
