@@ -7,3 +7,8 @@
 
 -- AlterTable
 ALTER TABLE "projects" ADD COLUMN     "rpcEnabled" BOOLEAN NOT NULL DEFAULT false;
+
+-- A project whose migrations already manage its security takes calls, as
+-- switching to that mode now turns RPC on (lib/security/security-mode.ts).
+-- Rewrites only those rows.
+UPDATE "projects" SET "rpcEnabled" = true WHERE "securityMode" = 'customer';

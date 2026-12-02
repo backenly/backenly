@@ -53,6 +53,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     keyId: context.apiKey.id,
     endUserId: context.endUserId,
     endUserRole: context.endUserRole,
+    endUserClaims: context.endUserClaims ?? null,
     serviceRole: context.apiKey.serviceRole,
   })
 

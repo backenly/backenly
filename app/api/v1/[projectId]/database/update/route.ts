@@ -108,7 +108,8 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       context.apiKey.serviceRole,
       sql,
       bound.values,
-      context.endUserRole ?? 'user'
+      context.endUserRole ?? 'user',
+      context.endUserClaims ?? null,
     )
 
     // Fire event triggers + AI functions + activity log + notifications (non-blocking)

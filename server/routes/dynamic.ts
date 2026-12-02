@@ -402,6 +402,29 @@ const AUTH_PATH_SEGMENTS = new Set([
 // like /api/v1/{projectId}/db/{tableName}.
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
+/**
+ * Count the request against the key's rate limit and answer 429 past it.
+ * True when the request was refused (the answer is sent). A request without a
+ * key (a platform session) is not counted here.
+ */
+async function refusedByKeyRateLimit(req: Request, res: Response, keyId: string | undefined, rateKey: RateKey | undefined): Promise<boolean> {
+  if (!keyId) return false
+  const client = clientIpFromNodeRequest(req)
+  const rl = rateKey ? await enforceKeyRateLimit(rateKey, client) : await enforceRateLimitByKeyId(keyId, client)
+  res.setHeader('X-RateLimit-Remaining', String(rl.remaining))
+  res.setHeader('X-RateLimit-Reset', String(Math.floor(rl.resetAt.getTime() / 1000)))
+  if (rl.allowed) return false
+  if (rl.retryAfter) res.setHeader('Retry-After', String(rl.retryAfter))
+  res.status(429).json({
+    error: {
+      code: 'RATE_LIMIT_EXCEEDED',
+      message: `Rate limit exceeded. Try again in ${rl.retryAfter ?? 'a moment'} second(s).`,
+      details: { retryAfter: rl.retryAfter, resetAt: rl.resetAt.toISOString() },
+    },
+  })
+  return true
+}
+
 async function handleDynamicRequest(req: Request, res: Response) {
   const rawPath = (req.params as any)[0]?.split('/').filter(Boolean) || []
 
@@ -480,6 +503,9 @@ async function handleDynamicRequest(req: Request, res: Response) {
   // /db. Only on the path as sent (isRpcAnswerPath), never one percent-decoding
   // made, so it is answered with the headers every server gives a data answer.
   if (path.length === 2 && path[0].toLowerCase() === 'rpc' && isRpcAnswerPath(req.baseUrl + req.path)) {
+    // A call spends the key's rate limit, as a /db request does below: a
+    // function can do as much work as any query, so it is no way around it.
+    if (await refusedByKeyRateLimit(req, res, keyId, authResult.rateKey)) return
     // Past the database grace period the data API is read-only: a POST call
     // may write, so it is refused as a growing write is. GET runs read-only.
     if (req.method.toUpperCase() === 'POST') {
@@ -697,24 +723,7 @@ async function handleDynamicRequest(req: Request, res: Response) {
   }
 
   // Enforce hard rate limit on API key routes (JWT-authed dynamic routes skip this)
-  if (keyId) {
-    const client = clientIpFromNodeRequest(req)
-    const rl = authResult.rateKey ? await enforceKeyRateLimit(authResult.rateKey, client) : await enforceRateLimitByKeyId(keyId, client)
-    res.setHeader('X-RateLimit-Remaining', String(rl.remaining))
-    res.setHeader('X-RateLimit-Reset', String(Math.floor(rl.resetAt.getTime() / 1000)))
-
-    if (!rl.allowed) {
-      if (rl.retryAfter) res.setHeader('Retry-After', String(rl.retryAfter))
-      res.status(429).json({
-        error: {
-          code: 'RATE_LIMIT_EXCEEDED',
-          message: `Rate limit exceeded. Try again in ${rl.retryAfter ?? 'a moment'} second(s).`,
-          details: { retryAfter: rl.retryAfter, resetAt: rl.resetAt.toISOString() },
-        },
-      })
-      return
-    }
-  }
+  if (await refusedByKeyRateLimit(req, res, keyId, authResult.rateKey)) return
 
   // ── PostgREST data plane ────────────────────────────────────────────────
   //

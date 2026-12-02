@@ -3,8 +3,10 @@
  * emails link back to, whether sign-in requires a verified address, whether
  * magic links are offered, whether six-digit email codes are offered and how
  * long one lasts (lib/services/end-user-email-codes.ts), whether strangers may
- * sign up (lib/services/end-user-signup-policy.ts), and how long a session
- * lives before its user must sign in again (lib/auth/end-user-sessions.ts).
+ * sign up (lib/services/end-user-signup-policy.ts), and how many days a session
+ * lasts however often it is refreshed (lib/auth/end-user-sessions.ts; it
+ * applies to sessions started from then on, each keeping the limit it started
+ * with).
  *
  * The runtime reads them on every sign-up and sign-in (getAuthEmailContext),
  * and the Auth page and the agent's auth tool both write them through here,
@@ -36,11 +38,7 @@ import {
   linkableAppUrl,
   magicLinksOffered,
 } from '@/lib/services/end-user-auth-email'
-import {
-  MAX_SESSION_LIFETIME_DAYS,
-  MIN_SESSION_LIFETIME_DAYS,
-  sessionLifetimeDays as effectiveSessionLifetimeDays,
-} from '@/lib/auth/end-user-sessions'
+import { MAX_SESSION_LIFETIME_DAYS, MIN_SESSION_LIFETIME_DAYS } from '@/lib/auth/end-user-sessions'
 
 export interface AuthEmailPolicyView {
   appName: string | null
@@ -54,8 +52,6 @@ export interface AuthEmailPolicyView {
    * admin users API.
    */
   allowSignUps: boolean
-  /** Days a session lives from its sign-in before the user must sign in again. */
-  sessionLifetimeDays: number
   /** Whether people may sign in with a six-digit code emailed to them. Off until turned on. */
   emailCodesEnabled: boolean
   /** Minutes an emailed code lasts. */
@@ -68,6 +64,12 @@ export interface AuthEmailPolicyView {
    * with no App URL, reset links open the page Backenly hosts.
    */
   effectiveAppUrl: string | null
+  /**
+   * Days a session lasts however often it is refreshed, as the project set it;
+   * null when it set none: then a session has no limit, or 30 days on a project
+   * whose own migrations manage its security (projectSessionLifetimeDays).
+   */
+  sessionLifetimeDays: number | null
 }
 
 export const AUTH_EMAIL_POLICY_INPUT = z.object({
@@ -90,6 +92,7 @@ export const AUTH_EMAIL_POLICY_INPUT = z.object({
     .int('must be a whole number of days')
     .min(MIN_SESSION_LIFETIME_DAYS, `must be at least ${MIN_SESSION_LIFETIME_DAYS} day`)
     .max(MAX_SESSION_LIFETIME_DAYS, `must be at most ${MAX_SESSION_LIFETIME_DAYS} days`)
+    .nullable()
     .optional(),
   emailCodesEnabled: z.boolean().optional(),
   emailCodeMinutes: z
@@ -135,11 +138,11 @@ export async function getAuthEmailPolicy(projectId: string): Promise<AuthEmailPo
     // Read as the runtime reads it (signUpMode): no value is open, anything
     // but 'open' is closed.
     allowSignUps: (cfg?.signUpMode ?? 'open') === 'open',
-    sessionLifetimeDays: effectiveSessionLifetimeDays(cfg?.sessionLifetimeDays),
     emailCodesEnabled: cfg?.emailCodesEnabled === true,
     emailCodeMinutes: effectiveEmailCodeMinutes(cfg?.emailCodeMinutes),
     effectiveAppName: cfg?.appName || project.name,
     effectiveAppUrl: linkableAppUrl(cfg?.appUrl),
+    sessionLifetimeDays: cfg?.sessionLifetimeDays ?? null,
   }
 }
 

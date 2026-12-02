@@ -99,7 +99,8 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
         context.apiKey.serviceRole,
         softSql,
         bound.values,
-        context.endUserRole ?? 'user'
+        context.endUserRole ?? 'user',
+        context.endUserClaims ?? null,
       )
     } else {
       const hardSql = `DELETE FROM "${schemaName}"."${tableName}" ${whereClause} RETURNING id`
@@ -109,7 +110,8 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
         context.apiKey.serviceRole,
         hardSql,
         bound.values,
-        context.endUserRole ?? 'user'
+        context.endUserRole ?? 'user',
+        context.endUserClaims ?? null,
       )
     }
 

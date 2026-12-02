@@ -9,15 +9,31 @@
  * A function the project wrote comes back owned by the application's role. A
  * SECURITY DEFINER one then runs as the platform, and the platform's role may
  * call the helpers scripts/setup-direct-access.sql grants it for every project
- * on the instance. So on every project, each function the project wrote (any
- * not named backenly_ or bkn_, which are Backenly's) gets back the owner it had
- * in the replaced schema; when that was one of the project's logins, the
+ * on the instance. So on every project, each function the project wrote gets
+ * back the owner it had in the replaced schema; when that was one of the project's logins, the
  * application's role, or there is no such function, it goes to the project's
  * owner role (bkn_own_<hex>), which owns the project's tables and nothing else.
  * Its EXECUTE grants come back as they were: the replay's default is PUBLIC.
  * A SECURITY DEFINER function that cannot be given a project's owner, or whose
  * grants cannot be known, is left callable by nobody (EXECUTE taken from
  * PUBLIC) and reported, never left callable by everyone as the platform.
+ *
+ * A function is Backenly's, and stays the platform's, only when all of these
+ * hold: it has a name Backenly gives its routines (planted-objects.ts
+ * namedLikeBackenlysRoutine, exact names and Backenly's own families, never a
+ * bare backenly_ or bkn_ prefix), the replaced schema held it owned by the
+ * application's role (no login or owner role can make one so: Backenly's sync
+ * re-owns tables, never functions), and its definition is the one it had there.
+ * A snapshot older than a release can hold an earlier version of one of
+ * Backenly's functions: the replaced schema's, which is what the platform runs
+ * now, is put back over it. Anything else named like Backenly's, a project's
+ * function called backenly_anything included, is the project's like any other:
+ * the snapshot is the project's data, and a definition read from it is never
+ * given the platform's role.
+ *
+ * Grants are copied only between objects of the same kind: an invoker
+ * function's EXECUTE is never put on a SECURITY DEFINER function of the same
+ * name, nor a table's grants on a view.
  *
  * Every grant the project made on its tables is gone too. A managed project's
  * are made again by the event trigger as each table appears, as always. A
@@ -37,6 +53,7 @@
  */
 
 import type { WorkspaceRawClient } from '@/lib/data-plane/regional'
+import { namedLikeBackenlysRoutine } from '@/lib/security/planted-objects'
 
 interface AclEntry {
   /** Role name, or PUBLIC. */
@@ -52,6 +69,8 @@ interface RoutineRow {
   owner: string
   secdef: boolean
   acl: AclEntry[]
+  /** pg_get_functiondef, for a routine named like one of Backenly's; null otherwise. */
+  def: string | null
 }
 
 interface RelationRow {
@@ -79,6 +98,8 @@ export interface AccessCapture {
 export interface RestoredAccess {
   /** Functions given a project-scoped owner, by signature. */
   functionsReowned: string[]
+  /** Backenly's functions the snapshot held an earlier version of, put back as the platform runs them now. */
+  platformFunctionsReplaced: string[]
   /** Functions whose EXECUTE grants were copied from the replaced schema. */
   functionGrantsCopied: number
   /** SECURITY DEFINER functions left callable by nobody, with why. */
@@ -93,7 +114,6 @@ export interface RestoredAccess {
   problems: string[]
 }
 
-const PLATFORM_ROUTINE = /^(backenly_|bkn_)/
 const PROJECT_LOGIN = /^bkn_(ro|rw|fn)_[0-9a-f]{12}$/
 
 const qi = (name: string): string => `"${name.replace(/"/g, '""')}"`
@@ -134,11 +154,20 @@ const readRoutines = (db: WorkspaceRawClient, schema: string) =>
   db.$queryRawUnsafe<RoutineRow[]>(
     `SELECT p.proname AS name, pg_get_function_identity_arguments(p.oid) AS args, p.prokind::text AS kind,
             pg_get_userbyid(p.proowner) AS owner, p.prosecdef AS secdef,
-            ${aclRows(`coalesce(p.proacl, acldefault('f', p.proowner))`, 'p.proowner')} AS acl
+            ${aclRows(`coalesce(p.proacl, acldefault('f', p.proowner))`, 'p.proowner')} AS acl,
+            pg_get_functiondef(p.oid) AS def
        FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
       WHERE n.nspname = $1 AND p.prokind IN ('f', 'p')`,
     schema,
-  )
+  ).then((rows) => rows.map((r) => ({ ...r, def: namedLikeBackenlysRoutine(r.name) ? r.def : null })))
+
+/**
+ * `text` with the schema `from` named `to`. The replaced schema is read
+ * under its aside name, which pg_get_functiondef puts in a definition's first
+ * line; the bodies still say the name it had.
+ */
+const renamedSchema = (text: string, from: string, to: string): string =>
+  from && from !== to ? text.split(qi(from)).join(qi(to)).split(from).join(to) : text
 
 const readSchemaAcl = async (db: WorkspaceRawClient, schema: string): Promise<AclEntry[]> =>
   (await db.$queryRawUnsafe<Array<{ acl: AclEntry[] }>>(
@@ -211,6 +240,7 @@ export async function restoreAccess(
   const { schema, captured, ownerRole, customerManaged } = input
   const result: RestoredAccess = {
     functionsReowned: [],
+    platformFunctionsReplaced: [],
     functionGrantsCopied: 0,
     functionsClosed: [],
     relationGrantsCopied: 0,
@@ -237,10 +267,27 @@ export async function restoreAccess(
     // ── Functions, on every project ───────────────────────────────────────────
     const schemas = [schema, captured?.schema ?? '']
     const beforeBy = new Map((captured?.routines ?? []).map((r) => [routineKey(r, schemas), r]))
-    for (const fn of (await readRoutines(db, schema)).filter((r) => !PLATFORM_ROUTINE.test(r.name))) {
+    for (const fn of await readRoutines(db, schema)) {
       const counterpart = beforeBy.get(routineKey(fn, schemas))
       const signature = `${qi(schema)}.${qi(fn.name)}(${fn.args})`
       const routine = `ROUTINE ${signature}`
+
+      // Backenly's own: named as Backenly names them, and the platform's in the
+      // schema this replaced. Kept as that schema had it.
+      if (fn.def !== null && counterpart?.def && counterpart.owner === app) {
+        const current = renamedSchema(counterpart.def, captured?.schema ?? '', schema)
+        const same = renamedSchema(fn.def, captured?.schema ?? '', schema) === current
+        if (same || (await exec(db, current, problems, `Backenly's ${signature}`))) {
+          if (!same) result.platformFunctionsReplaced.push(signature)
+          // With the grants it had: the replay's default lets PUBLIC execute it.
+          for (const s of aclStatements(routine, fn.acl, counterpart.acl)) await exec(db, s, problems, `grants on Backenly's ${signature}`)
+          continue
+        }
+        // Not put back: from here on it is handled as the project's, never left the platform's.
+      }
+      // Its grants are known only from a counterpart of the same kind: an
+      // invoker's EXECUTE grants say nothing about who may run a definer.
+      const sameKind = counterpart !== undefined && counterpart.secdef === fn.secdef && counterpart.kind === fn.kind
 
       // The owner it had, unless that was a login (it goes with the login) or
       // the platform's role; otherwise the project's owner role.
@@ -263,17 +310,19 @@ export async function restoreAccess(
       // grants nobody can know: callable by nobody but its owner. Its old
       // grants are never copied onto it in that state.
       const asPlatform = currentOwner === app
-      if (fn.secdef && (asPlatform || !counterpart)) {
+      if (fn.secdef && (asPlatform || !sameKind)) {
         const why = asPlatform
           ? 'it could not be given an owner of the project'
-          : 'the schema it replaced held no such function, so its grants are unknown'
+          : counterpart
+            ? 'the schema it replaced held a function of that name that was not SECURITY DEFINER, so its grants are unknown'
+            : 'the schema it replaced held no such function, so its grants are unknown'
         let ok = true
         for (const s of aclStatements(routine, now.acl, [])) ok = (await exec(db, s, problems, `closing ${signature}`)) && ok
         if (ok) result.functionsClosed.push(`${signature}: ${why}; nobody may execute it until a migration grants it again`)
         continue
       }
 
-      if (counterpart) {
+      if (counterpart && sameKind) {
         let ok = true
         for (const s of aclStatements(routine, now.acl, counterpart.acl)) ok = (await exec(db, s, problems, `grants on ${signature}`)) && ok
         if (ok) result.functionGrantsCopied++
@@ -299,7 +348,10 @@ export async function restoreAccess(
     const restoredRelations = await readRelations(db, schema)
     for (const rel of restoredRelations) {
       const from = beforeRel.get(rel.name)
-      if (!from || (from.kind === 'S') !== (rel.kind === 'S')) continue
+      // Same kind only (a plain and a partitioned table are one kind here): a
+      // table's grants on a view of its name would let them read as the view's owner.
+      const kindOf = (k: string) => (k === 'p' ? 'r' : k)
+      if (!from || kindOf(from.kind) !== kindOf(rel.kind)) continue
       const object = `${rel.kind === 'S' ? 'SEQUENCE' : 'TABLE'} ${qi(schema)}.${qi(rel.name)}`
       let ok = true
       for (const s of aclStatements(object, rel.acl, from.acl)) ok = (await exec(db, s, problems, `grants on ${rel.name}`)) && ok

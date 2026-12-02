@@ -44,6 +44,7 @@
  */
 
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
+import type { EndUserSqlClaims } from '@/lib/services/rls-session'
 import { workspaceRawClient } from '@/lib/data-plane/regional'
 import { quoteIdent, workspaceSchemaName } from '@/lib/security/workspace-schema'
 
@@ -53,6 +54,8 @@ export interface RealtimeSubscriber {
   endUserId: string | null
   endUserRole: string | null
   serviceRole: boolean
+  /** The rest of what the end user's verified token tells SQL: address, session, token times. */
+  endUserClaims?: EndUserSqlClaims | null
 }
 
 export interface RealtimeChange {
@@ -408,6 +411,7 @@ async function liveVisibleRows(
     sql,
     key.map((_, c) => rows.map((row) => asText(row[c]))),
     subscriber.endUserRole ?? 'user',
+    subscriber.endUserClaims ?? null,
   )
   return new Set(found.map((r) => Number(r.i) - 1))
 }

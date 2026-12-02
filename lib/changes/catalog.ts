@@ -154,11 +154,12 @@ export const CAPTURE_TRIGGER = 'backenly_webhook_capture'
 export const PLATFORM_OBJECTS = {
   // End users' sessions and the helpers that read them (lib/auth/end-user-sessions.ts,
   // ensureSessionsTable and ensureSessionHelpers) are made on a schema's first
-  // sign-in, outside any change, and kept by that code. So are emailed sign-in
-  // codes (lib/services/end-user-email-codes.ts), on a schema's first request,
-  // and a customer-managed project's record of its files, kept by the storage
-  // service (lib/storage/object-metadata.ts).
-  tables: ['_backenly_webhook_outbox', '_backenly_presence', '_sessions', '_email_codes', 'storage_objects'],
+  // sign-in, outside any change, and kept by that code; so is the per-user time
+  // a sign-out everywhere ended their tokens from before sessions (revokeUserSessions),
+  // emailed sign-in codes (lib/services/end-user-email-codes.ts), on a schema's
+  // first request, and a customer-managed project's record of its files, kept by
+  // the storage service (lib/storage/object-metadata.ts).
+  tables: ['_backenly_webhook_outbox', '_backenly_presence', '_sessions', '_session_cutoffs', '_email_codes', 'storage_objects'],
   triggers: [CAPTURE_TRIGGER, 'backenly_presence_notify'],
   functions: [
     'backenly_capture_webhook_event',
@@ -474,14 +475,20 @@ const comparableDefault = (d: string | null | undefined) =>
  *     the drift watch and backups) adds them to each table with row-level
  *     security outside any change, so a change that created or protected a
  *     table read as "changed since" once the sync had run.
+ *
+ * `{ dataPlane: true }` keeps the soft-delete policy and the owner default in:
+ * for a project whose own migrations write its policies and defaults
+ * (customer-managed security, lib/security/security-mode.ts), the data plane
+ * adds neither, so one that appears is a change to the project, never noise.
  */
-export function tableSignature(t: TableState): string {
+export function tableSignature(t: TableState, options: { dataPlane?: boolean } = {}): string {
+  const keep = options.dataPlane === true
   return JSON.stringify({
-    columns: [...t.columns].sort(byName).map((c) => [c.name, c.type, c.notNull, comparableDefault(c.default), c.identity, c.generated]),
+    columns: [...t.columns].sort(byName).map((c) => [c.name, c.type, c.notNull, keep ? c.default : comparableDefault(c.default), c.identity, c.generated]),
     constraints: [...t.constraints].sort(byName).map((c) => [c.name, c.type, c.definition]),
     indexes: [...t.indexes].sort(byName).map((i) => [i.name, i.definition]),
     rls: [t.rls.enabled, t.rls.forced],
-    policies: [...t.policies].filter((p) => p.name !== DATA_PLANE_POLICY && !isDirectAccessPolicy(p)).sort(byName)
+    policies: [...t.policies].filter((p) => (keep || p.name !== DATA_PLANE_POLICY) && !isDirectAccessPolicy(p)).sort(byName)
       .map((p) => [p.name, p.cmd, p.permissive, [...p.roles].sort(), p.using, p.check]),
     triggers: [...t.triggers].sort(byName).map((g) => [g.name, g.definition, g.enabled]),
   })
