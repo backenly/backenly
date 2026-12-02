@@ -2748,3 +2748,12 @@ tests/integration/closed-signup-admin-users.spec.ts
 # sign-up never creates an account by code; throttles answer 429. Provisioned
 # project, codes table and sessions, so it needs a real Postgres.
 tests/integration/email-codes.spec.ts
+# A project's own PostgreSQL functions over HTTP, /rpc/{fn}: the gateway (off
+# until turned on, on for customer-managed projects, helper names refused,
+# identity and claims in the internal token, errors sanitized, never sent
+# twice unless PostgREST refused before running) through the runtime app with
+# a stand-in PostgREST; and the SQL a call runs, as PostgREST runs it (invoker
+# sees claims and row-level security, definer with a fixed search_path,
+# narrow EXECUTE, rollback, compare-and-set under FOR UPDATE). Needs a real
+# Postgres for the roles, policies, locks and the project's rows.
+tests/integration/rpc-endpoint.spec.ts

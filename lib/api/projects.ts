@@ -257,6 +257,32 @@ export async function getSecurityModeSetting(id: string): Promise<SecurityModeSt
   return data as SecurityModeState
 }
 
+/** Whether the project's PostgreSQL functions may be called over HTTP (lib/postgrest/rpc.ts). */
+export interface RpcSettingState {
+  enabled: boolean
+  customerManaged: boolean
+  /** On when switched on, and always for a customer-managed project. */
+  effective: boolean
+}
+
+export async function getRpcSetting(id: string): Promise<RpcSettingState> {
+  const response = await fetch(`/api/projects/${id}/rpc`)
+  const data = await response.json().catch(() => ({}))
+  if (!response.ok) throw new Error(data.error || 'Could not read whether database functions can be called.')
+  return data as RpcSettingState
+}
+
+export async function setRpcSetting(id: string, enabled: boolean): Promise<RpcSettingState> {
+  const response = await fetch(`/api/projects/${id}/rpc`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled }),
+  })
+  const data = await response.json().catch(() => ({}))
+  if (!response.ok) throw new Error(data.error || 'Could not change whether database functions can be called.')
+  return data as RpcSettingState
+}
+
 /** `confirm` is required to switch back to Backenly-managed security (the server says why). */
 export async function setSecurityModeSetting(
   id: string,

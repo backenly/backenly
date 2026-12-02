@@ -28,6 +28,8 @@ describe('isBranchScopedRuntimePath', () => {
     `/api/v1/${ID}/db/todos`,
     `/api/v1/${ID}/db/todos/42`,
     `/api/v1/${ID}/db/todos?select=id&limit=1`,
+    // A database function, on the key's own schema.
+    `/api/v1/${ID}/rpc/publish_backup`,
     `/api/v2/${ID}/todos`,
     `/api/v2/${ID}/todos?id=eq.1`,
     '/api/v1/todos',
@@ -146,6 +148,7 @@ describe('branchSurfaceRefusal', () => {
     expect(r.body.error).toMatch(/production/)
     expect(r.body.branchScoped).toEqual([
       '/api/v1/{projectId}/db/*',
+      '/api/v1/{projectId}/rpc/*',
       '/api/v2/{projectId}/*',
       '/api/v1/{projectId}/auth/{signup,signin,refresh-token,logout,sessions,otp,otp/verify}',
       '/api/v1/{projectId}/auth/admin/users/*',

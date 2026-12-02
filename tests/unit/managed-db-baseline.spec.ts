@@ -136,6 +136,7 @@ const FORWARD_MIGRATIONS = [
   '20261204130000_auth_session_lifetime',
   '20261204140000_auth_sign_up_mode',
   '20261204150000_auth_email_codes',
+  '20261204160000_project_rpc_enabled',
 ]
 
 describe('the assembled migration workspace', () => {

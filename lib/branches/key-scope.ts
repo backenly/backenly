@@ -52,6 +52,7 @@ export function environmentHeaderValue(branchName?: string | null): string {
 /** What a branch-bound key can reach, as a caller should read it. */
 export const BRANCH_SCOPED_SURFACES = [
   '/api/v1/{projectId}/db/*',
+  '/api/v1/{projectId}/rpc/*',
   '/api/v2/{projectId}/*',
   '/api/v1/{projectId}/auth/{signup,signin,refresh-token,logout,sessions,otp,otp/verify}',
   '/api/v1/{projectId}/auth/admin/users/*',
@@ -98,6 +99,8 @@ export function isBranchScopedRuntimePath(pathname: string): boolean {
     // /db/{table}/vector-search is served by Next against main, not by the
     // data plane, even though it hangs off the CRUD prefix.
     if (section === 'db') return rest.length >= 3 && rest[3]?.toLowerCase() !== 'vector-search'
+    // A database function, run on the key's own schema (server/routes/rpc-handler.ts).
+    if (section === 'rpc') return rest.length === 3
     if (section === 'auth') {
       const action = rest[2]?.toLowerCase() ?? ''
       if (rest.length === 3) return BRANCH_SCOPED_AUTH_ACTIONS.has(action)

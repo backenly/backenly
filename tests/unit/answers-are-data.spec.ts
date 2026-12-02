@@ -35,6 +35,7 @@ import {
   DATA_ANSWER_HEADERS,
   dataAnswerType,
   isDataAnswerPath,
+  isRpcAnswerPath,
   isFunctionAnswerPath,
   isTableAnswerPath,
 } from '@/lib/security/data-answers'
@@ -127,6 +128,11 @@ const TABLE_PATHS = [
   '/api/v1/db/orders',
 ]
 
+const RPC_PATHS = [
+  `/api/v1/${P}/rpc/publish_backup`,
+  `/api/v1/${P}/RPC/publish_backup`,
+]
+
 const V2_PATHS = [
   '/api/v2',
   `/api/v2/${P}`,
@@ -147,6 +153,8 @@ const OTHER_PATHS = [
   `/api/v1/${P}/auth/signin`,
   `/api/v1/${P}/storage/files`,
   `/api/v1/${P}/dbx/orders`,
+  `/api/v1/${P}/rpc`,
+  '/api/v1/rpc/publish_backup',
   // Percent-encoded, these are not those paths: the runtime calls no function
   // and serves no table on them (server/routes/dynamic.ts).
   `/api/v1/${P}/%66n/report`,
@@ -170,6 +178,11 @@ describe('which paths answer with data', () => {
     expect(isDataAnswerPath(path)).toBe(true)
   })
 
+  it.each(RPC_PATHS)('%s is a database function’s', (path) => {
+    expect(isRpcAnswerPath(path)).toBe(true)
+    expect(isDataAnswerPath(path)).toBe(true)
+  })
+
   it.each(V2_PATHS)('%s is the v2 REST API’s', (path) => {
     expect(isDataAnswerPath(path)).toBe(true)
   })
@@ -190,7 +203,7 @@ describe('what next.config.js sends', () => {
     rules = await nextConfigHeaderRules()
   })
 
-  it.each([...FUNCTION_PATHS, ...TABLE_PATHS, ...V2_PATHS])('%s: the sandbox policy and nosniff, in place of the site’s policy', (path) => {
+  it.each([...FUNCTION_PATHS, ...RPC_PATHS, ...TABLE_PATHS, ...V2_PATHS])('%s: the sandbox policy and nosniff, in place of the site’s policy', (path) => {
     const headers = configHeadersFor(rules, path)
     expect(headers['content-security-policy']).toBe(SANDBOX)
     expect(headers['x-content-type-options']).toBe('nosniff')
@@ -209,7 +222,7 @@ describe('what next.config.js sends', () => {
   })
 
   it('on exactly the paths that answer with data', () => {
-    for (const path of [...FUNCTION_PATHS, ...TABLE_PATHS, ...V2_PATHS, ...OTHER_PATHS]) {
+    for (const path of [...FUNCTION_PATHS, ...RPC_PATHS, ...TABLE_PATHS, ...V2_PATHS, ...OTHER_PATHS]) {
       const sandboxed = configHeadersFor(rules, path)['content-security-policy'] === SANDBOX
       expect({ path, sandboxed }).toEqual({ path, sandboxed: isDataAnswerPath(path) })
     }

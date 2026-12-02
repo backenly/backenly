@@ -32,11 +32,14 @@ import {
   deleteProject,
   forgetProjectReads,
   getProject,
+  getRpcSetting,
   getSecurityModeSetting,
+  setRpcSetting,
   setSecurityModeSetting,
   updateProject,
   type Project,
   type Reauthentication,
+  type RpcSettingState,
   type SecurityMode,
   type SecurityModeState,
 } from '@/lib/api/projects'
@@ -47,6 +50,7 @@ import {
   KitButtonLink,
   KitConfirmDialog,
   KitInput,
+  KitSwitch,
   PageHeader,
   Skeleton,
   Tag,
@@ -411,6 +415,7 @@ function Security({ projectId, role }: { projectId: string; role: ProjectRoleSta
   return (
     <Section id="security" title="Security">
       <Panel>{body}</Panel>
+      <RpcSetting projectId={projectId} role={role} customerManaged={state?.mode === 'customer'} />
       {!role.canAdminister && load === 'ready' && (
         <p className="mt-[10px] text-[12.5px] leading-[18px] text-faint">Only an owner or admin can change this.</p>
       )}
@@ -429,6 +434,65 @@ function Security({ projectId, role }: { projectId: string; role: ProjectRoleSta
         {error && <RefusedLine>{error}</RefusedLine>}
       </KitConfirmDialog>
     </Section>
+  )
+}
+
+/**
+ * Whether the app may call the project's own PostgreSQL functions at
+ * /rpc/{name} (lib/postgrest/rpc.ts). On, each function's EXECUTE grants
+ * decide who may call it, the publishable key included. Always on while the
+ * project's migrations manage its security.
+ */
+function RpcSetting({ projectId, role, customerManaged }: { projectId: string; role: ProjectRoleState; customerManaged: boolean }) {
+  const [state, setState] = useState<RpcSettingState | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    let live = true
+    getRpcSetting(projectId)
+      .then((s) => live && setState(s))
+      .catch(() => live && setError('Could not read whether database functions can be called.'))
+    return () => {
+      live = false
+    }
+  }, [projectId, customerManaged])
+
+  if (!state && !error) return null
+  const locked = state?.customerManaged === true
+
+  return (
+    <Panel className="mt-[12px]">
+      <div className="flex items-start justify-between gap-[16px] px-[20px] py-[14px]">
+        <span className="min-w-0">
+          <span className="block text-[13px] leading-[20px] text-zinc-200">Database functions over HTTP</span>
+          <span className="block text-[12.5px] leading-[18px] text-zinc-400">
+            {locked
+              ? 'On while your migrations manage security: the app calls your PostgreSQL functions at /rpc/{name}, as each one’s EXECUTE grants allow.'
+              : 'Lets the app call your PostgreSQL functions at /rpc/{name}. Each function’s EXECUTE grants decide who may call it, the publishable key included.'}
+          </span>
+          {error && <RefusedLine className="mt-[6px]">{error}</RefusedLine>}
+        </span>
+        {state && (
+          <KitSwitch
+            checked={state.effective}
+            label="Database functions over HTTP"
+            disabled={!role.canAdminister || locked || saving}
+            onChange={async (next) => {
+              setSaving(true)
+              setError(null)
+              try {
+                setState(await setRpcSetting(projectId, next))
+              } catch (err) {
+                setError(err instanceof Error ? err.message : 'Could not save. Try again.')
+              } finally {
+                setSaving(false)
+              }
+            }}
+          />
+        )}
+      </div>
+    </Panel>
   )
 }
 

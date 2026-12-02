@@ -119,6 +119,8 @@ describe('the agent docs describe the real MCP surface', () => {
       'session_id', 'auth_time', 'user_role',
       // Supabase's field names the admin users API accepts beside its own.
       'user_metadata', 'email_confirm',
+      // Prefixes of Backenly's own functions, which /rpc refuses (lib/postgrest/rpc.ts).
+      'backenly_', 'bkn_', 'pgrst_',
     ])
     // The RLS template names come from the add_rls enum itself, so documenting
     // a new template never needs this list edited, and a template that is

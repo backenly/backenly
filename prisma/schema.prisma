@@ -197,6 +197,10 @@ model Project {
   // the project's database (public.backenly_pgrst_security_mode,
   // scripts/sql/postgrest-schema-registry.sql), where the event triggers read it.
   securityMode            String                 @default("managed")
+  // Whether the project's own PostgreSQL functions may be called over HTTP,
+  // POST /v1/{projectId}/rpc/{fn} (lib/postgrest/rpc.ts). Off until turned on;
+  // a customer-managed project takes calls whatever this says.
+  rpcEnabled              Boolean                @default(false)
   isDeployed              Boolean                @default(false)
   isBackendGenerated      Boolean                @default(false)
   isFrontendConnected     Boolean                @default(false)

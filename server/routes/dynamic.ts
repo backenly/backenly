@@ -26,9 +26,10 @@ import { isSharedKey } from '@/lib/security/shared-key-rate'
 import { regionalRateCounting, type RateKey } from '@/lib/auth-projection/rate'
 import { hashApiKey, resolveEndUserFromToken, crossEnvironmentUserToken, type EndUserIdentity } from '../lib/end-user-identity'
 import { handleViaPostgrest } from './postgrest-handler'
+import { handleRpcViaPostgrest } from './rpc-handler'
 import { ADMIN_KEY_IN_BROWSER, adminKeyInBrowser, isRlsBoundAdminKey } from '@/lib/security/admin-key-placement'
 import { isFunctionSwitchedOff } from '@/lib/services/ai-functions/status'
-import { isFunctionAnswerPath, isTableAnswerPath } from '@/lib/security/data-answers'
+import { isFunctionAnswerPath, isRpcAnswerPath, isTableAnswerPath } from '@/lib/security/data-answers'
 import { v1NotFoundBody } from '@/lib/api/v1/route-not-found'
 import {
   SERVICE_ROLE_IN_BROWSER,
@@ -472,6 +473,37 @@ async function handleDynamicRequest(req: Request, res: Response) {
   // (isTableAnswerPath, lib/security/data-answers.ts).
   if (path.length >= 2 && path[0].toLowerCase() === 'db' && isTableAnswerPath(req.baseUrl + req.path)) {
     path = path.slice(1)
+  }
+
+  // ── /rpc/{fn}: a project's own PostgreSQL function (server/routes/rpc-handler.ts) ──
+  // After authentication, the serving gate and the key's method permission, as
+  // /db. Only on the path as sent (isRpcAnswerPath), never one percent-decoding
+  // made, so it is answered with the headers every server gives a data answer.
+  if (path.length === 2 && path[0].toLowerCase() === 'rpc' && isRpcAnswerPath(req.baseUrl + req.path)) {
+    // Past the database grace period the data API is read-only: a POST call
+    // may write, so it is refused as a growing write is. GET runs read-only.
+    if (req.method.toUpperCase() === 'POST') {
+      const restriction = await projectRestriction(projectId!, 'db_bytes')
+      if (restriction.restricted) {
+        res.status(403).json({
+          error: {
+            code: RESTRICTED_CODE,
+            message: restrictionMessage('db_bytes', restriction),
+            details: restrictionDetails('db_bytes', restriction),
+          },
+        })
+        return
+      }
+    }
+    res.setHeader(ENVIRONMENT_HEADER, environmentHeaderValue(branchSchema ? branchName : null))
+    await handleRpcViaPostgrest(req, res, path[1], {
+      projectId: projectId!,
+      endUserId,
+      endUser,
+      isServiceRole,
+      branchSchema,
+    })
+    return
   }
 
   // ── /fn/{name} — invoke a callable AI function by name ──────────────────

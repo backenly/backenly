@@ -132,7 +132,8 @@ function isMissingTableError(parsed: unknown): boolean {
   return b.code === 'PGRST205'
 }
 
-const SCHEMA_CACHE_RETRY_DELAY_MS = 1_000
+/** The wait before resending a request PostgREST refused because its cache had not caught up with new DDL. */
+export const SCHEMA_CACHE_RETRY_DELAY_MS = 1_000
 
 async function tableExists(projectId: string, schema: string, table: string): Promise<boolean> {
   // The catalog of the project's database, in its region.
@@ -153,7 +154,7 @@ async function tableExists(projectId: string, schema: string, table: string): Pr
  * until the client gives up, and a single slow query turns into exhaustion of
  * the whole runtime's connection capacity.
  */
-const UPSTREAM_TIMEOUT_MS = 15_000
+export const UPSTREAM_TIMEOUT_MS = 15_000
 
 /**
  * Handle `[table]` or `[table, id]` against PostgREST.
