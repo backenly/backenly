@@ -199,7 +199,7 @@ it('extends a revocation written with the shorter retention when the session is 
   expect(Math.round((await revocation(token))!.expires_at.getTime() / 1000)).toBe(exp + REVOCATION_KEPT_PAST_EXPIRY_SECONDS)
 }, 60_000)
 
-it('never renews a realtime ticket, fresh or spent, and no data door reads one as a session', async () => {
+it('never renews a realtime ticket, fresh or expired, and no data door reads one as a session', async () => {
   // As lib/realtime/sse-ticket.ts mints one: the project's secret, the user, typ 'sse', 30 seconds.
   const ticket = (exp: number) => signed({ typ: 'sse', keyId: null, svc: false, iat: exp - 30, exp })
   for (const t of [await ticket(now() + 30), await ticket(now() - 3600)]) {
@@ -218,12 +218,14 @@ it('never renews a token with no expiry, and keeps it revoked for good once sign
   expect(await resolveEndUserFromToken(projectId, forever)).toBeNull()
 }, 60_000)
 
-it('says a token with no session id cannot be signed out, instead of "Logged out successfully"', async () => {
+it('says a token with no session id cannot be signed out, instead of "Logged out successfully", and never renews it', async () => {
   const p = await projectSecret()
   const noJti = jwt.sign({ userId, email, projectId, role: 'user' }, p, { algorithm: 'HS256', expiresIn: '1h' })
   const res = await call(logout, 'logout', { token: noJti })
   expect(res.status).toBe(422)
   expect(res.body.error).toMatchObject({ code: 'SIGN_OUT_UNSUPPORTED' })
+  // It ends when it expires, as the answer says: refresh does not extend it.
+  expect((await call(refresh, 'refresh-token', { token: noJti })).status).toBe(401)
 }, 60_000)
 
 describe('a preview branch', () => {

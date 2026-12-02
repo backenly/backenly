@@ -71,10 +71,17 @@ export const REFRESH_GRACE_SECONDS = 7 * 24 * 60 * 60
 export const REVOCATION_KEPT_PAST_EXPIRY_SECONDS = REFRESH_GRACE_SECONDS + 60 * 60
 const REVOKED_FOR_GOOD = new Date('9999-12-31T00:00:00Z')
 
-/** Whether a Postgres error, as pg or Prisma reports it, carries one of these SQLSTATEs. */
+/**
+ * Whether a Postgres error, as pg or Prisma reports it, carries one of these
+ * SQLSTATEs: pg's `code`, Prisma's `meta.code`, or the "Code: `42P01`" line of
+ * Prisma's message (lib/db/query-errors.ts reads it the same way). Never a bare
+ * search of the message: a project id or a host name in it can hold the same
+ * five digits, and a false match here would read a failed list as "not signed
+ * out".
+ */
 function hasSqlState(e: any, codes: string[]): boolean {
-  const text = String(e?.message ?? e)
-  return codes.some((code) => e?.code === code || e?.meta?.code === code || text.includes(code))
+  const fromText = /Code:\s*`?([0-9A-Z]{5})`?/.exec(String(e?.message ?? ''))?.[1]
+  return codes.some((code) => e?.code === code || e?.meta?.code === code || fromText === code)
 }
 
 /**
@@ -173,9 +180,10 @@ export async function refreshEndUserToken(
     // Only a session is renewed. A realtime ticket (typ 'sse') is signed with
     // the same secret and names its user, and it travels in a URL, so logs
     // keep it: renewing it would turn a spent 30-second ticket into a
-    // seven-day session. A token with no expiry was not issued by sign-in, and
-    // renewing it would only copy a token that never ends.
-    if (payload.typ !== undefined || typeof payload.exp !== 'number' || !payload.userId) {
+    // seven-day session. A token with no expiry or no session id (jti) was not
+    // issued by sign-in: renewing it would copy a token that never ends, or one
+    // that cannot be signed out and should end when it expires.
+    if (payload.typ !== undefined || typeof payload.exp !== 'number' || !payload.jti || !payload.userId) {
       return err('UNAUTHORIZED', 'This token is not a session that can be renewed. Please sign in again.', 401)
     }
 
