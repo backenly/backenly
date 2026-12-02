@@ -276,8 +276,9 @@ async function allocateRow(input: GovernedChangeInput, attr: ChangeAttribution, 
   const quote = key === null
   const kind = input.kind ?? 'change'
   // A merge's branch and authors are attribution: written with the row and
-  // never after. Names and ids only, so the record keeps them in any region.
-  // Only on the merge's own change: a recovery opened inside it is Backenly's.
+  // never after. Names, ids and key prefixes only, so the record keeps them in
+  // any region. Only on the merge's own change, the first one opened while it
+  // is acting (withGovernedChange then takes it): a recovery is Backenly's.
   const authorship = kind === 'change' && attr.merge ? (attr.merge as unknown as Prisma.InputJsonValue) : undefined
   // The region holds the definitions before any record digests them.
   const id = randomUUID()
@@ -420,6 +421,11 @@ export async function withGovernedChange<T>(
     const quote = await quotesKeptHere(projectId)
     const key = quote ? null : newCatalogKey()
     const row = await allocateRow(input, attr, before, key)
+    // A merge's authorship belongs to the one change that records it: taken
+    // from whoever is acting once that change has its row, so a change opened
+    // later in the same request (a recovery, or a timer or promise the merge
+    // started) is never shown as part of the merge.
+    if (kind === 'change' && attr.merge) attr.merge = null
     const discard = async () => {
       await prisma.backendChange.delete({ where: { id: row.id } }).catch(() => {})
       if (key) await forgetCatalogInRegion(projectId, row.id).catch(() => {})

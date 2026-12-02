@@ -26,7 +26,9 @@ export interface ChangeAttribution {
   groupId?: string | null
   /**
    * A branch merge: the branch, and who wrote what it brings (./authorship.ts),
-   * recorded on the change apart from the person who merged it.
+   * recorded on the change apart from the person who merged it. The first
+   * change opened with it takes it (./ledger.ts), so no later change in the
+   * same request is shown as part of the merge.
    */
   merge?: MergeAuthorship | null
 }
