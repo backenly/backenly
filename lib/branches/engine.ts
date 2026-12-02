@@ -39,6 +39,7 @@ import { replicateForeignKeys, verifyForeignKeyParity, type ForeignKeyCloneResul
 import { registerSchemaByName } from '@/lib/postgrest/registration'
 import { BranchCreateBusyError, withBranchCreateLock } from './create-lock'
 import type { StagedStep } from './staged-steps'
+import { authorsOf, displayPrefix, type MergeAuthorship, type RecordedAuthor } from '@/lib/changes/authorship'
 
 /** How many branches a project may have active at once. */
 export const MAX_ACTIVE_BRANCHES = 5
@@ -344,6 +345,13 @@ export interface BranchDiff {
   conflicts: string[]
   /** False for a branch created before migrations were recorded: it merges the old, additive way. */
   recorded: boolean
+  /**
+   * Who wrote what a merge replays: each person and agent's key behind its
+   * migrations and staged steps, once, in the order they first wrote on the
+   * branch. The merge's change records them apart from the person who merges
+   * it (lib/changes/authorship.ts).
+   */
+  authors: RecordedAuthor[]
 }
 
 export async function diffBranch(projectId: string, branchId: string): Promise<
@@ -356,13 +364,21 @@ export async function diffBranch(projectId: string, branchId: string): Promise<
   })
   if (!branch) return { ok: false, error: 'Branch not found or not active' }
 
-  const { branchStatements, tablesTouched } = await import('./migrate')
+  const { branchLog, tablesTouched } = await import('./migrate')
   const { branchSteps, stagedTables } = await import('./staged-steps')
-  const [main, br, migrations, staged] = await Promise.all([
+  const [main, br, log, staged] = await Promise.all([
     readSchemaSnapshot(projectId, `workspace_${projectId}`),
     readSchemaSnapshot(projectId, branch.schemaName),
-    branchStatements(branch.id),
+    branchLog(branch.id),
     branchSteps(branch.id),
+  ])
+  const migrations = log.flatMap((m) => m.statements)
+  // From the same read as what the merge replays, so it credits exactly that.
+  const authors = authorsOf([
+    ...log
+      .filter((m) => m.statements.length > 0)
+      .map((m) => ({ userId: m.appliedBy, apiKeyId: m.apiKeyId, keyRecorded: m.keyRecorded, at: m.appliedAt })),
+    ...staged.map((s) => ({ userId: s.stagedBy, apiKeyId: s.apiKeyId, keyRecorded: true, at: s.stagedAt })),
   ])
   const base = fromBaseSnapshot(branch.baseSnapshot)
 
@@ -379,6 +395,7 @@ export async function diffBranch(projectId: string, branchId: string): Promise<
       mainChanged: [],
       conflicts: [],
       recorded: false,
+      authors,
     }
   }
 
@@ -403,6 +420,7 @@ export async function diffBranch(projectId: string, branchId: string): Promise<
     mainChanged,
     conflicts: [...mainChanged.filter((t) => touched.has(t)), ...changedRules, ...changedFunctions],
     recorded: true,
+    authors,
   }
 }
 
@@ -718,6 +736,9 @@ async function replayMerge(
     ...(rlsSteps ? [`${rlsSteps} row-security step${rlsSteps === 1 ? '' : 's'}`] : []),
     ...(functionSteps ? [`${functionSteps} function${functionSteps === 1 ? '' : 's'}`] : []),
   ]
+  // Who wrote what it replays, recorded on its change apart from the person
+  // merging it, who stays the change's actor (lib/changes/authorship.ts).
+  const merge = await authorshipOf(branchId, d)
   const replayBranch = async (): Promise<
     { ok: true; applied: string[] } | { ok: false; applied: string[]; failedAt: string; detail: string; remaining: string[] }
   > => {
@@ -733,7 +754,7 @@ async function replayMerge(
     }
     return { ok: true, applied: [...schema.applied, ...steps.applied] }
   }
-  const { result: replay, change } = await withChangeAttribution({ source: 'branch_merge', actorUserId: userId }, () =>
+  const { result: replay, change } = await withChangeAttribution({ source: 'branch_merge', actorUserId: userId, merge }, () =>
     withGovernedChange(
       { projectId, title: `Merge branch "${d.branch}" (${counted.join(', ')})` },
       replayBranch,
@@ -832,6 +853,33 @@ async function replayMerge(
   }
 }
 
+/**
+ * What a merge's change records about where its work came from: the branch,
+ * and who wrote what it replays, each agent's key with its name and display
+ * prefix as they are now, so History still names a key revoked after the
+ * merge, and tells it from another of the same name. A key already revoked is
+ * recorded by its id alone, and said as revoked.
+ */
+async function authorshipOf(branchId: string, d: BranchDiff): Promise<MergeAuthorship> {
+  const keyIds = [...new Set(d.authors.map((a) => a.apiKeyId).filter((id): id is string => !!id))]
+  const keys: Array<{ id: string; name: string; mcpClientLabel: string | null; keyPrefix: string | null; keyType: string | null }> = keyIds.length
+    ? await prisma.apiKey
+        .findMany({ where: { id: { in: keyIds } }, select: { id: true, name: true, mcpClientLabel: true, keyPrefix: true, keyType: true } })
+        .catch(() => [])
+    : []
+  const byId = new Map(keys.map((k): [string, (typeof keys)[number]] => [k.id, k]))
+  return {
+    branch: { id: branchId, name: d.branch },
+    authors: d.authors.map((a) => {
+      const k = a.apiKeyId ? byId.get(a.apiKeyId) : undefined
+      if (!k) return a
+      const prefix = displayPrefix(k)
+      // As Connect lists a key, and History names an agent (lib/changes/history.ts).
+      return { ...a, keyLabel: k.mcpClientLabel || k.name, ...(prefix ? { keyPrefix: prefix } : {}) }
+    }),
+  }
+}
+
 /** The steps staged on a branch now, by id and the label a merge reports them by. */
 async function stagedOn(branchId: string): Promise<Array<{ id: string; label: string }>> {
   const { branchSteps, stepLabel } = await import('./staged-steps')
@@ -866,6 +914,12 @@ async function legacyAdditiveMerge(
   const review: string[] = []
   const created: string[] = []
 
+  // Each table it brings is a change of its own, and says it came from this
+  // branch. Who wrote the tables on it was never recorded: the branch
+  // predates the log, and the log is not what this merge brings, so no author
+  // is named (lib/changes/authorship.ts).
+  const merge: MergeAuthorship = { branch: { id: branchId, name: d.branch }, authors: [], unrecorded: true }
+
   // Additive: new tables go to main through the governed kernel.
   for (const t of d.diff.addedTables) {
     const columns = legacyTableColumns(t)
@@ -879,9 +933,10 @@ async function legacyAdditiveMerge(
     // a review item, and the branch never closed. Now the table is created as
     // the branch has it, through the governed kernel, and never replanned: a
     // model's substitute is not what the person approved. Recorded as the
-    // merge it is, under the person who merged it, as a replayed merge is.
+    // merge it is, under the person who merged it, as a replayed merge is,
+    // with its branch, each table's change taking the authorship once.
     const { withChangeAttribution } = await import('@/lib/changes/ledger')
-    const result: any = await withChangeAttribution({ source: 'branch_merge', actorUserId: userId }, () =>
+    const result: any = await withChangeAttribution({ source: 'branch_merge', actorUserId: userId, merge }, () =>
       executeAction(
         { action: 'CREATE_TABLE', params: { tableName: t.tableName, columns, ...pinned } },
         projectId,

@@ -430,7 +430,12 @@ export class BuildBranch {
    * One typed schema call, on the branch: written as SQL and applied as a
    * branch migration, which logs it for the merge.
    */
-  async apply(tool: string, args: Record<string, unknown>): Promise<{ ok: boolean; summary: string; code?: string; data?: Record<string, unknown> }> {
+  async apply(
+    tool: string,
+    args: Record<string, unknown>,
+    /** The agent key the dispatcher was given for this call, when the turn's own is not known. */
+    via: { apiKeyId?: string | null } = {},
+  ): Promise<{ ok: boolean; summary: string; code?: string; data?: Record<string, unknown> }> {
     const written = schemaCallSql(tool, args)
     if ('error' in written) {
       return {
@@ -451,7 +456,11 @@ export class BuildBranch {
       ? (schemaCallSql(tool, args, { liveRowsOnly: true }) as { sql: string }).sql
       : written.sql
     const { applyBranchMigration } = await import('./migrate')
-    const outcome = await applyBranchMigration(this.projectId, branch.id, sql, this.userId)
+    // Logged with the agent key this was done through, whichever knows it, as
+    // a staged step is (stage): the turn's, the dispatcher's, or, read by
+    // applyBranchMigration, the change attribution the request runs under. A
+    // migration an agent applied must never read as the person's own.
+    const outcome = await applyBranchMigration(this.projectId, branch.id, sql, this.userId, this.apiKeyId ?? via.apiKeyId ?? undefined)
     const recorded = (outcome as { recorded?: string[] }).recorded ?? []
     this.statements.push(...recorded)
     if (!outcome.ok) {

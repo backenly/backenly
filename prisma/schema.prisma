@@ -2160,13 +2160,20 @@ model WorkspaceBranch {
 // these statements onto main through apply_migration's governed path, so
 // production receives exactly what was built and tested on the branch.
 model WorkspaceBranchMigration {
-  id         String          @id @default(uuid())
-  branchId   String
-  seq        Int
-  statements Json // string[]: each statement exactly as applied
-  appliedBy  String
-  appliedAt  DateTime        @default(now())
-  branch     WorkspaceBranch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  id          String          @id @default(uuid())
+  branchId    String
+  seq         Int
+  statements  Json // string[]: each statement exactly as applied
+  // Who applied it: the person on whose authority, and the agent's key when an
+  // agent did (null when the person did). The merge's change names them as
+  // its authors (lib/changes/authorship.ts).
+  appliedBy   String
+  apiKeyId    String?
+  // False on a row logged before the key was recorded: whether an agent
+  // applied it, and with which key, is not known.
+  keyRecorded Boolean         @default(false)
+  appliedAt   DateTime        @default(now())
+  branch      WorkspaceBranch @relation(fields: [branchId], references: [id], onDelete: Cascade)
 
   @@unique([branchId, seq])
   @@map("workspace_branch_migrations")
@@ -2247,6 +2254,11 @@ model BackendChange {
   apiKeyId           String?
   // Several changes made for one request, e.g. an autonomy repair's finding.
   groupId            String?
+  // A branch merge: the branch and who wrote what it brought, each person and
+  // agent's key once, apart from actorUserId, who merged it
+  // (lib/changes/authorship.ts). Attribution, so written with the row and
+  // never changed. Null for every other change.
+  authorship         Json?
   // The change before this one in the project's order.
   parentId           String?
   // lib/changes/lifecycle.ts
