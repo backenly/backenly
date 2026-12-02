@@ -726,11 +726,27 @@ describe("the generator's contract", () => {
     for (const line of [...AUTH_GATE, ADMIN_GATE, SESSION, RAW_ERROR]) expect(contract).toContain(line)
   })
 
+  // A Backenly session's claims are { userId, email, projectId, role } (lib/auth/end-user-session.ts):
+  // there is no sub. Code that reads payload.sub gets undefined, and `payload.sub || body.user_id`
+  // then takes the user from the body on every call, token or not.
+  it('names the claim that holds the caller, and says there is no sub', () => {
+    expect(contract).toContain("the caller's id is payload.userId. There is NO payload.sub.")
+    expect(contract).toContain('never as a fallback')
+  })
+
+  // Review of #936: the rule is for auth-gated handlers. The contract's own sign-in and admin endpoints
+  // name a user from the request by design, and a sentence without exceptions would gate them shut.
+  it('keeps the rule to auth-gated handlers and names its two exceptions', () => {
+    expect(contract).toContain('In an auth-gated handler, take the acting user from payload.userId only')
+    expect(contract).toContain('an ADMIN-ONLY endpoint names the user it acts on, and a sign-in names the user it signs in')
+    expect(contract).toContain('String(payload.userId)')
+  })
+
   it('an auth-gated module made from it draws no identity finding', () => {
     const code = `${IMPORTS}export async function POST(request: Request, { params }: { params: { projectId: string } }) {
   ${AUTH_GATE.join('\n  ')}
   const { title } = await request.json()
-  const rows = await db.$queryRawUnsafe(\`INSERT INTO "workspace_\${params.projectId}"."posts" (title, user_id) VALUES ($1, $2) RETURNING *\`, title, payload.sub)
+  const rows = await db.$queryRawUnsafe(\`INSERT INTO "workspace_\${params.projectId}"."posts" (title, user_id) VALUES ($1, $2) RETURNING *\`, title, payload.userId)
   return Response.json(rows[0], { status: 201 })
 }`
     expect(identity(route('f', code))).toEqual([])
