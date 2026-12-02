@@ -56,7 +56,7 @@ import { isRegionError, workspaceRawClient, type WorkspaceRawClient } from '@/li
 import { sqlStateOf } from '@/lib/db/existing-rows'
 import { isDeliverableAddress } from '@/lib/email/address'
 import { canAcceptNewEndUser, trackEndUserActive } from '@/lib/quota/kernel'
-import { AUTH_LIMITS, consume, type RateLimitResult } from '@/lib/security/auth-rate-limit'
+import { AUTH_LIMITS, consume, refund, type RateLimitResult } from '@/lib/security/auth-rate-limit'
 import { emitEndUserCreated } from '@/lib/services/end-user-auth-events'
 import { getAuthEmailContext, sendEndUserEmailCode } from '@/lib/services/end-user-auth-email'
 import {
@@ -104,6 +104,14 @@ const normalizeEmail = (raw: unknown): string | null => {
 // ─── Throttles ────────────────────────────────────────────────────────────────
 
 /**
+ * The project-wide ceiling's key: every code one project mails in an hour. A
+ * request that turns out to mail nothing gives its unit back (requestEmailCode),
+ * so requests for addresses that get no code cannot use it up and stop code
+ * sign-in for everyone.
+ */
+export const projectCodeCeilingKey = (projectId: string) => `v1:endUserEmailCode:project:${projectId}`
+
+/**
  * The limits on mailing one address something that signs it in, keyed before
  * any lookup. `kind` keeps codes and links in their own buckets, with the same
  * numbers. The address-of-origin and project limits are the code request's own;
@@ -122,7 +130,7 @@ export async function throttleEmailSignIn(
     [`v1:endUserEmailSignIn:${kind}:cooldown:${projectId}:${email}`, limits.cooldown],
     [`v1:endUserEmailSignIn:${kind}:hour:${projectId}:${email}`, limits.hourly],
   )
-  if (kind === 'code') checks.push([`v1:endUserEmailCode:project:${projectId}`, limits.project])
+  if (kind === 'code') checks.push([projectCodeCeilingKey(projectId), limits.project])
   for (const [key, policy] of checks) {
     const result = await consume(key, policy.limit, policy.windowMs)
     if (!result.allowed) return result
@@ -226,7 +234,12 @@ export async function requestEmailCode(
     const db = await workspaceRawClient(projectId)
 
     afterAnswering('EmailCode', async () => {
-      if (!mayCreate && !(await endUserExists(projectId, ctx.env.schemaName, email))) return
+      if (!mayCreate && !(await endUserExists(projectId, ctx.env.schemaName, email))) {
+        // Nothing is mailed: the project's ceiling gets its unit back. The
+        // answer was the same as for any address; only the count differs.
+        await refund(projectCodeCeilingKey(projectId)).catch(() => {})
+        return
+      }
       await issueEmailCode(db, { projectId, env: ctx.env, email, ip: ctx.ip, secret, minutes: emailCtx.emailCodeMinutes, emailCtx })
     })
 

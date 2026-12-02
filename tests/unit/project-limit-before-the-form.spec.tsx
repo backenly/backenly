@@ -113,12 +113,13 @@ it('a list that fails to load says so, with Retry, and never shows the first-pro
   await renderPage()
   expect(screen.getByText('Could not load projects. Try again.')).toBeInTheDocument()
   expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument()
-  expect(screen.queryByText(/Create your first project/)).toBeNull()
+  expect(screen.queryByText('No projects yet')).toBeNull()
 })
 
-it('CONTROL: an account with no projects is offered its first', async () => {
+it('CONTROL: an account with no projects is offered its first (the centred empty page, onboarding 2026-12-02)', async () => {
   stub({ allowed: true }, { projects: [] })
   await renderPage()
-  expect(screen.getByText(/Create your first project/)).toBeInTheDocument()
+  expect(screen.getByRole('heading', { name: 'No projects yet' })).toBeInTheDocument()
+  expect(screen.getAllByRole('button', { name: 'New project' })).toHaveLength(1)
   expect(screen.queryByText('Could not load projects. Try again.')).toBeNull()
 })
