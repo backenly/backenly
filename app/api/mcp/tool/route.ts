@@ -529,8 +529,7 @@ async function handleCall(request: NextRequest, auth: McpGuardAuth, startedAt: n
     let outcome: Awaited<ReturnType<typeof applyMigrationToMain>> & { branch?: string; recorded?: string[] }
     if (branchId) {
       const { applyBranchMigration } = await import('@/lib/branches/migrate')
-      // Logged as this agent's key, on its owner's authority: who the merge credits.
-      outcome = await applyBranchMigration(auth.projectId, branchId, sql, auth.userId, auth.keyId)
+      outcome = await applyBranchMigration(auth.projectId, branchId, sql, auth.userId)
     } else {
       // One DROP TABLE and nothing else is not a migration to run: it is a
       // drop to ask a person for, and is queued for them here with no model
