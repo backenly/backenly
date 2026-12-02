@@ -312,6 +312,16 @@ describe('closed sign-up', () => {
       expect(r.body.user?.id).toBe(created.body.data.user.id)
       await expect(resolveEndUserFromToken(projectId, r.body.token)).resolves.toMatchObject({ userId: created.body.data.user.id })
     }, 60_000)
+
+    it('signs in the account the team created whatever case the provider spells its address in', async () => {
+      const email = address('oauth-case')
+      const created = await admin('POST', '', { email })
+      expect(created.status).toBe(201)
+      const r = await callback(email.toUpperCase())
+      expect(r.status).toBe(200)
+      expect(r.body.user?.id).toBe(created.body.data.user.id)
+      expect(await usersWith(email)).toHaveLength(1)
+    }, 60_000)
   })
 
   it('reads an unknown stored value as closed', async () => {
