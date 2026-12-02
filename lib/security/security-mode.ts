@@ -34,7 +34,7 @@
  * they hold its end users' credentials and its own bookkeeping.
  *
  * The mode is the project row's (projects."securityMode"), and is mirrored
- * into the project's database (public.backenly_schema_security_mode), where
+ * into the project's database (public.backenly_pgrst_security_mode), where
  * the event triggers read it. A writer that cannot read the mode treats the
  * project as customer-managed: refusing a change it could have made costs a
  * retry, making one it should not have costs the project's security.
@@ -165,7 +165,7 @@ export class SecurityModeUnavailableError extends Error {
 
 async function mirrorHelpersPresent(db: WorkspaceRawClient): Promise<boolean> {
   const [row] = await db.$queryRaw<Array<{ present: boolean }>>`
-    SELECT to_regprocedure('public.backenly_set_schema_security_mode(text,text)') IS NOT NULL AS present`
+    SELECT to_regprocedure('public.backenly_pgrst_set_security_mode(text,text)') IS NOT NULL AS present`
   return row?.present === true
 }
 
@@ -176,7 +176,7 @@ async function writeMirror(projectId: string, mode: SecurityMode): Promise<void>
   const db = await workspaceRawClient(projectId)
   if (!(await mirrorHelpersPresent(db))) throw new SecurityModeUnavailableError()
   const schema = await resolveWorkspaceSchema(projectId)
-  await db.$queryRaw`SELECT public.backenly_set_schema_security_mode(${schema}, ${mode})`
+  await db.$queryRaw`SELECT public.backenly_pgrst_set_security_mode(${schema}, ${mode})`
 }
 
 /**
@@ -191,7 +191,7 @@ export async function securityModeMirrorAgrees(projectId: string): Promise<boole
     if (!(await mirrorHelpersPresent(db))) return null
     const schema = await resolveWorkspaceSchema(projectId)
     const [row] = await db.$queryRaw<Array<{ customer: boolean }>>`
-      SELECT public.backenly_schema_is_customer_managed(${schema}) AS customer`
+      SELECT public.backenly_pgrst_is_customer_managed(${schema}) AS customer`
     return (row?.customer === true) === ((await getSecurityMode(projectId)) === 'customer')
   } catch {
     return null

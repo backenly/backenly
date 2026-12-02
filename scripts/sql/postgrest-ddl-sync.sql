@@ -131,7 +131,7 @@ BEGIN
   END IF;
 
   -- A project whose own migrations write its grants (customer-managed
-  -- security, backenly_schema_is_customer_managed in
+  -- security, backenly_pgrst_is_customer_managed in
   -- postgrest-schema-registry.sql) keeps every one of them: nothing is granted
   -- and no default privilege is set. This runs again on every registration,
   -- self-heal and restore, so granting here would undo each REVOKE the project
@@ -143,8 +143,8 @@ BEGIN
   -- must keep provisioning rather than fail every CREATE SCHEMA. Two
   -- statements, not one AND: PL/pgSQL plans an expression whole, so a call in
   -- the same expression is resolved even when the test before it is false.
-  IF to_regprocedure('public.backenly_schema_is_customer_managed(text)') IS NOT NULL THEN
-    IF public.backenly_schema_is_customer_managed(target_schema) THEN
+  IF to_regprocedure('public.backenly_pgrst_is_customer_managed(text)') IS NOT NULL THEN
+    IF public.backenly_pgrst_is_customer_managed(target_schema) THEN
       PERFORM public.backenly_pgrst_revoke_internal(target_schema);
       RETURN;
     END IF;
@@ -225,8 +225,8 @@ BEGIN
     -- exists, as in prepare_schema: a failing event trigger aborts the DDL
     -- that fired it, in every schema of the database.
     customer := false;
-    IF to_regprocedure('public.backenly_schema_is_customer_managed(text)') IS NOT NULL THEN
-      customer := public.backenly_schema_is_customer_managed(sch);
+    IF to_regprocedure('public.backenly_pgrst_is_customer_managed(text)') IS NOT NULL THEN
+      customer := public.backenly_pgrst_is_customer_managed(sch);
     END IF;
 
     -- A newly created table has no grants; without this it is visible in the

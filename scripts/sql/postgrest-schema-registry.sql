@@ -278,21 +278,21 @@ GRANT USAGE ON SCHEMA backenly_pgrst_idle TO anon, authenticated, service_role;
 -- registry row, and a snapshot restore unregisters (it replaces the schema),
 -- so the replay's CREATE TABLEs would be granted as a managed project's. A row
 -- here outlives its schema, which is harmless: a schema name is never reused.
-CREATE TABLE IF NOT EXISTS public.backenly_schema_security_mode (
+CREATE TABLE IF NOT EXISTS public.backenly_pgrst_security_mode (
   schema_name text PRIMARY KEY
     CHECK (schema_name ~ '^workspace_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'),
   mode        text NOT NULL CHECK (mode = 'customer'),
   set_at      timestamptz NOT NULL DEFAULT now()
 );
 
--- Written only through backenly_set_schema_security_mode below. A login able
+-- Written only through backenly_pgrst_set_security_mode below. A login able
 -- to delete its row would hand its schema back to the blanket grants.
-REVOKE ALL ON TABLE public.backenly_schema_security_mode FROM PUBLIC;
+REVOKE ALL ON TABLE public.backenly_pgrst_security_mode FROM PUBLIC;
 
 -- Whether a schema's security is managed by its project. A preview branch
 -- (workspace_<uuid>_br_<name>) follows the project it branches: its tables are
 -- served too, and a blanket grant there would open what main keeps closed.
-CREATE OR REPLACE FUNCTION public.backenly_schema_is_customer_managed(target_schema text)
+CREATE OR REPLACE FUNCTION public.backenly_pgrst_is_customer_managed(target_schema text)
 RETURNS boolean
 LANGUAGE sql
 STABLE
@@ -300,7 +300,7 @@ SECURITY DEFINER
 SET search_path = pg_catalog, public
 AS $fn$
   SELECT EXISTS (
-    SELECT 1 FROM public.backenly_schema_security_mode m
+    SELECT 1 FROM public.backenly_pgrst_security_mode m
      WHERE m.mode = 'customer'
        AND m.schema_name = regexp_replace(target_schema, '_br_[a-z][a-z0-9_]{1,30}$', '')
   )
@@ -322,7 +322,7 @@ $fn$;
 --             are added where missing. The application warns before asking.
 --
 -- Returns the mode now in force.
-CREATE OR REPLACE FUNCTION public.backenly_set_schema_security_mode(target_schema text, new_mode text)
+CREATE OR REPLACE FUNCTION public.backenly_pgrst_set_security_mode(target_schema text, new_mode text)
 RETURNS text
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -343,7 +343,7 @@ BEGIN
   END IF;
 
   IF new_mode = 'customer' THEN
-    INSERT INTO public.backenly_schema_security_mode (schema_name, mode)
+    INSERT INTO public.backenly_pgrst_security_mode (schema_name, mode)
     VALUES (target_schema, 'customer')
     ON CONFLICT (schema_name) DO NOTHING;
     -- What backenly_pgrst_prepare_schema set for tables the application
@@ -355,7 +355,7 @@ BEGIN
         app, target_schema);
     END IF;
   ELSE
-    DELETE FROM public.backenly_schema_security_mode WHERE schema_name = target_schema;
+    DELETE FROM public.backenly_pgrst_security_mode WHERE schema_name = target_schema;
     PERFORM public.backenly_pgrst_prepare_schema(target_schema);
     PERFORM public.backenly_pgrst_apply_soft_delete(target_schema);
     PERFORM public.backenly_pgrst_apply_owner_defaults(target_schema);
@@ -748,10 +748,10 @@ BEGIN
   -- for omitting a column the token already carries.
   --
   -- Neither on a schema whose project writes its own policies and defaults
-  -- (backenly_schema_is_customer_managed): registration runs again on every
+  -- (backenly_pgrst_is_customer_managed): registration runs again on every
   -- self-heal and every restore, and each run would add what its migrations
   -- never wrote. prepare_schema above makes the same distinction for grants.
-  IF NOT public.backenly_schema_is_customer_managed(target_schema) THEN
+  IF NOT public.backenly_pgrst_is_customer_managed(target_schema) THEN
     PERFORM public.backenly_pgrst_apply_soft_delete(target_schema);
     PERFORM public.backenly_pgrst_apply_owner_defaults(target_schema);
   END IF;
@@ -942,8 +942,8 @@ REVOKE ALL ON FUNCTION public.backenly_pgrst_apply_soft_delete(text) FROM PUBLIC
 REVOKE ALL ON FUNCTION public.backenly_pgrst_cutover_blockers(text) FROM PUBLIC;
 -- The application asks and sets who manages a schema's security; nothing else
 -- may, since the answer decides what the event trigger grants.
-REVOKE ALL ON FUNCTION public.backenly_schema_is_customer_managed(text) FROM PUBLIC;
-REVOKE ALL ON FUNCTION public.backenly_set_schema_security_mode(text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.backenly_pgrst_is_customer_managed(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.backenly_pgrst_set_security_mode(text, text) FROM PUBLIC;
 
 DO $grant$
 DECLARE r text := public.backenly_app_role();
@@ -951,8 +951,8 @@ BEGIN
   -- Skipped rather than failed when the role is absent: the functions are still
   -- installed and a later run grants them, which is what makes this re-runnable.
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN
-    EXECUTE format('GRANT EXECUTE ON FUNCTION public.backenly_schema_is_customer_managed(text) TO %I', r);
-    EXECUTE format('GRANT EXECUTE ON FUNCTION public.backenly_set_schema_security_mode(text, text) TO %I', r);
+    EXECUTE format('GRANT EXECUTE ON FUNCTION public.backenly_pgrst_is_customer_managed(text) TO %I', r);
+    EXECUTE format('GRANT EXECUTE ON FUNCTION public.backenly_pgrst_set_security_mode(text, text) TO %I', r);
     EXECUTE format('GRANT EXECUTE ON FUNCTION public.backenly_pgrst_revoke_internal(text) TO %I', r);
     EXECUTE format('GRANT EXECUTE ON FUNCTION public.backenly_pgrst_current_schemas() TO %I', r);
     EXECUTE format('GRANT EXECUTE ON FUNCTION public.backenly_pgrst_register_schema(text) TO %I', r);

@@ -348,7 +348,7 @@ describe('choosing who manages a project\'s security', () => {
     expect(result).toEqual({ mode: 'customer', changed: true })
     expect(await getSecurityMode(own)).toBe('customer')
     expect(await securityModeMirrorAgrees(own)).toBe(true)
-    const [row] = await on<{ c: boolean }>(withHelpers, `SELECT public.backenly_schema_is_customer_managed($1) AS c`, [`workspace_${own}`])
+    const [row] = await on<{ c: boolean }>(withHelpers, `SELECT public.backenly_pgrst_is_customer_managed($1) AS c`, [`workspace_${own}`])
     expect(row.c).toBe(true)
     const audit = await prisma.auditLog.findFirst({ where: { projectId: own, action: 'SECURITY_MODE_CHANGED' } })
     expect(JSON.parse(audit!.details!)).toEqual({ from: 'managed', to: 'customer' })
@@ -368,7 +368,7 @@ describe('choosing who manages a project\'s security', () => {
     const confirmed = await PUT_MODE(request(own, 'PUT', { mode: 'managed', confirm: true }))
     expect(confirmed.status).toBe(200)
     expect(await confirmed.json()).toEqual({ mode: 'managed', changed: true })
-    const [row] = await on<{ c: boolean }>(withHelpers, `SELECT public.backenly_schema_is_customer_managed($1) AS c`, [`workspace_${own}`])
+    const [row] = await on<{ c: boolean }>(withHelpers, `SELECT public.backenly_pgrst_is_customer_managed($1) AS c`, [`workspace_${own}`])
     expect(row.c).toBe(false)
   })
 

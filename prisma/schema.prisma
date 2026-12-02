@@ -194,7 +194,7 @@ model Project {
   // row-level security from its templates, as for every project before this
   // setting existed. 'customer': the project's own migrations write its grants,
   // policies and column defaults, and no automation changes them. Mirrored into
-  // the project's database (public.backenly_schema_security_mode,
+  // the project's database (public.backenly_pgrst_security_mode,
   // scripts/sql/postgrest-schema-registry.sql), where the event triggers read it.
   securityMode            String                 @default("managed")
   isDeployed              Boolean                @default(false)

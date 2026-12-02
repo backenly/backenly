@@ -115,7 +115,7 @@ async function columnDefault(schema: string, table: string, column: string): Pro
 }
 
 const setMode = (schema: string, mode: 'managed' | 'customer') =>
-  sql(`SELECT public.backenly_set_schema_security_mode($1, $2)`, [schema, mode])
+  sql(`SELECT public.backenly_pgrst_set_security_mode($1, $2)`, [schema, mode])
 
 /** A served workspace schema with the claim reader its owner defaults call. */
 async function servedSchema(): Promise<string> {
@@ -283,7 +283,7 @@ describe('switching who manages a schema', () => {
     await setMode(schema, 'customer')
 
     expect({ grants: await apiGrants(schema, 'notes'), policies: await policies(schema, 'notes'), d: await columnDefault(schema, 'notes', 'owner_id') }).toEqual(before)
-    expect((await sql<{ c: boolean }>(`SELECT public.backenly_schema_is_customer_managed($1) AS c`, [schema]))[0].c).toBe(true)
+    expect((await sql<{ c: boolean }>(`SELECT public.backenly_pgrst_is_customer_managed($1) AS c`, [schema]))[0].c).toBe(true)
   })
 
   it('gives Backenly\'s grants back at once when it becomes managed again', async () => {
@@ -295,13 +295,13 @@ describe('switching who manages a schema', () => {
     await setMode(schema, 'managed')
 
     expect(await apiGrants(schema, 'notes')).toEqual(expect.arrayContaining(['anon:SELECT', 'authenticated:INSERT']))
-    expect((await sql<{ c: boolean }>(`SELECT public.backenly_schema_is_customer_managed($1) AS c`, [schema]))[0].c).toBe(false)
+    expect((await sql<{ c: boolean }>(`SELECT public.backenly_pgrst_is_customer_managed($1) AS c`, [schema]))[0].c).toBe(false)
   })
 
   it('makes a preview branch follow the project it branches', async () => {
     const schema = await servedSchema()
     await setMode(schema, 'customer')
-    const [row] = await sql<{ c: boolean }>(`SELECT public.backenly_schema_is_customer_managed($1) AS c`, [`${schema}_br_feature_x`])
+    const [row] = await sql<{ c: boolean }>(`SELECT public.backenly_pgrst_is_customer_managed($1) AS c`, [`${schema}_br_feature_x`])
     expect(row.c).toBe(true)
   })
 
@@ -309,15 +309,15 @@ describe('switching who manages a schema', () => {
     await expect(setMode('public', 'customer')).rejects.toThrow(/not a canonical workspace schema/)
     await expect(setMode(`${newSchema()}_staging`, 'customer')).rejects.toThrow(/not a canonical workspace schema/)
     const schema = await servedSchema()
-    await expect(sql(`SELECT public.backenly_set_schema_security_mode($1, 'open')`, [schema])).rejects.toThrow(/Unknown security mode/)
+    await expect(sql(`SELECT public.backenly_pgrst_set_security_mode($1, 'open')`, [schema])).rejects.toThrow(/Unknown security mode/)
     await expect(setMode(newSchema(), 'customer')).rejects.toThrow(/does not exist/)
   })
 
   it('is closed to everyone but the application', async () => {
     const [row] = await sql<{ setter: boolean; reader: boolean; mirror: boolean }>(
-      `SELECT has_function_privilege('public', 'public.backenly_set_schema_security_mode(text,text)', 'EXECUTE') AS setter,
-              has_function_privilege('public', 'public.backenly_schema_is_customer_managed(text)', 'EXECUTE') AS reader,
-              has_table_privilege('public', 'public.backenly_schema_security_mode', 'SELECT') AS mirror`,
+      `SELECT has_function_privilege('public', 'public.backenly_pgrst_set_security_mode(text,text)', 'EXECUTE') AS setter,
+              has_function_privilege('public', 'public.backenly_pgrst_is_customer_managed(text)', 'EXECUTE') AS reader,
+              has_table_privilege('public', 'public.backenly_pgrst_security_mode', 'SELECT') AS mirror`,
     )
     expect(row).toEqual({ setter: false, reader: false, mirror: false })
   })
