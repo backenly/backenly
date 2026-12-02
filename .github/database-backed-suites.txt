@@ -1943,6 +1943,18 @@ tests/integration/branch-staged-rls-and-functions.spec.ts
 # provisioned project, branches, policies, functions, changes and approvals.
 tests/integration/protected-production-shows-what-runs.spec.ts
 
+# What a person approves on a protected production is what runs (third review
+# of field report P3): a parked call's argument of another kind than its card
+# and its run read it as is refused on every door; a function's name, trigger,
+# table and method, a schedule and a sync are checked and shown as they run; a
+# branch cut before its changes were recorded says what its merge creates and
+# is refused on a protected production; a merge that creates a table lists,
+# pins and registers exactly the endpoints Backenly generates for it; an
+# agent's publish and readiness fixes change no rule or function; generate_api
+# shows the code it replaces. Real provisioned project, branches, policies,
+# functions, changes and approvals.
+tests/integration/parked-cards-match-what-runs.spec.ts
+
 # A merge that would fail on production's rows (NOT NULL over empty values, a
 # UNIQUE over duplicates, a CHECK some rows break, a foreign key to nothing, a
 # NOT NULL column with no default) is refused before anyone is asked, through

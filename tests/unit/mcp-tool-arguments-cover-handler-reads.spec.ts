@@ -39,6 +39,10 @@ const INTERNAL: Record<string, Record<string, string>> = {
   merge_branch: {
     approvedMigrations: 'the statements a person approved, frozen when the merge was parked (lib/branches/merge-request.ts)',
     approvedSteps: 'the digests of the staged row security and functions a person approved, frozen with the statements (lib/branches/merge-request.ts)',
+    approvedEndpoints: 'the endpoints Backenly generates for the tables the merge creates, by table, name and code sha256, on the card a person approved (lib/branches/merge-request.ts)',
+  },
+  create_table: {
+    approvedEndpoints: 'the endpoints a merge a person approved listed for this table, set by Backenly when it replays the merge (lib/branches/engine.ts); the executor registers those or none',
   },
   revert_schema_change: {
     acknowledged: 'what a person approved, measured by Backenly when the restore was parked; the parked call carries nothing the agent sent',

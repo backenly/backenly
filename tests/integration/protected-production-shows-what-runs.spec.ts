@@ -34,7 +34,11 @@
  *  10  a merge too long to show was answered as a retryable 500;
  *  11  a branch cut before Backenly recorded what a branch changes dropped its
  *      steps when merged, and its tables were never created (the executor was
- *      handed `type`, not `action`).
+ *      handed `type`, not `action`). Its tables are created now where
+ *      production is not protected, under a card that says so; a protected
+ *      production refuses the merge, since the rules Backenly infers for the
+ *      tables cannot be listed (tests/integration/parked-cards-match-what-runs.spec.ts
+ *      holds the third review's findings).
  *
  * Only PostgREST's schema registry and the live provider probe of a key are
  * stubbed. Every schema, table, policy, function row, change, branch, step and
@@ -543,10 +547,15 @@ describe('9. a merge approval that carries staged steps', () => {
       const d: any = await diffBranch(projectId, branch.id)
       expect(m.toolArgs.approvedMigrations.join('\n')).not.toBe(d.migrations.join('\n'))
 
-      // Called as such a server calls it, with the statements alone: refused, nothing run.
+      // Called as such a server calls it, with the statements alone: refused,
+      // nothing run, and refused for the mark itself. Without the mark the
+      // statements alone would match (the branch logged none), and only the
+      // steps' digests would stop the merge, as a server that does not know
+      // steps would never check them.
       const before = await policies(schema, 'items')
       const res: any = await mergeBranch(projectId, ownerId, branch.id, m.toolArgs.approvedMigrations)
       expect(res).toMatchObject({ ok: false, code: 'MERGE_STALE' })
+      expect(res.error).toContain('This merge was approved with staged steps, but the approval names none')
       expect(await policies(schema, 'items')).toEqual(before)
       expect((await prisma.workspaceBranch.findUniqueOrThrow({ where: { id: branch.id } })).status).toBe('active')
       expect(await prisma.workspaceBranchStep.count({ where: { branchId: branch.id } })).toBe(1)
@@ -597,13 +606,37 @@ describe('11. a branch from before Backenly recorded what a branch changes', () 
     }
   }, 180_000)
 
-  it('creates the tables it added on production, through the governed kernel', async () => {
+  it('on a protected production, is refused rather than creating tables whose rules its card cannot list', async () => {
+    const branch = await newBranch('too-old-protected')
+    try {
+      await prisma.workspaceBranch.update({ where: { id: branch.id }, data: { baseSnapshot: Prisma.DbNull } })
+      await ddl(`CREATE TABLE ${T(branch.schemaName, 'legacy_sprockets')} (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), label text)`)
+      expect(await mergeRequest(projectId, branch.id, 'Requested by an agent over MCP')).toMatchObject({ kind: 'refused', code: 'BRANCH_TOO_OLD' })
+      const res: any = await mergeBranch(projectId, ownerId, branch.id)
+      expect(res).toMatchObject({ ok: false, code: 'BRANCH_TOO_OLD' })
+      expect(res.error).toContain('legacy_sprockets')
+      expect(await tableExists(schema, 'legacy_sprockets')).toBe(false)
+      expect((await prisma.workspaceBranch.findUniqueOrThrow({ where: { id: branch.id } })).status).toBe('active')
+    } finally {
+      await closeBranch(branch.id)
+    }
+  }, 180_000)
+
+  it('elsewhere, says it creates the tables it added, and creates them on production through the governed kernel', async () => {
     const branch = await newBranch('too-old-tables')
+    await setProtected(false)
     try {
       await prisma.workspaceBranch.update({ where: { id: branch.id }, data: { baseSnapshot: Prisma.DbNull } })
       // Built on the branch before its statements were logged.
       await ddl(`CREATE TABLE ${T(branch.schemaName, 'legacy_widgets')} (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), label text)`)
       const changes = await prisma.backendChange.count({ where: { projectId } })
+
+      // The card says what the merge does: it used to say "No schema changes".
+      const m: any = await mergeRequest(projectId, branch.id, 'Requested by an agent over MCP')
+      expect(m.kind).toBe('ok')
+      expect(m.card.prose).not.toContain('No schema changes')
+      expect(m.card.prose).toContain("It creates each table the branch added with Backenly's create_table")
+      expect(m.card.lines).toEqual(["create table legacy_widgets (label TEXT) with Backenly's create_table"])
 
       const res: any = await mergeBranch(projectId, ownerId, branch.id)
       expect(res).toMatchObject({ ok: true, fullyMerged: true, review: [] })
@@ -615,6 +648,7 @@ describe('11. a branch from before Backenly recorded what a branch changes', () 
       expect(made).toMatchObject({ source: 'branch_merge', actorUserId: ownerId })
       expect((await prisma.workspaceBranch.findUniqueOrThrow({ where: { id: branch.id } })).status).toBe('merged')
     } finally {
+      await setProtected(true)
       await closeBranch(branch.id)
       await ddl(`DROP TABLE IF EXISTS ${T(schema, 'legacy_widgets')}`)
     }
