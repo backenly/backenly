@@ -40,10 +40,10 @@ Use `set_rls` whenever you can write the predicate. Describing a policy to a mod
 
 ## Database functions (RPC)
 
-`POST /api/v1/{projectId}/rpc/{function}` with the arguments as a JSON object runs one of the project's own PostgreSQL functions, as Supabase's `rpc()` does; `GET` with the arguments in the query string calls a `STABLE` or `IMMUTABLE` one. Off until turned on in Settings, under Security, and always on while the project's migrations manage its security. Send the key in `x-api-key` and a signed-in user's token as `X-User-Token`, as for `/db`.
+`POST /api/v1/{projectId}/rpc/{function}` with the arguments as a JSON object runs one of the project's own PostgreSQL functions; `GET` with the arguments in the query string calls a `STABLE` or `IMMUTABLE` one. Off until turned on in Settings, under Security, and always on while the project's migrations manage its security. Send the key in `x-api-key` and a signed-in user's token as `X-User-Token`, as for `/db`.
 
 - The function runs as the caller, in one transaction: a `SECURITY INVOKER` function sees `request.jwt.claims` (`sub`, `role`, the user's role, the session) and is held to row-level security; an error anywhere rolls everything back; a `SELECT … FOR UPDATE` holds its lock until the call ends.
-- Who may call it is its `EXECUTE` grants, as on Supabase. Functions are executable by `PUBLIC` when created, the publishable key included: `REVOKE EXECUTE ON FUNCTION f(…) FROM PUBLIC; GRANT EXECUTE ON FUNCTION f(…) TO authenticated;` admits signed-in users only. A `SECURITY DEFINER` function needs `SET search_path = …` and its own caller checks.
+- Who may call it is its `EXECUTE` grants. Functions are executable by `PUBLIC` when created, the publishable key included: `REVOKE EXECUTE ON FUNCTION f(…) FROM PUBLIC; GRANT EXECUTE ON FUNCTION f(…) TO authenticated;` admits signed-in users only. A `SECURITY DEFINER` function needs `SET search_path = …` and its own caller checks.
 - The answer is the function's result as PostgreSQL returns it. An error is PostgREST's shape, `{ code, message, details, hint }`: what the function raised (`RAISE EXCEPTION … USING ERRCODE`, `DETAIL`, `HINT`) is passed on, with the schema's name taken out; `40001` answers 409, so a compare-and-set that lost can say so.
 - Names starting `backenly_`, `bkn_`, `pgrst_` or `_` are Backenly's own and refused (403). A project with RPC off answers 404 `RPC_DISABLED`.
 - A call is never sent twice unless PostgREST refused it before running anything (a schema cache reload, or a function created a moment ago).
