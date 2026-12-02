@@ -43,6 +43,7 @@ describe('the mid-session fallback the Connect page shows', () => {
   })
 
   it('is shown in both places the install command is', () => {
-    expect(setup.match(/<MidSessionLine projectId=\{projectId\} \/>/g)?.length).toBe(2)
+    // The setup panel tells it the browser sign-in is chosen: then the line says the CLI takes a key.
+    expect(setup.match(/<MidSessionLine projectId=\{projectId\}(?: signIn=\{signIn\})? \/>/g)?.length).toBe(2)
   })
 })
