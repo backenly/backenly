@@ -277,7 +277,10 @@ export async function setSecurityMode(
   if (mode === 'customer') {
     await writeMirror(projectId, 'customer')
     try {
-      await prisma.project.update({ where: { id: projectId }, data: { securityMode: 'customer' } })
+      // RPC on with it: on such a project functions and their EXECUTE grants
+      // are the project's own design, as on Supabase (lib/postgrest/rpc.ts).
+      // The owner may turn it off again; going back to managed leaves it as is.
+      await prisma.project.update({ where: { id: projectId }, data: { securityMode: 'customer', rpcEnabled: true } })
     } catch (err) {
       await writeMirror(projectId, 'managed').catch(() => {})
       throw err

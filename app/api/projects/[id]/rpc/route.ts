@@ -5,9 +5,10 @@
  *   GET /api/projects/[id]/rpc   { enabled, customerManaged, effective }
  *   PUT /api/projects/[id]/rpc   { enabled: boolean }
  *
- * `effective` is what the runtime does: on when switched on, and always for a
- * project whose security its own migrations manage, where functions and their
- * EXECUTE grants are the project's design.
+ * `effective` is what the runtime does: the switch. Turning on customer-managed
+ * security turns it on, since there functions and their EXECUTE grants are the
+ * project's design (lib/security/security-mode.ts), and the owner may turn it
+ * off again. `customerManaged` says which kind of project it is.
  *
  * ADMIN to change: turning it on lets anyone the functions' EXECUTE grants
  * admit call them, the publishable key included, as on Supabase. Any member
@@ -23,7 +24,7 @@ async function readSetting(projectId: string) {
   const row = await prisma.project.findUnique({ where: { id: projectId }, select: { rpcEnabled: true, securityMode: true } })
   const enabled = row?.rpcEnabled === true
   const customerManaged = row?.securityMode === 'customer'
-  return { enabled, customerManaged, effective: enabled || customerManaged }
+  return { enabled, customerManaged, effective: enabled }
 }
 
 export async function GET(request: NextRequest) {

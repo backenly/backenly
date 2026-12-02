@@ -381,9 +381,12 @@ describe('choosing who manages a project\'s security', () => {
   }, 120_000)
 
   it('writes the project row and its database, and records who changed it', async () => {
+    expect((await prisma.project.findUnique({ where: { id: own }, select: { rpcEnabled: true } }))?.rpcEnabled).toBe(false)
     const result = await setSecurityMode(own, 'customer', { userId: ownerId })
     expect(result).toEqual({ mode: 'customer', changed: true })
     expect(await getSecurityMode(own)).toBe('customer')
+    // Its functions may be called over HTTP from now on, until its owner turns that off.
+    expect((await prisma.project.findUnique({ where: { id: own }, select: { rpcEnabled: true } }))?.rpcEnabled).toBe(true)
     expect(await securityModeMirrorAgrees(own)).toBe(true)
     const [row] = await on<{ c: boolean }>(withHelpers, `SELECT public.backenly_pgrst_is_customer_managed($1) AS c`, [`workspace_${own}`])
     expect(row.c).toBe(true)
