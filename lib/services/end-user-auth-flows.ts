@@ -240,7 +240,7 @@ export async function refreshEndUserToken(
       // replaces works for a few seconds more; a second refresh racing this
       // one gets the same new token instead of a refusal.
       const rotated = await rotateSession(await workspaceRawClient(projectId), schemaName, payload)
-      if (!rotated.ok) return err('UNAUTHORIZED', sessionRefusalMessage(rotated.reason), 401)
+      if ('reason' in rotated) return err('UNAUTHORIZED', sessionRefusalMessage(rotated.reason), 401)
       newToken = signSessionToken({
         secret,
         projectId,

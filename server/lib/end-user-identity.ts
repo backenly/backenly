@@ -139,7 +139,7 @@ export async function resolveEndUserFromToken(
   const verdict = await checkEndUserSession(db, sessionSchema, payload, {
     requireSession: payload.session_id === undefined ? await isCustomerManagedForRequest(projectId) : false,
   })
-  if (!verdict.ok) {
+  if ('reason' in verdict) {
     caller.onSessionRefused?.(sessionRefusalMessage(verdict.reason))
     return null
   }
