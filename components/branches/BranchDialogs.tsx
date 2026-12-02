@@ -108,9 +108,9 @@ export function NewBranchDialog({
         }}
         className="space-y-[16px]"
       >
-        <KitField label="Name" hint="Lowercase letters, numbers and dashes.">
+        <KitField label="Name" hint="As you would name a git branch: letters, numbers, -, _, . and /, up to 100 characters.">
           <KitInput
-            placeholder="add-payments"
+            placeholder="feature/add-payments"
             value={name}
             onChange={(e) => setName(e.target.value)}
             disabled={busy}

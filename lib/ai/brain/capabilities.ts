@@ -517,7 +517,7 @@ export const TOOL_CAPABILITIES: Capability[] = [
   {
     id: 'set_env_var',
     name: 'Save a per-project env var',
-    what: 'Save an encrypted secret (AES-256-GCM at rest). Available to AI functions on next invocation as ctx.env.<KEY>. UPPER_SNAKE_CASE keys only.',
+    what: 'Save an encrypted secret (AES-256-GCM at rest). Available to functions on their next run: process.env.<KEY> in an HTTP function, ctx.env.<KEY> in any other. UPPER_SNAKE_CASE keys only.',
     tool: 'set_env_var',
   },
   {
@@ -529,7 +529,7 @@ export const TOOL_CAPABILITIES: Capability[] = [
   {
     id: 'delete_env_var',
     name: 'Delete a project env var (destructive)',
-    what: 'Permanently delete a saved env var. AI functions reading ctx.env.<KEY> will get undefined on next invocation. Confirmation required.',
+    what: 'Permanently delete a saved env var. Functions that read it (process.env.<KEY> in an HTTP function, ctx.env.<KEY> in any other) get undefined from their next run. Confirmation required.',
     tool: 'delete_env_var',
   },
 
@@ -932,7 +932,7 @@ export const NON_FEATURES = [
   },
   {
     pattern: 'Hosting a long-running server process',
-    why: 'Server-side code runs as Backenly functions: generate_function writes one from a description, and a coding agent can deploy code it wrote with deploy_function_code (an HTTP route module, or a sandboxed body for any other trigger). There is no host for an arbitrary server.',
+    why: 'Server-side code runs as Backenly functions: generate_function writes one from a description, and a coding agent can deploy code it wrote with functions { action: "deploy_code" } over MCP (an HTTP route module, or a sandboxed body for any other trigger). There is no host for an arbitrary server.',
   },
   {
     pattern: 'Email sending without a configured provider',

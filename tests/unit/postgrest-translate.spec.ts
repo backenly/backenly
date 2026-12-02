@@ -464,6 +464,48 @@ describe('toApiError — which errors are about the values sent', () => {
 })
 
 /**
+ * Production QA (2026-11-30, was #16): a v1 insert with a column the table does
+ * not have answered 400 "Request could not be completed", while the same insert
+ * on /api/v2 said "Could not find the 'email' column of 'admins'". PostgREST
+ * refuses it as PGRST204, which toApiError did not know, so v1 never said which
+ * column. It is answered as PostgreSQL's 42703 is, in /database/insert's words.
+ */
+describe('toApiError — a column the table does not have (PGRST204)', () => {
+  const upstream = { code: 'PGRST204', details: null, hint: null, message: "Could not find the 'email' column of 'admins' in the schema cache" }
+
+  it('names the column and the table, as a validation error', () => {
+    expect(toApiError(400, upstream, 'admins')).toEqual({
+      status: 400,
+      body: {
+        error: 'Column "email" does not exist on "admins".',
+        code: 'VALIDATION_ERROR',
+        hint: 'Send only columns the table has, written exactly as they were created. If the column was added a moment ago, send the request again.',
+      },
+    })
+  })
+
+  it('reads the table out of the message when it is not given, without a schema in front of it', () => {
+    expect(toApiError(400, upstream).body.error).toBe('Column "email" does not exist on "admins".')
+    const qualified = { ...upstream, message: "Could not find the 'email' column of 'workspace_9f2c.admins' in the schema cache" }
+    const body = JSON.stringify(toApiError(400, qualified).body)
+    expect(body).toContain('Column \\"email\\" does not exist on \\"admins\\".')
+    expect(body).not.toMatch(/workspace_/)
+  })
+
+  it('still says what kind of mistake it is when the message is not in the form it knows', () => {
+    expect(toApiError(400, { code: 'PGRST204', message: 'something else' }, 'admins').body).toMatchObject({
+      error: 'A column this request names does not exist on "admins".',
+      code: 'VALIDATION_ERROR',
+    })
+    expect(toApiError(400, { code: 'PGRST204' }).body.error).toBe('A column this request names does not exist.')
+  })
+
+  it('never answers "Request could not be completed" for it', () => {
+    expect(toApiError(400, upstream, 'admins').body.error).not.toBe('Request could not be completed')
+  })
+})
+
+/**
  * Production QA (2026-11-09): a 20,000-row batch to /api/v2 came back
  * `400 REQUEST_FAILED, "Request could not be completed"`, and the reason was
  * only in the runtime's log. stripUpstreamError forwarded a short list of

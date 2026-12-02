@@ -105,10 +105,23 @@ function summariseFindingText(type: string, details: Record<string, unknown>): s
       return table
         ? `\`${table}\` has a relation with no foreign key constraint`
         : 'A relation is missing its foreign key constraint'
-    case 'missing_fk_index':
-      return table
-        ? `Sequential scan on \`${table}\`${str(d.column) ? `.${d.column}` : ''} (no index)`
-        : 'A foreign key column is missing its index'
+    case 'missing_fk_index': {
+      // Said as each detector saw it: from the catalog (a declared foreign
+      // key, or a column only named like one) or a common filter column
+      // (lib/autonomy/invariant-probes.ts). None measures a scan. This said
+      // "Sequential scan on `item_blackout_dates` (no index)" for a table of
+      // 0 rows that had an index on another column, and the column was never
+      // named: the detectors write `columnName`, and this read `column`
+      // (production, 2026-12-01).
+      const column = str(d.columnName) ?? str(d.column)
+      if (!table) return 'A foreign key column is missing its index'
+      const where = `\`${table}${column ? `.${column}` : ''}\``
+      if (d.subtype === 'hot_path') return `${where} is a common filter column with no index`
+      if (d.basis === 'name') return `${where} looks like a reference to another table but has no index`
+      return column
+        ? `${where} references another table but has no index`
+        : `A foreign key column on ${where} has no index`
+    }
     case 'shadow_mutation':
       return table
         ? `\`${table}\` was changed outside the governed pipeline`

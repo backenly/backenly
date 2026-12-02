@@ -36,7 +36,7 @@ import { EDGE, FOCUS, FOCUS_INSET, PLATE, RULE, R_CONTROL, R_PANEL, WELL } from 
 import { RefusedLine, docsHref } from '@/components/console/states'
 import { Time } from '@/components/console/Time'
 import { refreshAgentConnection, useAgentConnection } from '@/lib/hooks/useAgentConnection'
-import { AGENTS, KEY_PLACEHOLDER, type Agent, type Transport } from './AgentInstallGuide'
+import { AGENTS, KEY_PLACEHOLDER, midSessionCommands, type Agent, type Transport } from './AgentInstallGuide'
 import { AGENT_ICON, GenericAgentIcon } from './AgentBrandIcons'
 import { CliText, JsonText } from './CodeSurface'
 import { track } from '@/lib/product-analytics/client'
@@ -273,6 +273,26 @@ function NextLine({ children }: { children: ReactNode }) {
   )
 }
 
+/**
+ * What the session that ran the install does until its tools load: the same
+ * tools from its shell (midSessionCommands). Beside every install, because
+ * "the tools are not there" in the session that just added them is the most
+ * common first report, and its answer was only in a doc that session could
+ * not fetch.
+ */
+function MidSessionLine({ projectId }: { projectId: string }) {
+  const { link, call, doc } = midSessionCommands(projectId)
+  return (
+    <div className={`border-t ${RULE} px-[16px] py-[10px]`}>
+      <NextLine>
+        Already in a session? Its tools appear in the next one. Until then, call them from its terminal:{' '}
+        <code className="[overflow-wrap:anywhere]">{link}</code>, then <code>{call}</code>. Agents can read how at{' '}
+        <code className="[overflow-wrap:anywhere]">{doc}</code>.
+      </NextLine>
+    </div>
+  )
+}
+
 type TestState = { phase: 'idle' } | { phase: 'testing' } | ({ phase: 'done' } & TestResult)
 
 /** "◐ Waiting for the first call" and Test connection, or what the test said, or that the agent connected. */
@@ -506,6 +526,7 @@ export function AgentSetup({
             {key ? 'New key' : 'Generate key'}
           </KitButton>
         </div>
+        <MidSessionLine projectId={projectId} />
         {mintError && (
           <div className={`border-t ${RULE} px-[16px] py-[10px]`}>
             <RefusedLine>{mintError}</RefusedLine>
@@ -660,6 +681,7 @@ export function AddAgentDialog({
           <div className={`border-t ${RULE} px-[16px] py-[10px]`}>
             <NextLine>{agent[transport].next}</NextLine>
           </div>
+          <MidSessionLine projectId={projectId} />
           <KeyStatus projectId={projectId} rawKey={key.rawKey} test={test} onTest={runTest} followAgent={false} />
         </div>
       ) : (

@@ -1,7 +1,9 @@
 'use client'
 
 /**
- * Secrets: the values a project's functions read as ctx.env.NAME.
+ * Secrets: the values a project's functions read, as process.env.NAME in an
+ * HTTP function (a route module) and ctx.env.NAME in any other
+ * (lib/services/ai-functions/route-module-shape.ts).
  *
  * They lived on Deploy, but only the function runtimes read them
  * (lib/services/ai-functions/executor.ts, route-module-runner.ts), so they
@@ -149,13 +151,14 @@ export function EnvVarsPanel({
             {n === 0 ? (
               <EmptyPanel
                 title="No secrets yet"
-                sentence="API keys and settings your functions read as ctx.env.NAME, stored encrypted."
+                sentence="API keys and settings your functions read, stored encrypted: process.env.NAME in an HTTP function, ctx.env.NAME in any other."
                 headingLevel={3}
               />
             ) : (
               <>
                 <p className={`border-b ${RULE} px-[16px] py-[10px] text-[12.5px] leading-[18px] text-faint sm:px-[20px]`}>
-                  Functions read them as <code className="font-mono text-[12px] text-zinc-300">ctx.env.NAME</code>.
+                  HTTP functions read them as <code className="font-mono text-[12px] text-zinc-300">process.env.NAME</code>, and
+                  functions on every other trigger as <code className="font-mono text-[12px] text-zinc-300">ctx.env.NAME</code>.
                   {!canWrite && ' Only developers and admins can change secrets.'}
                 </p>
                 <ul className="divide-y divide-white/[0.06]">
@@ -233,7 +236,7 @@ export function EnvVarsPanel({
         }}
         title={toDelete ? `Delete ${toDelete}?` : 'Delete secret?'}
         undoable={false}
-        lost={toDelete ? `Functions reading ctx.env.${toDelete} get undefined until it's added again.` : undefined}
+        lost={toDelete ? `Functions that read ${toDelete} get undefined until it's added again.` : undefined}
         confirmLabel="Delete"
         danger
         busy={deleting}
@@ -324,7 +327,7 @@ function SecretDialog({
     >
       <div className="space-y-[14px]">
         {!replacing && (
-          <KitField label="Name" hint={error?.field === 'key' ? undefined : 'Read in code as ctx.env.NAME.'}>
+          <KitField label="Name" hint={error?.field === 'key' ? undefined : 'Read in code as process.env.NAME in an HTTP function, ctx.env.NAME in any other.'}>
             <KitInput
               value={key}
               onChange={(e) => setKey(e.target.value.toUpperCase())}

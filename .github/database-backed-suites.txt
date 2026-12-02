@@ -1333,12 +1333,24 @@ tests/integration/readiness-reads-never-write.spec.ts
 # trigger check keeps its id and says "Function trigger configuration … All 2
 # functions" (production QA re-test, 2026-11-16, #47).
 tests/integration/deploy-readiness-says-functions.spec.ts
+# The security audit readiness runs fails a project whose function falls back
+# to the user the request names (`callerId || user_id`), says which function,
+# and counts functions as functions. Function rows stored in a real database,
+# read with their trigger, are the property.
+tests/integration/security-audit-reads-function-callers.spec.ts
 # The pages that show readiness (the Overview's /build-status, the Deploy
 # page's GET /readiness) reuse a recent behavioral verification of the backend
 # as it is now: three reads at once verify once, a governed change, five
 # minutes or a fix verify again, and a run that failed is not kept. Real
 # project, tables, end-user auth and HTTP stack are the property.
 tests/integration/readiness-reads-reuse-verification.spec.ts
+# The database checks hold one connection of the project's pool at a time: on
+# a pool of ONE connection, the rental schema that starved a project
+# database's pool of two (bookings -> items -> categories) passes every check,
+# and with no connection free they are reported as not run, a warning that
+# does not stop a publish. The pool and Prisma's own timeout errors are the
+# property, so it needs a real Postgres (production, 2026-12-01).
+tests/integration/readiness-checks-hold-one-connection.spec.ts
 tests/integration/security-scans-need-a-project.spec.ts
 # Connection health counts the last day in the database: bootstraps per
 # origin, key failures per origin, kind and key shape, probes without an
@@ -1713,6 +1725,13 @@ tests/integration/agent-connections-revocable.spec.ts
 # approval, finding and notification rows are the property, so it needs a real
 # Postgres.
 tests/integration/parked-approvals-visible.spec.ts
+# The agent's briefing names what can be restored: the latest published version
+# the Deploy page lists and the latest governed change, never the internal
+# schema-snapshot counter it once called "Latest restore point: v48 (16
+# tables)" beside a Deploy page showing v1 to v3 (production, 2026-12-01).
+# Real deployment, change and snapshot rows are the property, so it needs a
+# real Postgres.
+tests/integration/briefing-names-real-restore-points.spec.ts
 # A real data migration asked of backend_chat waits in the Review Queue as the
 # exact call, with the rows the executor's gate counted, and changes nothing;
 # approving the card runs exactly the parked operations, once; no argument the
@@ -2180,6 +2199,17 @@ tests/integration/v1-errors-carry-code-and-message.spec.ts
 # UNIQUE the SQL declares is a real constraint ON CONFLICT can target. A table
 # the brain designs from a description keeps its inference.
 tests/integration/sql-as-written.spec.ts
+# The "createdAt" and "updatedAt" every table is given are NOT NULL with a
+# default, through apply_migration, the typed create_table and the users table,
+# and a Supabase-imported user with no readable sign-up date is stamped now
+# rather than refused (production, 2026-12-01). The catalog is the property.
+tests/integration/auto-timestamps-are-not-null.spec.ts
+# A child table whose default rules let a user add rows under another user's
+# parent row is said where a person decides: apply_migration's notes, the merge
+# card, readiness, each with a set_rls call that set_rls accepts as written and
+# that closes it (production, 2026-12-01). Real catalog, policies and branch
+# engine; PostgREST registration stubbed.
+tests/integration/child-rows-under-others-parents.spec.ts
 
 # A table or column declared in SQL gets the indexes its SQL declares and no
 # guessed ones (a 7-column table got 7, one beside its own unique index); a key
@@ -2226,6 +2256,12 @@ tests/integration/storage-shows-who-uploaded.spec.ts
 # are active against the limit with merged ones counted apart. Real schemas,
 # real branch engine; PostgREST registration stubbed.
 tests/integration/branch-limit-holds.spec.ts
+# Preview branches are named as git branches are: feature/owner-availability-blocks
+# is created with a schema of its own holding the clone, git's own refusals
+# are kept, and two short names that differ only by - and _ are told apart by
+# name before any clone starts (production, 2026-12-01). Real schemas, real
+# branch engine; PostgREST registration stubbed.
+tests/integration/branch-names-like-git.spec.ts
 
 # A preview key ends with its branch: merging or discarding a branch expires
 # its keys (and no other key), and the agent's key list says which keys ended
@@ -2630,6 +2666,13 @@ tests/integration/import-source-reads-real-postgres.spec.ts
 # than the room. Real provisioned project, governed table creation and the
 # project's own database; the source is a stand-in reader.
 tests/integration/import-stops-at-the-plans-room.spec.ts
+# An imported row whose created_at or updated_at is NULL still arrives: the
+# platform's "createdAt" and "updatedAt" are NOT NULL, so such a row takes the
+# time it arrives instead of failing its batch on 23502, and a time the source
+# has is kept exactly (one without a zone as UTC). Real provisioned project,
+# governed table creation and the project's own database; the source is a
+# stand-in reader.
+tests/integration/import-fills-null-source-timestamps.spec.ts
 # The import sandbox end to end: the sandbox task's own code reads a real
 # PostgreSQL source (a look, then a whole move into a provisioned project), and
 # every call it makes goes to the control plane's real handler, which runs each

@@ -156,6 +156,9 @@ describe('after the owner switches it off (status=inactive, as the console and s
     const res = await callFn()
     expect(res.status).toBe(409)
     expect(res.body.code).toBe('FUNCTION_DISABLED')
+    // The remedy is switching it back on, by an action an agent can call.
+    expect(res.body.hint).toContain('functions { action: "set_active"')
+    expect(res.body.hint).not.toMatch(/generate_function|toggle_ai_function/)
   }, 60_000)
 
   it('the invoke-by-name route answers 404', async () => {

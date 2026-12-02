@@ -39,6 +39,7 @@ import { decideAuthority, type AuthorityDecision, type BuildFacts, type Observat
 import { readIndexBuildFacts } from './build-facts'
 import { loadGrants, revalidateGrant } from './grants'
 import { loadOwnershipIntents, type OwnershipIntentRecord } from './ownership-intent'
+import { reviewedMergesOf, type ReviewedMerge } from './reviewed-merges'
 
 export interface GateResult {
   decision: AuthorityDecision
@@ -174,6 +175,18 @@ export async function authorizeAutonomousFix(args: {
     recentChanges = []
   }
 
+  // Merges a person reviewed that changed this table lately: Backenly's next
+  // change to it waits for a person too. A ledger that could not be read is
+  // unknown, which the decision sends to a person.
+  let recentMerges: ReviewedMerge[] | 'unknown' | undefined
+  if (table) {
+    try {
+      recentMerges = await reviewedMergesOf(args.projectId, table)
+    } catch {
+      recentMerges = 'unknown'
+    }
+  }
+
   // An action that builds is judged on what it would occupy, and on what
   // became of the last time it was built (lib/autonomy/index-trials.ts). Not
   // read is not small: the decision sends a missing fact to a person.
@@ -206,6 +219,7 @@ export async function authorizeAutonomousFix(args: {
     ownershipIntents: intents,
     delegations,
     recentChanges,
+    recentMerges,
     findingType: args.findingType,
     build,
     priorAttempts,

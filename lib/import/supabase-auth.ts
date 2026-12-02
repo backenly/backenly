@@ -113,7 +113,7 @@ export function keptAuthUser(u: unknown): AuthUserRow | null {
 
 /** The users rows to insert, column by column, for whatever shape the users table has now. */
 function userColumns(columns: Set<string>, passwordColumn: string, createdAt: string | null, lastLogin: string | null) {
-  const cols: Array<{ name: string; value: (u: AuthUserRow) => unknown }> = [
+  const cols: Array<{ name: string; value: (u: AuthUserRow) => unknown; nowWhenMissing?: boolean }> = [
     { name: 'id', value: (u) => u.id },
     { name: 'email', value: (u) => u.email },
     { name: passwordColumn, value: (u) => u.password },
@@ -121,7 +121,11 @@ function userColumns(columns: Set<string>, passwordColumn: string, createdAt: st
   if (columns.has('name')) cols.push({ name: 'name', value: (u) => u.name })
   if (columns.has('email_verified')) cols.push({ name: 'email_verified', value: (u) => u.verified })
   if (columns.has('is_blocked')) cols.push({ name: 'is_blocked', value: (u) => u.banned })
-  if (createdAt) cols.push({ name: createdAt, value: (u) => u.created_at })
+  // A users table's created-at is NOT NULL with a default, so a user whose
+  // source date is missing or unreadable is stamped now, as the Firebase
+  // import does (drivers/firebase-destination.ts), rather than failing the
+  // chunk it is in.
+  if (createdAt) cols.push({ name: createdAt, value: (u) => u.created_at, nowWhenMissing: true })
   if (lastLogin) cols.push({ name: lastLogin, value: (u) => u.last_sign_in_at })
   if (columns.has('oauth_provider')) cols.push({ name: 'oauth_provider', value: (u) => (u.password ? null : u.provider) })
   if (columns.has('oauth_id')) cols.push({ name: 'oauth_id', value: (u) => (u.password ? null : u.provider_id) })
@@ -160,7 +164,7 @@ export async function insertAuthUsers(projectId: string, users: readonly unknown
         `(${cols
           .map((c) => {
             params.push(c.value(u))
-            return `$${params.length}`
+            return c.nowWhenMissing ? `COALESCE($${params.length}::timestamptz, now())` : `$${params.length}`
           })
           .join(', ')})`,
     )

@@ -375,6 +375,28 @@ export async function runAutoFix(
       if (!compat.allowed) {
         return { findingId, outcome: 'deferred', message: compat.reason ?? 'not permitted' }
       }
+      // A table a person reviewed in a merge lately waits for a person here
+      // too, by the same rule the Authority Decision applies to every
+      // declared class (lib/authority/decision.ts reviewedMergeNarrowing):
+      // several of these change who can read a table or what it streams.
+      if (tableName) {
+        const { reviewedMergesOf } = await import('@/lib/authority/reviewed-merges')
+        const { reviewedMergeNarrowing } = await import('@/lib/authority/decision')
+        const merges = await reviewedMergesOf(projectId, tableName).catch(() => 'unknown' as const)
+        const merged = reviewedMergeNarrowing(tableName, merges)
+        if (merged) {
+          await prisma.healthFinding
+            .update({
+              where: { id: finding.id },
+              data: {
+                status: 'pending_approval',
+                details: { ...details, heldByAuthority: heldByAuthority({ decision: 'PROPOSE_ONLY', narrowings: [merged] }) } as any,
+              },
+            })
+            .catch(() => {})
+          return { findingId, outcome: 'pending_approval', message: `Authority: PROPOSE_ONLY. ${merged.reason}` }
+        }
+      }
       const waiting = await held()
       if (waiting) return waiting
       return _executeAutoFix(finding.id, projectId, type, details, { ...opts, hold })

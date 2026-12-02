@@ -62,7 +62,7 @@ readonly KNOWN=" POOLER_MODE POOLER_LISTEN_PORT POOLER_SERVER_HOST POOLER_SERVER
 POOLER_SERVER_TLS_MODE POOLER_SERVER_CA_PEM POOLER_TLS_CERT_PEM POOLER_TLS_KEY_PEM \
 POOLER_AUTH_PASSWORD POOLER_MAX_CLIENT_CONN POOLER_DEFAULT_POOL_SIZE \
 POOLER_MAX_DB_CONNECTIONS POOLER_MAX_DB_CLIENT_CONNECTIONS POOLER_QUERY_TIMEOUT \
-POOLER_MAX_PREPARED_STATEMENTS POOLER_DATABASE_REFRESH_SECONDS "
+POOLER_QUERY_WAIT_TIMEOUT POOLER_MAX_PREPARED_STATEMENTS POOLER_DATABASE_REFRESH_SECONDS "
 while IFS= read -r name; do
   case "$KNOWN" in
     *" $name "*) ;;
@@ -96,9 +96,27 @@ pem_to() {
 
 # ── Mode and listener ─────────────────────────────────────────────────────────
 required POOLER_MODE
+# How long a client may wait for a server connection, by mode (query_wait_timeout).
+#
+# In session mode a client waits only when its login's sessions already hold
+# every connection of the pool, and a session ends when its client goes, which
+# for psql or a migration can be hours. A second session behind one held open
+# connected at once and then waited 120 seconds on its first query before
+# failing with query_wait_timeout, so a migration started while psql was open
+# just stalled (production QA, 2026-11-30). Five seconds still lets a session
+# asked for as another ends take its connection, and fails the rest while the
+# person is still watching. In transaction mode clients take turns at the same
+# server connections a transaction at a time, so waiting is the normal case,
+# and the wait stays PgBouncer's 120 seconds.
+#
+# Waiting, rather than a refusal at connect: PgBouncer's client limits
+# (max_user_client_connections) count a client before it has signed in, so
+# anyone who knows a login's name, which is derived from a project's id, could
+# hold its one session slot without its password. A client only waits after it
+# has signed in.
 case "$POOLER_MODE" in
-  session) default_port=5432 ;;
-  transaction) default_port=6543 ;;
+  session) default_port=5432 default_wait=5 ;;
+  transaction) default_port=6543 default_wait=120 ;;
   *) refuse "POOLER_MODE must be session or transaction, not \"$POOLER_MODE\"" ;;
 esac
 whole POOLER_LISTEN_PORT "$default_port" 1 65535
@@ -125,6 +143,7 @@ whole POOLER_DEFAULT_POOL_SIZE 5 1 1000
 whole POOLER_MAX_DB_CONNECTIONS 10 1 10000
 whole POOLER_MAX_DB_CLIENT_CONNECTIONS 0 0 100000
 whole POOLER_QUERY_TIMEOUT 900 0 86400
+whole POOLER_QUERY_WAIT_TIMEOUT "$default_wait" 1 3600
 whole POOLER_MAX_PREPARED_STATEMENTS 200 0 5000
 ((POOLER_MAX_DB_CONNECTIONS >= POOLER_DEFAULT_POOL_SIZE)) ||
   refuse "POOLER_MAX_DB_CONNECTIONS ($POOLER_MAX_DB_CONNECTIONS) is below POOLER_DEFAULT_POOL_SIZE ($POOLER_DEFAULT_POOL_SIZE), so no pool could ever fill"
@@ -263,8 +282,11 @@ max_db_connections = ${POOLER_MAX_DB_CONNECTIONS}
 max_db_client_connections = ${POOLER_MAX_DB_CLIENT_CONNECTIONS}
 max_prepared_statements = ${POOLER_MAX_PREPARED_STATEMENTS}
 
-;; Timeouts, in seconds.
-query_wait_timeout = 120
+;; Timeouts, in seconds. query_wait_timeout is how long a signed-in client may
+;; wait for a server connection: a few seconds in session mode, where the wait
+;; is for another session to end, and PgBouncer's two minutes in transaction
+;; mode, where clients take turns.
+query_wait_timeout = ${POOLER_QUERY_WAIT_TIMEOUT}
 query_timeout = ${POOLER_QUERY_TIMEOUT}
 idle_transaction_timeout = 300
 client_login_timeout = 10
@@ -438,11 +460,11 @@ if [ "$soft" != unlimited ] && ((soft < need)); then
   refuse "the open-file limit is $soft, and POOLER_MAX_CLIENT_CONN=$POOLER_MAX_CLIENT_CONN needs $need; raise the container's nofile ulimit"
 fi
 
-printf 'pooler: %s pooling on port %s for %s:%s (server TLS %s); max_client_conn=%s default_pool_size=%s max_db_connections=%s max_db_client_connections=%s query_timeout=%ss max_prepared_statements=%s database_refresh=%ss\n' \
+printf 'pooler: %s pooling on port %s for %s:%s (server TLS %s); max_client_conn=%s default_pool_size=%s max_db_connections=%s max_db_client_connections=%s query_timeout=%ss query_wait_timeout=%ss max_prepared_statements=%s database_refresh=%ss\n' \
   "$POOLER_MODE" "$POOLER_LISTEN_PORT" "$POOLER_SERVER_HOST" "$POOLER_SERVER_PORT" "$POOLER_SERVER_TLS_MODE" \
   "$POOLER_MAX_CLIENT_CONN" "$POOLER_DEFAULT_POOL_SIZE" "$POOLER_MAX_DB_CONNECTIONS" \
-  "$POOLER_MAX_DB_CLIENT_CONNECTIONS" "$POOLER_QUERY_TIMEOUT" "$POOLER_MAX_PREPARED_STATEMENTS" \
-  "$POOLER_DATABASE_REFRESH_SECONDS"
+  "$POOLER_MAX_DB_CLIENT_CONNECTIONS" "$POOLER_QUERY_TIMEOUT" "$POOLER_QUERY_WAIT_TIMEOUT" \
+  "$POOLER_MAX_PREPARED_STATEMENTS" "$POOLER_DATABASE_REFRESH_SECONDS"
 
 # ── PgBouncer, and the list kept current ──────────────────────────────────────
 unset POOLER_TLS_CERT_PEM POOLER_TLS_KEY_PEM POOLER_SERVER_CA_PEM POOLER_AUTH_PASSWORD

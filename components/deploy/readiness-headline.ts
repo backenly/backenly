@@ -58,6 +58,37 @@ export function readinessSummary(checks: readonly HeadlineCheck[]): ReadinessSum
   return { ran: ran.length, passing, blocking, warnings, allPass, line: allPass || ran.length === 0 ? line : '', othersLine }
 }
 
+/** A failing check's detail lines, as its row shows them. */
+export interface CheckLines {
+  /** What failed, in the checker's own words ("RLS isolation: …"). */
+  failed: string[]
+  /**
+   * What the checker warns of without failing it: for the behavioral checks,
+   * each one that could not run, which says so in its own words.
+   */
+  warnings: string[]
+  /** Parts of the check that did not apply to this project, with the reason. */
+  notApplicable: string[]
+}
+
+const MAX_LINES = 6
+
+/**
+ * Split a check's details by the marks the server writes (readiness-scorer.ts):
+ * ✗ failed, ⚠ a warning (a behavioral check that could not run is one), ⏭ did
+ * not apply. A row used to show the ✗ lines only, so "4 of 4 behavioral checks
+ * failed" left the reader to guess where the other two had gone.
+ */
+export function checkLines(details: readonly string[]): CheckLines {
+  const marked = (mark: string) =>
+    details
+      .map((d) => d.trim())
+      .filter((d) => d.startsWith(mark))
+      .map((d) => d.slice(mark.length).trim())
+      .slice(0, MAX_LINES)
+  return { failed: marked('✗'), warnings: marked('⚠'), notApplicable: marked('⏭') }
+}
+
 /**
  * Where a failing check is fixed in the console, by check id. A check with no
  * page here (the server's own configuration, the project's JWT secret, which

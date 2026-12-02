@@ -331,6 +331,9 @@ const READ_ONLY_WHEN: Partial<Record<ToolName, (args: Record<string, unknown>) =
   run_data_migration: (a) => TOOL_TO_ACTION.run_data_migration(a).params.dryRun === true,
   // Readiness changes nothing unless fixing is asked for, and then it can
   // install RLS policies, generate the JWT secret and switch functions off.
+  // A re-run of its checks is still a read: what it writes is rolled back and
+  // its test user removed, and it leaves no change for the turn to verify. A
+  // read-only key cannot ask for one (app/api/mcp/tool/route.ts).
   get_readiness: (a) => TOOL_TO_ACTION.get_readiness(a).params.autoFix !== true,
 }
 
@@ -1230,7 +1233,7 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     'Schema changes target the branch when apply_migration is called WITH its branchId; without one — and from ' +
     'create_table or any other build tool — they still apply to main.',
     {
-      name: { type: 'string', description: 'Branch name, e.g. "add-payments". Lowercase kebab-case.' },
+      name: { type: 'string', description: 'Branch name, as a git branch is named: "feature/add-payments". 2 to 100 characters of letters, numbers, -, _, . and /; lowercased.' },
       includeData: {
         type: 'boolean',
         description:
@@ -1439,9 +1442,12 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     }),
   fn('get_readiness',
     'Read the production-readiness scorecard for this project (0-100). Returns blockers, warnings, and auto-fixable items. Call before trigger_deploy so you can tell the user exactly what is missing.',
-    { autoFix: { type: 'boolean', description: 'Apply the safe fixes (owner RLS where an owner is clear, the project JWT secret, the auth flag, switching off placeholder functions with live triggers). Default false: a readiness read changes nothing.' } }),
+    {
+      autoFix: { type: 'boolean', description: 'Apply the safe fixes (owner RLS where an owner is clear, the project JWT secret, the auth flag, switching off placeholder functions with live triggers). Default false: a readiness read changes nothing.' },
+      rerun: { type: 'boolean', description: 'Run the behavioral checks now, not report their latest run.' },
+    }),
   fn('set_env_var',
-    'Save an encrypted env var for this project. Available to AI functions as ctx.env.<KEY>. Keys must be UPPER_SNAKE_CASE. Values are encrypted at rest (AES-256-GCM). Use for third-party secrets the user has (STRIPE_WEBHOOK_SECRET, RESEND_API_KEY, etc). Do NOT use for first-party platform secrets (JWT_SECRET, DATABASE_URL).',
+    'Save an encrypted env var for this project. Available to functions on their next run: process.env.<KEY> in an HTTP function (a route module), ctx.env.<KEY> in any other. Keys must be UPPER_SNAKE_CASE. Values are encrypted at rest (AES-256-GCM). Use for third-party secrets the user has (STRIPE_WEBHOOK_SECRET, RESEND_API_KEY, etc). Do NOT use for first-party platform secrets (JWT_SECRET, DATABASE_URL).',
     {
       key: { type: 'string', description: 'UPPER_SNAKE_CASE identifier, e.g. STRIPE_WEBHOOK_SECRET.' },
       value: { type: 'string', description: 'The secret value. Will be encrypted before storage.' },
@@ -1452,7 +1458,7 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     'List the env vars saved for this project. Returns keys + 4-character previews — never the full plaintext. Call before set_env_var (to confirm whether a key already exists) or before delete_env_var.',
     {}),
   fn('delete_env_var',
-    'DESTRUCTIVE. Permanently delete a project env var. AI functions reading ctx.env.<KEY> will start getting undefined on next invocation. Confirmation required.',
+    'DESTRUCTIVE. Permanently delete a project env var. Functions that read it (process.env.<KEY> in an HTTP function, ctx.env.<KEY> in any other) get undefined from their next run. Confirmation required.',
     { key: { type: 'string' } },
     ['key']),
 
@@ -2049,7 +2055,10 @@ export const TOOL_TO_ACTION: Record<string, (args: any) => AIAction> = {
   // Publish / Deploy
   trigger_deploy: () => ({ action: 'TRIGGER_DEPLOY', params: {} }),
   rollback_deploy: (a) => ({ action: 'ROLLBACK_DEPLOY', params: { version: a.version, deploymentId: a.deploymentId } }),
-  get_readiness: (a) => ({ action: 'GET_READINESS', params: { autoFix: a.autoFix === true } }),
+  get_readiness: (a) => ({
+    action: 'GET_READINESS',
+    params: { autoFix: a.autoFix === true, rerun: a.rerun === true },
+  }),
   set_env_var: (a) => ({ action: 'SET_ENV_VAR', params: { key: a.key, value: a.value, description: a.description } }),
   list_env_vars: () => ({ action: 'LIST_ENV_VARS', params: {} }),
   delete_env_var: (a) => ({ action: 'DELETE_ENV_VAR', params: { key: a.key } }),
@@ -2169,6 +2178,48 @@ async function tableExistencePreflight(
   }
   if (NEEDS_EXISTING_TABLE.has(name) && !exists) {
     const suggestion = await closestTableName(projectId, schema, table)
+    return {
+      ok: false,
+      code: 'TABLE_NOT_FOUND',
+      summary:
+        `There is no table ${table} in this project, so ${name} cannot run. Nothing was changed.` +
+        (suggestion ? ` Did you mean ${suggestion}?` : '') +
+        ' If it is a new table, create it first with create_table.',
+    }
+  }
+  return null
+}
+
+/** The calls that set a security rule. Both install it on production's tables. */
+const RULE_TOOLS: ReadonlySet<string> = new Set(['set_rls', 'add_rls'])
+
+/**
+ * Refuse a rule whose table, or a table its EXISTS reads, production does not
+ * have: naming the open branch that has it, and the calls that get the rule on
+ * (lib/branches/unmerged-tables.ts), or, where no branch has the table either,
+ * as a table that does not exist, as the other schema calls say it. Null when
+ * every table is on production, or when the catalog could not be read: then
+ * the executor decides as it always has.
+ */
+async function ruleTablesPreflight(
+  name: string,
+  args: Record<string, unknown>,
+  projectId: string,
+): Promise<ToolResult | null> {
+  const table = typeof args.tableName === 'string' ? args.tableName.trim() : ''
+  // No name: the executor's own "table/tableName is required" answers that.
+  if (!table) return null
+  const { whereTablesAre, tablesReadByExists, rulePredicates, mergeFirstRefusal } = await import('@/lib/branches/unmerged-tables')
+  const read = tablesReadByExists(rulePredicates(args))
+  const places = await whereTablesAre(projectId, [table, ...read])
+  if (!places) return null
+
+  if (places.onBranch.size > 0) {
+    return { ok: false, code: 'TABLE_ON_UNMERGED_BRANCH', summary: mergeFirstRefusal(name, table, places.onBranch) }
+  }
+  if (places.nowhere.includes(table)) {
+    const { getWorkspaceDatabaseNames } = await import('@/lib/services/databaseProvisioning')
+    const suggestion = await closestTableName(projectId, getWorkspaceDatabaseNames(projectId).postgresSchema, table).catch(() => null)
     return {
       ok: false,
       code: 'TABLE_NOT_FOUND',
@@ -2442,10 +2493,16 @@ export async function dispatchTool(
     if (await liveChangeWaits(name, args, ctx)) return await parkLiveChangeCall(name, args, ctx, title)
     // A step on a table only the turn's branch has cannot run on production
     // before the merge brings the table there: it is saved to run after it.
+    // So is a rule whose EXISTS reads such a table, even when the table it
+    // secures is on production already.
     if (ctx.buildBranch && typeof args.tableName === 'string' && args.tableName) {
       const { AFTER_MERGE_TOOLS } = await import('@/lib/branches/build-branch')
-      if (AFTER_MERGE_TOOLS.has(name) && (await isProductionProtected(ctx.projectId)) && (await ctx.buildBranch.onlyOnBranch(args.tableName))) {
-        return ctx.buildBranch.defer({ label: title, tool: name, args })
+      if (AFTER_MERGE_TOOLS.has(name) && (await isProductionProtected(ctx.projectId))) {
+        const { tablesReadByExists, rulePredicates } = await import('@/lib/branches/unmerged-tables')
+        const needed = [args.tableName, ...(RULE_TOOLS.has(name) ? tablesReadByExists(rulePredicates(args)) : [])]
+        for (const table of needed) {
+          if (await ctx.buildBranch.onlyOnBranch(table)) return ctx.buildBranch.defer({ label: title, tool: name, args })
+        }
       }
     }
   }
@@ -2461,6 +2518,17 @@ export async function dispatchTool(
   // keep their idempotent create.
   if (name === 'create_table' || NEEDS_EXISTING_TABLE.has(name)) {
     const refusal = await tableExistencePreflight(name, args, ctx.projectId)
+    if (refusal) return refusal
+  }
+
+  // ── A rule goes on production's tables ────────────────────────────────────
+  // set_rls and add_rls install on production, and a merge carries a branch's
+  // migrations, not its rules. Asked for a table only an open branch has (or an
+  // EXISTS reading one), the rule was refused "not a table in this project.
+  // Tables available: ." (production QA, 2026-11-30). Refused here instead,
+  // before any change opens, naming the branch and the calls that get it on.
+  if (RULE_TOOLS.has(name)) {
+    const refusal = await ruleTablesPreflight(name, args, ctx.projectId)
     if (refusal) return refusal
   }
 
@@ -3680,7 +3748,8 @@ export async function dispatchTool(
       const { loadSensorState } = await import('@/lib/autonomy/sensor-state')
       const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000)
 
-      const [open, approvals, driftPending, autoFixed, snapshot, sensors] = await Promise.all([
+      const { listPublishedVersions } = await import('@/lib/deployment/published-versions')
+      const [open, approvals, driftPending, autoFixed, published, latestChange, sensors] = await Promise.all([
         prisma.healthFinding.findMany({
           where: { projectId: ctx.projectId, status: { in: ['open', 'pending_approval'] } },
           orderBy: { detectedAt: 'desc' },
@@ -3697,10 +3766,18 @@ export async function dispatchTool(
           orderBy: { fixAppliedAt: 'desc' },
           take: 10,
         }),
-        prisma.workspaceSchemaSnapshot.findFirst({
+        // The two things a person can restore: a published version (the Deploy
+        // page's v1, v2, …, from the same authority) and the state before one
+        // governed change. This used to name the internal schema snapshot
+        // counter as "Latest restore point: v48 (16 tables, …)", on a project
+        // whose Deploy page listed v1 to v3 and 12 tables: that counter is
+        // taken around every migration and repair, counts Backenly's own
+        // tables, and is not what either restore uses (production, 2026-12-01).
+        listPublishedVersions(ctx.projectId).catch(() => null),
+        prisma.backendChange.findFirst({
           where: { projectId: ctx.projectId },
-          orderBy: { versionNum: 'desc' },
-          select: { versionNum: true, createdAt: true, tableCount: true },
+          orderBy: { seq: 'desc' },
+          select: { seq: true, createdAt: true },
         }).catch(() => null),
         loadSensorState(ctx.projectId),
       ])
@@ -3773,8 +3850,20 @@ export async function dispatchTool(
       if (driftPending > 0) {
         lines.push('', `${driftPending} schema change(s) arrived over a direct DB connection — call adopt_external_schema to fold them into the contract, or review under Autonomy.`)
       }
-      if (snapshot) {
-        lines.push('', `Latest restore point: v${snapshot.versionNum} (${snapshot.tableCount} tables, ${snapshot.createdAt.toISOString()}). To restore the state before a change: History, or ask with deploy { action: "revert_change", changeId } (a person approves it).`)
+      const latestPublished = published?.versions[0]
+      if (latestPublished || latestChange) {
+        lines.push(
+          '',
+          'What can be restored (a person approves each restore):' +
+            (latestPublished
+              ? ` v${latestPublished.version} is the latest published version (${latestPublished.publishedAt.slice(0, 10)}), ` +
+                'and deploy { action: "rollback", version } restores the backend to a published version.'
+              : ' no version has been published yet.') +
+            (latestChange
+              ? ` The state before each change is kept too: change #${latestChange.seq} (${latestChange.createdAt.toISOString().slice(0, 10)}) ` +
+                'is the latest, deploy { action: "changes" } lists them, and deploy { action: "revert_change", changeId } restores one.'
+              : ''),
+        )
       }
       if (openRows.length === 0 && approvals.length === 0 && driftPending === 0) {
         // An empty queue is evidence only for the checks that ran. Say which
@@ -3810,7 +3899,17 @@ export async function dispatchTool(
           sensors,
           /** Schema changes over a direct connection not yet adopted; null when unreadable. */
           pendingDriftEvents: driftPending,
-          latestRestorePoint: snapshot,
+          /**
+           * What a person can restore: the latest published version (as the
+           * Deploy page lists them) and the latest governed change, whose
+           * checkpoint revert_change restores. Null where there is none.
+           */
+          restorePoints: {
+            latestPublishedVersion: latestPublished
+              ? { version: latestPublished.version, publishedAt: latestPublished.publishedAt }
+              : null,
+            latestChange: latestChange ? { seq: latestChange.seq, createdAt: latestChange.createdAt.toISOString() } : null,
+          },
         },
       })
     }
@@ -3880,7 +3979,7 @@ export async function dispatchTool(
                   (status.connectionShares &&
                   status.pooler &&
                   status.connectionShares.session + status.connectionShares.transaction === status.connectionLimit
-                    ? ` ${status.connectionShares.session} of them on port ${status.pooler.sessionPort} (sessions) and ${status.connectionShares.transaction} on port ${status.pooler.transactionPort} (transactions): using one port never takes from the other, and a second session on port ${status.pooler.sessionPort} beyond its share waits for one to close.`
+                    ? ` ${status.connectionShares.session} of them on port ${status.pooler.sessionPort} (sessions) and ${status.connectionShares.transaction} on port ${status.pooler.transactionPort} (transactions): using one port never takes from the other. A session on port ${status.pooler.sessionPort} beyond its share waits up to 5 seconds for one to close, then is refused with query_wait_timeout: end the session holding it (a psql left open, say) and run it again.`
                     : ''),
               ]
             : []),
@@ -4122,13 +4221,20 @@ async function runExecutor(
   // acting "from CHAT" even when an org admin approved an agent's call. Name
   // the real actor and how the call was authorised; set here, after the tool
   // mapper, so no argument an agent sends can stand in for them (DEP-11).
-  const params = ACTOR_AUDITED_ACTIONS.has(action.action) && ctx.userId
+  const audited = ACTOR_AUDITED_ACTIONS.has(action.action) && ctx.userId
     ? {
         ...(confirmedParams || {}),
         actorUserId: ctx.userId,
         actorVia: ctx.destructiveConfirmed ? 'APPROVAL' : ctx.mcpOwnerConfirmed ? 'API' : 'CHAT',
       }
     : confirmedParams
+  // A read-only key never starts a run of the readiness checks, which write
+  // test rows (rolled back) and sign a test user up: its read gets the latest
+  // run's result. Set here, from the key as the MCP guard decided it, never
+  // from an argument.
+  const params = action.action === 'GET_READINESS'
+    ? { ...(audited || {}), recentOnly: ctx.keyReadOnly === true }
+    : audited
   const result = await executeAction(
     { ...action, params },
     ctx.projectId,
@@ -4364,7 +4470,12 @@ export function humanTitle(name: string, args: Record<string, unknown>): string 
     case 'rollback_deploy': return args.version ? `Restoring the backend to v${args.version}` : 'Restoring the backend to a published version'
     case 'list_schema_changes': return 'Reading the change history'
     case 'revert_schema_change': return 'Restoring the state before a change'
-    case 'get_readiness': return isReadOnlyCall(name, args) ? 'Reading deploy readiness' : 'Applying the safe readiness fixes'
+    case 'get_readiness':
+      return !isReadOnlyCall(name, args)
+        ? 'Applying the safe readiness fixes'
+        : args.rerun === true
+          ? 'Running the readiness checks again'
+          : 'Reading deploy readiness'
     case 'set_env_var': return `Saving env var ${args.key ?? ''}`.trim()
     case 'list_env_vars': return 'Listing project env vars'
     case 'delete_env_var': return `Deleting env var ${args.key ?? ''}`.trim()

@@ -544,7 +544,7 @@ describe('error handling', () => {
     let random: jest.SpyInstance
     beforeEach(() => {
       jest.useFakeTimers()
-      // No jitter: the waits are exactly 250, 500 and 1000 ms.
+      // No jitter: each wait is exactly 100 ms.
       random = jest.spyOn(Math, 'random').mockReturnValue(0.5)
     })
     afterEach(() => {
@@ -559,7 +559,7 @@ describe('error handling', () => {
       ])
       const res = mockRes()
       const pending = handleViaPostgrest(mockReq('GET'), res, ['orders'], { projectId: PROJECT })
-      await jest.advanceTimersByTimeAsync(249)
+      await jest.advanceTimersByTimeAsync(99)
       expect(global.fetch).toHaveBeenCalledTimes(1)
       await jest.advanceTimersByTimeAsync(1)
       await pending
@@ -583,7 +583,7 @@ describe('error handling', () => {
       ])
       const res = mockRes()
       const pending = handleViaPostgrest(mockReq('POST', {}, { name: 'x' }), res, ['orders'], { projectId: PROJECT })
-      await jest.advanceTimersByTimeAsync(750)
+      await jest.advanceTimersByTimeAsync(200)
       await pending
 
       expect(global.fetch).toHaveBeenCalledTimes(3)
@@ -599,17 +599,36 @@ describe('error handling', () => {
       expect(res.body.data).toEqual({ id: 9, name: 'x' })
     })
 
-    it('answers 503 with Retry-After: 1 when the refusal outlasts about 2 s', async () => {
-      upstreamAnswers([{ status: 503, body: REFUSAL }])
+    // Production QA (2026-11-30): during a merge 35 answers took 1.6 to 2.3 s.
+    // The waits grew (250, 500, 1000 ms), so a cache back after 0.8 s kept the
+    // request waiting until 1.75 s. Even waits answer it within one of them.
+    it('answers within one short wait of the cache coming back', async () => {
+      upstreamAnswers([
+        ...Array.from({ length: 8 }, () => ({ status: 503, body: REFUSAL })),
+        { status: 200, body: [{ id: 1, name: 'ready' }] },
+      ])
       const res = mockRes()
-      const pending = handleViaPostgrest(mockReq('PATCH', {}, { name: 'x' }), res, ['orders', '7'], { projectId: PROJECT })
-      await jest.advanceTimersByTimeAsync(1_749)
-      expect(global.fetch).toHaveBeenCalledTimes(3)
+      const pending = handleViaPostgrest(mockReq('GET'), res, ['orders'], { projectId: PROJECT })
+      await jest.advanceTimersByTimeAsync(799)
       expect(res.statusCode).toBe(0)
       await jest.advanceTimersByTimeAsync(1)
       await pending
 
-      expect(global.fetch).toHaveBeenCalledTimes(4)
+      expect(global.fetch).toHaveBeenCalledTimes(9)
+      expect(res.statusCode).toBe(200)
+    })
+
+    it('answers 503 with Retry-After: 1 when the refusal outlasts about 2 s', async () => {
+      upstreamAnswers([{ status: 503, body: REFUSAL }])
+      const res = mockRes()
+      const pending = handleViaPostgrest(mockReq('PATCH', {}, { name: 'x' }), res, ['orders', '7'], { projectId: PROJECT })
+      await jest.advanceTimersByTimeAsync(1_999)
+      expect(global.fetch).toHaveBeenCalledTimes(20)
+      expect(res.statusCode).toBe(0)
+      await jest.advanceTimersByTimeAsync(1)
+      await pending
+
+      expect(global.fetch).toHaveBeenCalledTimes(21)
       expect(res.statusCode).toBe(503)
       expect(res.headers['retry-after']).toBe('1')
       expect(res.body.code).toBe('DATA_PLANE_UNAVAILABLE')
@@ -627,9 +646,29 @@ describe('error handling', () => {
       await jest.advanceTimersByTimeAsync(1)
       await pending
 
-      expect(global.fetch).toHaveBeenCalledTimes(4)
+      // Waits of 120 ms, the last cut to end on the budget: 17 resends.
+      expect(global.fetch).toHaveBeenCalledTimes(18)
       expect(res.statusCode).toBe(503)
       expect(res.headers['retry-after']).toBe('1')
+    })
+
+    // The budget is read off the wall clock. One stepped back during a refusal
+    // (here: a clock that never moves) must not keep a request resending.
+    it('stops after 25 resends even when the clock does not move', async () => {
+      const frozen = jest.spyOn(Date, 'now').mockReturnValue(Date.now())
+      try {
+        upstreamAnswers([{ status: 503, body: REFUSAL }])
+        const res = mockRes()
+        const pending = handleViaPostgrest(mockReq('GET'), res, ['orders'], { projectId: PROJECT })
+        await jest.advanceTimersByTimeAsync(5_000)
+        await pending
+
+        expect(global.fetch).toHaveBeenCalledTimes(26)
+        expect(res.statusCode).toBe(503)
+        expect(res.headers['retry-after']).toBe('1')
+      } finally {
+        frozen.mockRestore()
+      }
     })
 
     it('does not send again a 503 that is not PGRST002', async () => {

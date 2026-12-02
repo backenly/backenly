@@ -148,7 +148,10 @@ export async function runAgenticFixLoop(
       // same false confidence the loop is supposed to eliminate.
       const summary = snapshot.verdict === 'nothing_to_verify'
         ? 'Nothing to verify yet — no tables, auth or triggers exist to exercise, so no behavioral checks could run.'
-        : 'Backend already passes behavioral verification — nothing to fix.'
+        : snapshot.verdict === 'incomplete'
+          ? `No behavioral check that ran failed, but ${notRunCount(snapshot)} could not run: no database connection came free in time. ` +
+            'Run the checks again once the database is less busy.'
+          : 'Backend already passes behavioral verification — nothing to fix.'
       emit({ type: 'fix_loop_complete', success: true, rounds: 0, reason: 'no_initial_failures', summary })
       return { passed: true, rounds: 0, reason: 'no_initial_failures' as const, finalCheckSnapshot: snapshot, appliedFixes: 0, summary }
     }
@@ -342,7 +345,10 @@ export async function runAgenticFixLoop(
     if (snapshot.passed) {
       const summary = snapshot.verdict === 'nothing_to_verify'
         ? `Applied ${appliedTotal} fix(es) in ${round} round(s). No behavioral checks were applicable, so this is not a confirmation that the backend behaves correctly.`
-        : `All ${snapshot.checksRun} applicable check(s) pass. Fixed in ${round} round(s) by applying ${appliedTotal} fix(es).`
+        : snapshot.verdict === 'incomplete'
+          ? `Applied ${appliedTotal} fix(es) in ${round} round(s). The ${snapshot.checksRun} check(s) that ran pass, but ` +
+            `${notRunCount(snapshot)} could not run (no database connection came free in time), so this is not a full confirmation.`
+          : `All ${snapshot.checksRun} applicable check(s) pass. Fixed in ${round} round(s) by applying ${appliedTotal} fix(es).`
       emit({ type: 'fix_loop_complete', success: true, rounds: round, reason: 'passed', summary })
       return { passed: true, rounds: round, reason: 'passed' as const, finalCheckSnapshot: snapshot, appliedFixes: appliedTotal, summary }
     }
@@ -373,6 +379,12 @@ export async function runAgenticFixLoop(
 
 function countFailures(checks: BehavioralCheck[]): number {
   return checks.filter(c => !c.passed && !c.skipped).length
+}
+
+/** Checks that could not run (no database connection came free), as words. */
+function notRunCount(snapshot: { checks: BehavioralCheck[] }): string {
+  const n = snapshot.checks.filter(c => c.notRun).length
+  return n === 1 ? '1 check' : `${n} checks`
 }
 
 function failedKey(checks: BehavioralCheck[]): string {

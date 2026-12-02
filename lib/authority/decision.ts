@@ -38,6 +38,7 @@ import { resolveExecutionMode } from '@/lib/autonomy/execution-mode'
 import { canRollback } from '@/lib/autonomy/maintenance/rollback-capability'
 import type { ProbeOutcome, ProbeStatus } from '@/lib/autonomy/sensor-health'
 import type { CorrelatedChange } from '@/lib/autonomy/change-correlation'
+import type { ReviewedMerge } from './reviewed-merges'
 import type { Principal, PrincipalSet } from '@/lib/principal'
 
 import { actionClass, type ActionClass, type SensorRequirement } from './action-classes'
@@ -120,6 +121,12 @@ export interface AuthorityInputs {
 
   /** Recent changes by anyone, for conflict detection. */
   recentChanges?: CorrelatedChange[]
+  /**
+   * Merges a person reviewed that changed the resource's table within the
+   * hold (lib/authority/reviewed-merges.ts), newest first; 'unknown' when the
+   * change ledger could not be read. Absent: not asked (no table).
+   */
+  recentMerges?: ReviewedMerge[] | 'unknown'
   /**
    * The finding the action answers. A class may judge a finding on the probe
    * that raised it (ActionClass.evidenceByFindingType); without one, its
@@ -263,6 +270,45 @@ export interface AuthorityDecision {
 function tableOf(resource: string): string {
   const dot = resource.lastIndexOf('.')
   return dot === -1 ? resource : resource.slice(dot + 1)
+}
+
+/**
+ * What holds Backenly's own change to a table a person reviewed lately, or
+ * null when nothing does. One rule for every path a repair takes: the
+ * Authority Decision's declared classes and the legacy compatibility bridge
+ * (lib/core/auto-fix-engine.ts).
+ *
+ * A merge is reviewed: a person read what it would do and approved it. A
+ * change Backenly then made to the same table on its own was the next change
+ * to it, and nobody reviewed that one (production, 2026-12-01: an index added
+ * 3.5 seconds after a reviewed merge created the table). For a while after a
+ * merge (MERGE_HOLD_MS, lib/authority/reviewed-merges.ts), what Backenly would
+ * do to the tables it changed waits for a person instead. Unknown is not "no
+ * merge": a ledger that could not be read sends the action to a person too.
+ */
+export function reviewedMergeNarrowing(
+  table: string,
+  merges: ReviewedMerge[] | 'unknown' | undefined,
+): { code: 'recently_merged' | 'recent_merges_unknown'; reason: string } | null {
+  if (merges === 'unknown') {
+    return {
+      code: 'recent_merges_unknown',
+      reason: `Whether a reviewed merge changed ${table} lately could not be read, so this waits for a person.`,
+    }
+  }
+  const m = merges?.[0]
+  if (!m) return null
+  const ago =
+    m.minutesBefore < 1 ? 'moments ago'
+    : m.minutesBefore < 120 ? `${m.minutesBefore} minute${m.minutesBefore === 1 ? '' : 's'} ago`
+    : `${Math.round(m.minutesBefore / 60)} hours ago`
+  return {
+    code: 'recently_merged',
+    reason:
+      `${table} was changed by a merge ${m.approvedBy ? `${m.approvedBy} approved` : 'a person approved'} ` +
+      `(change #${m.seq}) ${ago}. For a day after a reviewed merge, a change Backenly would make to its tables ` +
+      'waits for a person rather than following the merge unreviewed.',
+  }
 }
 
 /** The predicate, or null when the intent names a subject we cannot express. */
@@ -678,6 +724,10 @@ export function decideAuthority(input: AuthorityInputs): AuthorityDecision {
         'the last 10 minutes; acting now risks fighting whoever made them.',
     )
   }
+
+  // ── A table a person just reviewed ────────────────────────────────────────
+  const merged = reviewedMergeNarrowing(tableOf(input.resource), input.recentMerges)
+  if (merged) narrow('PROPOSE_ONLY', merged.code, merged.reason)
 
   if (decision === 'AUTO_EXECUTE') {
     reasons.push(

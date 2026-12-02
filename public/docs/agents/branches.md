@@ -17,7 +17,7 @@ Preview branches, on Backenly Cloud: a copy of the project's schema in an isolat
 
 1. `branch` `create` with a name. Keep the `branchId` and the preview key it returns.
 2. `apply_migration { sql, branchId }`. Same grammar and checks as on production, applied to the branch only; production is untouched. Each statement that applies is logged for the merge. A branch enforces foreign keys: it starts with every key production has, and a key a migration declares is created on it.
-3. Set the row security the change needs with `set_rls { tableName, …, branchId }`, and stage its functions with `functions { action: "deploy_code", name, trigger, code, branchId }` (below).
+3. Set the row security the change needs with `set_rls { tableName, …, branchId }`, and stage its functions with `functions { action: "deploy_code", name, trigger, code, branchId }` (below). A `set_rls` without the `branchId` is set on production's tables, so one naming a table only the branch has, or whose `EXISTS` reads one, is refused with `TABLE_ON_UNMERGED_BRANCH`, which names the branch to send it with.
 4. Seed rows with `db_insert { table, row, branchId }`, or with the preview key over the data API.
 5. Test against the preview endpoint (below). Read the branch's schema with `read_backend_state { section: "schema", branchId }` and its rows with `db_query { table, branchId }`. `run_query` reads production only.
 6. `branch` `diff`, then `branch` `merge`, and tell your human it is waiting for their approval.

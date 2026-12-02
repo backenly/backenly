@@ -1931,7 +1931,8 @@ function translateStatement(stmt: string): PlannedAction[] {
       what === 'trigger' ? `Describe the trigger via backend_chat — Backenly models it as a governed trigger with a rollback path.`
       : what === 'type' ? `Enums are not modelled as Postgres types. Use a text column with a CHECK: ` +
         `\`status text NOT NULL CHECK (status IN ('a','b'))\` — apply_migration applies that CHECK.`
-      : what === 'function' ? `Use generate_function for application logic, or backend_chat to describe a database function.`
+      : what === 'function' ? `Application logic runs as a Backenly function: functions { action: "deploy_code" } with code you wrote, ` +
+        `or functions { action: "create" } for Backenly's model to write it. For a database function, describe it via backend_chat.`
       : `Describe what you need via backend_chat.`,
       s,
     )

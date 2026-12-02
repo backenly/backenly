@@ -102,19 +102,10 @@ function compileModule(code: string): string {
 }
 
 // ─── Format detection ─────────────────────────────────────────────────────────
+// The rule lives in ./route-module-shape.ts, which imports nothing, so the
+// console reads a function's code by the same rule the runtime runs it by.
 
-const ROUTE_EXPORT_RE = /export\s+(?:async\s+)?function\s+(GET|POST|PUT|PATCH|DELETE)\s*\(/
-/** A module that imports @backenly/functions, or next/server as functions did before it, is a route module. */
-const ROUTE_IMPORT_RE = /from\s+['"](?:@backenly\/functions|next\/server)['"]/
-
-/**
- * True when `code` is a route-handler module (the shape emitted by
- * domain-business-logic.ts) rather than a bare sandbox function body.
- */
-export function isRouteModuleFunction(code: string | null | undefined): boolean {
-  if (!code) return false
-  return ROUTE_EXPORT_RE.test(code) || ROUTE_IMPORT_RE.test(code)
-}
+export { isRouteModuleFunction } from './route-module-shape'
 
 // ─── Denylist (defence in depth: the process boundary is the security boundary) ─
 
