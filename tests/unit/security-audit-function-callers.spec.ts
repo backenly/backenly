@@ -474,6 +474,14 @@ describe("the generator's contract", () => {
     expect(contract).toContain('never as a fallback')
   })
 
+  // Review of #936: the rule is for auth-gated handlers. The contract's own sign-in and admin endpoints
+  // name a user from the request by design, and a sentence without exceptions would gate them shut.
+  it('keeps the rule to auth-gated handlers and names its two exceptions', () => {
+    expect(contract).toContain('In an auth-gated handler, take the acting user from payload.userId only')
+    expect(contract).toContain('an ADMIN-ONLY endpoint names the user it acts on, and a sign-in names the user it signs in')
+    expect(contract).toContain('String(payload.userId)')
+  })
+
   it('an auth-gated module made from it draws no identity finding', () => {
     const code = `${IMPORTS}export async function POST(request: Request, { params }: { params: { projectId: string } }) {
   ${AUTH_GATE.join('\n  ')}
