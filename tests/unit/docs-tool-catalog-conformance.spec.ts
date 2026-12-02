@@ -115,6 +115,8 @@ describe('the agent docs describe the real MCP surface', () => {
       'backenly_types', 'service_key', 'x_backenly_key', 'redirect_to',
       // Key prefixes: what a preview branch's keys start with.
       'proj_preview_', 'svc_preview_',
+      // An end user's token claims, as SQL reads them (lib/auth/end-user-sessions.ts).
+      'session_id', 'auth_time', 'user_role',
     ])
     // The RLS template names come from the add_rls enum itself, so documenting
     // a new template never needs this list edited, and a template that is
