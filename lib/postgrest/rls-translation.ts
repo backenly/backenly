@@ -155,7 +155,8 @@ BEGIN
   END IF;
   RETURN EXISTS (
     SELECT 1 FROM ${s}."_sessions" ss
-     WHERE ss.id = sid::uuid AND ss.user_id = sub AND ss.revoked_at IS NULL AND ss.not_after > now()
+     WHERE ss.id = sid::uuid AND ss.user_id = sub AND ss.revoked_at IS NULL
+       AND (ss.not_after IS NULL OR ss.not_after > now())
   );
 END
 $fn$`].map((statement) => statement.trim())

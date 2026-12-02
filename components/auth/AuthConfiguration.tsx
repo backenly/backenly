@@ -34,7 +34,8 @@ interface Policy {
   requireEmailVerification: boolean
   magicLinksEnabled: boolean
   allowSignUps: boolean
-  sessionLifetimeDays: number
+  /** Null when the project set none: no limit, or 30 days when its migrations manage its security. */
+  sessionLifetimeDays: number | null
   emailCodesEnabled: boolean
   emailCodeMinutes: number
   effectiveAppName: string
@@ -47,6 +48,9 @@ type PolicyPatch = Partial<
     'appName' | 'appUrl' | 'requireEmailVerification' | 'magicLinksEnabled' | 'allowSignUps' | 'sessionLifetimeDays' | 'emailCodesEnabled' | 'emailCodeMinutes'
   >
 >
+
+/** The lifetime field's text: empty when the project set no limit. */
+const lifetimeText = (days: number | null | undefined) => (days == null ? '' : String(days))
 
 interface Hooks {
   functions: string[]
@@ -84,7 +88,7 @@ export function SignInMethods({ projectId, canWrite, canAdminister, userCount }:
       setPolicy(pol.settings)
       setAppName(pol.settings.appName ?? '')
       setAppUrl(pol.settings.appUrl ?? '')
-      setLifetime(String(pol.settings.sessionLifetimeDays))
+      setLifetime(lifetimeText(pol.settings.sessionLifetimeDays))
       setCodeMinutes(String(pol.settings.emailCodeMinutes))
       setNoSender(smtp?.smtp?.activeSource === 'none')
       setState('ready')
@@ -142,7 +146,8 @@ export function SignInMethods({ projectId, canWrite, canAdminister, userCount }:
           requireEmailVerification: patch.requireEmailVerification ?? policy.requireEmailVerification,
           magicLinksEnabled: patch.magicLinksEnabled ?? policy.magicLinksEnabled,
           allowSignUps: patch.allowSignUps ?? policy.allowSignUps,
-          sessionLifetimeDays: patch.sessionLifetimeDays ?? policy.sessionLifetimeDays,
+          // Null is a choice here (no limit), so only an absent patch keeps the current value.
+          sessionLifetimeDays: patch.sessionLifetimeDays !== undefined ? patch.sessionLifetimeDays : policy.sessionLifetimeDays,
           emailCodesEnabled: patch.emailCodesEnabled ?? policy.emailCodesEnabled,
           emailCodeMinutes: patch.emailCodeMinutes ?? policy.emailCodeMinutes,
         }),
@@ -156,7 +161,7 @@ export function SignInMethods({ projectId, canWrite, canAdminister, userCount }:
       setPolicy(data.settings)
       setAppName(data.settings.appName ?? '')
       setAppUrl(data.settings.appUrl ?? '')
-      setLifetime(String(data.settings.sessionLifetimeDays))
+      setLifetime(lifetimeText(data.settings.sessionLifetimeDays))
       setCodeMinutes(String(data.settings.emailCodeMinutes))
     } catch (err) {
       setRefused({ row, text: err instanceof Error ? err.message : 'That change was not saved.' })
@@ -172,7 +177,7 @@ export function SignInMethods({ projectId, canWrite, canAdminister, userCount }:
     !!policy &&
     ((policy.appName ?? '') !== appName ||
       (policy.appUrl ?? '') !== appUrl ||
-      String(policy.sessionLifetimeDays) !== lifetime ||
+      lifetimeText(policy.sessionLifetimeDays) !== lifetime.trim() ||
       String(policy.emailCodeMinutes) !== codeMinutes)
 
   return (
@@ -328,7 +333,8 @@ export function SignInMethods({ projectId, canWrite, canAdminister, userCount }:
                       void savePolicy('details', {
                         appName,
                         appUrl,
-                        sessionLifetimeDays: lifetime.trim() === '' ? undefined : days,
+                        // Empty takes the limit away.
+                        sessionLifetimeDays: lifetime.trim() === '' ? null : days,
                         emailCodeMinutes: codeMinutes.trim() === '' ? undefined : minutes,
                       })
                     }}
@@ -339,8 +345,8 @@ export function SignInMethods({ projectId, canWrite, canAdminister, userCount }:
                     <KitField label="App name" hint={`Shown in sign-in emails. Empty uses “${policy.effectiveAppName}”.`}>
                       <KitInput value={appName} onChange={(e) => setAppName(e.target.value)} placeholder={policy.effectiveAppName} disabled={!canWrite} />
                     </KitField>
-                    <KitField label="Session lifetime (days)" hint="How long someone stays signed in before signing in again. 1 to 365.">
-                      <KitInput type="number" inputMode="numeric" min={1} max={365} step={1} value={lifetime} onChange={(e) => setLifetime(e.target.value)} disabled={!canWrite} />
+                    <KitField label="Session lifetime (days)" hint="How long someone stays signed in, however often the app refreshes, before signing in again. 1 to 365; empty for no limit (30 days when your migrations manage security). Applies to new sign-ins.">
+                      <KitInput type="number" inputMode="numeric" min={1} max={365} step={1} value={lifetime} onChange={(e) => setLifetime(e.target.value)} placeholder="No limit" disabled={!canWrite} />
                     </KitField>
                     <KitField label="Code lifetime (minutes)" hint="How long an emailed sign-in code works. 5 to 15.">
                       <KitInput type="number" inputMode="numeric" min={5} max={15} step={1} value={codeMinutes} onChange={(e) => setCodeMinutes(e.target.value)} disabled={!canWrite} />

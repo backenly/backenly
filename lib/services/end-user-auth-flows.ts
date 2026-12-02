@@ -45,6 +45,7 @@ import { resolveEndUserFromToken } from '@/server/lib/end-user-identity'
 import { isDeliverableAddress } from '@/lib/email/address'
 import { startSessionFor } from '@/lib/auth/end-user-session'
 import {
+  checkEndUserSession,
   listUserSessions,
   revokeSession,
   revokeUserSessions,
@@ -255,6 +256,11 @@ export async function refreshEndUserToken(
       // A token from before sessions keeps being renewed, as it always was,
       // except on a project whose own rules may read the session it lacks.
       if (await isCustomerManaged(projectId)) return err('UNAUTHORIZED', sessionRefusalMessage('no_session'), 401)
+      // Nor once its user was signed out of every session after it was issued
+      // (lib/auth/end-user-sessions.ts revokeUserSessions): renewing it would
+      // undo the sign-out for whoever holds it.
+      const verdict = await checkEndUserSession(await workspaceRawClient(projectId), schemaName, payload, { requireSession: false })
+      if ('reason' in verdict) return err('UNAUTHORIZED', sessionRefusalMessage(verdict.reason), 401)
       newToken = jwt.sign(
         {
           userId: user.id, email: user.email, projectId, role: user.role ?? 'user', jti: crypto.randomUUID(),
@@ -304,9 +310,16 @@ const SIGN_OUT_FAILED_MESSAGE =
  *
  * `scope`, Supabase's: 'local' (the default) signs out this token's session,
  * 'others' every other session of the same user (this one keeps working), and
- * 'global' all of them (lib/auth/end-user-sessions.ts). A token from before
- * sessions has no session of its own: 'others' and 'global' still end every
- * session of its user, and only 'local' and 'global' revoke the token itself.
+ * 'global' all of them (lib/auth/end-user-sessions.ts), with the user's tokens
+ * from before sessions. A token from before sessions has no session of its
+ * own: 'others' and 'global' still end every session of its user, and only
+ * 'local' and 'global' revoke the token itself.
+ *
+ * 'others' and 'global' act for the user on sessions this token is not, so
+ * they need a token that works now: not expired, signed out or replaced by a
+ * newer one, which answers 401. Anyone who once saw an old token could
+ * otherwise sign its user out of every device. 'local' takes any token of the
+ * project, an expired one included: it ends only its own session.
  */
 export type LogoutScope = 'local' | 'others' | 'global'
 
@@ -379,6 +392,19 @@ export async function logoutEndUser(
     // same session out again keeps the longer of the two retentions (a row
     // written before this one may have kept only the token's own expiry).
     const session = sessionClaimsOf(payload)
+
+    // Ending sessions other than its own takes a token that works now.
+    if (scope !== 'local') {
+      if (typeof payload.exp !== 'number' || payload.exp <= Math.floor(Date.now() / 1000)) {
+        return err('UNAUTHORIZED', 'This token has expired. Sign in again to sign out of your other sessions.', 401)
+      }
+      if (await sessionSignedOut(projectId, schemaName, String(payload.jti))) {
+        return err('UNAUTHORIZED', sessionRefusalMessage('revoked'), 401)
+      }
+      const verdict = await checkEndUserSession(db, schemaName, payload, { requireSession: false })
+      if ('reason' in verdict) return err('UNAUTHORIZED', sessionRefusalMessage(verdict.reason), 401)
+    }
+
     try {
       // This token itself: on the revocation list every door reads, unless
       // only the user's other sessions are being signed out.
@@ -411,6 +437,9 @@ export async function logoutEndUser(
         await revokeUserSessions(db, schemaName, String(payload.userId), {
           reason: scope === 'others' ? 'logout_others' : 'logout_global',
           except: scope === 'others' ? session?.session_id ?? null : null,
+          // A token from before sessions signing out the others stays working
+          // itself: only such tokens issued before it end.
+          tokensBefore: scope === 'others' && !session && typeof payload.iat === 'number' ? payload.iat - 1 : undefined,
         })
       }
     } catch (writeError: any) {

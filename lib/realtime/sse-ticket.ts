@@ -38,6 +38,7 @@
 import jwt from 'jsonwebtoken'
 import { randomUUID } from 'crypto'
 import { workspaceRawClient } from '@/lib/data-plane/regional'
+import type { EndUserSqlClaims } from '@/lib/services/rls-session'
 
 /** Deliberately short: long enough for a slow handshake, too short to harvest. */
 export const SSE_TICKET_TTL_SECONDS = 30
@@ -53,6 +54,14 @@ export interface SseTicketClaims {
   endUserRole?: string | null
   /** True when the minting key was a service-role key (bypasses RLS scoping). */
   serviceRole?: boolean
+  /**
+   * The rest of what the end user's verified token tells SQL, so the stream's
+   * row checks read the session a policy asks about, as a REST read does
+   * (lib/services/rls-session.ts). The ticket carries the session and the
+   * token's times but never the address: a ticket travels in a URL, which is
+   * logged, and anyone can read a JWT's payload.
+   */
+  endUserClaims?: EndUserSqlClaims | null
 }
 
 export interface MintedTicket {
@@ -83,6 +92,9 @@ export async function mintSseTicket(
       userId: claims.endUserId ?? null,
       role: claims.endUserRole ?? null,
       svc: !!claims.serviceRole,
+      ...(claims.endUserId && claims.endUserClaims
+        ? { uc: { session: claims.endUserClaims.session ?? null, iat: claims.endUserClaims.iat ?? null, exp: claims.endUserClaims.exp ?? null } }
+        : {}),
     },
     projectJwtSecret,
     { algorithm: 'HS256', expiresIn: SSE_TICKET_TTL_SECONDS },
@@ -157,6 +169,10 @@ export async function redeemSseTicket(
       endUserId: payload.userId ?? null,
       endUserRole: payload.role ?? null,
       serviceRole: !!payload.svc,
+      endUserClaims:
+        payload.userId && payload.uc && typeof payload.uc === 'object'
+          ? { email: null, session: payload.uc.session ?? null, iat: payload.uc.iat ?? null, exp: payload.uc.exp ?? null }
+          : null,
     },
     singleUseEnforced: burn === 'burned',
   }
