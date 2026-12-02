@@ -10,10 +10,12 @@
  * database shared by several projects that code runs in the platform's
  * sessions again (lib/security/planted-objects.ts says why).
  *
- * So the restore switches it off again. This takes a snapshot of a project
- * with a planted trigger and function, switches them off, restores the
- * snapshot, and reads the catalog: the trigger is off and nobody but the
- * function's owner may run the function, which runs as whoever calls it.
+ * So the restore hands each function back to the role that owned it, with the
+ * grants it had (lib/security/restore-access.ts), and switches off what is on
+ * again. This takes a snapshot of a project with a planted trigger and
+ * function, switches them off, restores the snapshot, and reads the catalog:
+ * the trigger is off, the function is its project owner role's again, and no
+ * shared role may run it.
  *
  * Real database, real pg_dump, real psql, as the restore runs them.
  */
@@ -112,11 +114,17 @@ it('switches the planted code off again after restoring a snapshot taken before 
   const restored = await restoreWorkspace(projectId)
   expect(restored.success).toBe(true)
   expect(await q(`SELECT note FROM ${T('orders')}`)).toEqual([{ note: 'kept' }])
-  // Replayed as the restoring role: the platform's, and a definer once more until switched off.
-  expect(await state()).toEqual({ trigger: 'D', publicRuns: false, definer: false })
+  // Replayed as the restoring role, then handed back to the role that owned it
+  // with the grants it had (lib/security/restore-access.ts): a definer still,
+  // but of the project's own owner role, which reaches no further than the
+  // project, and no shared role may run it. Never the platform's definer.
+  expect(await state()).toEqual({ trigger: 'D', publicRuns: false, definer: true })
+  const [{ owner }] = await q(`SELECT pg_get_userbyid(proowner)::text AS owner FROM pg_proc WHERE oid = to_regprocedure($1)`, [`${T('touch')}()`])
+  expect(owner).toBe(OWNER)
   expect(await stillRunning(admin, (await findPlanted(admin, [schema()], facts)).planted, facts)).toEqual([])
-  // Done by the restore, and written down for the project.
+  // The trigger the old snapshot brought back on is switched off by the
+  // restore, and written down for the project.
   const audit = await prisma.auditLog.findMany({ where: { projectId, action: 'PLANTED_OBJECTS_SWITCHED_OFF' } })
   expect(audit).toHaveLength(1)
-  expect(JSON.parse(audit[0].details).switchedOff.map((s: { kind: string }) => s.kind).sort()).toEqual(['function', 'function', 'trigger'])
+  expect(JSON.parse(audit[0].details).switchedOff.map((s: { kind: string }) => s.kind)).toContain('trigger')
 }, 180_000)

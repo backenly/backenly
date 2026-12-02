@@ -320,6 +320,16 @@
     "reason": "Public by design; authority is the emailed token, not a session. Throttled per IP+project so reset tokens cannot be brute-forced at speed."
   },
   {
+    "route": "/api/v1/[projectId]/auth/sessions",
+    "status": "ACCEPTED",
+    "reason": "Public by design, like /auth/me: authority is the end-user token presented, verified for this project and environment the way every data request verifies it (lib/services/end-user-auth-flows.ts signedInUser, which runs the shared session check), so a signed-out, ended or suspended session is refused. It lists only that token\u2019s own user\u2019s sessions, takes no identifier and is read-only."
+  },
+  {
+    "route": "/api/v1/[projectId]/auth/sessions/[sessionId]",
+    "status": "ACCEPTED",
+    "reason": "Public by design: authority is the end-user token presented, verified as /auth/sessions verifies it. The session id is matched together with that token\u2019s own user id in the revoking UPDATE (lib/auth/end-user-sessions.ts revokeSession, onlyForUser), so another user\u2019s session is simply not found (404) and nothing of theirs changes. Revoking a session of your own grants nothing."
+  },
+  {
     "route": "/api/v1/[projectId]/auth/signin",
     "status": "ACCEPTED",
     "reason": "Public by design - this is how a customer\u2019s own users sign in. Abuse resistance added here: per IP+project AND per project+normalised-email budgets, so distributed credential stuffing trips the identity limit even when no single address trips the IP one. 429 is indistinguishable from a wrong password."
