@@ -67,11 +67,18 @@ export function isGeneratedEndpoint(
  * What registering a table's generated endpoints does to each, as GENERATE_API
  * would do it now, without doing it:
  *   create   no function has the name: it is created, on;
- *   refresh  Backenly's own generated endpoint, whose code is rewritten (it
- *            stays on or off as it is);
- *   same     Backenly's own, already this code: nothing changes;
+ *   refresh  a function with the name, trigger and route the generator gives
+ *            it, whose code is rewritten (it stays on or off as it is);
+ *   same     such a function, already this code: nothing changes;
  *   taken    a function the project made itself has the name (code an agent
  *            deployed, or another trigger or route): it keeps its code.
+ *
+ * A refresh may rewrite code Backenly's model wrote for an agent's
+ * `functions { action: "create" }` that happens to have the same name and
+ * route: that function is stored exactly as a generated endpoint is (trigger
+ * manual, the same route, codeOrigin 'generated'), so nothing on the row tells
+ * them apart. A refresh therefore carries the code it replaces, which every
+ * card shows beside the new code, and its pin names both.
  */
 export interface PlannedEndpoint {
   name: string
@@ -82,6 +89,8 @@ export interface PlannedEndpoint {
   sha256: string
   bytes: number
   effect: 'create' | 'refresh' | 'same' | 'taken'
+  /** For a refresh: the code production's function runs now, which the new code replaces. */
+  replaces?: { sha256: string; code: string }
 }
 
 function codeSha(code: string): string {
@@ -93,17 +102,18 @@ function isOwnGenerated(fn: { codeOrigin: string | null; triggerType: string | n
   return fn.codeOrigin !== 'agent' && fn.triggerType === 'manual' && fn.triggerTable === route
 }
 
-/** What GENERATE_API registers for a table now (PlannedEndpoint), from the platform's table registry. */
-export async function planDomainEndpoints(projectId: string, tableName: string, allTables?: string[]): Promise<PlannedEndpoint[]> {
-  const tables = allTables ?? (await prisma.table.findMany({ where: { projectId }, select: { name: true } })).map((t) => t.name)
-  const endpoints = generateDomainEndpoints(tableName, projectId, tables)
-  if (endpoints.length === 0) return []
-  const existing = await prisma.aiFunction.findMany({
-    where: { projectId, name: { in: endpoints.map((ep) => ep.name) } },
-    select: { name: true, codeOrigin: true, triggerType: true, triggerTable: true, generatedCode: true },
-  })
-  const byName = new Map(existing.map((f) => [f.name, f]))
-  return endpoints.map((ep) => {
+/** A function as planning reads it: enough to tell what registering an endpoint of its name does to it. */
+interface ExistingFunction {
+  name: string
+  codeOrigin: string | null
+  triggerType: string | null
+  triggerTable: string | null
+  generatedCode: string | null
+}
+
+/** The plan for one table's endpoints against the functions as they are (or as a merge will have left them). */
+function planAgainst(projectId: string, tableName: string, tables: string[], byName: Map<string, ExistingFunction>): PlannedEndpoint[] {
+  return generateDomainEndpoints(tableName, projectId, tables).map((ep) => {
     const route = routeOf(projectId, ep)
     const fn = byName.get(ep.name)
     const effect: PlannedEndpoint['effect'] = !fn
@@ -111,6 +121,7 @@ export async function planDomainEndpoints(projectId: string, tableName: string, 
       : !isOwnGenerated(fn, route)
         ? 'taken'
         : fn.generatedCode === ep.code ? 'same' : 'refresh'
+    const before = fn?.generatedCode ?? ''
     return {
       name: ep.name,
       method: ep.method,
@@ -120,13 +131,103 @@ export async function planDomainEndpoints(projectId: string, tableName: string, 
       sha256: codeSha(ep.code),
       bytes: Buffer.byteLength(ep.code, 'utf8'),
       effect,
+      ...(effect === 'refresh' ? { replaces: { sha256: codeSha(before), code: before } } : {}),
     }
   })
 }
 
-/** The endpoints a plan creates or rewrites, as an approval of them is pinned: name and code sha256, sorted. */
+/** What GENERATE_API registers for a table now (PlannedEndpoint), from the platform's table registry. */
+export async function planDomainEndpoints(projectId: string, tableName: string, allTables?: string[]): Promise<PlannedEndpoint[]> {
+  const tables = allTables ?? (await prisma.table.findMany({ where: { projectId }, select: { name: true } })).map((t) => t.name)
+  const names = generateDomainEndpoints(tableName, projectId, tables).map((ep) => ep.name)
+  if (names.length === 0) return []
+  const existing = await prisma.aiFunction.findMany({
+    where: { projectId, name: { in: names } },
+    select: { name: true, codeOrigin: true, triggerType: true, triggerTable: true, generatedCode: true },
+  })
+  return planAgainst(projectId, tableName, tables, new Map(existing.map((f) => [f.name, f])))
+}
+
+/** One endpoint's pin: its name and code sha256, and for a refresh the sha256 of the code it replaces. */
+export function endpointPin(p: PlannedEndpoint): string {
+  return p.effect === 'refresh' && p.replaces ? `${p.name}:${p.sha256}:${p.replaces.sha256}` : `${p.name}:${p.sha256}`
+}
+
+/** The endpoints a plan creates or rewrites, as an approval of them is pinned (endpointPin), sorted. */
 export function endpointPins(planned: PlannedEndpoint[]): string[] {
-  return planned.filter((p) => p.effect === 'create' || p.effect === 'refresh').map((p) => `${p.name}:${p.sha256}`).sort()
+  return planned.filter((p) => p.effect === 'create' || p.effect === 'refresh').map(endpointPin).sort()
+}
+
+/** An endpoint a merge registers when it creates `table`. */
+export interface MergeEndpoint extends PlannedEndpoint {
+  table: string
+}
+
+/**
+ * What creating these tables, in this order, registers: each table's endpoints
+ * as GENERATE_API registers them when CREATE_TABLE has just added the table to
+ * the registry, with every table created before it in place and every endpoint
+ * registered before it counted (an endpoint two new tables both generate is
+ * created by the first and refreshed or left by the second). Table names as
+ * CREATE_TABLE records them: lower case.
+ *
+ * The merge's card lists these, its approval is pinned to them
+ * (mergeEndpointPins), and the CREATE_TABLE the merge replays for each table
+ * refuses, registering nothing, when its own plan then is not the one pinned
+ * (lib/ai/minimal-executor.ts executeGenerateAPI): what registers is what the
+ * person read, or the merge stops and is restored.
+ */
+export async function planEndpointsForNewTables(projectId: string, created: string[]): Promise<MergeEndpoint[]> {
+  const order = created.map((t) => t.toLowerCase().trim()).filter(Boolean)
+  if (order.length === 0) return []
+  const tables = (await prisma.table.findMany({ where: { projectId }, select: { name: true } })).map((t) => t.name)
+  const existing = await prisma.aiFunction.findMany({
+    where: { projectId },
+    select: { name: true, codeOrigin: true, triggerType: true, triggerTable: true, generatedCode: true },
+  })
+  const byName = new Map<string, ExistingFunction>(existing.map((f) => [f.name, f]))
+  const out: MergeEndpoint[] = []
+  for (const table of order) {
+    if (!tables.includes(table)) tables.push(table)
+    for (const p of planAgainst(projectId, table, tables, byName)) {
+      out.push({ ...p, table })
+      if (p.effect === 'create') {
+        byName.set(p.name, { name: p.name, codeOrigin: 'generated', triggerType: 'manual', triggerTable: p.route, generatedCode: p.code })
+      } else if (p.effect === 'refresh') {
+        byName.set(p.name, { ...byName.get(p.name)!, generatedCode: p.code })
+      }
+    }
+  }
+  return out
+}
+
+/** A merge's endpoint pins: `<table>/<endpointPin>` for each endpoint it creates or rewrites, sorted. */
+export function mergeEndpointPins(planned: MergeEndpoint[]): string[] {
+  return planned.filter((p) => p.effect === 'create' || p.effect === 'refresh').map((p) => `${p.table}/${endpointPin(p)}`).sort()
+}
+
+/** The same pins by table, as each CREATE_TABLE the merge replays checks its own (an empty list pins "registers nothing"). */
+export function endpointPinsByTable(created: string[], planned: MergeEndpoint[]): Record<string, string[]> {
+  const byTable: Record<string, string[]> = {}
+  for (const t of created) byTable[t.toLowerCase().trim()] = []
+  for (const p of planned) {
+    if (p.effect !== 'create' && p.effect !== 'refresh') continue
+    ;(byTable[p.table] ??= []).push(endpointPin(p))
+  }
+  for (const t of Object.keys(byTable)) byTable[t].sort()
+  return byTable
+}
+
+/**
+ * The line a card lists for an endpoint registering it creates or rewrites:
+ * its name, route method, the table it is generated for when one is named, and
+ * the sha256 and size of its code; a refresh also names the code it replaces.
+ */
+export function endpointLine(p: PlannedEndpoint, table?: string): string {
+  const what = p.effect === 'create'
+    ? 'new'
+    : `replaces the code production's ${p.name} runs now, sha256 ${p.replaces?.sha256 ?? '?'}`
+  return `function ${p.name} (http ${p.method}${table ? `, generated for ${table}` : ''}, ${what}): code sha256 ${p.sha256}, ${p.bytes} bytes`
 }
 
 /**

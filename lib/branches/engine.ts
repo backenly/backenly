@@ -477,6 +477,18 @@ export async function mergeBranch(
    * a branch that holds any.
    */
   approvedSteps?: string[],
+  /**
+   * The endpoints Backenly generates for the tables the merge creates, as the
+   * approval lists them (lib/services/domain-endpoints.ts mergeEndpointPins).
+   * Creating a table on production registers them as functions, and the
+   * branch never had them, so a person reads their code on the merge's card.
+   * Pinned like the statements: an approval whose list is not what the merge
+   * would register now refuses with MERGE_STALE, and each table's CREATE_TABLE
+   * registers its own pinned list or nothing (it fails, and the merge is
+   * restored). An approval pinned to statements alone approved none, so it
+   * refuses a merge that would register any.
+   */
+  approvedEndpoints?: string[],
 ) {
   assertCloudEdition('Preview branches')
   const result = await diffBranch(projectId, branchId)
@@ -535,6 +547,18 @@ export async function mergeBranch(
     }
   }
 
+  // A branch from before Backenly recorded what a branch changes creates each
+  // table it added with Backenly's create_table, which installs the row
+  // security Backenly infers from the table's columns: rules no card can list
+  // exactly, since production does not have the table yet. On a protected
+  // production nothing changes its row security without a person reading it,
+  // so such a merge is refused there, whoever asks (./merge-request.ts refuses
+  // to put it to a person), and the change is made on a new branch.
+  if (!d.recorded && d.diff.addedTables.length > 0) {
+    const { isProductionProtected } = await import('./protection')
+    if (await isProductionProtected(projectId)) return legacyRefused(d)
+  }
+
   const pinnedSteps = approvedSteps ?? (approvedStatements ? [] : undefined)
   if (pinnedSteps) {
     const { pinnedDigests } = await import('./staged-steps')
@@ -551,8 +575,75 @@ export async function mergeBranch(
     }
   }
 
-  if (d.recorded) return replayMerge(projectId, userId, branchId, d)
-  return legacyAdditiveMerge(projectId, userId, branchId, d)
+  // The endpoints Backenly generates for the tables the merge creates, pinned
+  // the same way, and handed to each table's CREATE_TABLE so that it registers
+  // only what was approved.
+  const pinnedEndpoints = approvedEndpoints ?? (approvedStatements ? [] : undefined)
+  let endpointPins: Record<string, string[]> | undefined
+  if (pinnedEndpoints) {
+    const { endpointPinsByTable, mergeEndpointPins, planEndpointsForNewTables } = await import('@/lib/services/domain-endpoints')
+    const created = await tablesTheMergeCreates(d)
+    const planned = await planEndpointsForNewTables(projectId, created)
+    const now = mergeEndpointPins(planned)
+    if (now.join('\n') !== [...pinnedEndpoints].sort().join('\n')) {
+      return {
+        ok: false as const,
+        code: 'MERGE_STALE' as const,
+        error:
+          `The functions Backenly generates for the tables this merge creates are not the ones approved ` +
+          `(approved ${pinnedEndpoints.length}, the merge would register ${now.length}): the project changed since. ` +
+          `Nothing was applied. Ask for a new merge so a human reads the code that would actually register.`,
+      }
+    }
+    endpointPins = endpointPinsByTable(created, planned)
+  }
+
+  if (d.recorded) return replayMerge(projectId, userId, branchId, d, endpointPins)
+  return legacyAdditiveMerge(projectId, userId, branchId, d, endpointPins)
+}
+
+/** The tables a merge creates on production, in the order it creates them (lower case, as CREATE_TABLE records them). */
+export async function tablesTheMergeCreates(d: Pick<BranchDiff, 'recorded' | 'migrations' | 'diff'>): Promise<string[]> {
+  if (d.recorded) {
+    const { tablesCreated } = await import('./migrate')
+    return tablesCreated(d.migrations).map((t) => t.toLowerCase().trim())
+  }
+  return d.diff.addedTables.map((t) => t.tableName.toLowerCase().trim())
+}
+
+/** A branch too old to merge on a protected production: it would create tables with rules no card can list. */
+export function legacyRefused(d: Pick<BranchDiff, 'branch' | 'diff'>) {
+  const tables = d.diff.addedTables.map((t) => t.tableName)
+  return {
+    ok: false as const,
+    code: 'BRANCH_TOO_OLD' as const,
+    error:
+      `Preview branch "${d.branch}" was cut before Backenly recorded what a branch changes, so its merge would create ` +
+      `${tables.join(', ')} with Backenly's create_table, which installs the row security Backenly infers from each ` +
+      `table's columns: rules the merge's card cannot list, since production does not have the table yet. This ` +
+      `project's production is protected, so such a merge is not run. Nothing was applied. Create a new branch with ` +
+      `branch { "action": "create" }, and create the tables there with apply_migration, so that their merge lists ` +
+      `every statement and rule.`,
+  }
+}
+
+/** The columns the merge of a branch from before Backenly recorded its changes creates a new table with. */
+export function legacyTableColumns(t: { columns?: unknown[] }): Array<{ name: string; type: string }> {
+  return (t.columns ?? [])
+    .filter((c: any) => !['id', 'createdAt', 'updatedAt'].includes(c.columnName))
+    .map((c: any) => {
+      const mapped = mapPgType({
+        name: c.columnName,
+        dataType: c.dataType,
+        udtName: c.udtName,
+        isNullable: c.isNullable,
+        isPrimaryKey: false,
+        referencedTable: null,
+        referencedColumn: null,
+        hasDefault: false,
+      })
+      return { name: c.columnName, type: mapped.type }
+    })
 }
 
 /**
@@ -567,7 +658,14 @@ export async function mergeBranch(
  * changed a table those statements touch or that staged row security sets,
  * because the replay would land on a schema nobody tested it against.
  */
-async function replayMerge(projectId: string, userId: string, branchId: string, d: BranchDiff) {
+async function replayMerge(
+  projectId: string,
+  userId: string,
+  branchId: string,
+  d: BranchDiff,
+  /** Each new table's approved endpoints (lib/services/domain-endpoints.ts endpointPinsByTable), when the merge is pinned. */
+  endpointPins?: Record<string, string[]>,
+) {
   if (d.conflicts.length > 0) {
     return {
       ok: false as const,
@@ -605,7 +703,7 @@ async function replayMerge(projectId: string, userId: string, branchId: string, 
   const replayBranch = async (): Promise<
     { ok: true; applied: string[] } | { ok: false; applied: string[]; failedAt: string; detail: string; remaining: string[] }
   > => {
-    const schema = await replayOntoMain(projectId, userId, d.migrations)
+    const schema = await replayOntoMain(projectId, userId, d.migrations, endpointPins ? { approvedEndpoints: endpointPins } : {})
     if (!schema.ok) {
       const fail = schema as Extract<typeof schema, { ok: false }>
       return { ...fail, remaining: [...fail.remaining, ...d.staged.map(stepLabel)] }
@@ -765,7 +863,14 @@ async function newTablesRealtime(projectId: string, created: string[]) {
  * The merge for a branch created before its migrations were recorded: new
  * tables come over through the governed kernel, everything else is a review item.
  */
-async function legacyAdditiveMerge(projectId: string, userId: string, branchId: string, d: BranchDiff) {
+async function legacyAdditiveMerge(
+  projectId: string,
+  userId: string,
+  branchId: string,
+  d: BranchDiff,
+  /** Each new table's approved endpoints (lib/services/domain-endpoints.ts endpointPinsByTable), when the merge is pinned. */
+  endpointPins?: Record<string, string[]>,
+) {
   const applied: string[] = []
   const review: string[] = []
   const created: string[] = []
@@ -778,21 +883,11 @@ async function legacyAdditiveMerge(projectId: string, userId: string, branchId: 
 
   // Additive: new tables go to main through the governed kernel.
   for (const t of d.diff.addedTables) {
-    const columns = t.columns
-      .filter((c: any) => !['id', 'createdAt', 'updatedAt'].includes(c.columnName))
-      .map((c: any) => {
-        const mapped = mapPgType({
-          name: c.columnName,
-          dataType: c.dataType,
-          udtName: c.udtName,
-          isNullable: c.isNullable,
-          isPrimaryKey: false,
-          referencedTable: null,
-          referencedColumn: null,
-          hasDefault: false,
-        })
-        return { name: c.columnName, type: mapped.type }
-      })
+    const columns = legacyTableColumns(t)
+    // Registering the endpoints Backenly generates for the table only if they
+    // are the ones the merge's card listed: otherwise CREATE_TABLE fails, and
+    // the table's governed change is restored.
+    const pinned = endpointPins ? { approvedEndpoints: endpointPins[t.tableName.toLowerCase().trim()] ?? [] } : {}
     // The executor dispatches on `action`. This passed `type`, so the executor
     // saw no action at all: it created nothing and, allowed to replan, handed
     // the failure to a model to choose another action. Every new table became
@@ -804,7 +899,7 @@ async function legacyAdditiveMerge(projectId: string, userId: string, branchId: 
     const { withChangeAttribution } = await import('@/lib/changes/ledger')
     const result: any = await withChangeAttribution({ source: 'branch_merge', actorUserId: userId, merge }, () =>
       executeAction(
-        { action: 'CREATE_TABLE', params: { tableName: t.tableName, columns } },
+        { action: 'CREATE_TABLE', params: { tableName: t.tableName, columns, ...pinned } },
         projectId,
         undefined,
         0,

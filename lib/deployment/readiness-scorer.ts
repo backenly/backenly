@@ -75,10 +75,13 @@ export interface ReadinessOptions {
    */
   verification?: VerificationMode
   /**
-   * A coding agent's fix on a protected production: the rules autoFix would
-   * add to tables that have none wait for a person instead, as every change to
-   * who can read and write a protected production's rows does
-   * (lib/branches/protection.ts), and the check says so. Every other fix runs.
+   * A coding agent's fix on a protected production, or a publish a person
+   * approved from an agent's request there: the rules autoFix would add to
+   * tables that have none, and the placeholder functions it would switch off,
+   * wait for a person instead, as every change to who can read and write a
+   * protected production's rows, or to the code its functions run, does
+   * (lib/branches/protection.ts). Neither is on the card of the request, so
+   * neither runs; each check says what it left. Every other fix runs.
    */
   rulesHeld?: boolean
 }
@@ -151,7 +154,7 @@ export async function scoreReadiness(
     checkMonitoringBasics(projectId),
     checkBehavioralVerification(projectId, autoFix ? 'fresh' : verification),
     checkSecurityAudit(projectId),          // #31/#7 security — blocks deploy on critical/high findings
-    checkFunctionTriggers(projectId, autoFix), // signup functions must have auto-triggers; placeholders must be cleaned up
+    checkFunctionTriggers(projectId, autoFix && !rulesHeld, autoFix && rulesHeld), // signup functions must have auto-triggers; placeholders must be cleaned up
     checkOpenFindings(projectId),           // problems Backenly found and nothing has fixed or dismissed
     checkEmailLinks(projectId, project),    // magic links need an App URL to sign anyone in
   ])
@@ -1198,7 +1201,12 @@ async function checkSecurityAudit(projectId: string): Promise<ReadinessCheck> {
  *
  * Placeholder functions with active triggers are auto-deactivated.
  */
-async function checkFunctionTriggers(projectId: string, autoFix: boolean): Promise<ReadinessCheck> {
+async function checkFunctionTriggers(
+  projectId: string,
+  autoFix: boolean,
+  /** A fix was asked for, and switching a function off waits for a person: production is protected (ReadinessOptions.rulesHeld). */
+  held = false,
+): Promise<ReadinessCheck> {
   const base: Omit<ReadinessCheck, 'status' | 'message' | 'details' | 'fixApplied'> = {
     id: 'function_triggers',
     name: 'Function trigger configuration',
@@ -1247,7 +1255,12 @@ async function checkFunctionTriggers(projectId: string, autoFix: boolean): Promi
     // when fixing was asked for: a read (autoFix false) reports and changes nothing.
     let fixApplied = false
     if (toDeactivate.length > 0 && !autoFix) {
-      issues.push(`→ Applying safe fixes deactivates ${toDeactivate.length} placeholder function${toDeactivate.length !== 1 ? 's' : ''} with live triggers`)
+      issues.push(
+        held
+          ? `→ Not switched off: this project's production is protected, so turning ${toDeactivate.length === 1 ? 'a placeholder function' : `${toDeactivate.length} placeholder functions`} ` +
+            'off waits for a person. functions { "action": "set_active", "active": false } asks for it.'
+          : `→ Applying safe fixes deactivates ${toDeactivate.length} placeholder function${toDeactivate.length !== 1 ? 's' : ''} with live triggers`,
+      )
     }
     if (toDeactivate.length > 0 && autoFix) {
       try {

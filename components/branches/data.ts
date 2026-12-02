@@ -16,6 +16,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
+import type { MergePin } from '@/lib/branches/merge-mark'
 
 /** Active preview branches a project may hold at once (lib/branches). */
 export const BRANCH_LIMIT = 5
@@ -86,6 +87,22 @@ export interface StagedStep {
   code?: string
 }
 
+/**
+ * An endpoint Backenly generates for a table the merge creates: creating the
+ * table on production registers it as a function, which the branch never ran.
+ */
+export interface GeneratedEndpoint {
+  table: string
+  name: string
+  /** What a merge applies for it: "function jobs-cancel (http POST, generated for jobs, new): code sha256 …, 812 bytes". */
+  line: string
+  sha256: string
+  code: string
+  /** A function with its name and route runs this code now, which the new code replaces. */
+  replaces?: { sha256: string; code: string }
+}
+
+
 /** GET /branches/[id]: what a merge would do. */
 export interface BranchDetail {
   diff: SchemaDiff
@@ -93,6 +110,12 @@ export interface BranchDetail {
   migrations: string[]
   /** Then the staged row security, then the staged functions, in that order. */
   staged: StagedStep[]
+  /** The endpoints creating the merge's new tables registers; listed after the statements. */
+  generated?: GeneratedEndpoint[]
+  /** A branch from before its changes were recorded: what its merge creates, and what it leaves undone. */
+  legacy?: { lines: string[]; leftUndone: string[] }
+  /** Absent from a server that does not send it: the confirm then builds the pin itself. */
+  pin?: MergePin
   /** Tables production changed since the branch was cut that the statements touch: a merge is refused. */
   conflicts: string[]
 }
@@ -348,6 +371,11 @@ async function readDetail(projectId: string, branchId: string): Promise<BranchDe
     diff: j.diff as SchemaDiff,
     migrations: Array.isArray(j.migrations) ? j.migrations : [],
     staged: Array.isArray(j.staged) ? (j.staged as StagedStep[]) : [],
+    generated: Array.isArray(j.generated) ? (j.generated as GeneratedEndpoint[]) : [],
+    ...(j.legacy && Array.isArray(j.legacy.lines) && Array.isArray(j.legacy.leftUndone)
+      ? { legacy: { lines: j.legacy.lines as string[], leftUndone: j.legacy.leftUndone as string[] } }
+      : {}),
+    ...(j.pin && Array.isArray(j.pin.approvedMigrations) && Array.isArray(j.pin.approvedSteps) ? { pin: j.pin as MergePin } : {}),
     conflicts: Array.isArray(j.conflicts) ? j.conflicts : [],
   }
 }

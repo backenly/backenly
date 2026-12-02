@@ -63,6 +63,12 @@ export interface GoLiveOptions {
   confirmedBy?: 'UI' | 'CHAT' | 'API' | 'APPROVAL'
   /** Skip the second-layer "Type DEPLOY" prompt. */
   force?: boolean
+  /**
+   * An agent's publish on a protected production (one a person approved from
+   * its request, or an agent's own call): readiness applies none of the fixes
+   * that change row security or function code (ReadinessOptions.rulesHeld).
+   */
+  rulesHeld?: boolean
 }
 
 export async function goLive(
@@ -115,7 +121,11 @@ export async function goLive(
   // ─── Phase 5: Readiness Gate ───────────────────────────────────────────────
   // Run all readiness checks. Safe auto-fixes are applied first (JWT generation,
   // RLS policies), then blocking issues are evaluated.
-  const readinessReport = await scoreReadiness(projectId, { autoFix: true })
+  // A publish a person approved from an agent's request on a protected
+  // production applies no fix its card did not list: the rules readiness would
+  // add to tables without any, and the placeholder functions it would switch
+  // off, are left for a person, and the report says so (rulesHeld).
+  const readinessReport = await scoreReadiness(projectId, { autoFix: true, ...(options.rulesHeld ? { rulesHeld: true } : {}) })
 
   if (!readinessReport.ready) {
     const summary = formatReadinessReport(readinessReport)

@@ -193,6 +193,10 @@ export function BranchPage({
   const requests = facts?.requests ?? null
   const migrations = detail?.migrations ?? []
   const staged = detail?.staged ?? []
+  // The endpoints creating the merge's new tables registers on production, and,
+  // for a branch from before its changes were recorded, the tables its merge creates.
+  const generated = detail?.generated ?? []
+  const legacyLines = detail?.legacy?.lines ?? []
   const conflicts = detail?.conflicts ?? []
   const lines = changeLines(detail?.diff)
   const copyAll = migrations.map((m) => `${m.replace(/;\s*$/, '')};`).join('\n\n')
@@ -296,7 +300,7 @@ export function BranchPage({
         <Section
           id="branch-merge"
           title="A merge runs"
-          count={migrations.length + staged.length}
+          count={migrations.length + legacyLines.length + generated.length + staged.length}
           aside={migrations.length > 0 ? <CopyButton value={copyAll} label="Copy statements" showLabel /> : undefined}
         >
           <Panel>
@@ -313,21 +317,49 @@ export function BranchPage({
               <RowSkeleton rows={2} lead="none" />
             ) : !detail ? (
               <ErrorRow things="the statements" onRetry={onRetryDetail} />
-            ) : migrations.length === 0 && staged.length === 0 ? (
+            ) : migrations.length === 0 && legacyLines.length === 0 && staged.length === 0 ? (
               <EmptyLine>No statements. A merge only closes the branch.</EmptyLine>
             ) : (
               <ol className="divide-y divide-white/[0.06]">
-                {migrations.map((m, i) => (
+                {[...migrations, ...legacyLines].map((m, i) => (
                   <li key={i} className="flex gap-[12px] px-[16px] py-[10px] font-mono text-[12px] leading-[19px] sm:px-[20px]">
                     <span className="w-[14px] flex-shrink-0 text-right tabular-nums text-faint">{i + 1}</span>
                     <span className="min-w-0 text-zinc-300 [overflow-wrap:anywhere]">{m}</span>
+                  </li>
+                ))}
+                {/* The endpoints Backenly generates for the tables the merge creates: functions the branch never ran. */}
+                {!detail?.legacy && generated.map((g, i) => (
+                  <li key={`g${g.table}/${g.name}`} className="flex gap-[12px] px-[16px] py-[10px] sm:px-[20px]">
+                    <span className="w-[14px] flex-shrink-0 text-right font-mono text-[12px] leading-[19px] tabular-nums text-faint">
+                      {migrations.length + i + 1}
+                    </span>
+                    <div className="min-w-0 space-y-[2px]">
+                      <p className="text-[12.5px] leading-[19px] text-zinc-200 [overflow-wrap:anywhere]">
+                        Generated for {g.table} when the merge creates it
+                      </p>
+                      <p className="font-mono text-[12px] leading-[19px] text-zinc-300 [overflow-wrap:anywhere]">{g.line}</p>
+                      <details className="pt-[2px]">
+                        <summary className="cursor-pointer text-[12px] leading-[18px] text-zinc-400 hover:text-zinc-200">Show the code</summary>
+                        <pre className="mt-[6px] max-h-[360px] overflow-auto rounded-[6px] bg-white/[0.03] p-[10px] font-mono text-[12px] leading-[18px] text-zinc-300">
+                          {g.code}
+                        </pre>
+                        {g.replaces && (
+                          <>
+                            <p className="mt-[6px] text-[12px] leading-[18px] text-zinc-400">The code it replaces</p>
+                            <pre className="mt-[4px] max-h-[360px] overflow-auto rounded-[6px] bg-white/[0.03] p-[10px] font-mono text-[12px] leading-[18px] text-zinc-300">
+                              {g.replaces.code}
+                            </pre>
+                          </>
+                        )}
+                      </details>
+                    </div>
                   </li>
                 ))}
                 {/* Then the row security and functions staged on the branch, in the order the merge applies them. */}
                 {staged.map((s, i) => (
                   <li key={`s${s.seq}`} className="flex gap-[12px] px-[16px] py-[10px] sm:px-[20px]">
                     <span className="w-[14px] flex-shrink-0 text-right font-mono text-[12px] leading-[19px] tabular-nums text-faint">
-                      {migrations.length + i + 1}
+                      {migrations.length + (detail?.legacy ? 0 : generated.length) + i + 1}
                     </span>
                     <div className="min-w-0 space-y-[2px]">
                       <p className="text-[12.5px] leading-[19px] text-zinc-200 [overflow-wrap:anywhere]">

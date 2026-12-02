@@ -43,7 +43,17 @@ export const GET = withProjectAccess(async (req: NextRequest, { projectId }) => 
     return NextResponse.json({ success: false, error: fail.error }, { status: 404 })
   }
   const ok = result as Extract<typeof result, { ok: true }>
-  const { stepView } = await import('@/lib/branches/staged-steps')
+  const { pinnedDigests, stepView } = await import('@/lib/branches/staged-steps')
+  // The endpoints Backenly generates for the tables the merge creates, which
+  // creating them on production registers as functions (the branch never had
+  // them): listed with their code, and pinned with the rest of the merge.
+  const { tablesTheMergeCreates } = await import('@/lib/branches/engine')
+  const { endpointLine, mergeEndpointPins, planEndpointsForNewTables } = await import('@/lib/services/domain-endpoints')
+  const { legacyLeftUndone, legacyLines } = await import('@/lib/branches/merge-request')
+  const { mergePin } = await import('@/lib/branches/merge-mark')
+  const endpoints = await planEndpointsForNewTables(projectId, await tablesTheMergeCreates(ok))
+  const approvedSteps = pinnedDigests(ok.staged)
+  const approvedEndpoints = mergeEndpointPins(endpoints)
   return NextResponse.json({
     success: true,
     branch: ok.branch,
@@ -56,6 +66,23 @@ export const GET = withProjectAccess(async (req: NextRequest, { projectId }) => 
       ...stepView(s),
       ...(s.kind === 'function' && typeof s.args.code === 'string' ? { code: s.args.code } : {}),
     })),
+    generated: endpoints
+      .filter((p) => p.effect === 'create' || p.effect === 'refresh')
+      .map((p) => ({
+        table: p.table,
+        name: p.name,
+        line: endpointLine(p, p.table),
+        sha256: p.sha256,
+        code: p.code,
+        ...(p.replaces ? { replaces: p.replaces } : {}),
+      })),
+    // A branch from before Backenly recorded its changes replays no statement:
+    // what its merge creates, and what it leaves for a change of its own.
+    ...(ok.recorded ? {} : { legacy: { lines: await legacyLines(ok.diff, endpoints), leftUndone: legacyLeftUndone(ok.diff) } }),
+    // What the merge confirm sends back, so the merge runs exactly what it
+    // listed. Marked when steps are staged, so a task from before steps could
+    // be staged refuses it rather than replaying the statements alone.
+    pin: mergePin(ok.migrations, approvedSteps, approvedEndpoints),
     conflicts: ok.conflicts,
     mainChanged: ok.mainChanged,
     recorded: ok.recorded,
@@ -79,11 +106,14 @@ export const POST = withProjectAccess(async (req: NextRequest, { user, projectId
   // What the confirm listed, when it sends it: the merge then runs exactly that
   // or refuses with MERGE_STALE, as an approved agent request does. Without a
   // pin it runs the branch as it is now.
-  const body = (await Promise.resolve().then(() => req.json()).catch(() => null)) as { approvedMigrations?: unknown; approvedSteps?: unknown } | null
+  const body = (await Promise.resolve().then(() => req.json()).catch(() => null)) as
+    | { approvedMigrations?: unknown; approvedSteps?: unknown; approvedEndpoints?: unknown }
+    | null
   const strings = (v: unknown) => (Array.isArray(v) && v.every((s) => typeof s === 'string') ? (v as string[]) : undefined)
   const approvedMigrations = strings(body?.approvedMigrations)
   const approvedSteps = strings(body?.approvedSteps)
-  const result = await mergeBranch(projectId, user.userId, branchIdFrom(req), approvedMigrations, approvedSteps)
+  const approvedEndpoints = strings(body?.approvedEndpoints)
+  const result = await mergeBranch(projectId, user.userId, branchIdFrom(req), approvedMigrations, approvedSteps, approvedEndpoints)
   if (!result.ok) {
     const fail = result as { ok: false; error: string; code?: string; applied?: string[]; remaining?: string[] }
     // A branch too old to carry the steps staged on it is there, in a state its merge cannot take: a conflict, not a 404.

@@ -161,6 +161,9 @@ const UNDECLARED_READS: Record<string, Record<string, string>> = {
   generate_api: {
     approvedEndpoints: 'the endpoints, by name and code sha256, on the card a person approved; the executor refuses others',
   },
+  create_table: {
+    approvedEndpoints: 'the endpoints a merge a person approved listed for this table, set when the merge replays it; the executor registers those or none',
+  },
   add_column: {
     // The executor's own flat shape. Callers that know the executor still send
     // it through this door (tests/integration/db-doors-agree.spec.ts does), and
