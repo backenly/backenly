@@ -58,6 +58,7 @@ async function realtimeAuth(req: Request, res: Response, next: NextFunction) {
     projectId: req.params.projectId,
     endUserId: redeemed.claims?.endUserId ?? null,
     endUserRole: redeemed.claims?.endUserRole ?? null,
+    endUserClaims: redeemed.claims?.endUserClaims ?? null,
     serviceRole: !!redeemed.claims?.serviceRole,
   } satisfies RealtimeSubscriber
   next()
@@ -71,6 +72,7 @@ function subscriberFor(req: Request, res: Response): RealtimeSubscriber {
     projectId: req.params.projectId,
     endUserId: ctx.endUserId ?? null,
     endUserRole: ctx.endUserRole ?? null,
+    endUserClaims: ctx.endUserClaims ?? null,
     serviceRole: !!ctx.apiKey?.serviceRole,
   }
 }
@@ -203,6 +205,7 @@ router.post('/:projectId/realtime/ticket', asyncRoute(v1AuthMiddleware), asyncRo
     keyId: ctx.apiKey?.id ?? null,
     endUserId: ctx.endUserId ?? null,
     endUserRole: ctx.endUserRole ?? null,
+    endUserClaims: ctx.endUserClaims ?? null,
     serviceRole: !!ctx.apiKey?.serviceRole,
   })
 

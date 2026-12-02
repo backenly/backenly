@@ -465,6 +465,91 @@ describe("the runtime's sessions routes", () => {
   })
 })
 
+/**
+ * Every door that runs a signed-in user's query hands SQL the session their
+ * token names, so a project's policy reading backenly_session_is_live() or
+ * backenly_jwt() decides alike on each: the /database routes, functions and
+ * realtime streams (lib/services/rls-session.ts), as the REST API already did.
+ * Before, only the REST API's token carried it, and a session-gated policy
+ * refused every other door's live session.
+ */
+describe('the session every door hands to SQL', () => {
+  let publicKey = ''
+
+  beforeAll(async () => {
+    const { hashApiKey } = await import('@/server/lib/end-user-identity')
+    const raw = `proj_live_${crypto.randomBytes(24).toString('hex')}`
+    await prisma.apiKey.create({
+      data: {
+        name: 'claims-suite', keyPrefix: raw.slice(0, 16), permissions: ['read', 'write'], capabilities: [],
+        userId: ownerId, projectId, keyType: 'public', serviceRole: false, keyHash: hashApiKey(raw),
+      },
+    })
+    publicKey = raw
+  })
+
+  afterAll(async () => {
+    await prisma.apiKey.deleteMany({ where: { projectId, name: 'claims-suite' } }).catch(() => {})
+  })
+
+  /** What SQL sees as this context's caller, read through the helpers. */
+  async function seen(context: { endUserId: string | null; endUserRole: string | null; endUserClaims?: any }) {
+    const { executeWithUserContext } = await import('@/lib/services/workspace-rls')
+    const [row] = await executeWithUserContext<{ live: boolean; session_id: string | null; email: string | null }>(
+      projectId,
+      context.endUserId ?? '',
+      false,
+      `SELECT "${schema}".backenly_session_is_live() AS live,
+              "${schema}".backenly_jwt()->>'session_id' AS session_id,
+              "${schema}".backenly_jwt()->>'email' AS email`,
+      [],
+      context.endUserRole ?? 'user',
+      context.endUserClaims ?? null,
+    )
+    return row
+  }
+
+  it("reach a /database query from the token the request carried, and end with the session", async () => {
+    const { v1ApiMiddleware } = await import('@/lib/api/v1/middleware')
+    const user = await newUser()
+    const request = new NextRequest(`https://backenly.test/api/v1/${projectId}/database/query`, {
+      headers: { 'x-api-key': publicKey, 'x-user-token': user.token, 'user-agent': 'claims-suite' },
+    })
+    const { context, response } = await v1ApiMiddleware(request, { projectId })
+    expect(response).toBeUndefined()
+    expect(context.endUserClaims).toMatchObject({ email: user.email, session: { session_id: claims(user.token).session_id } })
+    expect(await seen(context)).toEqual({ live: true, session_id: claims(user.token).session_id, email: user.email })
+
+    // Without them, SQL sees the user but no session: what every door but REST handed it before.
+    expect(await seen({ ...context, endUserClaims: null })).toMatchObject({ live: false, session_id: null })
+
+    // Signed out, the same claims are refused by the helper, as a policy would refuse them.
+    expect((await logout(user.token)).status).toBe(200)
+    expect((await seen(context)).live).toBe(false)
+  })
+
+  it('reach a realtime stream through its ticket, without the address a URL would log, and a ticket without a user carries none', async () => {
+    const { mintSseTicket, redeemSseTicket } = await import('@/lib/realtime/sse-ticket')
+    const { endUserSqlClaims } = await import('@/lib/services/rls-session')
+    const user = await newUser()
+    const session = { sub: user.id, session_id: claims(user.token).session_id, amr: claims(user.token).amr, aal: 'aal1' as const, auth_time: claims(user.token).auth_time }
+    const endUserClaims = endUserSqlClaims(claims(user.token), session)
+    const secret = await projectSecret()
+
+    const minted = await mintSseTicket(secret, { projectId, endUserId: user.id, endUserRole: 'user', endUserClaims })
+    const redeemed = await redeemSseTicket(projectId, secret, minted.ticket)
+    expect(redeemed.ok).toBe(true)
+    const subscriber = (redeemed as any).claims
+    expect(subscriber.endUserClaims).toEqual({ ...endUserClaims, email: null })
+    expect(JSON.stringify(jwt.decode(minted.ticket))).not.toContain(user.email)
+    expect(await seen(subscriber)).toEqual({ live: true, session_id: session.session_id, email: null })
+
+    const anonymous = await mintSseTicket(secret, { projectId, endUserClaims })
+    const anon = await redeemSseTicket(projectId, secret, anonymous.ticket)
+    expect((anon as any).claims.endUserClaims).toBeNull()
+  })
+})
+
 describe('blocking a user', () => {
   it('ends every session, and unblocking them brings none back', async () => {
     const user = await newUser()

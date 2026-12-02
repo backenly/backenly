@@ -154,8 +154,9 @@ export const CAPTURE_TRIGGER = 'backenly_webhook_capture'
 export const PLATFORM_OBJECTS = {
   // End users' sessions and the helpers that read them (lib/auth/end-user-sessions.ts,
   // ensureSessionsTable and ensureSessionHelpers) are made on a schema's first
-  // sign-in, outside any change, and kept by that code.
-  tables: ['_backenly_webhook_outbox', '_backenly_presence', '_sessions'],
+  // sign-in, outside any change, and kept by that code; so is the per-user time
+  // a sign-out everywhere ended their tokens from before sessions (revokeUserSessions).
+  tables: ['_backenly_webhook_outbox', '_backenly_presence', '_sessions', '_session_cutoffs'],
   triggers: [CAPTURE_TRIGGER, 'backenly_presence_notify'],
   functions: [
     'backenly_capture_webhook_event',

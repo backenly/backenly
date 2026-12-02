@@ -23,7 +23,7 @@
 import { prisma } from '@/lib/db'
 import { workspaceRawClient } from '@/lib/data-plane/regional'
 import { executeInWorkspaceSchema, queryWorkspaceSchema } from './workspaceDatabase'
-import { rlsSessionSql, rlsSessionParams } from './rls-session'
+import { rlsSessionSql, rlsSessionParams, type EndUserSqlClaims } from './rls-session'
 import {
   jwtClaimFunctionSql,
   claimExpr,
@@ -3171,6 +3171,11 @@ export async function removePermissionPolicy(
  * @param isServiceRole true for service-role API keys that bypass RLS entirely.
  * @param sql           The SQL query to execute.
  * @param values        Positional parameters for the SQL query.
+ * @param userRole      The end user's application role, from their verified token.
+ * @param endUser       The rest of what their verified token tells SQL: address,
+ *                      session and token times (lib/services/rls-session.ts), so a
+ *                      policy reads backenly_jwt() and backenly_session_is_live()
+ *                      alike here and through the REST API.
  */
 export async function executeWithUserContext<T = any>(
   projectId: string,
@@ -3178,7 +3183,8 @@ export async function executeWithUserContext<T = any>(
   isServiceRole: boolean,
   sql: string,
   values: unknown[] = [],
-  userRole: string = 'user'
+  userRole: string = 'user',
+  endUser: EndUserSqlClaims | null = null,
 ): Promise<T[]> {
   // The temporary DIAG_PROFILES_CALLER stack logger that lived here is removed:
   // it did its job. It identified the caller of the bare-placeholder `profiles`
@@ -3196,7 +3202,7 @@ export async function executeWithUserContext<T = any>(
   return db.$transaction(async (tx) => {
     await tx.$executeRawUnsafe(
       rlsSessionSql(),
-      ...rlsSessionParams({ userId, isServiceRole, userRole }),
+      ...rlsSessionParams({ userId, isServiceRole, userRole, ...(endUser ?? {}) }),
     )
     return tx.$queryRawUnsafe<T[]>(sql, ...values)
   })
