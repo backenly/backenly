@@ -13,8 +13,11 @@
  *   the catalog, not the metadata), and a table it creates gets the row
  *   security production would give it;
  *   the agent reads and seeds the branch;
+ *   a rule for a table only the branch has is refused on production, naming
+ *   the branch, and sent with that branchId it is staged on the branch;
  *   branch merge waits for a human, and approving it replays the logged
- *   statements onto production, closes the branch and drops its schema;
+ *   statements, then the staged rule, onto production, closes the branch and
+ *   drops its schema;
  *   a merge is refused when main changed a table the branch touched.
  *
  * Only PostgREST's schema registry is stubbed: it is a list in an external
@@ -48,8 +51,10 @@ import { dispatchTool } from '@/lib/ai/brain/tools'
 import { createBranch, mergeBranch, diffBranch, discardBranch } from '@/lib/branches/engine'
 import { branchSchemaName } from '@/lib/branches/diff'
 import { profileForBranchSchema } from '@/lib/postgrest/gateway'
-import { decideApproval } from '@/lib/mcp/approvals'
+import { decideApproval, listApprovals } from '@/lib/mcp/approvals'
 import { forgetProtection } from '@/lib/branches/protection'
+import { MERGE_CARRIES_STEPS } from '@/lib/branches/merge-request'
+import { stepDigest } from '@/lib/branches/staged-steps'
 
 let ownerId: string
 let projectId: string
@@ -329,32 +334,141 @@ describe('building on a branch', () => {
     expect(full.diff.addedTables.map((t: any) => t.tableName)).toEqual(['invoices'])
   }, 60_000)
 
+  // Production QA (2026-11-30): in both fresh builds the agent set its rules
+  // before the merge and set_rls answered "an EXISTS clause reads "admins",
+  // which is not a table in this project. Tables available: ." The table was on
+  // the branch. A rule without a branchId is set on production's tables; with
+  // the branch's id it is staged there and the merge carries it (field report P3).
+  const SUB = "backenly_jwt_claim('sub')"
+  const INVOICE_RULE = `user_id::text = ${SUB}`
+  const policiesIn = async (schema: string, table: string) =>
+    (await prisma.$queryRaw<Array<{ policyname: string }>>`
+      SELECT policyname FROM pg_policies WHERE schemaname = ${schema} AND tablename = ${table} ORDER BY policyname`)
+      .map((p) => p.policyname)
+  const mainPolicies = (table: string) => policiesIn(mainSchema, table)
+  const selectRuleOn = async (table: string) =>
+    (await prisma.$queryRaw<Array<{ qual: string | null }>>`
+      SELECT qual FROM pg_policies WHERE schemaname = ${mainSchema} AND tablename = ${table} AND policyname = 'backenly_custom_select'`)[0]?.qual ?? null
+
+  it('refuses a rule for a table only the branch has, naming the branch and the set_rls with its branchId', async () => {
+    const r = await call('set_rls', { tableName: 'invoices', select: INVOICE_RULE })
+    expect(r.body.ok).toBe(false)
+    expect(r.body.code).toBe('TABLE_ON_UNMERGED_BRANCH')
+    expect(r.body.error).toContain(`"invoices" is only on branch "add-invoices" (branchId ${branchId}), not on production yet`)
+    expect(r.body.error).toContain(`Send this set_rls call again with "branchId": "${branchId}"`)
+    expect(r.body.error).toContain('Or merge the branch first, then send this call again unchanged.')
+    expect(r.body.error).not.toContain('Tables available')
+    expect(await prisma.permissionPolicy.count({ where: { projectId, tableName: 'invoices' } })).toBe(0)
+  }, 60_000)
+
+  it('stages the same rule on the branch when it is sent with the branchId the refusal names', async () => {
+    const r = await call('set_rls', { tableName: 'invoices', select: INVOICE_RULE, branchId })
+    expect(r.status).toBe(200)
+    expect(r.body).toMatchObject({ ok: true, data: { onBranch: true, branch: { id: branchId }, staged: { seq: 1, kind: 'rls' } } })
+    expect(await policiesIn(branchSchema, 'invoices')).toContain('backenly_custom_select')
+    // Production still has no such table, and no record of a rule for one.
+    expect(await tableExists(mainSchema, 'invoices')).toBe(false)
+    expect(await prisma.permissionPolicy.count({ where: { projectId, tableName: 'invoices' } })).toBe(0)
+  }, 60_000)
+
+  it('refuses it the same way when an EXISTS in the rule reads the branch table, and changes no rule', async () => {
+    const before = await mainPolicies('orders')
+    const r = await call('set_rls', {
+      tableName: 'orders',
+      select: `EXISTS (SELECT 1 FROM invoices i WHERE i.user_id = orders.user_id AND i.user_id::text = ${SUB})`,
+    })
+    expect(r.body.ok).toBe(false)
+    expect(r.body.code).toBe('TABLE_ON_UNMERGED_BRANCH')
+    expect(r.body.error).toContain('No policy was applied to "orders". "invoices" is only on branch "add-invoices"')
+    expect(await mainPolicies('orders')).toEqual(before)
+  }, 60_000)
+
+  it('answers a rule for a table on neither production nor a branch as a table that does not exist', async () => {
+    const r = await call('add_rls', { tableName: 'ghosts', policy: 'owner_read_write' })
+    expect(r.body.ok).toBe(false)
+    expect(r.body.code).toBe('TABLE_NOT_FOUND')
+    expect(r.body.error).toContain('There is no table ghosts in this project, so add_rls cannot run. Nothing was changed.')
+  }, 60_000)
+
+  // backend_chat building on its own branch stages its rules there, so the one
+  // merge a person approves carries them: a rule for a table only the branch
+  // has, and a rule on a production table whose EXISTS reads one, alike. They
+  // used to be saved and run on production after the merge, unread.
+  it('stages a backend_chat rule whose EXISTS reads a table only its branch has on that branch, for the merge', async () => {
+    const staged: Array<{ tool: string; args: Record<string, unknown> }> = []
+    const notSaved = () => {
+      throw new Error('a rule is staged on the branch, never saved for after the merge')
+    }
+    const buildBranch = {
+      current: null,
+      onlyOnBranch: notSaved,
+      defer: notSaved,
+      stage: async (tool: string, args: Record<string, unknown>) => {
+        staged.push({ tool, args })
+        return { ok: true, summary: 'Staged on the branch.', data: {} }
+      },
+    }
+    const before = await mainPolicies('orders')
+    const args = { tableName: 'orders', select: `EXISTS (SELECT 1 FROM invoices i WHERE i.user_id = orders.user_id AND i.user_id::text = ${SUB})` }
+    const r = await dispatchTool(
+      'set_rls',
+      args,
+      { projectId, userId: ownerId, agentSurface: true, buildBranch: buildBranch as any, createdThisTurn: new Set<string>() },
+    )
+    expect(r).toMatchObject({ ok: true, summary: 'Staged on the branch.' })
+    expect(staged).toEqual([{ tool: 'set_rls', args }])
+    expect(await mainPolicies('orders')).toEqual(before)
+  }, 60_000)
+
   it('parks an agent merge for a human, changing nothing yet', async () => {
     const r = await call('branch', { action: 'merge', branchId })
     expect(r.body.ok).toBe(true)
     expect(r.body.status).toBe('awaiting_approval')
+    expect(r.body.summary).toContain('2 statement(s), then 1 staged row-security step(s) will reach production')
     const approval = await prisma.agentApprovalRequest.findUnique({ where: { id: r.body.approval.id } })
     expect(approval?.tool).toBe('merge_branch')
-    // The exact statements the human reads are frozen into the request: the
-    // replay refuses MERGE_STALE if the log changes after approval.
+    const statements = [
+      'CREATE TABLE invoices (amount integer NOT NULL, user_id uuid)',
+      'ALTER TABLE orders ADD COLUMN note text',
+    ]
+    // The exact statements and staged rule the human reads are frozen into the
+    // request: the replay refuses MERGE_STALE if either changes after approval.
+    // A staged rule rides this merge, so the statements are marked first, and a
+    // server that replays statements alone refuses it as stale.
     expect(approval?.toolArgs).toEqual({
       branchId,
-      approvedMigrations: [
-        'CREATE TABLE invoices (amount integer NOT NULL, user_id uuid)',
-        'ALTER TABLE orders ADD COLUMN note text',
-      ],
+      approvedMigrations: [MERGE_CARRIES_STEPS, ...statements],
+      approvedSteps: [stepDigest('set_rls', { tableName: 'invoices', select: INVOICE_RULE })],
     })
+    // The mark is the replay's own: the agent and the person are shown the
+    // statements and the rule, never the mark as a statement that runs.
+    expect(r.body.data.migrations).toEqual(statements)
+    const shown = (await listApprovals(projectId)).find((a) => a.id === r.body.approval.id)!
+    expect(shown.card!.lines).toEqual([...statements, `row security on invoices, SELECT: USING (${INVOICE_RULE})`])
+    expect(shown.message).not.toContain(MERGE_CARRIES_STEPS)
     expect(approval?.message).toContain('CREATE TABLE invoices')
+    expect(approval?.message).toContain(`row security on invoices, SELECT: USING (${INVOICE_RULE})`)
     expect(await tableExists(mainSchema, 'invoices')).toBe(false)
 
-    // Approving replays the branch onto production.
+    // Approving replays the branch onto production: the statements, then the rule.
     const decided = await decideApproval({ projectId, approvalId: r.body.approval.id, approverUserId: ownerId, decision: 'approve' })
     expect({ status: decided.status, summary: decided.resultSummary }).toEqual({ status: 'executed', summary: expect.any(String) })
+    expect(decided.resultSummary).not.toContain(MERGE_CARRIES_STEPS)
+    // History lists what ran: the statements, then the rule, and no mark.
+    const merged = await prisma.backendChange.findFirstOrThrow({
+      where: { projectId, title: { startsWith: 'Merge branch "add-invoices"' } },
+      orderBy: { seq: 'desc' },
+    })
+    expect((merged.steps as any[]).map((s) => s.statement)).toEqual([
+      ...statements,
+      'row security on invoices (SELECT)',
+    ])
 
     expect(await columns(mainSchema, 'invoices')).toEqual(
       expect.arrayContaining(['id', 'createdAt', 'updatedAt', 'deleted_at', 'amount', 'user_id']),
     )
     expect(await columns(mainSchema, 'orders')).toContain('note')
+    expect(await mainPolicies('invoices')).toContain('backenly_custom_select')
     // Production got the kernel's metadata, as a direct migration would give it.
     expect(await prisma.table.count({ where: { projectId, name: 'invoices' } })).toBe(1)
 
@@ -368,6 +482,17 @@ describe('building on a branch', () => {
     expect(r.body.ok).toBe(false)
     expect(r.body.code).toBe('BRANCH_NOT_FOUND')
   }, 60_000)
+
+  it('puts a rule sent without a branch, once the table is on production, to a person: this production is protected', async () => {
+    const narrower = `${INVOICE_RULE} AND amount >= 0`
+    const r = await call('set_rls', { tableName: 'invoices', select: narrower })
+    expect(r.body).toMatchObject({ ok: true, status: 'awaiting_approval', approval: { status: 'pending' } })
+    expect(await selectRuleOn('invoices')).not.toContain('amount')
+
+    const decided = await decideApproval({ projectId, approvalId: r.body.approval.id, approverUserId: ownerId, decision: 'approve' })
+    expect(decided.status).toBe('executed')
+    expect(await selectRuleOn('invoices')).toContain('amount')
+  }, 120_000)
 
   it('lets the same branch name be used again once merged', async () => {
     const again = await createBranch(projectId, ownerId, 'add-invoices')

@@ -12,7 +12,8 @@
  * with their state (● ran fine, ○ never run, ‖ Off, ✕ Failed) and their
  * trigger in words, failed first; a function is its own URL (`?fn=<name>`,
  * what Monitoring and Integrations link to) with Runs and Code; Secrets
- * (`?view=secrets`, decision 3) are the values its code reads as ctx.env.NAME.
+ * (`?view=secrets`, decision 3) are the values its code reads, as
+ * process.env.NAME in an HTTP function and ctx.env.NAME in any other.
  *
  * The screen never says what the server has not: a failed read is an error
  * row (never "No functions yet"), turning a function off or deleting it waits

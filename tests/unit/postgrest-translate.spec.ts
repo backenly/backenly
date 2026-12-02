@@ -464,6 +464,48 @@ describe('toApiError — which errors are about the values sent', () => {
 })
 
 /**
+ * Production QA (2026-11-30, was #16): a v1 insert with a column the table does
+ * not have answered 400 "Request could not be completed", while the same insert
+ * on /api/v2 said "Could not find the 'email' column of 'admins'". PostgREST
+ * refuses it as PGRST204, which toApiError did not know, so v1 never said which
+ * column. It is answered as PostgreSQL's 42703 is, in /database/insert's words.
+ */
+describe('toApiError — a column the table does not have (PGRST204)', () => {
+  const upstream = { code: 'PGRST204', details: null, hint: null, message: "Could not find the 'email' column of 'admins' in the schema cache" }
+
+  it('names the column and the table, as a validation error', () => {
+    expect(toApiError(400, upstream, 'admins')).toEqual({
+      status: 400,
+      body: {
+        error: 'Column "email" does not exist on "admins".',
+        code: 'VALIDATION_ERROR',
+        hint: 'Send only columns the table has, written exactly as they were created. If the column was added a moment ago, send the request again.',
+      },
+    })
+  })
+
+  it('reads the table out of the message when it is not given, without a schema in front of it', () => {
+    expect(toApiError(400, upstream).body.error).toBe('Column "email" does not exist on "admins".')
+    const qualified = { ...upstream, message: "Could not find the 'email' column of 'workspace_9f2c.admins' in the schema cache" }
+    const body = JSON.stringify(toApiError(400, qualified).body)
+    expect(body).toContain('Column \\"email\\" does not exist on \\"admins\\".')
+    expect(body).not.toMatch(/workspace_/)
+  })
+
+  it('still says what kind of mistake it is when the message is not in the form it knows', () => {
+    expect(toApiError(400, { code: 'PGRST204', message: 'something else' }, 'admins').body).toMatchObject({
+      error: 'A column this request names does not exist on "admins".',
+      code: 'VALIDATION_ERROR',
+    })
+    expect(toApiError(400, { code: 'PGRST204' }).body.error).toBe('A column this request names does not exist.')
+  })
+
+  it('never answers "Request could not be completed" for it', () => {
+    expect(toApiError(400, upstream, 'admins').body.error).not.toBe('Request could not be completed')
+  })
+})
+
+/**
  * Production QA (2026-11-09): a 20,000-row batch to /api/v2 came back
  * `400 REQUEST_FAILED, "Request could not be completed"`, and the reason was
  * only in the runtime's log. stripUpstreamError forwarded a short list of
@@ -489,6 +531,43 @@ describe('stripUpstreamError — errors about the request the caller made', () =
   it('keeps the project’s own RAISE EXCEPTION text', () => {
     const out = forwarded(400, { code: 'P0001', message: 'Orders over 500 need approval' })
     expect(out.body).toMatchObject({ code: 'P0001', message: 'Orders over 500 need approval' })
+  })
+
+  // Production QA, 2026-11-27: a table that does not exist answered 404
+  // "Request could not be completed" on v2.
+  it('says which table does not exist, in PostgREST’s shape and under its code', () => {
+    const upstream = {
+      code: 'PGRST205',
+      details: null,
+      hint: "Perhaps you meant the table 'workspace_9f2c.admins'",
+      message: "Could not find the table 'workspace_9f2c.prodcuts' in the schema cache",
+    }
+    // The handler passes the table the request named.
+    expect(stripUpstreamError(404, upstream, 'prodcuts')).toEqual({
+      status: 404,
+      body: {
+        code: 'PGRST205',
+        message: 'Could not find the table "prodcuts" in this project.',
+        details: null,
+        hint: 'Check the name: it is written exactly as the table was created. If the table was created a moment ago, send the request again.',
+      },
+    })
+    // Without it, the name is read back out of PostgREST's message, without the schema.
+    expect(forwarded(404, upstream).body.message).toBe('Could not find the table "prodcuts" in this project.')
+    expect(forwarded(404, { code: 'PGRST205' }).body.message).toBe('Could not find the table this request names in this project.')
+  })
+
+  it('passes on neither the schema’s name nor the other table PostgREST suggests', () => {
+    const out = JSON.stringify(
+      stripUpstreamError(404, {
+        code: 'PGRST205',
+        hint: "Perhaps you meant the table 'workspace_9f2c.admins'",
+        message: "Could not find the table 'workspace_9f2c.prodcuts' in the schema cache",
+      }, 'prodcuts'),
+    )
+    expect(out).not.toMatch(/workspace_/)
+    expect(out).not.toMatch(/admins/)
+    expect(out).not.toMatch(/Perhaps you meant/)
   })
 
   it('still hides the schema list and anything it does not recognise', () => {

@@ -45,7 +45,6 @@ export const ROUTES = {
   contact: '/contact',
   supportEmail: 'support@backenly.com',
   founder: 'https://calendly.com/adarsh-c-jose/30min',
-  x: 'https://x.com/Backenly',
   linkedin: 'https://www.linkedin.com/company/117034579',
   // The flagship open-source platform repo. Must be public for this link to
   // resolve for anonymous visitors. The navbar links to it with a bare icon:
@@ -792,15 +791,6 @@ export function SiteFooter({ lit = false }: { lit?: boolean } = {}) {
                   <Icon icon="ri:discord-fill" width={17} />
                 </a>
               )}
-              <a
-                href={ROUTES.x}
-                target="_blank"
-                rel="noopener noreferrer"
-                aria-label="Backenly on X"
-                className="transition-colors hover:text-white"
-              >
-                <Icon icon="ri:twitter-x-line" width={17} />
-              </a>
               <a
                 href={ROUTES.linkedin}
                 target="_blank"

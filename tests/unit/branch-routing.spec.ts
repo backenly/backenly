@@ -33,12 +33,52 @@ describe('branch schema names fit PostgreSQL', () => {
     expect(branchSchemaName(projectId, 'add-payments')).toBe(`${prefix}add_payments`)
   })
 
-  it.each(Array.from({ length: 30 }, (_, i) => i + 2))('bounds every accepted name length, including %i characters', (length) => {
+  it.each(Array.from({ length: 99 }, (_, i) => i + 2))('bounds every accepted name length, including %i characters', (length) => {
     const name = 'a'.repeat(length)
     expect(validateBranchName(name)).toBeNull()
     const schema = branchSchemaName(projectId, name)
     expect(Buffer.byteLength(schema, 'utf8')).toBeLessThanOrEqual(63)
     expect(profileForBranchSchema(projectId, schema)).toBe(schema)
+  })
+
+  // Production, 2026-12-01: a team's feature/owner-availability-blocks was
+  // refused ("2-31 chars: letters, numbers, _ or -") and renamed by hand.
+  it.each([
+    'feature/owner-availability-blocks',
+    'release/v1.2',
+    'fix/booking_auth-401',
+    'Feature/Owner-Blocks',
+    '2026-12-hotfix',
+    `team/${'a'.repeat(95)}`,
+  ])('takes git-style branch names, whose schema fits PostgreSQL and is served: %s', (name) => {
+    expect(validateBranchName(name)).toBeNull()
+    const schema = branchSchemaName(projectId, name)
+    expect(Buffer.byteLength(schema, 'utf8')).toBeLessThanOrEqual(63)
+    expect(profileForBranchSchema(projectId, schema)).toBe(schema)
+  })
+
+  it.each([
+    { name: 'a', why: /2 to 100/ },
+    { name: 'a'.repeat(101), why: /2 to 100/ },
+    { name: '/feature', why: /start with a letter or number/ },
+    { name: '-feature', why: /start with a letter or number/ },
+    { name: 'feature x', why: /use letters, numbers/ },
+    { name: 'feat@{x', why: /use letters, numbers/ },
+    { name: 'feature//x', why: /git's own rules/ },
+    { name: 'feature/../x', why: /git's own rules/ },
+    { name: 'feature/.x', why: /git's own rules/ },
+    { name: 'feature/', why: /git's own rules/ },
+    { name: 'feature.', why: /git's own rules/ },
+    { name: 'feature.lock', why: /git's own rules/ },
+  ])('refuses $name as git does, saying why', ({ name, why }) => {
+    expect(validateBranchName(name)).toMatch(why)
+  })
+
+  it('never writes a name with / or . into an identifier, so it shares no schema with its dashed spelling', () => {
+    expect(branchSchemaName(projectId, 'feature/x')).not.toBe(branchSchemaName(projectId, 'feature-x'))
+    expect(branchSchemaName(projectId, 'feature/x')).not.toBe(branchSchemaName(projectId, 'feature_x'))
+    expect(branchSchemaName(projectId, 'v1.2')).not.toBe(branchSchemaName(projectId, 'v1-2'))
+    expect(branchSchemaName(projectId, 'feature/x')).toMatch(new RegExp(`^${prefix}b[0-9a-f]{12}$`))
   })
 
   it('bounds release-preview and is deterministic after normalization', () => {

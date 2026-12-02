@@ -27,10 +27,12 @@ export const organizationNode = {
   foundingDate: '2024',
   email: 'support@backenly.com',
   // Profiles that are Backenly's own, so a search engine can tie them to this
-  // site. Directory listings and the Discord invite are not identities.
+  // site. Directory listings and the Discord invite are not identities. The X
+  // account is gone (x.com/Backenly answers 404, checked 2026-11-30); add it
+  // back only once the handle is Backenly's again.
   sameAs: [
     'https://github.com/backenly',
-    'https://x.com/Backenly',
+    'https://www.npmjs.com/org/backenly',
     'https://www.linkedin.com/company/117034579',
   ],
 }
@@ -54,7 +56,7 @@ export const softwareNode = {
   applicationCategory: 'DeveloperApplication',
   operatingSystem: 'Web',
   description:
-    'The autonomous backend for AI coding agents. Agents build PostgreSQL schemas, REST APIs, auth, storage, realtime and functions over MCP. Each change is checkpointed and verified, every change is one entry in a History that restores it alone or back to a point without rewinding the app\'s data, and destructive operations wait for a person\'s approval. An autonomy loop checks running projects every minute and applies on its own only fixes it can verify and undo. Self-host under Apache-2.0 or use Backenly Cloud.',
+    'The autonomous backend for AI coding agents. Agents build PostgreSQL schemas, REST APIs, auth, storage, realtime and functions over MCP. Each change is checkpointed and verified, every change is one entry in a History that restores it alone or back to a point without rewinding the app\'s data, and destructive operations wait for a person\'s approval. An autonomy loop checks running projects every minute and applies on its own only fixes it can verify and roll back. Self-host under Apache-2.0 or use Backenly Cloud.',
   license: 'https://www.apache.org/licenses/LICENSE-2.0',
   isAccessibleForFree: true,
   publisher: { '@id': ORGANIZATION_ID },
@@ -87,7 +89,7 @@ export const softwareNode = {
     'Event triggers, cron schedules, and webhooks',
     'Row-level security and permissions',
     'Governed schema changes: checkpoint, verification against the live database, approval for destructive operations',
-    'Monitoring every minute, with automatic fixes limited to ones it can verify and undo',
+    'Monitoring every minute, with automatic fixes limited to ones it can verify and roll back',
     'Database branches, teams, and organizations',
     'Direct Postgres connection strings and pg_dump export',
     'Open source under Apache-2.0 with free self-hosting (MIT SDK, CLI, and MCP server)',

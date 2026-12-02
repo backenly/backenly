@@ -72,6 +72,7 @@ describeOss('the back office is absent', () => {
   it.each([
     'prisma/seed-billing.ts',
     'components/app/AmplitudeAnalytics.tsx',
+    'components/app/MixpanelAnalytics.tsx',
     'app/api/users/route.ts',
     'app/api/cron/grace-check/route.ts',
     'app/api/cron/process-grace-periods/route.ts',

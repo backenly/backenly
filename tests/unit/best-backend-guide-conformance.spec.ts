@@ -22,6 +22,7 @@
 import fs from 'fs'
 import path from 'path'
 import { buildCatalog } from '@/lib/mcp/catalog'
+import { loneTableDrop, MigrationParseError, parseMigration } from '@/lib/mcp/migration-parser'
 import { COMPARISON_SLUGS } from '@/app/comparisons/data'
 import { FAQ as MCP_FAQ } from '@/app/mcp/data'
 import {
@@ -29,10 +30,12 @@ import {
   ALTERNATIVES,
   COMPARISON,
   CRITERIA,
+  DESCRIPTION,
   NOTES,
   OPTIONS,
   READ_NEXT,
   SOURCES,
+  TITLE,
   type Claim,
   type CriterionId,
   type OptionId,
@@ -139,6 +142,31 @@ describe('Backenly’s claims match this repository', () => {
     expect(MCP_FAQ.find((f) => /existing PostgreSQL/.test(f.q))!.a).toMatch(/^No\. The server operates a Backenly project/)
   })
 
+  it('describe a drop sent to apply_migration as the parser and the MCP route treat it', () => {
+    const refusal = (sql: string) => {
+      try {
+        parseMigration(sql)
+      } catch (e) {
+        return (e as MigrationParseError).code
+      }
+      return 'parsed'
+    }
+    // A DROP TABLE on its own is queued for a person by the MCP route, with no model in between.
+    expect(loneTableDrop('DROP TABLE reviews')).toEqual({ tableName: 'reviews', ifExists: false })
+    expect(read('app/api/mcp/tool/route.ts')).toContain('if (asked.drop) return withCors(await parkTableDrop(')
+    // A dropped column is held for a person before production runs it.
+    expect(parseMigration('ALTER TABLE reviews DROP COLUMN body').map((p) => p.tool)).toEqual(['drop_column'])
+    expect(read('lib/mcp/apply-migration.ts')).toMatch(/REVIEWED_BEFORE_PRODUCTION = new Set\(\[[^\]]*'drop_column'/)
+    // TRUNCATE, and a DROP TABLE among other statements, are refused.
+    for (const sql of ['TRUNCATE reviews', 'CREATE TABLE t (x text); DROP TABLE reviews']) {
+      expect([sql, loneTableDrop(sql), refusal(sql)]).toEqual([sql, null, 'DESTRUCTIVE_REFUSED'])
+    }
+    expect(backenly('destructive')).toContain('a `DROP TABLE` sent on its own, or a dropped column, waits for a person')
+    expect(backenly('destructive')).toContain(
+      '`TRUNCATE` or a `DROP TABLE` inside a larger migration is refused with `DESTRUCTIVE_REFUSED`',
+    )
+  })
+
   it('say destructive actions wait for a person, and ordinary row writes do not', () => {
     const answer = MCP_FAQ.find((f) => /drop a table/.test(f.q))!.a
     expect(answer).toContain('wait for a person')
@@ -168,7 +196,8 @@ describe('Backenly’s claims match this repository', () => {
 
   it('state the free plan and restore-point retention the pricing page states', () => {
     // The pricing page keeps a number and its unit together with a no-break space.
-    const pricing = read('app/pricing/page.tsx').replace(/\u00a0/g, ' ')
+    // The page renders its plans, comparison and questions from app/pricing/data.ts.
+    const pricing = (read('app/pricing/page.tsx') + read('app/pricing/data.ts')).replace(/\u00a0/g, ' ')
     expect(pricing).toContain("{ text: '1 live project' }")
     expect(pricing).toContain("{ text: '512 MB Postgres database' }")
     expect(pricing).toContain('No credit card.')
@@ -192,6 +221,25 @@ describe('Backenly’s claims match this repository', () => {
     expect(text).not.toMatch(/(all|every) destructive (operation|action|call)s? (is|are) (impossible|blocked|refused)/i)
     // Restores are described as they are, never by a list of what they leave out.
     expect(text).not.toMatch(/\b(only|just) (covers? )?(the )?(database|schema)\b|not (in|covered by) (the |a )?(checkpoint|restore point)/i)
+  })
+})
+
+describe('the guide’s wording', () => {
+  it('says “roll back” or “restore”, never “undo”', () => {
+    // Backenly's copy names the action rollback; a vendor's "can't undo" is restated as "cannot be reversed".
+    const words = [
+      TITLE,
+      DESCRIPTION,
+      ...CRITERIA.flatMap((c) => [c.title, c.why]),
+      ...ALL.map((c) => c.text),
+      ...ALTERNATIVES.map((a) => a.when),
+      ...READ_NEXT.flatMap((r) => [r.title, r.body]),
+      // The words around the tables, which the page and its Markdown copy both render.
+      read('app/guides/best-backend-for-claude-code/content.ts'),
+      read('app/guides/best-backend-for-claude-code/page.tsx'),
+      read('app/guides/best-backend-for-claude-code/markdown.ts'),
+    ].join('\n')
+    expect(words).not.toMatch(/\bundo(ne|ing|s)?\b/i)
   })
 })
 

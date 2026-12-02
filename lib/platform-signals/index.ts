@@ -26,6 +26,7 @@ import {
   verifySignupChallenge as cloudVerifySignupChallenge,
   onSignupCompleted as cloudOnSignupCompleted,
   runScheduledBackOfficeMaintenance as cloudRunBackOfficeMaintenance,
+  runFrequentBackOfficeMaintenance as cloudRunFrequentBackOfficeMaintenance,
 } from '@cloud/platform-signals'
 import { currentEdition } from '@/lib/edition'
 import type {
@@ -83,6 +84,22 @@ export async function runScheduledBackOfficeMaintenance(): Promise<void> {
     await cloudRunBackOfficeMaintenance()
   } catch (err: any) {
     console.error('[BackOfficeMaintenance] Error:', err?.message)
+  }
+}
+
+/**
+ * Run the back office that cannot wait a day, if there is any.
+ *
+ * The public scheduler calls this every ten minutes, in the home region only.
+ * As with the daily pass, it decides WHEN and the private half decides what
+ * runs; in single-tenant nothing does. Never throws, for the same reason.
+ */
+export async function runFrequentBackOfficeMaintenance(): Promise<void> {
+  if (currentEdition() === 'single-tenant') return
+  try {
+    await cloudRunFrequentBackOfficeMaintenance()
+  } catch (err: any) {
+    console.error('[BackOfficeMaintenance] Frequent pass error:', err?.message)
   }
 }
 

@@ -199,3 +199,26 @@ export const FAQ: { q: string; a: string }[] = [
     a: 'Yes. The free plan is permanent and includes one project, with the same self-healing as the paid plans. Rebuild one non-critical part of your schema on it and see whether the workflow suits you.',
   },
 ]
+
+/** The page's headings and short lines, shared with its Markdown copy (./markdown.ts). */
+export const ALTERNATIVES_PAGE = {
+  title: 'Choosing a backend platform',
+  lede: 'Six questions to ask any platform, this one included, and when to stay where you are.',
+  criteria: {
+    title: 'Six questions to ask any platform',
+    body: "Each one with Backenly's own answer, so you can hold it to the same standard.",
+  },
+  notFit: {
+    title: 'Where Backenly does not fit',
+    body: 'If one of these applies, that settles it.',
+    notFor: 'Not built for',
+    doNotSwitch: 'Do not switch if',
+  },
+  switching: {
+    title: 'What switching costs',
+    body: 'Most of it is your work.',
+    link: { href: '/comparisons/backenly-vs-supabase', label: 'Moving from Supabase, in detail' },
+  },
+  faq: { title: 'Questions about switching', close: 'Anything else, ask the people who built it.' },
+  compare: 'Compare against a specific platform',
+} as const

@@ -14,7 +14,7 @@ import { recordUsageMetrics } from '@/lib/platform-signals'
 import { noteEndUserActivity } from '@/lib/quota/kernel'
 import { isPlatformProbe } from '@/lib/security/platform-probe'
 import { getPlatformControls, recordSecurityEvent } from '@/lib/platform-controls'
-import { PAUSED_CODE, pausedDetails, pausedMessage } from '@/lib/projects/serving-state'
+import { pausedAnswer, pausedDetails, pausedMessage } from '@/lib/projects/serving-state'
 import { touchProjectActivity } from '@/lib/projects/activity'
 import jwt from 'jsonwebtoken'
 import { resolveJwtSecret } from '@/lib/services/jwtSecretManager'
@@ -31,7 +31,16 @@ import { endUserBearerToken } from '@/lib/security/end-user-bearer'
 
 import { INTERNAL_DOMAINS, isInternalOrigin } from '@/lib/security/internal-origin'
 import { answersFromCopy, authorizingProject } from '@/lib/auth-projection/read'
-import { mayCreateByUploading, mayUpload, missingBucketRefusal, serverOnlyRefusal } from '@/lib/storage/upload-access'
+import {
+  listMissingRefusal,
+  listedRule,
+  mayCreateByUploading,
+  missingBucketRefusal,
+  notListedRefusal,
+  serverOnlyRefusal,
+  uploadDecision,
+} from '@/lib/storage/upload-access'
+import { isListedUploader, type ListAnswer } from '@/lib/storage/upload-list'
 
 // Re-exported for existing importers; canonical home is lib/security/internal-origin.ts
 // (framework-free so the Express runtime can share it).
@@ -283,12 +292,13 @@ export async function v1ApiMiddleware(
   // from the row this middleware already loaded. Reached directly only when a
   // request bypasses the runtime; in production the gate refuses it first.
   if (project.pausedAt) {
+    const paused = pausedAnswer(project.pauseReason)
     return {
       context: {} as V1ApiContext,
       response: createErrorResponse(
-        PAUSED_CODE,
+        paused.code,
         pausedMessage(project.pauseReason),
-        503,
+        paused.status,
         pausedDetails(projectId, { pausedAt: project.pausedAt, reason: project.pauseReason }),
       ),
     }
@@ -495,8 +505,10 @@ export async function v1ApiMiddleware(
           // Token invalid or signed with wrong key — payload stays null
         }
       }
-      // Accept only project-scoped tokens issued for THIS project
-      if (payload?.projectId === projectId && payload.userId) {
+      // Accept only project-scoped sessions issued for THIS project: never a
+      // realtime ticket or other typed token, which only the door it was
+      // minted for redeems (lib/realtime/sse-ticket.ts).
+      if (payload?.projectId === projectId && payload.userId && payload.typ === undefined) {
         // The blacklist and the users table are in the project's database, in
         // its region. Resolved before the fail-open checks below, which accept
         // a token whose status cannot be read: for a region this process cannot
@@ -719,20 +731,50 @@ export function requireStorageWriter(context: V1ApiContext): NextResponse | null
 
 /**
  * Whether the bucket takes this upload (lib/storage/upload-access.ts): a
- * service-role key may upload into any bucket, a signed-in end user only into
- * one whose uploads are signed_in. Asked after requireStorageWriter, once the
- * bucket is known, and again at every later step of an upload, so the
- * bucket's rule as it is now decides.
+ * service-role key may upload into any bucket; a signed-in end user into one
+ * whose uploads are signed_in, and into one whose uploads name a list when the
+ * list has a row for them (lib/storage/upload-list.ts). Asked after
+ * requireStorageWriter, once the bucket is known, and again at every later
+ * step of an upload, so the bucket's rule and its list as they are now decide.
  */
-export function requireUploadRule(
-  context: { apiKey: { serviceRole?: boolean | null } },
+export async function requireUploadRule(
+  context: { projectId: string; endUserId?: string | null; apiKey: { serviceRole?: boolean | null } },
   bucket: { name: string; uploadPolicy?: string | null },
-): NextResponse | null {
-  if (mayUpload(bucket.uploadPolicy, context.apiKey)) return null
-  return createErrorResponse('UPLOADS_SERVER_ONLY', serverOnlyRefusal(bucket.name), 403, {
-    bucket: bucket.name,
-    uploads: 'server_only',
-  })
+): Promise<NextResponse | null> {
+  const decision = uploadDecision(bucket.uploadPolicy, context.apiKey)
+  if (decision.may === true) return null
+  if (decision.may === false) {
+    return createErrorResponse('UPLOADS_SERVER_ONLY', serverOnlyRefusal(bucket.name), 403, {
+      bucket: bucket.name,
+      uploads: 'server_only',
+    })
+  }
+
+  const { list } = decision
+  const details = { bucket: bucket.name, uploads: listedRule(list) }
+  // requireStorageWriter lets in a service-role key or a signed-in user, and
+  // the key was answered above. With no user to look up, nobody is listed.
+  if (!context.endUserId) {
+    return createErrorResponse('UPLOADS_LISTED_ONLY', notListedRefusal(bucket.name, list), 403, details)
+  }
+  let answer: ListAnswer
+  try {
+    answer = await isListedUploader(context.projectId, list, context.endUserId)
+  } catch (err: any) {
+    // Not decided either way: the list could not be read just now. Refused as
+    // something to try again, never let through.
+    console.warn(`[storage] Could not read the upload list of bucket ${bucket.name}:`, err?.message)
+    return createErrorResponse(
+      ErrorCodes.SERVICE_UNAVAILABLE,
+      `Could not check who may upload into "${bucket.name}" just now, so nothing was uploaded. Try again.`,
+      503,
+      details,
+    )
+  }
+  if (answer === 'listed') return null
+  return answer === 'list_missing'
+    ? createErrorResponse('UPLOADS_LIST_MISSING', listMissingRefusal(bucket.name, list), 403, details)
+    : createErrorResponse('UPLOADS_LISTED_ONLY', notListedRefusal(bucket.name, list), 403, details)
 }
 
 /**

@@ -77,7 +77,7 @@ export const DOMAIN_TOOLS: DomainTool[] = [
       unblock_user: { tool: 'unblock_end_user', gloss: 'let a blocked user sign in again' },
       enable_teams: { tool: 'enable_teams', gloss: 'organizations with members and roles' },
       email_settings: { tool: 'get_auth_email_settings', gloss: 'how verification and password-reset emails are sent, whether the last test worked, the templates, and the sign-in email policy' },
-      set_email_policy: { tool: 'set_auth_email_policy', gloss: 'the app name and URL auth emails link to, whether sign-in requires a verified email (needs a working sender first), and whether magic links are on' },
+      set_email_policy: { tool: 'set_auth_email_policy', gloss: 'the app name and URL auth emails link to, whether sign-in requires a verified email (needs a working sender first), and whether magic links are on (off until turned on; needs the app URL)' },
       set_smtp: { tool: 'set_auth_smtp', gloss: 'the SMTP server auth emails are sent through (the password is stored encrypted and never returned)' },
       test_smtp: { tool: 'test_auth_smtp', gloss: 'send one real test email and record whether it arrived at the server' },
       remove_smtp: { tool: 'remove_auth_smtp', gloss: 'remove the SMTP settings' },
@@ -98,12 +98,12 @@ export const DOMAIN_TOOLS: DomainTool[] = [
     actions: {
       create_bucket: {
         tool: 'create_bucket',
-        gloss: 'a new bucket, private unless isPublic; only your server uploads into it unless uploads is signed_in',
+        gloss: 'a new bucket, private unless isPublic; only your server uploads into it unless uploads is signed_in or listed:<table>.<column>',
         brief: 'private unless isPublic; uploads default to server_only',
       },
       set_public: { tool: 'set_bucket_public', gloss: 'make a bucket public or private (shorthand for the public_read / private policies)' },
       set_policy: { tool: 'set_bucket_policy', gloss: 'set the enforced access policy: public_read, cdn_cacheable, private or owner_only' },
-      set_uploads: { tool: 'set_bucket_uploads', gloss: 'who may upload into a bucket: signed_in (any signed-in user of the app) or server_only (only your server, with a service-role key)' },
+      set_uploads: { tool: 'set_bucket_uploads', gloss: 'who may upload into a bucket: signed_in (any signed-in user of the app), listed:<table>.<column> (only the users with a row in that table, such as listed:admins.user_id) or server_only (only your server, with a service-role key)' },
       list_buckets: { tool: 'list_buckets', gloss: 'every bucket with its visibility and who may upload' },
       list_files: { tool: 'list_files', gloss: 'the files in one bucket' },
       signed_url: { tool: 'generate_signed_url', gloss: 'a time-limited download link for one file' },
@@ -112,7 +112,7 @@ export const DOMAIN_TOOLS: DomainTool[] = [
     },
     argText: {
       bucketName: 'The bucket.', path: 'The file\'s path in the bucket.',
-      uploads: 'signed_in: any signed-in app user. server_only: your server only (service-role key).',
+      uploads: 'signed_in: any signed-in app user. listed:<table>.<column>: only signed-in users with a row in that table, their id in that column (listed:admins.user_id). server_only: your server only (service-role key).',
     },
   },
   {
@@ -123,7 +123,7 @@ export const DOMAIN_TOOLS: DomainTool[] = [
       '(draws AI credits); deploy_code stores code you wrote, exactly as written.',
     actions: {
       create: { tool: 'generate_function', gloss: 'a function from a plain-English spec, fired by sign-up, a table event, HTTP or manually' },
-      deploy_code: { tool: 'deploy_function_code', gloss: 'your own source: a route module for trigger http, a ctx sandbox body for every other trigger; replaces the code of a function with the same name', brief: 'replaces a function with the same name' },
+      deploy_code: { tool: 'deploy_function_code', gloss: 'your own source: a route module for trigger http, a ctx sandbox body for every other trigger; replaces the code of a function with the same name; with branchId, checked and staged for that preview branch\'s merge instead of deployed', brief: 'replaces a function with the same name' },
       list: { tool: 'list_ai_functions', gloss: 'every function with its trigger and on/off state' },
       get: { tool: 'get_ai_function', gloss: 'one function in full: its code, trigger, endpoint, state and last error' },
       invoke: { tool: 'invoke_ai_function', gloss: 'run it once now and get its answer, return value and log lines; a failure is reported, never auto-repaired' },
@@ -143,6 +143,7 @@ export const DOMAIN_TOOLS: DomainTool[] = [
       code: 'A route module for trigger "http" (helpers from @backenly/functions, answers with Response.json), a sandbox body for any other.',
       columns: 'on_update: run only when one of these changes.',
       schedule: '"every 15 minutes" or 5-field cron.',
+      branchId: 'A preview branch id: check the code and stage it there, for its merge.',
     },
   },
   {
@@ -317,12 +318,17 @@ export function needsApproval(target: string): boolean {
  * needsApproval for one call, asked by both doors (the MCP tool route and the
  * brain's gate). Deleting a function nothing calls, one switched off or not
  * run in 7 days, runs at once: History keeps its code, and restoring the
- * change brings it back (lib/services/ai-functions/delete-rule.ts). Every
- * other call answers as needsApproval does.
+ * change brings it back (lib/services/ai-functions/delete-rule.ts). On a
+ * protected production it waits for a person all the same: nothing an agent
+ * does alone changes the code production runs there, and a function idle for
+ * a week (a monthly job, a rarely fired row trigger) is still production's
+ * (lib/branches/protection.ts). Every other call answers as needsApproval does.
  */
 export async function approvalNeededFor(target: string, args: Record<string, unknown>, projectId: string): Promise<boolean> {
   if (!needsApproval(target)) return false
   if (target === 'delete_ai_function') {
+    const { isProductionProtected } = await import('@/lib/branches/protection')
+    if (await isProductionProtected(projectId)) return true
     const { deleteWaitsForPerson } = await import('@/lib/services/ai-functions/delete-rule')
     return deleteWaitsForPerson(projectId, args)
   }

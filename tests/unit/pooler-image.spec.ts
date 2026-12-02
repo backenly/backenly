@@ -21,6 +21,7 @@ import os from 'os'
 import path from 'path'
 
 import { CLOUD_REGIONS } from '@/lib/regions'
+import { poolerPortShares } from '@/lib/data-plane/pooler-shares'
 
 const ROOT = process.cwd()
 const read = (file: string) => fs.readFileSync(path.join(ROOT, file), 'utf8')
@@ -187,7 +188,9 @@ describe('the pooler entrypoint renders', () => {
       max_db_connections: '10',
       max_db_client_connections: '0',
       max_prepared_statements: '200',
-      query_wait_timeout: '120',
+      // A session waits only for another to end: seconds, not PgBouncer's two
+      // minutes (production QA, 2026-11-30).
+      query_wait_timeout: '5',
       query_timeout: '900',
       idle_transaction_timeout: '300',
       client_login_timeout: '10',
@@ -250,8 +253,15 @@ describe('the pooler entrypoint renders', () => {
     expect(setting(ini, 'max_db_client_connections')).toBe('400')
     expect(setting(ini, 'query_timeout')).toBe('0')
     expect(setting(ini, 'max_prepared_statements')).toBe('0')
+    // Clients take turns at the same server connections: waiting is normal here.
+    expect(setting(ini, 'query_wait_timeout')).toBe('120')
     expect(ini).toContain('\nbackenly_pooler = host=db.example.internal port=6432 dbname=backenly_pooler\n')
     expect(ini).toContain('\n%include /run/pooler/transaction/databases.ini\n')
+  })
+
+  it('the wait for a server connection, set in either mode', () => {
+    expect(setting(check(valid({ POOLER_QUERY_WAIT_TIMEOUT: '30' })).stdout, 'query_wait_timeout')).toBe('30')
+    expect(setting(check(valid({ POOLER_MODE: 'transaction', POOLER_QUERY_WAIT_TIMEOUT: '10' })).stdout, 'query_wait_timeout')).toBe('10')
   })
 
   it('the image’s roots when no CA is given, and no server TLS when it is disabled', () => {
@@ -279,13 +289,16 @@ describe('the pooler entrypoint renders', () => {
   })
 
   it('without printing any secret, and keeps no file', () => {
-    const before = fs.readdirSync(os.tmpdir()).length
-    const result = check(valid())
+    // The check makes its files with mktemp, under TMPDIR. Give it a directory of its own: the shared temporary
+    // directory also holds whatever other test files, running at the same time in other workers, create there.
+    const tmp = fs.mkdtempSync(path.join(work, 'tmpdir-'))
+    const result = check({ ...valid(), TMPDIR: tmp })
+    expect(result.status).toBe(0)
     for (const secret of SECRETS()) {
       expect(result.stdout).not.toContain(secret)
       expect(result.stderr).not.toContain(secret)
     }
-    expect(fs.readdirSync(os.tmpdir()).length).toBeLessThanOrEqual(before)
+    expect(fs.readdirSync(tmp)).toEqual([])
   })
 })
 
@@ -309,17 +322,65 @@ describe('the pooler entrypoint lists', () => {
     ])
   })
 
-  it("each database's pool sized to its logins' connection limit when the list gives one", () => {
-    const result = databases(`p_${hex('c')}|2\np_${hex('d')}|\np_${hex('e')}|20\n`)
-    expect(result.stderr).toBe('')
-    expect(result.status).toBe(0)
+  // Production QA, 2026-11-27: each pooler sized a database's pool to its
+  // logins' whole connection limit, so two closed sessions on port 5432 left
+  // the limit spent and port 6543 refused the same login for a minute. Each
+  // now takes a share, and the two shares are never more than the limit.
+  describe("each database's pool sized to this pooler's share of its logins' connection limit", () => {
     const line = (c: string, size: string) =>
       `p_${hex(c)} = host=db.example.internal port=5432 dbname=p_${hex(c)}${size} ` +
       `auth_query='SELECT usename, passwd FROM backenly_pooler.lookup($1, ''p_${hex(c)}'')'`
-    expect(entries(result.stdout)).toEqual(['[databases]', line('c', ' pool_size=2'), line('d', ''), line('e', ' pool_size=20')])
+    const listed = `p_${hex('a')}|1\np_${hex('c')}|2\np_${hex('d')}|\np_${hex('e')}|5\np_${hex('f')}|20\n`
+
+    it('half of it for sessions', () => {
+      const result = databases(listed, valid({ POOLER_MODE: 'session' }))
+      expect(result.stderr).toBe('')
+      expect(result.status).toBe(0)
+      expect(entries(result.stdout)).toEqual([
+        '[databases]',
+        line('a', ' pool_size=1'),
+        line('c', ' pool_size=1'),
+        line('d', ''),
+        line('e', ' pool_size=2'),
+        line('f', ' pool_size=10'),
+      ])
+    })
+
+    it('the rest of it for transactions', () => {
+      const result = databases(listed, valid({ POOLER_MODE: 'transaction' }))
+      expect(result.stderr).toBe('')
+      expect(result.status).toBe(0)
+      expect(entries(result.stdout)).toEqual([
+        '[databases]',
+        line('a', ' pool_size=1'),
+        line('c', ' pool_size=1'),
+        line('d', ''),
+        line('e', ' pool_size=3'),
+        line('f', ' pool_size=10'),
+      ])
+    })
+
+    it('by the rule Connect tells a person, for every limit a plan can give', () => {
+      const poolSizes = (mode: string, limits: number[]) => {
+        const input = limits.map((limit, i) => `p_${i.toString(16).padStart(32, '0')}|${limit}`).join('\n') + '\n'
+        const result = databases(input, valid({ POOLER_MODE: mode }))
+        expect(result.status).toBe(0)
+        return entries(result.stdout).slice(1).map((l) => Number(/ pool_size=(\d+) /.exec(l)?.[1]))
+      }
+      const limits = Array.from({ length: 40 }, (_, i) => i + 1)
+      const session = poolSizes('session', limits)
+      const transaction = poolSizes('transaction', limits)
+      limits.forEach((limit, i) => {
+        expect({ limit, ...poolerPortShares(limit) }).toEqual({ limit, session: session[i], transaction: transaction[i] })
+        // Together they are the limit, never more: a limit of 1 cannot be shared.
+        expect(session[i] + transaction[i]).toBe(limit === 1 ? 2 : limit)
+        expect(session[i]).toBeGreaterThanOrEqual(1)
+        expect(transaction[i]).toBeGreaterThanOrEqual(session[i])
+      })
+    })
   })
 
-  it.each([['0'], ['-1'], ['02'], ['1001'], ['5 '], ['x']])('refuses the whole list for a pool size of %j', (size) => {
+  it.each([['0'], ['-1'], ['02'], ['1001'], ['5 '], ['x']])('refuses the whole list for a connection limit of %j', (size) => {
     const result = databases(`p_${hex('a')}|1\np_${hex('b')}|${size}\n`)
     expect(result.status).not.toBe(0)
     expect(result.stdout).not.toContain('[databases]')
@@ -373,6 +434,9 @@ describe('the pooler entrypoint refuses to start', () => {
     ['with a CA and server TLS off', { POOLER_SERVER_TLS_MODE: 'disable' }, /POOLER_SERVER_CA_PEM is set, but POOLER_SERVER_TLS_MODE is disable/],
     ['with an unknown POOLER_ setting', { POOLER_MAX_CLIENT_CONNS: '100' }, /POOLER_MAX_CLIENT_CONNS is not a setting the pooler reads/],
     ['with no refresh interval', { POOLER_DATABASE_REFRESH_SECONDS: '0' }, /POOLER_DATABASE_REFRESH_SECONDS must be from 1 to 3600/],
+    // 0 is PgBouncer's "wait forever", the stall this setting exists to end.
+    ['with a wait that never ends', { POOLER_QUERY_WAIT_TIMEOUT: '0' }, /POOLER_QUERY_WAIT_TIMEOUT must be from 1 to 3600/],
+    ['with a wait that is not a number', { POOLER_QUERY_WAIT_TIMEOUT: '5s' }, /POOLER_QUERY_WAIT_TIMEOUT must be a whole number/],
     ['without a certificate', { POOLER_TLS_CERT_PEM: undefined }, /POOLER_TLS_CERT_PEM is not set/],
     ['without a key', { POOLER_TLS_KEY_PEM: undefined }, /POOLER_TLS_KEY_PEM is not set/],
     ['without the lookup password', { POOLER_AUTH_PASSWORD: undefined }, /POOLER_AUTH_PASSWORD is not set/],

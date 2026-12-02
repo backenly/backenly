@@ -37,6 +37,7 @@ import {
   LifeBuoy,
   MessageSquare,
   CornerDownLeft,
+  Compass,
 } from 'lucide-react'
 // motion/react, as the site uses: the root layout imports this palette on every page, so framer-motion here put a
 // second copy of the animation library on the landing (review of 2026-11-27). Same API for what this file uses.
@@ -44,6 +45,8 @@ import { motion, AnimatePresence } from 'motion/react'
 import { useRouter, usePathname } from 'next/navigation'
 import { useAssistantStore } from '@/lib/stores/use-assistant-store'
 import { CLOUD_CONTROL_PLANE } from '@cloud/control-plane'
+import { track } from '@/lib/product-analytics/client'
+import { whereNow } from '@/lib/product-analytics/surface'
 
 interface Command {
   id: string
@@ -113,6 +116,33 @@ export function CommandPalette() {
         ]
       : []
 
+    // The introduction, on the organization in view (the one in the URL, else
+    // the one last visited; /app finds it otherwise). Read here rather than
+    // through @cloud/org-routing, which would bring the org switcher into the
+    // bundle every page, the landing included, loads with this palette.
+    const introduction: Command[] = CLOUD_CONTROL_PLANE
+      ? [
+          {
+            id: 'introduction',
+            label: 'Introduction',
+            icon: Compass,
+            category: 'Help',
+            action: () => {
+              let org = pathname?.match(/^\/app\/org\/([^/]+)/)?.[1] ?? null
+              if (!org) {
+                try {
+                  org = localStorage.getItem('backenly.activeOrgId')
+                } catch {
+                  /* private window: /app picks the organization */
+                }
+              }
+              router.push(org ? `/app/org/${org}?intro=welcome` : '/app?intro=welcome')
+            },
+            keywords: ['intro', 'welcome', 'how it works', 'onboarding', 'start', 'guide', 'tour'],
+          },
+        ]
+      : []
+
     const account: Command[] = [
       { id: 'a-projects', label: 'All projects',     icon: FolderKanban, category: 'Account', action: go('/app'),          keywords: ['dashboard', 'home', 'list'] },
       // Cloud surfaces. Offering a command that navigates to a page this build
@@ -131,8 +161,8 @@ export function CommandPalette() {
       { id: 'a-settings', label: 'Account settings', icon: Settings,     category: 'Account', action: go('/app/settings'), keywords: ['profile', 'password', 'email'] },
     ]
 
-    return [...project, ...assistant, ...account]
-  }, [base, inProject, router, toggleAssistant])
+    return [...project, ...assistant, ...introduction, ...account]
+  }, [base, inProject, pathname, router, toggleAssistant])
 
   const filteredCommands = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -158,9 +188,15 @@ export function CommandPalette() {
   }
 
   const run = (cmd: Command) => {
+    // The command's id only: what was searched for stays in the browser.
+    track('Command Run', { command: cmd.id })
     cmd.action()
     close()
   }
+
+  useEffect(() => {
+    if (isOpen) track('Command Palette Opened', whereNow())
+  }, [isOpen])
 
   useEffect(() => {
     const onOpen = () => setIsOpen(true)

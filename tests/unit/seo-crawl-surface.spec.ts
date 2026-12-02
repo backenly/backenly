@@ -32,15 +32,21 @@ jest.mock('jose', () => ({ jwtVerify: jest.fn(async () => ({ payload: {} })) }))
 import type { Metadata } from 'next'
 import { NextRequest } from 'next/server'
 import { middleware } from '@/middleware'
-import robots from '@/app/robots'
+import { GET as robotsTxt } from '@/app/robots.txt/route'
+import { AI_CRAWLERS, CONTENT_SIGNAL, DISALLOWED, renderRobotsTxt, robotsGroups } from '@/lib/seo/robots'
 import sitemap from '@/app/sitemap'
 import { COMPARISON_SLUGS } from '@/app/comparisons/data'
 import { DOC_SLUGS, DOCS_UPDATED } from '@/app/docs/content'
 import { FEATURE_SLUGS } from '@/app/features/data'
 import * as safeChangesGuide from '@/app/guides/safe-ai-database-changes/content'
 import * as bestBackendGuide from '@/app/guides/best-backend-for-claude-code/content'
+import * as rollbackGuide from '@/app/guides/roll-back-ai-agent-database-changes/content'
 import { OG_IMAGE, SITE_URL } from '@/lib/seo/metadata'
+import { hasOgCard } from '@/lib/seo/og/paths'
+import { ogCardFor } from '@/lib/seo/og/cards'
 import { LOGO_URL, graph, organizationNode, softwareNode, websiteNode } from '@/lib/seo/schema'
+import { pricingStructuredData } from '@/app/pricing/structured-data'
+import { pricingFaq } from '@/app/pricing/data'
 
 // ── Metadata, page by page ────────────────────────────────────────────────────
 
@@ -85,10 +91,18 @@ describe.each(pages)('%s', (path, url) => {
     expect(meta.openGraph?.url).toBe(url)
   })
 
-  it('carries a share image for link previews', () => {
-    expect(meta.openGraph?.images).toEqual([OG_IMAGE])
-    expect(meta.twitter?.images).toEqual([OG_IMAGE.url])
+  it('carries a share image for link previews: its own card, or the site card', () => {
     expect(meta.twitter?.card).toBe('summary_large_image')
+    if (hasOgCard(path)) {
+      // The opengraph-image route in its segment supplies og:image (tests/unit/share-cards.spec.ts),
+      // and X falls back to og:image when twitter:image is absent.
+      expect(ogCardFor(path)).not.toBeNull()
+      expect(meta.openGraph?.images).toBeUndefined()
+      expect(meta.twitter?.images).toBeUndefined()
+    } else {
+      expect(meta.openGraph?.images).toEqual([OG_IMAGE])
+      expect(meta.twitter?.images).toEqual([OG_IMAGE.url])
+    }
   })
 
   it('has a title that names the brand once', () => {
@@ -126,8 +140,9 @@ describe('pages that are not for search results', () => {
 // ── robots.txt ────────────────────────────────────────────────────────────────
 
 describe('robots.txt', () => {
-  const rules = robots().rules as { userAgent: string; allow: string; disallow: string[] }[]
-  const disallowed = rules.flatMap((r) => r.disallow)
+  const groups = robotsGroups()
+  const disallowed = groups.flatMap((g) => g.disallow)
+  const text = renderRobotsTxt()
 
   it('lets crawlers fetch what a page needs to render', () => {
     expect(disallowed).not.toContain('/_next/')
@@ -138,12 +153,41 @@ describe('robots.txt', () => {
     expect(disallowed).not.toContain('/report/')
   })
 
-  it('keeps the console and the API out', () => {
-    expect(disallowed).toEqual(expect.arrayContaining(['/app/', '/api/', '/admin/']))
+  it('keeps the console and the API out, for every crawler', () => {
+    // A crawler that matches a named group ignores `*` (RFC 9309), so a named
+    // group without the disallows would open the console to it.
+    for (const g of groups) expect(g.disallow).toEqual(expect.arrayContaining(['/app/', '/api/', '/admin/']))
+  })
+
+  it('names the AI search, assistant and training crawlers, and allows them', () => {
+    const named = groups.filter((g) => !g.userAgents.includes('*')).flatMap((g) => g.userAgents)
+    for (const token of ['OAI-SearchBot', 'ChatGPT-User', 'GPTBot', 'Claude-SearchBot', 'Claude-User', 'ClaudeBot', 'PerplexityBot', 'Google-Extended', 'Applebot-Extended', 'Bingbot', 'CCBot']) {
+      expect(named).toContain(token)
+    }
+    expect(named).toEqual(AI_CRAWLERS.flatMap((c) => c.tokens))
+    for (const g of groups) expect(g.allow).toEqual(['/'])
+  })
+
+  it('names each crawler once', () => {
+    const all = groups.flatMap((g) => g.userAgents)
+    expect(new Set(all.map((t) => t.toLowerCase())).size).toBe(all.length)
+  })
+
+  it('renders RFC 9309 groups: user-agent lines, then their rules', () => {
+    expect(text).toContain('User-agent: *\nAllow: /\n' + DISALLOWED.map((p) => `Disallow: ${p}`).join('\n'))
+    expect(text).toContain('User-agent: OAI-SearchBot\nUser-agent: ChatGPT-User\n')
+    expect(text.match(/^Content-Signal: (.*)$/gm)).toEqual(groups.map(() => `Content-Signal: ${CONTENT_SIGNAL}`))
+    expect(CONTENT_SIGNAL).toBe('search=yes, ai-input=yes, ai-train=yes')
   })
 
   it('points at the sitemap', () => {
-    expect(robots().sitemap).toBe(`${SITE_URL}/sitemap.xml`)
+    expect(text.trimEnd().split('\n').pop()).toBe(`Sitemap: ${SITE_URL}/sitemap.xml`)
+  })
+
+  it('is served as plain text', async () => {
+    const res = robotsTxt()
+    expect(res.headers.get('content-type')).toBe('text/plain; charset=utf-8')
+    expect(await res.text()).toBe(text)
   })
 })
 
@@ -159,7 +203,7 @@ describe('sitemap.xml', () => {
   })
 
   it('lists each guide, dated from the last edit its content records', () => {
-    for (const guide of [safeChangesGuide, bestBackendGuide]) {
+    for (const guide of [safeChangesGuide, bestBackendGuide, rollbackGuide]) {
       const entry = entries.find((e) => e.url === `${SITE_URL}${guide.GUIDE_PATH}`)
       expect(entry?.lastModified).toBe(guide.GUIDE_UPDATED)
     }
@@ -204,6 +248,25 @@ describe('structured data', () => {
   it('ties the site and the product to the one organization', () => {
     expect(websiteNode.publisher).toEqual({ '@id': organizationNode['@id'] })
     expect(softwareNode.publisher).toEqual({ '@id': organizationNode['@id'] })
+  })
+
+  it('publishes on /pricing the questions the page shows, the priced plans and the trail', () => {
+    for (const published of [false, true]) {
+      const nodes = pricingStructuredData(published)['@graph'] as Record<string, any>[]
+      const faq = nodes.find((n) => n['@type'] === 'FAQPage')!
+      expect(faq.mainEntity.map((q: { name: string }) => q.name)).toEqual(pricingFaq(published).map((q) => q.q))
+      expect(faq.mainEntity.map((q: { acceptedAnswer: { text: string } }) => q.acceptedAnswer.text)).toEqual(pricingFaq(published).map((q) => q.a))
+      const product = nodes.find((n) => n['@type'] === 'SoftwareApplication')!
+      expect(product['@id']).toBe(softwareNode['@id'])
+      expect(product.offers.map((o: { name: string; price: string }) => [o.name, o.price])).toEqual([['Free', '0'], ['Pro', '25']])
+      const trail = nodes.find((n) => n['@type'] === 'BreadcrumbList')!
+      expect(trail.itemListElement.map((i: { item: string }) => i.item)).toEqual([SITE_URL, `${SITE_URL}/pricing`])
+    }
+  })
+
+  it('renders the /pricing structured data from the layout, since the page is a client component', () => {
+    const layout = readFileSync(join(process.cwd(), 'app/pricing/layout.tsx'), 'utf8')
+    expect(layout).toMatch(/pricingStructuredData\(usagePricingPublished\(\)\)/)
   })
 
   it('serializes as one graph', () => {

@@ -12,8 +12,14 @@
 
 export const GUIDE_PATH = '/guides/safe-ai-database-changes'
 
+/** The guide's title and search description; the page and the home page's Markdown copy read them. */
+export const TITLE = 'Safe database changes with AI coding agents'
+
+export const DESCRIPTION =
+  'How Backenly checkpoints, verifies and recovers the schema changes an AI agent makes, why some rollbacks need a person, and a production run of a column consolidation.'
+
 /** The last real edit of this guide. Sitemap lastmod and the article's dateModified. */
-export const GUIDE_UPDATED = '2026-10-28'
+export const GUIDE_UPDATED = '2026-11-30'
 
 const GITHUB = 'https://github.com/backenly/backenly/blob/main'
 export const SOURCES = {
@@ -50,7 +56,7 @@ export const AUTHORITIES = [
 export const CHANGE_STEPS = [
   {
     title: 'The agent sends SQL',
-    body: '`apply_migration` parses the whole migration before anything runs, and refuses all of it if one statement cannot be mapped to a governed action. Each statement is then checked against the tables that exist. A `DROP` is refused with `DESTRUCTIVE_REFUSED` and a pointer to `backend_chat`, which parks the request for a person.',
+    body: '`apply_migration` parses the whole migration before anything runs, and refuses all of it if one statement cannot be mapped to a governed action. Each statement is then checked against the tables that exist. A `DROP TABLE` sent on its own is parked for a person instead of run, and a dropped column waits for one before production runs it; `TRUNCATE`, or a `DROP TABLE` inside a larger migration, is refused with `DESTRUCTIVE_REFUSED`.',
   },
   {
     title: 'Backenly takes a checkpoint',
@@ -133,11 +139,11 @@ export const LADDER_RUN = [
   { rung: 'contract', outcome: 'Awaiting a person. Never executed by Backenly.' },
 ]
 
-/** Byte-level evidence that undoing the reader switch restored the original code. */
+/** Byte-level evidence that rolling back the reader switch restored the original code. */
 export const READER_HASHES = [
   { point: 'Before the switch', hash: 'a99ecbe4f30f8af4', reads: 'status' },
   { point: 'After the switch', hash: '020adfff944c0364', reads: 'lifecycle_state' },
-  { point: 'After the revert', hash: 'a99ecbe4f30f8af4', reads: 'status' },
+  { point: 'After the rollback', hash: 'a99ecbe4f30f8af4', reads: 'status' },
 ]
 
 export const NOT_AUTOMATED = [
@@ -147,3 +153,109 @@ export const NOT_AUTOMATED = [
   'A restore that today’s rows would break, such as bringing back a constraint rows written since would violate, is never offered.',
   'Dropping the old column at the end of a restructuring is always a person’s step: Backenly cannot know that nothing outside it still reads the column.',
 ]
+
+/*
+ * The guide's own words around its tables. The page renders them with
+ * guideProse() (`code` and [label](url) links, components/site/guide.tsx) and
+ * the Markdown copy (./markdown.ts) prints them as they are, so the two cannot
+ * say different things.
+ */
+
+/** The breadcrumb's label. */
+export const CRUMB = 'Safe database changes'
+
+/** The paragraph under the title. */
+export const SUMMARY =
+  'A coding agent can write a correct migration and still lose data: by dropping something it did not know was in use, or by rolling back a change after the app has written to it. This is how Backenly handles both, what it does on its own, and what it leaves to you.'
+
+/** The note after the date under the summary. */
+export const META_NOTE = 'Each section links the code it describes'
+
+/** The closing line beside the sign-up button. */
+export const CLOSE = 'One free project, no credit card. Connect your agent and ask it to change the schema.'
+
+/** The sections, in order. The ids are the page's anchors and stay as they are, `undo` included. */
+export const TOC = [
+  { id: 'who', label: 'Who may do what' },
+  { id: 'path', label: 'One change, step by step' },
+  { id: 'checkpoints', label: 'Checkpoints' },
+  { id: 'undo', label: 'Safe to reverse' },
+  { id: 'case', label: 'In production' },
+  { id: 'limits', label: 'What is not automated' },
+  { id: 'next', label: 'Read next' },
+] as const
+
+export type SectionId = (typeof TOC)[number]['id']
+
+/** A section's heading where it is longer than its rail label. */
+export const HEADINGS: Partial<Record<SectionId, string>> = {
+  checkpoints: 'Checkpoints, sized to the risk',
+  undo: 'Reversible is not the same as safe to reverse',
+  case: 'In production: consolidating a duplicated column',
+}
+
+export const WHO_INTRO =
+  'Three authorities, never mixed. The agent asks, Backenly checks and records, and a person decides anything Backenly cannot prove safe.'
+
+export const WHO_SOURCE = `Source: [docs/CHANGE_RECOVERY.md](${SOURCES.recoveryDesign})`
+
+export const PATH_INTRO = `What happens between an agent calling \`apply_migration\` and the change counting as done. The code is [the migration parser](${SOURCES.migrationParser}), [the change ledger](${SOURCES.ledger}) and [protected verification](${SOURCES.verify}).`
+
+export const CHECKPOINTS_INTRO = `Nothing a change removes is deleted. A dropped table or column moves into the change’s vault in the same transaction ([lib/changes/preserve.ts](${SOURCES.preserve})), and a destructive change runs only after a person approves it.`
+
+/** "Reversible is not the same as safe to reverse": before the impact list, after it, and after the outcomes table. */
+export const SAFE_TO_REVERSE = {
+  before:
+    'Putting the schema back is usually possible. Whether it is safe depends on what the application wrote since the change, so before any restore Backenly measures exactly that. A restore plan for “the state before change N” checks that every table the change touched still looks exactly as it left it, orders the reverse statements, measures the impact, and proves the statements in a transaction that is rolled back. The impact question is whether any data written since would stop being available to the app:',
+  after: `Any impact at all makes the plan need a person, even though what would leave the app is kept in the restore’s own vault: kept is not the same as available. When the restore runs, Backenly locks the tables, measures again, and refuses if the impact is worse than what the person approved. The code is [lib/changes/recovery.ts](${SOURCES.recovery}).`,
+  automatic:
+    'Automatic recovery is the `lossless` row only, and only right after a change failed its verification. A recovery that fails stops: no retries, the evidence stays, and a person decides. While any change in the project waits for a person, Backenly takes no further automatic recovery action there.',
+} as const
+
+/** "In production": the case study's words, in the page's order. */
+export const CASE = {
+  intro:
+    'Restructuring a live table is risky because the app keeps reading and writing it while the change runs. Backenly does it as an expand/contract ladder of separately reversible steps, and only with the owner’s consent, bound to the exact plan. On 16 September 2026 the ladder ran against a disposable project on Backenly’s production database. The table had `sessions.status` and a duplicate, `sessions.legacy_state`, over 80 rows; the ladder consolidated them onto a new `lifecycle_state`.',
+  hashesHeading: 'Rolling back the switch restored the same bytes',
+  hashesIntro:
+    'Switching readers rewrites the functions that read the old column. The rollback put back the code recorded in the ledger, not regenerated code that happens to behave the same:',
+  provedHeading: 'What it proved, and what it did not',
+  proved: [
+    'It proved the execution path: every gate, the background backfill, the reader switch and its rollback. It was not evidence about detection, since the finding was created for the exercise and labelled as such. Consent behaved as designed: each step changed the catalog, which changed the plan version, and an approval for the old version stopped applying.',
+    'Three classes of consumer, such as clients that query the API or the database directly, cannot be enumerated, so they still read the old column. That is why the last step, dropping it, is always a person’s. The run also found seven silent defects, from a redaction regex that stopped working to five reads blind to row-level security, each caught by a gate or by a report contradicting itself.',
+  ],
+  record: `The full record, with plan and image ids: [docs/maintenance-production-acceptance.md](${SOURCES.acceptanceRecord}). The ladder’s steps: [lib/autonomy/maintenance/step.ts](${SOURCES.ladder}).`,
+  todayHeading: 'Where it stands today',
+  today: [
+    `The rule got stricter after this run. Since 21 September, Backenly schedules a ladder only if it can roll back every step in the deployment it runs on, not merely describe how. The constraint step above cannot be rolled back yet, so this ladder is shown with that reason and not offered for approval until it can. The restructuring offered today consolidates a table’s fragmented access policies, and rolling it back puts back the exact policy set that was there before. The rule is [lib/autonomy/maintenance/rollback-capability.ts](${SOURCES.rollbackCapability}).`,
+    `Since 25 October 2026, Backenly Cloud also offers a second kind of restructuring. When a group of columns has become a job of its own, such as refunds on an orders table, and keeping it there has a measured cost, Backenly rehearses moving it into a table of its own on a copy and asks you to approve the exact plan. Both tables are kept in step while the data is copied, so apps that use the old table keep working, and dropping the old columns is again a person’s step. The engine is [lib/evolution-engine](${SOURCES.evolutionEngine}), and [self-restructuring](/features/self-restructuring-schema) explains it without the code.`,
+  ],
+} as const
+
+/** The guide's last section: where to go from here. */
+export const READ_NEXT = [
+  {
+    href: '/mcp',
+    meta: 'MCP server',
+    title: 'What your agent can call',
+    body: 'The tools, the install for each client, and what waits for you.',
+  },
+  {
+    href: '/guides/roll-back-ai-agent-database-changes',
+    meta: 'Guide',
+    title: 'Roll back what an agent changed',
+    body: 'Schema and rows roll back differently. What to do for each.',
+  },
+  {
+    href: '/docs/autonomy',
+    meta: 'Docs',
+    title: 'Autonomy',
+    body: 'What Backenly fixes on its own, and what waits for your approval.',
+  },
+  {
+    href: '/guides/best-backend-for-claude-code',
+    meta: 'Guide',
+    title: 'Best backend for Claude Code',
+    body: 'What to check before an agent writes to production.',
+  },
+] as const

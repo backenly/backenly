@@ -61,6 +61,7 @@ describe('instrumentation.ts', () => {
     'runPlatformSystemTasks',
     'cleanupAllProjectGraphs',
     'runScheduledBackOfficeMaintenance',
+    'runFrequentBackOfficeMaintenance',
     'pruneBaseline',
     'reconcileDirectLoginsWithPause',
     'evaluateUsageAnomalies',

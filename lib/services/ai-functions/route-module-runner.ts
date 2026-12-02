@@ -63,7 +63,7 @@ import { projectStreamLabel, sendToProjectStream } from './stream-notify'
 import { functionDbConnection } from './function-db-role'
 import type { RlsIdentity } from '@/lib/services/rls-session'
 import { safeFetch } from '@/lib/security/outbound-guard'
-import { resolveEndUserFromToken } from '@/server/lib/end-user-identity'
+import { resolveEndUserFromToken, type EndUserIdentity } from '@/server/lib/end-user-identity'
 import { FORWARDABLE_FN_HEADERS } from './forward-headers'
 import { withoutComments } from './integration-use'
 import { encodeValue, endedForMemory, runIsolated, type CallHandlers, type IsolatedOutcome } from './isolation/client'
@@ -102,19 +102,10 @@ function compileModule(code: string): string {
 }
 
 // ─── Format detection ─────────────────────────────────────────────────────────
+// The rule lives in ./route-module-shape.ts, which imports nothing, so the
+// console reads a function's code by the same rule the runtime runs it by.
 
-const ROUTE_EXPORT_RE = /export\s+(?:async\s+)?function\s+(GET|POST|PUT|PATCH|DELETE)\s*\(/
-/** A module that imports @backenly/functions, or next/server as functions did before it, is a route module. */
-const ROUTE_IMPORT_RE = /from\s+['"](?:@backenly\/functions|next\/server)['"]/
-
-/**
- * True when `code` is a route-handler module (the shape emitted by
- * domain-business-logic.ts) rather than a bare sandbox function body.
- */
-export function isRouteModuleFunction(code: string | null | undefined): boolean {
-  if (!code) return false
-  return ROUTE_EXPORT_RE.test(code) || ROUTE_IMPORT_RE.test(code)
-}
+export { isRouteModuleFunction } from './route-module-shape'
 
 // ─── Denylist (defence in depth: the process boundary is the security boundary) ─
 
@@ -212,6 +203,7 @@ async function resolveCallerIdentity(
   projectId: string,
   headers: Record<string, string | undefined>,
   auth: ProjectFnAuth,
+  sessions: LiveSessions,
 ): Promise<RlsIdentity> {
   // An owner-issued admin key is a server-side decision, so it may name
   // service_role. Compared with timingSafeEqual because it is a secret.
@@ -234,8 +226,8 @@ async function resolveCallerIdentity(
   }
 
   if (typeof payload?.projectId === 'string') {
-    // A status that cannot be read is no identity either.
-    const endUser = await resolveEndUserFromToken(projectId, token).catch(() => null)
+    // The caller's own session counts its user active this month, as at every data door.
+    const endUser = await liveSession(projectId, token, sessions, { countActivity: true })
     if (!endUser || endUser === 'blocked') return { userId: null, isServiceRole: false }
     return { userId: endUser.userId, isServiceRole: false, userRole: endUser.role }
   }
@@ -266,6 +258,50 @@ function safeEqual(a: string, b: string): boolean {
 
 const JWT_SHAPE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$/
 const MAX_TOKEN_CANDIDATES = 32
+/**
+ * How many sessions, besides the caller's own, one request may have checked
+ * for liveness. Each check reads the project's database, so a request carrying
+ * many of its sender's own sessions in its body would otherwise buy that many
+ * reads before the handler starts. A session past the limit is not checked,
+ * so verifyToken answers null for it.
+ */
+const MAX_SESSION_CHECKS = 4
+
+/** One request's answers about end users' sessions, one per token (see liveSession). */
+type LiveSessions = Map<string, Promise<EndUserIdentity | 'blocked' | null>>
+
+/**
+ * Whether an end user's session is live, asked once per token per request:
+ * the caller's identity and the tokens the function may verify read the same
+ * session, and each answer costs reads of the project's database
+ * (server/lib/end-user-identity.ts). The first asker decides whether its user
+ * counts as active this month: only the caller's own session does.
+ *
+ * The resolver accepts a session whose revocation or blocked status cannot be
+ * read, as the data doors do, and logs it; that file explains the trade.
+ * A failure before those reads (the project, its secret or its database
+ * cannot be reached) is no session here, logged so a function's 401s during
+ * an outage can be traced.
+ */
+function liveSession(
+  projectId: string,
+  token: string,
+  sessions: LiveSessions,
+  opts: { countActivity: boolean },
+): Promise<EndUserIdentity | 'blocked' | null> {
+  let answer = sessions.get(token)
+  if (!answer) {
+    answer = resolveEndUserFromToken(projectId, token, null, { countActivity: opts.countActivity }).catch((err: unknown) => {
+      console.warn(
+        `[FunctionAuth] could not check an end user's session for project ${projectId}: ` +
+          `${err instanceof Error ? err.message : String(err)}. It reads as no session.`,
+      )
+      return null
+    })
+    sessions.set(token, answer)
+  }
+  return answer
+}
 
 /**
  * The tokens this request carries that the project signed: in its headers
@@ -273,8 +309,26 @@ const MAX_TOKEN_CANDIDATES = 32
  * query. The runner's verifyToken and jsonwebtoken.verify accept these and no
  * others, which is what they would have answered with the secret in hand,
  * for every token a request can bring.
+ *
+ * An end user's session (a token that names the project) must also be live:
+ * not signed out and its user not blocked, by the check every data door and
+ * the caller's own database identity use (liveSession). A signature alone kept
+ * a signed-out or blocked user's token working for a function that calls
+ * verifyToken and then acts as the service role, for up to the token's seven
+ * days (review of #931). The caller's own session was already checked for its
+ * identity and costs nothing more; at most MAX_SESSION_CHECKS others are
+ * checked, together. A token without a project claim is read as
+ * resolveCallerIdentity reads it: by its signature, as always. Such a token
+ * has no session to sign out of; rotating the project's signing secret is
+ * what ends it.
  */
-function projectSignedTokens(headers: Record<string, string>, data: Record<string, unknown>, auth: ProjectFnAuth): string[] {
+async function projectSignedTokens(
+  projectId: string,
+  headers: Record<string, string>,
+  data: Record<string, unknown>,
+  auth: ProjectFnAuth,
+  sessions: LiveSessions,
+): Promise<string[]> {
   if (!auth.jwtSecret) return []
   const candidates = new Set<string>()
   const offer = (value: unknown) => {
@@ -296,16 +350,32 @@ function projectSignedTokens(headers: Record<string, string>, data: Record<strin
   }
   for (const value of Object.values(data)) offer(value)
 
-  const verified: string[] = []
+  // In the order the request carries them; each a promise of whether it verifies.
+  const answers: Array<{ token: string; verifies: Promise<boolean> }> = []
+  let checks = 0
   for (const token of [...candidates].slice(0, MAX_TOKEN_CANDIDATES)) {
+    let payload: unknown
     try {
-      const payload = realJwt().verify(token, auth.jwtSecret, { algorithms: ['HS256'] })
-      if (payload && typeof payload === 'object') verified.push(token)
+      payload = realJwt().verify(token, auth.jwtSecret, { algorithms: ['HS256'] })
     } catch {
-      // not this project's
+      continue // not this project's
     }
+    if (!payload || typeof payload !== 'object') continue
+    if (typeof (payload as { projectId?: unknown }).projectId !== 'string') {
+      answers.push({ token, verifies: Promise.resolve(true) })
+      continue
+    }
+    if (!sessions.has(token)) {
+      if (checks >= MAX_SESSION_CHECKS) continue
+      checks += 1
+    }
+    answers.push({
+      token,
+      verifies: liveSession(projectId, token, sessions, { countActivity: false }).then((endUser) => !!endUser && endUser !== 'blocked'),
+    })
   }
-  return verified
+  const verifies = await Promise.all(answers.map((a) => a.verifies))
+  return answers.filter((_, i) => verifies[i]).map((a) => a.token)
 }
 
 /** The project's admin key, when and only when the caller presented it. */
@@ -658,9 +728,12 @@ export async function executeRouteModuleFunction(
     if (!headers['authorization']) headers['authorization'] = headers['x-user-token']
   }
 
+  // Each end-user session this request carries is checked once, for the
+  // caller's identity and for the tokens the function may verify.
+  const sessions: LiveSessions = new Map()
   const callerIdentity: RlsIdentity = testRun
     ? { userId: null, isServiceRole: true }
-    : await resolveCallerIdentity(projectId, headers, auth)
+    : await resolveCallerIdentity(projectId, headers, auth, sessions)
 
   const { getDecryptedEnvMap } = await import('@/lib/services/projectEnvVars')
   const projectEnv = await getDecryptedEnvMap(projectId).catch(() => ({} as Record<string, string>))
@@ -677,7 +750,7 @@ export async function executeRouteModuleFunction(
         headers,
         env: projectEnv,
         testRun,
-        verifiedTokens: projectSignedTokens(headers, data, auth),
+        verifiedTokens: await projectSignedTokens(projectId, headers, data, auth, sessions),
         adminKey: presentedAdminKey(headers, auth),
         db: {
           sessionSql: FUNCTION_DB_SESSION_SQL,

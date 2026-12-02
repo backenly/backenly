@@ -37,6 +37,7 @@ import { NextRequest } from 'next/server'
 import { prisma } from '@/lib/db/prisma'
 import { hashApiKey } from '@/lib/auth/apiKeyAuth'
 import { createProvisionedProject } from '@/lib/projects/provision'
+import { forgetProtection } from '@/lib/branches/protection'
 import { withChangeAttribution } from '@/lib/changes/ledger'
 import { recoverChange } from '@/lib/changes/recovery'
 import { closeChangeLockPool } from '@/lib/changes/lock'
@@ -67,6 +68,11 @@ beforeAll(async () => {
   const project = await createProvisionedProject({ name: 'agents-delete-unused-functions', userId: ownerId })
   projectId = project.id
   schema = project.postgresSchema
+  // The rule on a production that is not protected. On a protected one every
+  // delete an agent asks for waits for a person, however long the function has
+  // been idle (tests/integration/protected-production-shows-what-runs.spec.ts).
+  await prisma.project.update({ where: { id: projectId }, data: { protectedProduction: false } })
+  forgetProtection(projectId)
   mcpKey = `mcp_live_${crypto.randomBytes(20).toString('hex')}`
   await prisma.apiKey.create({
     data: {

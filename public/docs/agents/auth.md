@@ -20,7 +20,7 @@ Call as `auth { action: "<action>", … }`.
 | `unblock_user` | let a blocked user sign in again | `userId or email` | no | no |
 | `enable_teams` | organizations with members and roles | nothing | no | no |
 | `email_settings` | how verification and password-reset emails are sent, whether the last test worked, the templates, and the sign-in email policy | nothing | yes | no |
-| `set_email_policy` | the app name and URL auth emails link to, whether sign-in requires a verified email (needs a working sender first), and whether magic links are on | nothing | no | no |
+| `set_email_policy` | the app name and URL auth emails link to, whether sign-in requires a verified email (needs a working sender first), and whether magic links are on (off until turned on; needs the app URL) | nothing | no | no |
 | `set_smtp` | the SMTP server auth emails are sent through (the password is stored encrypted and never returned) | `host`, `port`, `username`, `fromAddress` | no | no |
 | `test_smtp` | send one real test email and record whether it arrived at the server | `to` | no | no |
 | `remove_smtp` | remove the SMTP settings | nothing | no | waits for a human |
@@ -38,13 +38,13 @@ Relative to `https://backenly.com/api/v1/{projectId}`, with `x-api-key: <project
 | --- | --- | --- |
 | POST | `/auth/signup` | `{ email, password, name? }` returns `{ data: { user, token } }` |
 | POST | `/auth/signin` | `{ email, password }` returns `{ data: { user, token } }` |
-| POST | `/auth/refresh-token` | current token as `Authorization: Bearer <token>` (or `{ token }`) returns `{ data: { token, user } }` — there is no separate refresh token |
-| POST | `/auth/logout` | current token as `Authorization: Bearer <token>` (or `{ token }`); revokes it. Always answers 200 |
+| POST | `/auth/refresh-token` | current token as `Authorization: Bearer <token>` (or `{ token }`) returns `{ data: { token, user } }` — there is no separate refresh token. Accepts a session up to 7 days past its expiry. A signed-out session, a realtime ticket or a token with no expiry answers 401 and is never renewed |
+| POST | `/auth/logout` | current token as `Authorization: Bearer <token>` (or `{ token }`); revokes it everywhere, refresh included. 200 means signed out (also when it already was, or the token is no session of this project). Any other answer means the session still works: 401 with a code for a token of the other environment (a branch token on production, or the reverse), 422 `SIGN_OUT_UNSUPPORTED` for a token with no session id, and 503 `SIGN_OUT_FAILED` (or a region code) when the revocation could not be recorded, so call it again |
 | GET | `/auth/me` | current token as `Authorization: Bearer <token>` (or `X-User-Token`) returns the signed-in user, `{ data: { user: { id, email, name, role } } }`, as the account is now. A revoked token answers 401, a suspended account 403 |
 | POST | `/auth/forgot-password` | `{ email }`, always 200 (no account enumeration) |
 | POST | `/auth/reset-password` | `{ token, password }` |
 | GET | `/auth/{provider}?redirect_to=…` | OAuth start; redirects back to `redirect_to` with `?token=…&user_id=…` |
-| POST | `/auth/magic-link` | `{ email, redirectTo? }` emails a one-time sign-in link |
+| POST | `/auth/magic-link` | `{ email, redirectTo? }` emails a one-time sign-in link. Answers 403 until magic links are turned on with `set_email_policy { magicLinksEnabled: true }`, which needs `appUrl`: the link signs the user in by sending them to the app there |
 | POST | `/auth/verify-email` | `{ token }` |
 
 Send the access token as `X-User-Token` on data requests; that is what row-level security reads. `/auth/me` says who is signed in; the signup/signin/refresh responses carry the `user` object too, and the token's claims carry `userId`. `users` is never served through `/db/users`.

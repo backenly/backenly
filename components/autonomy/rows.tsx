@@ -285,8 +285,10 @@ export function Disclosure({ open, onToggle, children }: { open: boolean; onTogg
 /** Machine text a person may want to read exactly: statements, a request's own words. */
 export function CodeBlock({ children, className = '' }: { children: ReactNode; className?: string }) {
   return (
+    // Focusable: past 260px it scrolls, and a keyboard has to be able to scroll it too (WCAG 2.1.1).
     <pre
-      className={`mt-2.5 max-h-[260px] overflow-auto whitespace-pre-wrap break-words rounded-[7px] border ${EDGE} ${WELL} px-3.5 py-2.5 font-mono text-[12px] leading-[19px] text-zinc-300 ${className}`}
+      tabIndex={0}
+      className={`mt-2.5 max-h-[260px] overflow-auto whitespace-pre-wrap break-words rounded-[7px] border ${EDGE} ${WELL} px-3.5 py-2.5 font-mono text-[12px] leading-[19px] text-zinc-300 ${FOCUS} ${className}`}
     >
       {children}
     </pre>

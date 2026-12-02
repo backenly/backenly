@@ -215,6 +215,11 @@ __tests__/hooks/useUserSession.test.ts
 
 # Cookie consent (lib/consent.ts, components/site/ConsentGate.tsx): jsdom, no database.
 __tests__/consent/consent-gate.test.tsx
+# Product analytics (lib/product-analytics): the tracking plan, redaction, route templates and
+# failure reasons (pure), and the consent gate, identity, error-text policy and friction
+# watchers under jsdom. No database.
+__tests__/product-analytics/checks.test.ts
+__tests__/product-analytics/browser.test.ts
 # The contact form route (app/api/contact): a real SMTP sink and the in-memory limiter, no database.
 __tests__/contact/contact-route.test.ts
 

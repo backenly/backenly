@@ -68,7 +68,7 @@ export const ACCEPTANCE_CASES: AcceptanceCase[] = [
   { id: 'PROTO-INITIALIZE', area: 'Protocol', title: 'initialize, and an unknown revision answered with a known one', evidence: unit('mcp-remote-protocol.spec.ts', 'answers a 2025-11-25 initialize in that revision', 'answers a revision it does not know with one it does') },
   { id: 'PROTO-DISCOVERY', area: 'Protocol', title: 'discovery and list without a prior initialize', evidence: unit('mcp-remote-protocol.spec.ts', 'serves tools/list statelessly, without a prior initialize') },
   { id: 'PROTO-TOOLS-LIST', area: 'Protocol', title: 'tools/list: the full catalog with titles and annotations', evidence: unit('mcp-remote-protocol.spec.ts', 'lists the full catalog, with titles and annotations, to a read-write key') },
-  { id: 'PROTO-TOOLS-LIST-SIZE', area: 'Protocol', title: 'tools/list within its size budget, for both keys', evidence: unit('mcp-tool-list-size.spec.ts', 'fits a read-write key’s tools/list in 30.27 KB', 'fits a read-only key’s tools/list in 12.5 KB', 'hands the model at most 26.67 KB of tool definitions') },
+  { id: 'PROTO-TOOLS-LIST-SIZE', area: 'Protocol', title: 'tools/list within its size budget, for both keys', evidence: unit('mcp-tool-list-size.spec.ts', 'fits a read-write key’s tools/list in 30.86 KB', 'fits a read-only key’s tools/list in 12.62 KB', 'hands the model at most 27.26 KB of tool definitions') },
   { id: 'PROTO-TOOLS-CALL', area: 'Protocol', title: 'tools/call returns the handler body', evidence: unit('mcp-remote-protocol.spec.ts', 'returns a successful call as the handler body, as text and as structuredContent', 'routes backend_chat to the brain and keeps its approval object, adding nothing') },
   { id: 'PROTO-RESOURCES', area: 'Protocol', title: 'resources: list, read, unknown refused', evidence: unit('mcp-remote-protocol.spec.ts', 'lists its resources and reads one through its read-only tool', 'refuses an unknown resource as invalid params, naming the uri') },
   { id: 'PROTO-STRUCTURED', area: 'Protocol', title: 'structured results for success and refusal', evidence: unit('mcp-remote-protocol.spec.ts', 'returns a refusal with its code, hint and what already landed') },
@@ -267,7 +267,7 @@ export const ACCEPTANCE_CASES: AcceptanceCase[] = [
   ) },
 
   // ── Deploy ─────────────────────────────────────────────────────────────────
-  { id: 'DEPLOY-READINESS', area: 'Deploy', title: 'readiness is a read, even when asked to fix', evidence: unit('mcp-readiness-is-a-read.spec.ts', 'fixes nothing when read through read_backend_state', 'fixes nothing from a read-only key, even when asked to') },
+  { id: 'DEPLOY-READINESS', area: 'Deploy', title: 'readiness is a read, even when asked to fix', evidence: unit('mcp-readiness-is-a-read.spec.ts', 'fixes nothing when read through read_backend_state', 'fixes nothing from a read-only key, even when asked to', 'never starts a run of the behavioral checks from a read-only key, even when asked to') },
   { id: 'DEPLOY-READINESS-DB', area: 'Deploy', title: 'readiness changes nothing in the database', evidence: golden('reads readiness without changing anything, even from a read-only key') },
   { id: 'DEPLOY-REQUEST', area: 'Deploy', title: 'a deploy waits for a human, and a read-only key cannot ask', evidence: golden('asks a human before it deploys, and the read-only key cannot even ask') },
   { id: 'DEPLOY-STATUS-HISTORY', area: 'Deploy', title: 'status and history', evidence: ops('says plainly that nothing is published yet', 'lists published versions newest first') },

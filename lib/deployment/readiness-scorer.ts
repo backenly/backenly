@@ -20,6 +20,7 @@ import { sanitizeDiagnostic } from '@/lib/errors/diagnostic-sanitize'
 import { aiAvailability } from '@/lib/ai/llm'
 import { EVOLUTION_FINDING_TYPE } from '@/lib/core/types'
 import { summariseFinding } from '@/lib/core/finding-summaries'
+import type { BehavioralVerificationResult } from '@/lib/ai/behavioral-verifier'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -58,13 +59,34 @@ export interface ReadinessOptions {
    */
   autoFix?: boolean
   /**
-   * When true, a behavioral verification of the backend as it is now (no
-   * governed change since, at most five minutes old) is reused instead of run
-   * again (lib/deployment/verification-reuse.ts). For the pages that show
-   * readiness; a deploy, a fix and an agent's check verify afresh.
+   * How the behavioral verification (CHECK 8) is had. A run is not a pure
+   * read: it writes test rows inside transactions that are always rolled back
+   * (taking sequence values it never gives back), and signs one test user up
+   * through the project's own /auth/signup, removed again afterwards.
+   *
+   *   'fresh'   run it now. The default, and always so with autoFix: a
+   *             deploy, a fix, and an agent that asks for a re-run.
+   *   'reuse'   the latest run's result while the backend is still the one it
+   *             verified (no governed change since, at most five minutes old,
+   *             lib/deployment/verification-reuse.ts), else run it now: the
+   *             pages that show readiness, and an agent's readiness read.
+   *   'recent'  the latest run's result as for 'reuse', else report the check
+   *             as not run, never starting one: a read-only key.
    */
-  reuseRecentVerification?: boolean
+  verification?: VerificationMode
+  /**
+   * A coding agent's fix on a protected production, or a publish a person
+   * approved from an agent's request there: the rules autoFix would add to
+   * tables that have none, and the placeholder functions it would switch off,
+   * wait for a person instead, as every change to who can read and write a
+   * protected production's rows, or to the code its functions run, does
+   * (lib/branches/protection.ts). Neither is on the card of the request, so
+   * neither runs; each check says what it left. Every other fix runs.
+   */
+  rulesHeld?: boolean
 }
+
+export type VerificationMode = 'fresh' | 'reuse' | 'recent'
 
 // ─── Weights ──────────────────────────────────────────────────────────────────
 
@@ -80,7 +102,7 @@ export async function scoreReadiness(
   projectId: string,
   options: ReadinessOptions = {},
 ): Promise<ReadinessReport> {
-  const { autoFix = false, reuseRecentVerification = false } = options
+  const { autoFix = false, verification = 'fresh', rulesHeld = false } = options
 
   // Load everything we need in one round-trip
   // `apiDefs` was destructured here and never referenced again in this file —
@@ -125,14 +147,14 @@ export async function scoreReadiness(
     checkEnvVars(),
     checkProjectJwt(project, autoFix, projectId),
     checkRouteProtection(projectId),
-    checkRlsApplied(projectId, entities, policies, autoFix),
+    checkRlsApplied(projectId, entities, policies, autoFix && !rulesHeld, autoFix && rulesHeld),
     checkWebhookSecurity(triggers),
     checkApiExposure(projectId),
     checkEndUserAuthTable(projectId, project),           // auth enabled → users table ready (or created on first sign-up)
     checkMonitoringBasics(projectId),
-    checkBehavioralVerification(projectId, reuseRecentVerification && !autoFix),
+    checkBehavioralVerification(projectId, autoFix ? 'fresh' : verification),
     checkSecurityAudit(projectId),          // #31/#7 security — blocks deploy on critical/high findings
-    checkFunctionTriggers(projectId, autoFix), // signup functions must have auto-triggers; placeholders must be cleaned up
+    checkFunctionTriggers(projectId, autoFix && !rulesHeld, autoFix && rulesHeld), // signup functions must have auto-triggers; placeholders must be cleaned up
     checkOpenFindings(projectId),           // problems Backenly found and nothing has fixed or dismissed
     checkEmailLinks(projectId, project),    // magic links need an App URL to sign anyone in
   ])
@@ -277,7 +299,11 @@ async function checkRouteProtection(projectId: string): Promise<ReadinessCheck> 
   const base: Omit<ReadinessCheck, 'status' | 'message' | 'details' | 'fixApplied'> = {
     id: 'route_protection',
     name: 'API route protection',
-    description: 'Unauthenticated callers must not be able to insert, update or delete rows',
+    // What the table grants and row-level security allow over the REST API.
+    // What a function's own code lets a caller do is the security audit's
+    // (lib/ai/build-runtime/function-caller-audit.ts): a pass here once read
+    // as covering functions that let anyone act as any user.
+    description: 'Unauthenticated callers must not be able to insert, update or delete rows through the REST API',
     severity: 'blocking',
   }
 
@@ -349,7 +375,7 @@ async function checkRouteProtection(projectId: string): Promise<ReadinessCheck> 
   return {
     ...base,
     status: 'pass',
-    message: 'No table accepts writes from an unauthenticated caller',
+    message: 'No table accepts REST writes from an unauthenticated caller. Functions are checked by the security audit.',
     details: [],
     fixApplied: false,
   }
@@ -382,6 +408,8 @@ async function checkRlsApplied(
   entities: Record<string, any>,
   policies: Array<{ tableName: string; policyName: string }>,
   autoFix: boolean,
+  /** A fix was asked for, and the rules wait for a person: production is protected (ReadinessOptions.rulesHeld). */
+  held = false,
 ): Promise<ReadinessCheck> {
   const base: Omit<ReadinessCheck, 'status' | 'message' | 'details' | 'fixApplied'> = {
     id: 'rls_applied',
@@ -411,11 +439,24 @@ async function checkRlsApplied(
   }
 
   if (needsRls.length === 0 && undecidable.length === 0) {
+    // Every table carries a policy; that says nothing of whether each fits. A
+    // child table's default rule can let a user add rows under another user's
+    // parent row (lib/services/rls-parent-ownership.ts). Whether that is wrong
+    // depends on what the table is for (a booking is made on someone else's
+    // item), so it is said here, not failed, with the set_rls that narrows it.
+    const { parentOwnershipGaps, parentOwnershipNote } = await import('@/lib/services/rls-parent-ownership')
+    const gaps = await parentOwnershipGaps(projectId).catch(() => [])
+    const named = [...new Set(gaps.map((g) => g.table))]
     return {
       ...base,
       status: 'pass',
-      message: 'Every table carries an RLS policy',
-      details: [],
+      message:
+        'Every table carries an RLS policy' +
+        (named.length
+          ? `. Read ${named.length === 1 ? 'one' : named.length}: ${named.join(', ')} ` +
+            `${named.length === 1 ? 'lets' : 'let'} a user add rows under another user's parent row`
+          : ''),
+      details: gaps.map((g) => `⚠ ${parentOwnershipNote(g)}`),
       fixApplied: false,
     }
   }
@@ -427,9 +468,20 @@ async function checkRlsApplied(
     return {
       ...base,
       status: 'fail',
-      message: `${total} table${total > 1 ? 's are' : ' is'} missing RLS`,
+      message:
+        `${total} table${total > 1 ? 's are' : ' is'} missing RLS` +
+        (held
+          ? '. Not fixed: this project\'s production is protected, so a rule for them waits for a person. set_rls ' +
+            'asks for rules written out, or add_rls { "policy": "<template>" } for a named one; set_rls with a ' +
+            'branchId tests them on that preview branch, and they reach production with its merge'
+          : ''),
       details: [
-        ...needsRls.map((t) => `✗ ${t.tableName} — will apply ${t.plan.template}: ${t.plan.reason}`),
+        // Held, nothing is applied: what would fit is said, not what will happen.
+        ...needsRls.map((t) =>
+          held
+            ? `✗ ${t.tableName} — no rule yet; ${t.plan.template} fits: ${t.plan.reason.replace(/\.$/, '')}. ` +
+              `add_rls { "tableName": "${t.tableName}", "policy": "auto" } asks for it, and its card lists each rule`
+            : `✗ ${t.tableName} — will apply ${t.plan.template}: ${t.plan.reason}`),
         ...undecidableDetails,
       ],
       fixApplied: false,
@@ -678,71 +730,129 @@ async function checkMonitoringBasics(projectId: string): Promise<ReadinessCheck>
  * Skipped checks (not applicable to this project) never count as failures.
  * Only checks that ran and failed will block the deploy.
  */
-async function checkBehavioralVerification(projectId: string, reuseRecent: boolean): Promise<ReadinessCheck> {
-  const base: Omit<ReadinessCheck, 'status' | 'message' | 'details' | 'fixApplied'> = {
-    id: 'behavioral_verification',
-    name: 'Behavioral verification',
-    description:
-      'CRUD, auth, RLS isolation, trigger execution, and webhook HMAC must all pass live end-to-end checks',
-    severity: 'blocking',
+const BEHAVIORAL_BASE: Omit<ReadinessCheck, 'status' | 'message' | 'details' | 'fixApplied'> = {
+  id: 'behavioral_verification',
+  name: 'Behavioral verification',
+  description:
+    'CRUD, auth, RLS isolation, trigger execution, and webhook HMAC must all pass live end-to-end checks',
+  severity: 'blocking',
+}
+
+/** A behavioral check's name without its parenthesised gloss: "CRUD lifecycle". */
+const shortCheckName = (name: string) => name.replace(/\s*\(.*$/, '')
+
+const plural = (n: number, one: string, many: string) => (n === 1 ? one : many)
+
+/**
+ * The readiness row for a behavioral verification, in four states:
+ *
+ *   failed     a check ran and an assertion failed: blocks a publish, and
+ *              names the checks that failed
+ *   not run    no check failed, but one could not get a database connection
+ *              in time: a warning that says so, never a block, because it
+ *              established nothing about the backend
+ *   passed     every check that ran passed
+ *   skipped    no check applied to this project yet
+ *
+ * Every check is listed in the details: ✗ failed, ✓ passed, ⚠ could not run,
+ * ⏭ did not apply, so a skipped check is never silently left out. One
+ * platform timeout used to reach the Deploy page as three different errors
+ * under "backend does not behave correctly", on a backend serving its traffic
+ * without one error, and the two skipped checks were not shown at all
+ * (production, 2026-12-01).
+ */
+export function behavioralReadiness(result: Pick<BehavioralVerificationResult, 'checks'>): ReadinessCheck {
+  const ran = result.checks.filter((c) => !c.skipped)
+  const failed = ran.filter((c) => !c.passed)
+  const passed = ran.filter((c) => c.passed)
+  const notRun = result.checks.filter((c) => c.skipped && c.notRun)
+  const notApplicable = result.checks.filter((c) => c.skipped && !c.notRun)
+
+  const details: string[] = []
+  for (const c of failed) {
+    details.push(`✗ ${c.name}: ${c.error ?? 'assertion failed'}`)
+    for (const d of c.details.filter((l) => l.startsWith('✗'))) details.push(`    ${d}`)
   }
+  for (const c of passed) details.push(`✓ ${c.name}`)
+  for (const c of notRun) details.push(`⚠ ${c.name}: ${c.skipReason}`)
+  for (const c of notApplicable) details.push(`⏭ ${c.name}: ${c.skipReason}`)
 
-  try {
-    const result = reuseRecent
-      ? await (await import('./verification-reuse')).recentBehavioralVerification(projectId)
-      : await (await import('@/lib/ai/behavioral-verifier')).runBehavioralVerification(projectId)
+  const notRunNote =
+    notRun.length > 0
+      ? `${notRun.length} could not run (no database connection came free in time, which is not a fault in the backend)`
+      : ''
 
-    const ran     = result.checks.filter(c => !c.skipped)
-    const failed  = ran.filter(c => !c.passed)
-    const skipped = result.checks.filter(c => c.skipped)
-
-    // All checks were skipped (no tables/auth/etc. yet) → not a blocking failure
-    if (ran.length === 0) {
-      return {
-        ...base,
-        severity: 'warning',
-        status: 'skip',
-        message: 'No behavioral checks applicable yet — deploy pending first content',
-        details: skipped.map(c => `⏭ ${c.name}: ${c.skipReason}`),
-        fixApplied: false,
-      }
-    }
-
-    if (failed.length === 0) {
-      return {
-        ...base,
-        status: 'pass',
-        message: `All ${ran.length} behavioral check${ran.length !== 1 ? 's' : ''} passed${skipped.length > 0 ? ` (${skipped.length} skipped — not applicable)` : ''}`,
-        details: [
-          ...ran.map(c => `✓ ${c.name}`),
-          ...skipped.map(c => `⏭ ${c.name}: ${c.skipReason}`),
-        ],
-        fixApplied: false,
-      }
-    }
-
-    // One or more checks failed — block the deploy
-    const details: string[] = []
-    for (const c of failed) {
-      details.push(`✗ ${c.name}: ${c.error ?? 'assertion failed'}`)
-      for (const d of c.details.filter(l => l.startsWith('✗'))) {
-        details.push(`    ${d}`)
-      }
-    }
-    for (const c of ran.filter(c => c.passed)) {
-      details.push(`✓ ${c.name}`)
-    }
-    for (const c of skipped) {
-      details.push(`⏭ ${c.name}: ${c.skipReason}`)
-    }
-
+  if (failed.length > 0) {
     return {
-      ...base,
+      ...BEHAVIORAL_BASE,
       status: 'fail',
-      message: `${failed.length} of ${ran.length} behavioral check${failed.length !== 1 ? 's' : ''} failed — backend does not behave correctly`,
+      message:
+        `${failed.length} of ${ran.length} behavioral ${plural(ran.length, 'check', 'checks')} failed: ` +
+        `${failed.map((c) => shortCheckName(c.name)).join(', ')}` +
+        (notRunNote ? `; ${notRunNote}` : ''),
       details,
       fixApplied: false,
     }
+  }
+
+  if (notRun.length > 0) {
+    return {
+      ...BEHAVIORAL_BASE,
+      severity: 'warning',
+      status: 'fail',
+      message:
+        `${notRun.length} behavioral ${plural(notRun.length, 'check', 'checks')} could not run: no database connection ` +
+        `came free in time. ${passed.length > 0 ? `${passed.length} other${passed.length === 1 ? '' : 's'} passed. ` : ''}` +
+        `This is not a fault in the backend, and it does not stop a publish; the checks run again on the next readiness check.`,
+      details,
+      fixApplied: false,
+    }
+  }
+
+  // All checks were skipped (no tables/auth/etc. yet) → not a blocking failure
+  if (ran.length === 0) {
+    return {
+      ...BEHAVIORAL_BASE,
+      severity: 'warning',
+      status: 'skip',
+      message: 'No behavioral checks applicable yet — deploy pending first content',
+      details,
+      fixApplied: false,
+    }
+  }
+
+  return {
+    ...BEHAVIORAL_BASE,
+    status: 'pass',
+    message:
+      `All ${ran.length} behavioral ${plural(ran.length, 'check', 'checks')} passed` +
+      (notApplicable.length > 0 ? ` (${notApplicable.length} skipped — not applicable)` : ''),
+    details,
+    fixApplied: false,
+  }
+}
+
+/** What a read that may start no run says when no recent one covers the backend as it is now. */
+export const BEHAVIORAL_NOT_RUN_FOR_READ =
+  'Not run for this read: no run in the last five minutes covers the backend as it is now, and a run writes ' +
+  'test rows (rolled back) and signs one test user up, which a read-only key never causes. The Deploy page ' +
+  'runs it, and so does a read-write key with rerun: true.'
+
+async function checkBehavioralVerification(projectId: string, mode: VerificationMode): Promise<ReadinessCheck> {
+  const base = BEHAVIORAL_BASE
+
+  try {
+    const reuse = await import('./verification-reuse')
+    const result =
+      mode === 'fresh'
+        ? await reuse.freshBehavioralVerification(projectId)
+        : mode === 'reuse'
+          ? await reuse.recentBehavioralVerification(projectId)
+          : await reuse.keptBehavioralVerification(projectId)
+    if (!result) {
+      return { ...base, severity: 'warning', status: 'skip', message: BEHAVIORAL_NOT_RUN_FOR_READ, details: [], fixApplied: false }
+    }
+    return behavioralReadiness(result)
   } catch (err: any) {
     // If the behavioral verifier itself errors (e.g. DB unreachable), treat as warning
     // so a transient infra issue does not permanently block deploys.
@@ -921,11 +1031,13 @@ async function checkOpenFindings(projectId: string): Promise<ReadinessCheck> {
 /**
  * email_links — where the links in end users' auth emails go.
  *
- * Password reset links open a page the runtime hosts when no App URL is set,
- * but a magic link can only sign someone in to the app, so with magic links on
- * and no App URL they sign nobody in (lib/services/auth-email-policy.ts). Magic
- * links are on unless turned off, so this warns until the App URL is set or
- * magic links are switched off. Skipped while end-user auth is off.
+ * Password reset links open a page the runtime hosts when no App URL is set.
+ * A magic link can only sign someone in to the app, so magic links are offered
+ * only with an App URL and are off without one
+ * (lib/services/end-user-auth-email.ts, magicLinksOffered). This used to warn
+ * on every project from the moment sign-in was enabled, because magic links
+ * read as on by default (production QA, 2026-11-27); it now says where the
+ * links open. Skipped while end-user auth is off.
  */
 async function checkEmailLinks(projectId: string, project: { authManifest: any }): Promise<ReadinessCheck> {
   const base: Omit<ReadinessCheck, 'status' | 'message' | 'details' | 'fixApplied'> = {
@@ -941,12 +1053,18 @@ async function checkEmailLinks(projectId: string, project: { authManifest: any }
     }
     const { getAuthEmailPolicy } = await import('@/lib/services/auth-email-policy')
     const policy = await getAuthEmailPolicy(projectId)
+    // Magic links are offered only with an App URL (magicLinksOffered,
+    // lib/services/end-user-auth-email.ts), so with none set they are off and
+    // there is nothing to warn about. The branch below is what a project would
+    // get if that ever stopped holding.
     if (!policy || policy.effectiveAppUrl || !policy.magicLinksEnabled) {
       return {
         ...base,
         status: 'pass',
         message: policy?.effectiveAppUrl
-          ? `Reset and magic links open ${policy.effectiveAppUrl}`
+          ? policy.magicLinksEnabled
+            ? `Reset and magic links open ${policy.effectiveAppUrl}`
+            : `Reset links open ${policy.effectiveAppUrl}; magic links are off`
           : 'Reset links open the page Backenly hosts; magic links are off',
         details: [],
         fixApplied: false,
@@ -973,18 +1091,22 @@ async function checkEmailLinks(projectId: string, project: { authManifest: any }
 
 /**
  * CHECK 9 — security_audit (blocking on critical/high findings)
- * Runs the automated security scanner against all generated API definitions
- * and AI functions. Critical findings (SQL injection, path traversal, exposed
- * admin endpoints) and high findings (mass assignment, missing auth) block the
- * deploy. Medium/low findings are surfaced as warnings only.
+ * Runs the automated security scanner against every function's code and the
+ * project's sensitive tables. Critical findings (SQL injection, path
+ * traversal, exposed admin endpoints, a function that falls back to the user
+ * the request names) and high findings (mass assignment, a function that acts
+ * on a user the request names with no token checked, a sensitive table without
+ * RLS) block the deploy. Medium/low findings are surfaced as warnings only.
  *
- * Skipped when the project has no API definitions yet (nothing to audit).
+ * Skipped when no table is exposed yet (nothing to audit).
  */
 async function checkSecurityAudit(projectId: string): Promise<ReadinessCheck> {
   const base: Omit<ReadinessCheck, 'status' | 'message' | 'details' | 'fixApplied'> = {
     id: 'security_audit',
     name: 'Security audit',
-    description: 'Generated endpoints must have no SQL injection, path traversal, mass assignment, or exposed admin routes',
+    description:
+      "Functions must take who is calling from a verified token, never from the request (a project key proves no user), " +
+      'and have no SQL injection, path traversal, mass assignment, or exposed admin routes',
     severity: 'blocking',
   }
 
@@ -1011,7 +1133,7 @@ async function checkSecurityAudit(projectId: string): Promise<ReadinessCheck> {
       }
     }
 
-    const { auditGeneratedAPIs } = await import('@/lib/ai/build-runtime/security-auditor')
+    const { auditGeneratedAPIs, functionsLabel } = await import('@/lib/ai/build-runtime/security-auditor')
     // Use a synthetic nodeId — the auditor only uses it for report correlation
     const report = await auditGeneratedAPIs(projectId, 'readiness-check')
 
@@ -1040,7 +1162,9 @@ async function checkSecurityAudit(projectId: string): Promise<ReadinessCheck> {
       details.push(`⚠ ${report.lowCount} LOW finding${report.lowCount !== 1 ? 's' : ''} (advisory)`)
     }
 
-    details.push(`Security score: ${report.score}/100 (${report.endpointsAudited} endpoint${report.endpointsAudited !== 1 ? 's' : ''} audited)`)
+    // endpointsAudited counts functions, whose code is what the audit reads.
+    const audited = functionsLabel(report.endpointsAudited)
+    details.push(`Security score: ${report.score}/100 (${audited} audited)`)
 
     if (blockingCount > 0) {
       return {
@@ -1055,7 +1179,7 @@ async function checkSecurityAudit(projectId: string): Promise<ReadinessCheck> {
     return {
       ...base,
       status: 'pass',
-      message: `Security audit passed — score ${report.score}/100, ${report.endpointsAudited} endpoint${report.endpointsAudited !== 1 ? 's' : ''} audited`,
+      message: `Security audit passed — score ${report.score}/100, ${audited} audited`,
       details,
       fixApplied: false,
     }
@@ -1083,7 +1207,12 @@ async function checkSecurityAudit(projectId: string): Promise<ReadinessCheck> {
  *
  * Placeholder functions with active triggers are auto-deactivated.
  */
-async function checkFunctionTriggers(projectId: string, autoFix: boolean): Promise<ReadinessCheck> {
+async function checkFunctionTriggers(
+  projectId: string,
+  autoFix: boolean,
+  /** A fix was asked for, and switching a function off waits for a person: production is protected (ReadinessOptions.rulesHeld). */
+  held = false,
+): Promise<ReadinessCheck> {
   const base: Omit<ReadinessCheck, 'status' | 'message' | 'details' | 'fixApplied'> = {
     id: 'function_triggers',
     name: 'Function trigger configuration',
@@ -1105,6 +1234,7 @@ async function checkFunctionTriggers(projectId: string, autoFix: boolean): Promi
 
     const issues: string[] = []
     const toDeactivate: string[] = []
+    const toDeactivateNames: string[] = []
 
     for (const fn of fns) {
       const isPlaceholder =
@@ -1114,6 +1244,7 @@ async function checkFunctionTriggers(projectId: string, autoFix: boolean): Promi
       if (isPlaceholder && fn.status === 'active' && fn.triggerType !== 'manual') {
         issues.push(`✗ Placeholder function "${fn.name}" has an active ${fn.triggerType} trigger — will error on every event`)
         toDeactivate.push(fn.id)
+        toDeactivateNames.push(fn.name)
         continue
       }
       if (isPlaceholder) {
@@ -1132,7 +1263,14 @@ async function checkFunctionTriggers(projectId: string, autoFix: boolean): Promi
     // when fixing was asked for: a read (autoFix false) reports and changes nothing.
     let fixApplied = false
     if (toDeactivate.length > 0 && !autoFix) {
-      issues.push(`→ Applying safe fixes deactivates ${toDeactivate.length} placeholder function${toDeactivate.length !== 1 ? 's' : ''} with live triggers`)
+      issues.push(
+        held
+          ? `→ Not switched off: this project's production is protected, so turning ${toDeactivate.length === 1 ? 'a placeholder function' : `${toDeactivate.length} placeholder functions`} ` +
+            `off waits for a person. ${toDeactivateNames
+              .map((n) => `functions { "action": "set_active", "name": ${JSON.stringify(n)}, "active": false }`)
+              .join('; ')} asks for ${toDeactivate.length === 1 ? 'it' : 'them, one call each'}.`
+          : `→ Applying safe fixes deactivates ${toDeactivate.length} placeholder function${toDeactivate.length !== 1 ? 's' : ''} with live triggers`,
+      )
     }
     if (toDeactivate.length > 0 && autoFix) {
       try {

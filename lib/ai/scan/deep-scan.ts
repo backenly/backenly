@@ -663,7 +663,7 @@ export async function runDeepScan(
   emit('Checking auth, permissions, and deploy gates…')
   // A read: the verifier's latest run of the backend as it is now is enough
   // (lib/deployment/verification-reuse.ts).
-  const readinessPromise = scoreReadiness(projectId, { autoFix: false, reuseRecentVerification: true }).catch(() => null)
+  const readinessPromise = scoreReadiness(projectId, { autoFix: false, verification: 'reuse' }).catch(() => null)
 
   emit('Analyzing production safety risks…')
   const prodIntelPromise = analyzeProductionReadiness(projectId).catch(() => null)

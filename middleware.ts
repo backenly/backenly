@@ -9,6 +9,14 @@ import { exceededBodyLimit, isUploadRoute, MAX_BUFFERED_UPLOAD_FILE_BYTES } from
 import { CLOUD_CONTROL_PLANE } from '@cloud/control-plane'
 import { allowsAnyOrigin } from '@/lib/security/development-origin'
 import { isMarketingPath } from '@/lib/marketing-surfaces'
+import {
+  hasMarkdownTwin,
+  markdownPathFor,
+  markdownRouteFor,
+  NEGOTIATED_HEADER,
+  pagePathForMarkdown,
+  prefersMarkdown,
+} from '@/lib/seo/markdown/paths'
 
 // Inlined rather than imported from lib/auth/jwt, which pulls jsonwebtoken and
 // node:crypto into the Edge middleware bundle.
@@ -323,6 +331,39 @@ async function handleCORS(request: NextRequest): Promise<NextResponse | null> {
   return null
 }
 
+/**
+ * A marketing page's Markdown copy (lib/seo/markdown/paths.ts): asked for at
+ * <page>.md, or at the page itself with an Accept header that prefers
+ * text/markdown. Rewritten to the route that renders it, which is told which
+ * of the two it was so a negotiated answer can say `Vary: Accept`.
+ */
+function markdownRewrite(request: NextRequest): NextResponse | null {
+  const { pathname } = request.nextUrl
+  const fromUrl = pagePathForMarkdown(pathname)
+  const page =
+    fromUrl ?? (hasMarkdownTwin(pathname) && prefersMarkdown(request.headers.get('accept')) ? pathname : null)
+  if (page === null) return null
+  const headers = new Headers(request.headers)
+  if (fromUrl === null) headers.set(NEGOTIATED_HEADER, '1')
+  else headers.delete(NEGOTIATED_HEADER)
+  return NextResponse.rewrite(new URL(markdownRouteFor(page), request.url), { request: { headers } })
+}
+
+/**
+ * Point an agent reading only the response headers at the page's Markdown copy
+ * (RFC 8288). Only on Cloud, where the copies exist.
+ *
+ * No `Vary: Accept` here: Next sets the page's Vary itself and drops one added
+ * at this point (checked on a running server). It is not needed for safety: the
+ * negotiated Markdown answer is `private`, so no shared cache can store it and
+ * hand it to a browser; at worst a cache gives an agent the HTML page.
+ */
+function advertiseMarkdown(response: NextResponse, pathname: string): NextResponse {
+  if (!CLOUD_CONTROL_PLANE || !hasMarkdownTwin(pathname)) return response
+  response.headers.set('Link', `<${markdownPathFor(pathname)}>; rel="alternate"; type="text/markdown"`)
+  return response
+}
+
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl
 
@@ -339,6 +380,13 @@ export async function middleware(request: NextRequest) {
   if (shouldUseDomainRouting(request)) {
     const domainResponse = await domainRoutingMiddleware(request)
     if (domainResponse) return domainResponse
+  }
+
+  // STEP 1b: Markdown copies of the marketing pages, for agents. Before the
+  // static-file pass below, which would take /pricing.md for a file.
+  if (CLOUD_CONTROL_PLANE && (request.method === 'GET' || request.method === 'HEAD')) {
+    const markdown = markdownRewrite(request)
+    if (markdown) return markdown
   }
 
   // STEP 2: Static files and Next.js internals
@@ -382,14 +430,17 @@ export async function middleware(request: NextRequest) {
     const message = upload
       ? `An upload through the server carries at most ${MAX_BUFFERED_UPLOAD_FILE_BYTES / (1024 * 1024)} MB. Use a multipart upload for larger files.`
       : `Request body is larger than the ${exceeded / (1024 * 1024)} MB this endpoint accepts.`
-    // Each door's own error shape: v1's keeps the nested error its clients
-    // read and adds the top-level code and message every v1 error carries;
-    // v2's is PostgREST's { code, message, details, hint }.
-    const refusal = { error: { code, message } }
+    // Each door's own error shape. v2's is PostgREST's { code, message,
+    // details, hint }. On v1 every error carries a top-level code and message,
+    // and `error` is what the runtime sends for this same refusal
+    // (server/app.ts), the words: the web tier sent an object there, so a body
+    // over the limit was the one refusal of a request body whose `error` was
+    // not a string (production QA, 2026-11-27). An upload keeps the nested
+    // error its own routes answer with, which the SDK's upload reads.
     const body = pathname.startsWith('/api/v2/')
-      ? postgrestErrorBody(413, refusal)
+      ? postgrestErrorBody(413, { error: { code, message } })
       : pathname.startsWith('/api/v1/')
-        ? v1ErrorBody(413, refusal)
+        ? v1ErrorBody(413, upload ? { error: { code, message } } : { error: message, code })
         : { success: false, code, message }
     // A /db route answered here says it is deprecated, as every /db response
     // does (lib/api/v1/deprecation.ts).
@@ -425,13 +476,13 @@ export async function middleware(request: NextRequest) {
   // ✅ Exact public routes
   const isPublicRoute = publicRoutes.some(route => pathname === route)
   if (isPublicRoute) {
-    return applyCorsHeaders(NextResponse.next())
+    return applyCorsHeaders(advertiseMarkdown(NextResponse.next(), pathname))
   }
 
   // ✅ Public path prefixes — marketing/SEO + .well-known
   const isPublicPrefix = publicPathPrefixes.some(prefix => pathname.startsWith(prefix))
   if (isPublicPrefix) {
-    return applyCorsHeaders(NextResponse.next())
+    return applyCorsHeaders(advertiseMarkdown(NextResponse.next(), pathname))
   }
 
   // 🔒 Everything else requires auth

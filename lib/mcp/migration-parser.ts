@@ -1788,6 +1788,62 @@ function translateDml(stmt: string, verb: string): never {
 
 const DESTRUCTIVE_VERBS = /^(drop|truncate)\b/i
 
+/**
+ * A migration that is exactly one `DROP TABLE [IF EXISTS] name [RESTRICT]`:
+ * the table it names. Null for anything else.
+ *
+ * A migration never drops a table by itself: translateStatement refuses the
+ * statement (DESTRUCTIVE_REFUSED), and a drop waits for a person. But the
+ * refusal sent the agent to backend_chat to ask for that, and backend_chat is
+ * a model turn: one request that only queued a table drop for approval cost
+ * about 60 AI credits, 29% of a Free month (production QA, 2026-11-27, report
+ * 98). Nothing about the request needs a model. So the door that receives this
+ * statement (app/api/mcp/tool/route.ts) reads it here and queues the drop for
+ * approval itself, as the exact call a person approves.
+ *
+ * Only when it stands alone: an approval runs one exact call, so a drop is
+ * never a step among a migration's others. More than one table, CASCADE and a
+ * schema-qualified name are refused, in words that say what to send.
+ */
+export function loneTableDrop(sql: string): { tableName: string; ifExists: boolean } | null {
+  const statements = splitStatements(sql)
+  if (statements.length !== 1) return null
+  const stmt = statements[0].trim()
+  const head = /^drop\s+table\s+/i.exec(stmt)
+  if (!head) return null
+  let rest = stmt.slice(head[0].length).trim()
+  let ifExists = false
+  const ie = /^if\s+exists(?:\s+|$)/i.exec(rest)
+  if (ie) {
+    ifExists = true
+    rest = rest.slice(ie[0].length)
+  }
+  rest = withoutDropBehaviour(rest, 'DROP TABLE', stmt)
+  const raw = splitTopLevel(rest).map((n) => n.trim()).filter(Boolean)
+  // A name as PostgreSQL reads one: quoted, or a plain identifier, so a stray
+  // word is never read as a table called "if exists".
+  const named = raw.filter((n) => /^"(?:[^"]|"")+"$/.test(n) || /^[A-Za-z_][A-Za-z0-9_$.]*$/.test(n))
+  const names = named.length === raw.length ? named.map((n) => unquoteIdent(n)) : []
+  if (raw.length > 0 && names.length === 0) {
+    throw new MigrationParseError(
+      `Could not read the table to drop from "${stmt.slice(0, 60)}".`,
+      'BAD_STATEMENT',
+      'e.g. DROP TABLE reviews; or DROP TABLE "Order Lines";',
+      stmt,
+    )
+  }
+  if (names.length !== 1 || !names[0]) {
+    throw new MigrationParseError(
+      names.length > 1 ? 'DROP TABLE names more than one table.' : 'DROP TABLE names no table.',
+      'BAD_STATEMENT',
+      'One table per call, e.g. DROP TABLE reviews; each drop waits for a person\'s approval on its own.',
+      stmt,
+    )
+  }
+  assertUnqualified(names[0], stmt)
+  return { tableName: names[0], ifExists }
+}
+
 function translateStatement(stmt: string): PlannedAction[] {
   const s = stmt.trim()
 
@@ -1830,7 +1886,11 @@ function translateStatement(stmt: string): PlannedAction[] {
     throw new MigrationParseError(
       `Destructive statements cannot run over MCP.`,
       'DESTRUCTIVE_REFUSED',
-      `Describe the operation via backend_chat — it is parked in the project's Review Queue for human approval, and you get an approval id to poll with check_approval.`,
+      /^drop\s+table\b/i.test(s)
+        ? `Send DROP TABLE <name> to apply_migration on its own, on production: it is queued for a person's approval ` +
+          `without using AI credits, and you get an approval id to poll with check_approval. It cannot be a step ` +
+          `among a migration's others, or run on a branch.`
+        : `Describe the operation via backend_chat — it is parked in the project's Review Queue for human approval, and you get an approval id to poll with check_approval.`,
       s,
     )
   }
@@ -1871,7 +1931,8 @@ function translateStatement(stmt: string): PlannedAction[] {
       what === 'trigger' ? `Describe the trigger via backend_chat — Backenly models it as a governed trigger with a rollback path.`
       : what === 'type' ? `Enums are not modelled as Postgres types. Use a text column with a CHECK: ` +
         `\`status text NOT NULL CHECK (status IN ('a','b'))\` — apply_migration applies that CHECK.`
-      : what === 'function' ? `Use generate_function for application logic, or backend_chat to describe a database function.`
+      : what === 'function' ? `Application logic runs as a Backenly function: functions { action: "deploy_code" } with code you wrote, ` +
+        `or functions { action: "create" } for Backenly's model to write it. For a database function, describe it via backend_chat.`
       : `Describe what you need via backend_chat.`,
       s,
     )

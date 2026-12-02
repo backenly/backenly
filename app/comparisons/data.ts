@@ -121,7 +121,7 @@ const LIST: ComparisonData[] = [
     category: 'Open-source Postgres platform',
     metaTitle: 'Backenly vs Supabase: same Postgres, different workflow',
     metaDescription:
-      'Same Postgres and query API. Supabase leaves migrations, restores and fixes to you. Backenly checks each change, can undo a single one and fixes safe problems.',
+      'Same Postgres and query API. Supabase leaves migrations, restores and fixes to you. Backenly checks each change, rolls back one and fixes safe problems itself.',
     positioning:
       'The same Postgres and query API. The difference is who handles schema changes, access rules and upkeep.',
     headline: 'Backenly vs. Supabase',
@@ -169,10 +169,10 @@ const LIST: ComparisonData[] = [
         practical: 'Both can drop a table. Only Backenly asks a person first.',
       },
       {
-        aspect: 'Undoing a bad change',
+        aspect: 'Rolling back a bad change',
         competitor: 'Restore a daily backup, or a point in time with the PITR add-on; the project is offline while it restores',
         backenly: 'Restore that one change from History, checked first; anything that would touch later data waits for you',
-        practical: 'A backup takes the whole project back. Backenly undoes one change and leaves the rest as it is.',
+        practical: 'A backup takes the whole project back. Backenly rolls back one change and leaves the rest as it is.',
       },
       {
         aspect: 'Row-level security',
@@ -309,9 +309,9 @@ const LIST: ComparisonData[] = [
       },
       {
         claim:
-          "Supabase ships an official MCP server with a read-only mode and project scoping. Its documentation recommends using it with a development project rather than production.",
+          'Supabase ships an official MCP server with a read-only mode and project scoping. Its documentation says to connect a production project only when the task requires production evidence, and then to scope the server to that project and enable read-only mode.',
         source: 'https://supabase.com/docs/guides/getting-started/mcp',
-        verifiedOn: '2026-09-02',
+        verifiedOn: '2026-11-30',
       },
       {
         claim:
@@ -328,19 +328,19 @@ const LIST: ComparisonData[] = [
       {
         claim: 'The main supabase/supabase repository is licensed Apache-2.0, and self-hosting is offered.',
         source: 'https://github.com/supabase/supabase',
-        verifiedOn: '2026-09-02',
+        verifiedOn: '2026-11-30',
       },
       {
         claim:
           'Supabase backs up Pro, Team and Enterprise projects daily. Point-in-Time Recovery is an add-on on those plans, and the project is inaccessible while a restore runs.',
         source: 'https://supabase.com/docs/guides/platform/backups',
-        verifiedOn: '2026-10-24',
+        verifiedOn: '2026-11-30',
       },
       {
         claim:
           "Supabase's Security and Performance Advisors flag health, security and performance issues. The documented fixes are SQL or settings changes the user runs.",
         source: 'https://supabase.com/docs/guides/database/database-advisors',
-        verifiedOn: '2026-10-24',
+        verifiedOn: '2026-11-30',
       },
     ],
   },
@@ -356,7 +356,7 @@ const LIST: ComparisonData[] = [
     positioning: 'Documents and strong mobile SDKs, or relational Postgres. The data model decides most of it.',
     headline: 'Backenly vs. Firebase',
     intro:
-      'Firebase is a document database with strong mobile SDKs. Backenly is relational PostgreSQL. The data model is the choice that is hardest to undo.',
+      'Firebase is a document database with strong mobile SDKs. Backenly is relational PostgreSQL. The data model is the choice that is hardest to change later.',
     summary:
       'For a mobile-first app with simple data, Firebase is the stronger choice. If your data has relationships, start relational.',
     architecture: [
@@ -378,7 +378,7 @@ const LIST: ComparisonData[] = [
         aspect: 'Data model',
         competitor: 'Documents in collections (Firestore, Realtime Database)',
         backenly: 'Relational PostgreSQL',
-        practical: 'The hardest choice to undo. Pick it for how your data relates, not for your first screen.',
+        practical: 'The hardest choice to change later. Pick it for how your data relates, not for your first screen.',
       },
       {
         aspect: 'Related data',
@@ -411,10 +411,10 @@ const LIST: ComparisonData[] = [
         practical: 'Both send live updates. Only Firebase pairs them with offline support.',
       },
       {
-        aspect: 'Undoing a bad change',
+        aspect: 'Rolling back a bad change',
         competitor: 'Point-in-time recovery keeps 7 days: read past versions and write them back, or clone the database',
         backenly: 'Restore that one change from History, checked first; anything that would touch later data waits for you',
-        practical: 'Firestore recovers documents. Backenly undoes one schema change and never drops later data without asking.',
+        practical: 'Firestore recovers documents. Backenly rolls back one schema change and never drops later data without asking.',
       },
       {
         aspect: 'Monitoring and fixes',
@@ -540,7 +540,7 @@ const LIST: ComparisonData[] = [
         claim:
           'Cloud Firestore offline persistence is supported on Android, Apple platforms, and web, and is enabled by default on Android and Apple platforms. On web it is off by default and must be enabled explicitly.',
         source: 'https://firebase.google.com/docs/firestore/manage-data/enable-offline',
-        verifiedOn: '2026-09-02',
+        verifiedOn: '2026-11-30',
       },
       {
         claim:
@@ -553,18 +553,628 @@ const LIST: ComparisonData[] = [
 
   // ───────────────────────────────────────────────────────────────────────────
   {
+    slug: 'backenly-vs-neon',
+    competitor: 'Neon',
+    category: 'Serverless Postgres',
+    metaTitle: 'Backenly vs Neon: Postgres for coding agents compared',
+    metaDescription:
+      'Neon is serverless Postgres with instant branches and restore to any moment. Backenly is a Postgres backend that checks each change your coding agent makes.',
+    positioning: 'Both run Postgres. Neon is built around branches and restore by time, Backenly around checking each change an agent makes.',
+    headline: 'Backenly vs. Neon',
+    intro:
+      'Both run PostgreSQL and both connect to coding agents over MCP. Neon gives the agent branches and restore by time. Backenly checks each change and holds destructive ones for a person.',
+    summary:
+      'If you want many free Postgres databases, branches of everything and restore to any moment, Neon is built for that. If an agent changes your production backend and you want each change checked and drops held for a person, Backenly is.',
+    architecture: [
+      {
+        heading: 'Same database',
+        body: 'Both run PostgreSQL, so your SQL works on both and pg_dump moves data either way.',
+      },
+      {
+        heading: 'Agents on production',
+        body: 'Neon recommends its MCP server for development and testing only. Backenly’s works on production and holds destructive calls for a person.',
+      },
+      {
+        heading: 'Going back',
+        body: 'Neon restores a whole branch to a moment in its history. Backenly rolls back one change from History and never rewinds what your app wrote.',
+      },
+    ],
+    table: [
+      {
+        aspect: 'Database',
+        competitor: 'Serverless PostgreSQL; idle compute scales to zero',
+        backenly: 'PostgreSQL, with every table served as a REST API',
+        practical: 'Your SQL works on both, and pg_dump moves data either way.',
+      },
+      {
+        aspect: 'Agent access',
+        competitor: 'Hosted MCP server with a read-only mode and a Postgres role you choose',
+        backenly: 'Twenty-three advertised tools; destructive actions wait for a person',
+        practical: 'Neon limits the agent with settings you choose. Backenly also holds destructive calls until a person approves.',
+      },
+      {
+        aspect: 'Production',
+        competitor: 'Its MCP server is recommended for development and testing only',
+        backenly: 'Works on production; a drop waits for a person’s approval',
+        practical: 'If the agent will touch live data, this row matters most.',
+      },
+      {
+        aspect: 'Schema changes',
+        competitor: 'prepare_database_migration tests a change on a temporary branch before it is applied',
+        backenly: 'Each change applied, verified against the live database and recorded in History',
+        practical: 'Neon rehearses a migration on a copy. Backenly checks the result on the real database.',
+      },
+      {
+        aspect: 'Rolling back a bad change',
+        competitor: 'Instant restore of a branch to any moment in its history window, keeping a backup branch',
+        backenly: 'Restore that one change from History, checked first; anything that would touch later data waits for you',
+        practical: 'Neon takes a whole branch back in time. Backenly rolls back one change and leaves the rest as it is.',
+      },
+      {
+        aspect: 'Branches',
+        competitor: 'Copy-on-write branches; auth, storage and functions branch with the data',
+        backenly: 'Data branches, up to five active, picked by API key; in beta',
+        practical: "Branches are what Neon is built around. Backenly's cover data and the REST API; auth, functions and storage stay on main.",
+      },
+      {
+        aspect: 'After launch',
+        competitor: 'Monitoring, query performance, and advisors that recommend a fix for each issue',
+        backenly: 'Checks every minute and applies a short list of safe fixes itself; risky ones wait for a person',
+        practical: 'Both find problems. Backenly fixes a short list of safe ones without an agent session.',
+      },
+      {
+        aspect: 'License',
+        competitor: 'Apache-2.0; the README covers running it locally for small experiments',
+        backenly: 'Apache-2.0, with a supported self-hosted install',
+        practical: 'Both are open source. Backenly documents running it on your own servers.',
+      },
+      {
+        aspect: 'Free plan',
+        competitor: '100 projects, each with 1 GB and 100 CU-hours a month; no credit card',
+        backenly: '1 live project and a 512 MB Postgres database; no credit card',
+        practical: 'Neon’s free plan is far larger. For many small databases, it wins.',
+      },
+      {
+        aspect: 'Pricing',
+        competitor: 'Usage-based: $0.106 per CU-hour and $0.35 per GB-month on Launch',
+        backenly: 'Pro is $25 a month; quotas are hard caps unless you set a spend limit',
+        practical: 'Neon bills what you use. Backenly is a flat plan with a ceiling you choose.',
+      },
+    ],
+    competitorStrengths: [
+      {
+        title: 'Branches at the core',
+        body: 'A Neon branch is a copy-on-write clone of your data, and auth, object storage, functions and the AI gateway branch with it. Backenly’s branches are in beta and cover data and the REST API.',
+      },
+      {
+        title: 'Restore to any moment',
+        body: 'Instant restore takes a branch back to any point in its history window, down to the millisecond, and keeps the state before as a backup branch.',
+      },
+      {
+        title: 'A large free plan',
+        body: '100 projects with no credit card, each with 1 GB of storage and 100 CU-hours of compute a month, and idle compute scales to zero.',
+      },
+      {
+        title: 'Postgres that stays out of the way',
+        body: 'If your team writes its own migrations and wants Postgres underneath with nothing decided for it, Neon gives it exactly that.',
+      },
+    ],
+    backenlyStrengths: [
+      {
+        title: 'Built for agents on production',
+        body: 'A drop waits for a person, a read-only key cannot write, and every change is recorded in History.',
+      },
+      {
+        title: 'Roll back one change',
+        body: 'Every change is one entry in History. Restore it alone without taking the whole database back in time.',
+      },
+      {
+        title: 'Checked by the platform',
+        body: 'Backenly verifies each schema change against the live database: every reported step happened and row-level security was not weakened.',
+      },
+      {
+        title: 'Fixes without an agent',
+        body: 'Checks run every minute on every plan, and a short list of safe fixes is applied without waiting for an agent session.',
+      },
+    ],
+    chooseBackenlyWhen: [
+      'A coding agent works on your production backend and you want drops held for a person.',
+      'You want to roll back one change without taking the database back in time.',
+      'Nobody will start an agent session each time something needs fixing.',
+    ],
+    chooseCompetitorWhen: [
+      'You want many free Postgres databases, or compute that scales to zero when idle.',
+      'Branches are central to how you work, and you want auth, storage and functions in them.',
+      'You want to restore a database to any moment in its history.',
+      'Your team writes its own migrations and wants plain Postgres underneath.',
+    ],
+    faq: [
+      {
+        q: 'Which is better for Claude Code, Neon or Backenly?',
+        a: 'It depends on where the agent works. Neon recommends its MCP server for development and testing, with a read-only mode and a Postgres role you choose. Backenly’s works on production: drops wait for a person, and each change is checked and recorded.',
+      },
+      {
+        q: 'Can I move data between Neon and Backenly?',
+        a: 'Yes. Both are PostgreSQL, so pg_dump moves the data. Auth users, functions and stored files are each platform’s own and move by hand.',
+      },
+      {
+        q: 'Are both open source?',
+        a: 'Yes. Neon’s main repository and Backenly are both Apache-2.0. Backenly documents a self-hosted install; Neon’s README covers running it locally for small experiments.',
+      },
+      {
+        q: 'Which is cheaper?',
+        a: 'For many small or idle databases, Neon: its free plan has 100 projects and idle compute scales to zero. Backenly Pro is $25 a month, and its quotas are hard caps unless you set a spend limit.',
+      },
+    ],
+    facts: [
+      {
+        claim:
+          'The Neon MCP server is hosted at mcp.neon.tech/mcp, and the local stdio package is deprecated. readonly=true keeps SELECT queries and schema inspection and turns writes off; roleName makes every SQL tool log in as a Postgres role you choose. Neon recommends MCP for development and testing only, not production environments, and says to review and authorize every action an LLM requests before it runs.',
+        source: 'https://neon.com/docs/ai/neon-mcp-server',
+        verifiedOn: '2026-11-30',
+      },
+      {
+        claim:
+          'prepare_database_migration creates a temporary branch to apply and test a migration; complete_database_migration then applies it to the main branch.',
+        source: 'https://github.com/neondatabase/mcp-server-neon',
+        verifiedOn: '2026-11-30',
+      },
+      {
+        claim:
+          'Instant restore returns a root or child branch to any point in its history window, down to the millisecond, and keeps the state before the restore in an automatically created backup branch.',
+        source: 'https://neon.com/docs/introduction/branch-restore',
+        verifiedOn: '2026-11-30',
+      },
+      {
+        claim:
+          'A Neon branch is a copy-on-write clone of your data. Auth state, Object Storage, Functions and the AI Gateway branch with the data.',
+        source: 'https://neon.com/docs/introduction/branching',
+        verifiedOn: '2026-11-30',
+      },
+      {
+        claim:
+          'Data API Advisors check the database for security and performance issues and give each one a severity and a recommended fix.',
+        source: 'https://neon.com/docs/data-api/database-advisor',
+        verifiedOn: '2026-11-30',
+      },
+      {
+        claim:
+          'Neon Free is $0 with no credit card: 100 projects, each with 100 CU-hours a month and 1 GB of storage, a history window of up to 6 hours or 1 GB of changes, and compute that suspends after 5 minutes idle. Launch is $0.106 per CU-hour and $0.35 per GB-month.',
+        source: 'https://neon.com/pricing',
+        verifiedOn: '2026-11-30',
+      },
+      {
+        claim:
+          'The neondatabase/neon repository is Apache-2.0, with about 23,000 stars. Its README covers running Neon on a workstation for small experiments.',
+        source: 'https://github.com/neondatabase/neon',
+        verifiedOn: '2026-11-30',
+      },
+    ],
+  },
+
+  // ───────────────────────────────────────────────────────────────────────────
+  {
+    slug: 'backenly-vs-convex',
+    competitor: 'Convex',
+    category: 'Reactive TypeScript backend',
+    metaTitle: 'Backenly vs Convex: Postgres or a TypeScript backend',
+    metaDescription:
+      'Convex is a reactive backend where queries are TypeScript functions over documents. Backenly is PostgreSQL with SQL and a REST API, and checks agent changes.',
+    positioning: 'TypeScript functions over a live document store, or PostgreSQL with SQL and a REST API.',
+    headline: 'Backenly vs. Convex',
+    intro:
+      'Convex is a backend you write in TypeScript: queries and mutations are functions, and results update live in the client. Backenly is PostgreSQL with SQL and a REST API, run and checked for you.',
+    summary:
+      'If your team writes TypeScript and wants live queries with no database to manage, Convex fits well. If you want SQL, tables any Postgres tool can read, and agent changes checked and held for approval, choose Backenly.',
+    architecture: [
+      {
+        heading: 'How you query',
+        body: 'On Convex, queries and mutations are TypeScript functions you deploy, and you write no SQL. On Backenly you use SQL, the REST API or the SDK.',
+      },
+      {
+        heading: 'How data is shaped',
+        body: 'Convex stores JSON-like documents in tables, with an optional schema. Backenly stores rows in PostgreSQL tables with types and constraints.',
+      },
+      {
+        heading: 'Agents and production',
+        body: 'Convex keeps its MCP server off production writes unless you pass a flag. Backenly’s works on production and holds destructive calls for a person.',
+      },
+    ],
+    table: [
+      {
+        aspect: 'Data model',
+        competitor: 'JSON-like documents in tables, with or without a schema',
+        backenly: 'Relational PostgreSQL tables',
+        practical: 'The choice that is hardest to change later. Pick it for how your data relates.',
+      },
+      {
+        aspect: 'Queries',
+        competitor: 'TypeScript query and mutation functions; no SQL to write',
+        backenly: 'SQL, a REST API over PostgREST and a typed SDK',
+        practical: 'Convex keeps the backend in TypeScript. Backenly lets any SQL client or HTTP tool read your data.',
+      },
+      {
+        aspect: 'Live updates',
+        competitor: 'Built in: subscribed queries update when their data changes',
+        backenly: 'Database changes sent live over server-sent events',
+        practical: 'Convex’s live queries need no extra code. On Backenly your app subscribes to change events.',
+      },
+      {
+        aspect: 'Schema changes',
+        competitor: 'A push validates every existing document against the new schema and fails if any do not match',
+        backenly: 'Each change applied, verified against the live database and recorded in History',
+        practical: 'Convex checks your documents against the schema. Backenly checks the change itself and records it.',
+      },
+      {
+        aspect: 'Agent access',
+        competitor: 'Local MCP server; on production, only read-only tools that expose no personal data unless you pass a flag',
+        backenly: 'Twenty-three advertised tools; destructive actions wait for a person',
+        practical: 'Convex keeps agents away from production writes. Backenly lets them work there and holds destructive calls.',
+      },
+      {
+        aspect: 'Rolling back a bad change',
+        competitor: 'Restore a backup: it wipes the current data and replaces it',
+        backenly: 'Restore that one change from History, checked first; anything that would touch later data waits for you',
+        practical: 'A Convex restore replaces everything. Backenly rolls back one change and leaves the rest as it is.',
+      },
+      {
+        aspect: 'After launch',
+        competitor: 'A Health page with insights, each saying how to resolve it',
+        backenly: 'Checks every minute and applies a short list of safe fixes itself; risky ones wait for a person',
+        practical: 'Both find problems. Backenly fixes a short list of safe ones itself.',
+      },
+      {
+        aspect: 'License',
+        competitor: 'FSL Apache 2.0: no competing hosted product, Apache-2.0 after two years; self-hosting runs the same code',
+        backenly: 'Apache-2.0, self-hostable',
+        practical: 'Both run on your own servers. Backenly’s licence has no competing-use limit.',
+      },
+      {
+        aspect: 'Free plan',
+        competitor: 'Hard caps: 0.5 GB of database and 1,000,000 function calls a month',
+        backenly: '1 live project and a 512 MB Postgres database; unlimited API requests',
+        practical: 'About the same database size. Convex counts function calls; Backenly does not count requests.',
+      },
+      {
+        aspect: 'Pricing',
+        competitor: 'Professional is $25 per developer a month',
+        backenly: 'Pro is $25 a month with 5 team seats; quotas are hard caps unless you set a spend limit',
+        practical: 'Convex charges per developer. Backenly’s Pro price covers five seats.',
+      },
+    ],
+    competitorStrengths: [
+      {
+        title: 'Live queries built in',
+        body: 'Convex is realtime by default: when data changes, every client subscribed to a query gets the new result, with no subscription code to write.',
+      },
+      {
+        title: 'The backend is TypeScript',
+        body: 'Schema, queries, mutations and scheduled functions are TypeScript in your repository, reviewed like the rest of your code.',
+      },
+      {
+        title: 'Agents kept off production writes',
+        body: 'On a production deployment its MCP server allows only read-only tools that expose no personal data, unless you start it with a flag.',
+      },
+      {
+        title: 'Schema checked against stored data',
+        body: 'A push that changes the schema validates every existing document against it, and fails if any do not match.',
+      },
+    ],
+    backenlyStrengths: [
+      {
+        title: 'SQL and standard tools',
+        body: 'Every project is PostgreSQL, so any SQL client, ORM, BI tool or pg_dump works with your data, on every plan.',
+      },
+      {
+        title: 'Destructive calls wait for a person',
+        body: 'An agent’s drop becomes an approval for a person instead of running.',
+      },
+      {
+        title: 'Roll back one change',
+        body: 'Every change is one entry in History. Restore it alone without replacing the rest of the data.',
+      },
+      {
+        title: 'Fixes without an agent',
+        body: 'Checks run every minute on every plan, and a short list of safe fixes is applied without waiting for an agent session.',
+      },
+    ],
+    chooseBackenlyWhen: [
+      'You want SQL, and tables any Postgres tool can read.',
+      'A coding agent works on your production backend and you want drops held for a person.',
+      'You want to roll back one change without restoring a backup.',
+    ],
+    chooseCompetitorWhen: [
+      'Your team writes TypeScript and wants the whole backend in code.',
+      'Live-updating queries are central to your app.',
+      'You want agents kept away from production writes by default.',
+    ],
+    faq: [
+      {
+        q: 'Does Convex use SQL?',
+        a: 'You write no SQL on Convex: queries and mutations are TypeScript functions over documents stored in tables. Backenly is PostgreSQL, so SQL works directly.',
+      },
+      {
+        q: 'Is Convex open source?',
+        a: 'Its backend is under the FSL Apache 2.0 licence: almost anything Apache-2.0 allows, except a product that competes with Convex Cloud, and code becomes Apache-2.0 two years after it is written. Backenly is Apache-2.0.',
+      },
+      {
+        q: 'Can I move from Convex to Backenly?',
+        a: 'There is no automatic path. Documents become tables, and TypeScript functions become SQL, REST calls or Backenly functions. That is design work your team owns.',
+      },
+      {
+        q: 'Which is cheaper?',
+        a: 'Both start free. Convex Professional is $25 per developer a month. Backenly Pro is $25 a month with five team seats, and its quotas are hard caps unless you set a spend limit.',
+      },
+    ],
+    facts: [
+      {
+        claim:
+          'The Convex MCP server runs locally with npx -y convex@latest mcp start and connects to the development deployment by default. On production, by default, it allows only read-only tools that expose no personal data; run, envSet and envRemove need --dangerously-enable-production-deployments.',
+        source: 'https://docs.convex.dev/ai/convex-mcp-server',
+        verifiedOn: '2026-11-30',
+      },
+      {
+        claim:
+          'The Convex database provides a relational data model, stores JSON-like documents, can be used with or without a schema, and needs no SQL.',
+        source: 'https://docs.convex.dev/database',
+        verifiedOn: '2026-11-30',
+      },
+      {
+        claim:
+          'The first push after a schema is added or changed validates all existing documents and fails if any do not match; later inserts and updates are validated too.',
+        source: 'https://docs.convex.dev/database/schemas',
+        verifiedOn: '2026-11-30',
+      },
+      {
+        claim:
+          'Convex is automatically realtime: a database change triggers the subscriptions in the client libraries.',
+        source: 'https://docs.convex.dev/realtime',
+        verifiedOn: '2026-11-30',
+      },
+      {
+        claim:
+          'Backups hold table data and can include file storage. Free/Starter keeps up to two per deployment; periodic daily or weekly backups need Pro. A restore wipes the existing data and replaces it with the backup.',
+        source: 'https://docs.convex.dev/database/backup-restore',
+        verifiedOn: '2026-11-30',
+      },
+      {
+        claim:
+          'The Health page shows the failure rate and insights, each with the issue, its impact and how to resolve it.',
+        source: 'https://docs.convex.dev/dashboard/deployments/health',
+        verifiedOn: '2026-11-30',
+      },
+      {
+        claim:
+          'Self-hosted Convex runs the same code the cloud service uses. The FSL Apache 2.0 licence allows almost anything Apache-2.0 does except a product that competes with Convex Cloud, and code becomes Apache-2.0 two years after it is written.',
+        source: 'https://docs.convex.dev/self-hosting',
+        verifiedOn: '2026-11-30',
+      },
+      {
+        claim: 'Free has hard caps of 0.5 GB of storage and 1,000,000 function calls a month.',
+        source: 'https://docs.convex.dev/production/state/limits',
+        verifiedOn: '2026-11-30',
+      },
+      {
+        claim: 'Convex Professional is $25 per developer a month; Business and Enterprise have a $2,500 monthly minimum.',
+        source: 'https://www.convex.dev/pricing',
+        verifiedOn: '2026-11-30',
+      },
+    ],
+  },
+
+  // ───────────────────────────────────────────────────────────────────────────
+  {
+    slug: 'backenly-vs-appwrite',
+    competitor: 'Appwrite',
+    category: 'Open-source backend platform',
+    metaTitle: 'Backenly vs Appwrite: open-source backends compared',
+    metaDescription:
+      'Appwrite puts its own database API and site hosting in one platform. Backenly is PostgreSQL with SQL on every plan, and checks each change your agent makes.',
+    positioning: 'One platform with its own database API and hosting, or PostgreSQL with SQL and checked agent changes.',
+    headline: 'Backenly vs. Appwrite',
+    intro:
+      'Both are open-source backends with auth, storage, functions and realtime. Appwrite serves data through its own database API and also hosts your sites. Backenly is PostgreSQL you can query with SQL.',
+    summary:
+      'If you want the backend and the web app on one platform, Appwrite covers more. If you want SQL on every plan, a standard Postgres database, and agent changes checked and held for approval, choose Backenly.',
+    architecture: [
+      {
+        heading: 'How data is reached',
+        body: 'Appwrite’s TablesDB is read and written through its SDKs and REST API, not SQL. Backenly is PostgreSQL, open to SQL and any Postgres client.',
+      },
+      {
+        heading: 'Agent changes',
+        body: 'Appwrite’s MCP server asks the model for a reason with each change and logs it. Backenly holds destructive changes until a person approves.',
+      },
+      {
+        heading: 'Hosting',
+        body: 'Appwrite Sites hosts your web app beside the backend. Backenly runs the backend; the frontend lives wherever you choose.',
+      },
+    ],
+    table: [
+      {
+        aspect: 'Database',
+        competitor: 'TablesDB, DocumentsDB and VectorsDB through its API; managed PostgreSQL or MySQL on paid plans',
+        backenly: 'PostgreSQL on every plan, with SQL, a REST API and an SDK',
+        practical: 'On Appwrite, SQL means a separate managed database on a paid plan. On Backenly, every plan is PostgreSQL.',
+      },
+      {
+        aspect: 'Agent access',
+        competitor: 'Hosted MCP server with an OAuth sign-in; a local server for self-hosted Appwrite',
+        backenly: 'Twenty-three advertised tools, hosted or local; destructive actions wait for a person',
+        practical: 'Both connect the same agents, hosted or on your own servers.',
+      },
+      {
+        aspect: 'Destructive changes',
+        competitor: 'Each change needs confirm_write and a reason, shown in the Activity tab; clients may ask you first',
+        backenly: 'A drop waits for a person’s approval before it runs',
+        practical: 'Appwrite records why the agent changed something. Backenly stops a drop until a person says yes.',
+      },
+      {
+        aspect: 'Rolling back a bad change',
+        competitor: 'Database backups on Pro and Enterprise, restored as a new database',
+        backenly: 'Restore that one change from History, checked first; anything that would touch later data waits for you',
+        practical: 'Appwrite restores a copy beside the live database. Backenly rolls back one change in place.',
+      },
+      {
+        aspect: 'Environments',
+        competitor: 'Project environments in beta on Pro and Enterprise, up to 3, each with its own data, users and functions',
+        backenly: 'Data branches, up to five active, picked by API key',
+        practical: "Appwrite's environments copy more of the project. Backenly's branches cover data and the REST API.",
+      },
+      {
+        aspect: 'Beyond the backend',
+        competitor: 'Sites for web hosting and Messaging, beside auth, storage, functions and realtime',
+        backenly: 'Auth, storage, functions and realtime; no hosting or messaging',
+        practical: 'Appwrite covers more of the app. Backenly is the backend only.',
+      },
+      {
+        aspect: 'License',
+        competitor: 'BSD-3-Clause; self-hosted with Docker or a Helm chart',
+        backenly: 'Apache-2.0, self-hostable',
+        practical: 'Both are open source and run on your own servers.',
+      },
+      {
+        aspect: 'Free plan',
+        competitor: 'One organization and 2 projects sharing its resources; a project freezes at a limit',
+        backenly: '1 live project and a 512 MB Postgres database; no credit card',
+        practical: 'Appwrite’s free plan has two projects to Backenly’s one.',
+      },
+    ],
+    competitorStrengths: [
+      {
+        title: 'Hosting included',
+        body: 'Appwrite Sites deploys web apps from Git, each with its own URL, custom domains and environment variables, on the same platform as the backend.',
+      },
+      {
+        title: 'Environments for the whole project',
+        body: 'Project environments give staging or QA their own databases, storage, users, functions and sites, on Pro and Enterprise while in beta.',
+      },
+      {
+        title: 'A reason on every agent change',
+        body: 'Its MCP server asks the model for a reason with each change and shows it beside the change in the Activity tab.',
+      },
+      {
+        title: 'A large community',
+        body: 'The appwrite/appwrite repository has about 58,000 stars, so there are many answered questions and examples to start from.',
+      },
+    ],
+    backenlyStrengths: [
+      {
+        title: 'SQL on every plan',
+        body: 'Every project is PostgreSQL, open to SQL, any Postgres client and pg_dump, on the Free plan as well.',
+      },
+      {
+        title: 'Drops wait for a person',
+        body: 'An agent’s drop becomes an approval for a person instead of running.',
+      },
+      {
+        title: 'Roll back one change',
+        body: 'Every change is one entry in History. Restore it alone, in place, without restoring a backup.',
+      },
+      {
+        title: 'Fixes without an agent',
+        body: 'Checks run every minute on every plan, and a short list of safe fixes is applied without waiting for an agent session.',
+      },
+    ],
+    chooseBackenlyWhen: [
+      'You want SQL and a standard Postgres database on every plan.',
+      'A coding agent works on your production backend and you want drops held for a person.',
+      'You want to roll back one change without restoring a backup.',
+    ],
+    chooseCompetitorWhen: [
+      'You want your web app hosted on the same platform as the backend.',
+      'You want staging and QA environments with their own users, functions and sites.',
+      'You want messaging in the same platform.',
+    ],
+    faq: [
+      {
+        q: 'Can I use SQL with Appwrite?',
+        a: 'Not against TablesDB, which you read and write through Appwrite’s SDKs and REST API. On paid plans you can add a managed PostgreSQL or MySQL database with direct SQL access. Backenly is PostgreSQL on every plan.',
+      },
+      {
+        q: 'Does Appwrite’s MCP server ask before changing things?',
+        a: 'Each change needs confirm_write and a reason from the model, and clients that read its tool annotations ask you first. Appwrite documents no step on the server that waits for a person. Backenly holds a drop until a person approves it.',
+      },
+      {
+        q: 'Are both open source?',
+        a: 'Yes. Appwrite is BSD-3-Clause and Backenly is Apache-2.0, and both can be self-hosted.',
+      },
+    ],
+    facts: [
+      {
+        claim:
+          'Appwrite’s MCP server is hosted at mcp.appwrite.io and signs in with OAuth. Changes run through appwrite_call_write_tool, which needs confirm_write: true and a reason that appears beside the change in the project’s Activity tab; tool annotations let clients ask for approval before a change.',
+        source: 'https://appwrite.io/docs/tooling/mcp',
+        verifiedOn: '2026-11-30',
+      },
+      {
+        claim:
+          'Self-hosted Appwrite uses a local MCP server over stdio, with an API key you create with the scopes it needs.',
+        source: 'https://appwrite.io/docs/advanced/self-hosting/mcp',
+        verifiedOn: '2026-11-30',
+      },
+      {
+        claim:
+          'Appwrite Databases offers TablesDB, DocumentsDB and VectorsDB. TablesDB is read and written through the SDKs and REST API, not SQL. Managed PostgreSQL and MySQL with direct SQL access are on paid plans, from $10 a month.',
+        source: 'https://appwrite.io/docs/products/databases',
+        verifiedOn: '2026-11-30',
+      },
+      {
+        claim:
+          'Backups are on Appwrite Cloud for Pro and Enterprise. Pro gets a daily backup policy, a restore creates a database under a new name, and project environments have no backups of their own.',
+        source: 'https://appwrite.io/docs/products/databases/backups',
+        verifiedOn: '2026-11-30',
+      },
+      {
+        claim:
+          'Project environments are in beta on Appwrite Cloud, on Pro and Enterprise, with up to 3 per project. Each has its own databases, storage, users, functions, sites and settings.',
+        source: 'https://appwrite.io/docs/advanced/environments',
+        verifiedOn: '2026-11-30',
+      },
+      {
+        claim:
+          'Appwrite Sites deploys web apps from Git. Each site has its own URL and can use custom domains and environment variables.',
+        source: 'https://appwrite.io/docs/products/sites',
+        verifiedOn: '2026-11-30',
+      },
+      {
+        claim: 'Each Appwrite Cloud account can have one organization and 2 projects on the Free plan, and Free resources are shared across projects.',
+        source: 'https://appwrite.io/docs/advanced/platform/free',
+        verifiedOn: '2026-11-30',
+      },
+      {
+        claim: 'When a Free plan reaches a resource limit, the project freezes and the Appwrite Console runs in read-only mode.',
+        source: 'https://appwrite.io/pricing',
+        verifiedOn: '2026-11-30',
+      },
+      {
+        claim: 'The appwrite/appwrite repository is BSD-3-Clause, with about 58,000 stars.',
+        source: 'https://github.com/appwrite/appwrite',
+        verifiedOn: '2026-11-30',
+      },
+      {
+        claim:
+          'Self-hosted Appwrite runs anywhere a Docker CLI runs, or on Kubernetes with the official Helm chart, and stores data in PostgreSQL by default.',
+        source: 'https://appwrite.io/docs/advanced/self-hosting',
+        verifiedOn: '2026-11-30',
+      },
+    ],
+  },
+
+  // ───────────────────────────────────────────────────────────────────────────
+  {
     slug: 'backenly-vs-insforge',
     competitor: 'InsForge',
     category: 'Open-source agent backend',
     metaTitle: 'Backenly vs InsForge: two backends for coding agents',
     metaDescription:
-      'Both are open-source Postgres backends for coding agents. InsForge has more products; Backenly checks each change, holds destructive ones and can undo any one.',
+      'Both are open-source Postgres backends for coding agents. InsForge has more products. Backenly checks each change, holds destructive ones and can roll back one.',
     positioning: 'Both are open-source backends built for coding agents. They differ in what happens when the agent gets a change wrong.',
     headline: 'Backenly vs. InsForge',
     intro:
       'Both give a coding agent a Postgres backend over MCP and a CLI. The difference is what happens when the agent gets a change wrong, and who fixes problems after it leaves.',
     summary:
-      'If you want the most products under one agent interface, InsForge has more of them. If you want each change checked, destructive calls held for a person and any one change undoable, that is what Backenly is built around.',
+      'If you want the most products under one agent interface, InsForge has more of them. If you want each change checked, destructive calls held for a person and a way to roll back a single change, that is what Backenly is built around.',
     architecture: [
       {
         heading: 'Same starting point',
@@ -605,14 +1215,14 @@ const LIST: ComparisonData[] = [
         practical: "On InsForge a migration that runs is done. On Backenly a change is done when Backenly's own checks pass.",
       },
       {
-        aspect: 'Undoing a bad change',
+        aspect: 'Rolling back a bad change',
         competitor: 'Restore a backup: it replaces the database, takes the project offline and loses data created since',
         backenly: 'Restore that one change from History, checked first; anything that would touch later data waits for you',
-        practical: 'A backup restore is all or nothing. Backenly undoes one change and leaves the rest as it is.',
+        practical: 'A backup restore is all or nothing. Backenly rolls back one change and leaves the rest as it is.',
       },
       {
         aspect: 'Preview environments',
-        competitor: 'Branches copy the whole backend: Postgres, auth, storage and functions; two per project',
+        competitor: 'Branches are child projects with their own Postgres, auth, storage and functions; two active per project',
         backenly: 'Data branches, up to five active, picked by API key',
         practical: "InsForge branches more of the backend. Backenly's cover data and the REST API; auth, functions and storage stay on main.",
       },
@@ -624,7 +1234,7 @@ const LIST: ComparisonData[] = [
       },
       {
         aspect: 'Other products',
-        competitor: 'Sites, a model gateway, analytics and payments',
+        competitor: 'Sites, a model gateway, messaging, payments and compute',
         backenly: 'None of these; provider integrations for Stripe, Resend, OpenAI, Anthropic and PostHog',
         practical: 'InsForge covers more of the stack. Backenly is the backend only.',
       },
@@ -644,10 +1254,10 @@ const LIST: ComparisonData[] = [
     competitorStrengths: [
       {
         title: 'More products in one place',
-        body: 'InsForge ships sites, a model gateway, analytics and payments behind the same MCP server and SDK. Backenly is the backend only.',
+        body: 'InsForge ships sites, a model gateway, messaging and payments behind the same MCP server and SDK. Backenly is the backend only.',
       },
       {
-        title: 'Branches of the whole backend',
+        title: 'Branches beyond the data',
         body: 'An InsForge branch copies Postgres, auth, storage and functions and merges back with a three-way diff. Backenly branches cover data and the REST API.',
       },
       {
@@ -662,10 +1272,10 @@ const LIST: ComparisonData[] = [
     backenlyStrengths: [
       {
         title: 'Destructive calls wait for a person',
-        body: 'apply_migration refuses DROP, and dropping a table, deleting files or revoking a key is parked until a person approves that exact call.',
+        body: 'Dropping a table or column, deleting files or revoking a key is parked until a person approves that exact call, even when the agent sends the drop as SQL.',
       },
       {
-        title: 'Undo one change',
+        title: 'Roll back one change',
         body: 'Every change is one entry in History. Restore it alone or everything back to a point, without rewinding what the app wrote.',
       },
       {
@@ -679,7 +1289,7 @@ const LIST: ComparisonData[] = [
     ],
     chooseBackenlyWhen: [
       'Your agent works on a production backend and you want destructive calls held for you.',
-      'You want to undo one bad change without restoring a backup.',
+      'You want to roll back one bad change without restoring a backup.',
       'Nobody will start an agent session every time an advisor finds something.',
     ],
     chooseCompetitorWhen: [
@@ -698,7 +1308,7 @@ const LIST: ComparisonData[] = [
       },
       {
         q: 'What happens if my agent drops a table?',
-        a: "On InsForge, raw SQL runs with the admin key, and the documented way back is a backup restore, which replaces the whole database. On Backenly, apply_migration refuses DROP, a drop requested through backend_chat waits for a person, and the dropped table's data is kept in the change's vault.",
+        a: "On InsForge, raw SQL runs with the admin key, and the documented way back is a backup restore, which replaces the whole database. On Backenly, a drop waits for a person, whether the agent sends it as SQL to apply_migration or asks backend_chat, and the dropped table's data is kept in the change's vault.",
       },
       {
         q: 'Which is cheaper?',
@@ -710,53 +1320,53 @@ const LIST: ComparisonData[] = [
         claim:
           'The InsForge MCP server exposes get-table-schema, run-raw-sql and bulk-upsert for the database, plus delete-bucket and delete-function among others. Write and admin actions require the admin API key; raw SQL runs in strict mode with system tables and auth.users blocked.',
         source: 'https://docs.insforge.dev/mcp-setup',
-        verifiedOn: '2026-10-24',
+        verifiedOn: '2026-11-30',
       },
       {
         claim:
           'InsForge migrations are timestamped SQL files applied forward-only by the CLI, each inside a transaction, recorded only on success.',
         source: 'https://docs.insforge.dev/core-concepts/database/migrations',
-        verifiedOn: '2026-10-24',
+        verifiedOn: '2026-11-30',
       },
       {
         claim:
-          'Restoring an InsForge backup replaces the current database: the project goes offline during the restore, data created after the backup is lost, and the restore cannot be undone. Backups cover the database only.',
+          'Restoring an InsForge backup replaces the current database: the project goes offline during the restore, data created after the backup is lost, and the restore cannot be reversed. Backups cover the database only.',
         source: 'https://docs.insforge.dev/core-concepts/database/backups',
-        verifiedOn: '2026-10-24',
+        verifiedOn: '2026-11-30',
       },
       {
         claim:
           'An InsForge branch is a child project with its own Postgres, auth config, storage and edge functions, merged with a three-way diff or reset. Two active branches per parent project.',
         source: 'https://docs.insforge.dev/agent-native/branching',
-        verifiedOn: '2026-10-24',
+        verifiedOn: '2026-11-30',
       },
       {
         claim:
           "InsForge's advisor scans for security, performance and health issues and writes a remediation for each; the agent fetches the findings and applies the fix itself.",
         source: 'https://docs.insforge.dev/agent-native/diagnostics',
-        verifiedOn: '2026-10-24',
+        verifiedOn: '2026-11-30',
       },
       {
         claim:
-          'InsForge ships ten products, including Postgres, auth, storage, realtime, edge functions, sites, a model gateway, analytics and payments, behind one MCP server and SDK.',
+          'InsForge ships ten products behind one MCP server and SDK: Postgres, auth, storage, realtime, edge functions, a model gateway, sites, messaging, payments and compute.',
         source: 'https://docs.insforge.dev/products',
-        verifiedOn: '2026-10-24',
+        verifiedOn: '2026-11-30',
       },
       {
         claim: 'InsForge manages auth, SMTP, storage and deployment settings from an insforge.toml with the CLI’s plan, apply and export workflow.',
         source: 'https://docs.insforge.dev/agent-native/config-as-code',
-        verifiedOn: '2026-10-24',
+        verifiedOn: '2026-11-30',
       },
       {
         claim: 'The InsForge/InsForge repository is licensed Apache-2.0, with about 13,000 stars; self-hosting with Docker Compose is documented.',
         source: 'https://github.com/InsForge/InsForge',
-        verifiedOn: '2026-10-24',
+        verifiedOn: '2026-11-30',
       },
       {
         claim:
           'InsForge Free is $0 with a 500 MB database and 50,000 monthly active users; free projects pause after a week of inactivity. Pro is $25 a month ($20 billed yearly), with usage above the plan billed per unit.',
         source: 'https://insforge.dev/pricing',
-        verifiedOn: '2026-10-24',
+        verifiedOn: '2026-11-30',
       },
     ],
   },
@@ -1063,3 +1673,31 @@ export const COMPARISONS: Record<string, ComparisonData> = Object.fromEntries(
 
 /** Canonical slug list. The sitemap derives from this, never hand-maintained. */
 export const COMPARISON_SLUGS: readonly string[] = LIST.map((c) => c.slug)
+
+/** The headings every comparison page uses, shared by the page and its Markdown copy (./markdown.ts). */
+export const COMPARISON_LABELS = {
+  sideBySide: 'Side by side',
+  sideBySideLede: 'What changes in practice, capability by capability.',
+  pick: 'Which one to pick',
+  chooseCompetitor: (name: string) => `Choose ${name} when`,
+  chooseBackenly: 'Choose Backenly when',
+  carries: 'What carries over',
+  limits: 'What stays your work',
+  faq: 'Common questions',
+  sources: (competitor: string) => `Where the ${competitor} facts on this page come from`,
+} as const
+
+/** The words on /comparisons itself, shared by the page and its Markdown copy (./markdown.ts). */
+export const COMPARISONS_INDEX = {
+  title: 'Comparisons',
+  lede: 'How Backenly compares with the main alternatives, including when to pick them instead.',
+  pickTitle: 'Pick a comparison',
+  pickBody: 'Each one says plainly when the other option is the better choice.',
+  /** The last cell: the guide for readers who have no shortlist yet. */
+  guide: {
+    title: 'Choosing a backend platform',
+    body: 'Six questions to ask any platform, this one included, and when to stay where you are.',
+    note: 'Before you have a shortlist',
+    href: '/alternatives',
+  },
+} as const

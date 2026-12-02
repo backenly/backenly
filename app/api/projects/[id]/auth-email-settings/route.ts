@@ -74,7 +74,7 @@ export async function PUT(request: NextRequest, props: { params: Promise<{ id: s
       if ('problems' in result) {
         return NextResponse.json({ error: 'Validation failed', details: result.problems }, { status: 400 })
       }
-      if (result.code === 'NO_EMAIL_SENDER') {
+      if (result.code === 'NO_EMAIL_SENDER' || result.code === 'NO_APP_URL') {
         return NextResponse.json({ error: result.message, code: result.code }, { status: 409 })
       }
       return NextResponse.json({ error: 'Project not found' }, { status: 404 })

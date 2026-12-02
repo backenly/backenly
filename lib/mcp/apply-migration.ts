@@ -25,7 +25,7 @@
  */
 
 import { workspaceRawClient } from '@/lib/data-plane/regional'
-import { MigrationParseError, parseMigration, type PlannedAction } from '@/lib/mcp/migration-parser'
+import { loneTableDrop, MigrationParseError, parseMigration, type PlannedAction } from '@/lib/mcp/migration-parser'
 
 export interface MigrationRefusal {
   ok: false
@@ -117,6 +117,30 @@ export function planMigration(sql: string): { ok: true; planned: PlannedAction[]
   }
   try {
     return { ok: true, planned: parseMigration(sql) }
+  } catch (err) {
+    if (!(err instanceof MigrationParseError)) throw err
+    return {
+      ok: false,
+      code: err.code,
+      error: err.message,
+      ...(err.hint ? { hint: err.hint } : {}),
+      ...(err.statement ? { statement: err.statement } : {}),
+      applied: [],
+    }
+  }
+}
+
+/**
+ * The table a migration asks to drop, when it is one DROP TABLE and nothing
+ * else (lib/mcp/migration-parser.ts, loneTableDrop); `drop: null` for any
+ * other migration. A drop written wrongly is refused like any other statement
+ * that cannot be read: nothing applied, nothing queued.
+ */
+export function tableDropRequest(
+  sql: string,
+): { ok: true; drop: { tableName: string; ifExists: boolean } | null } | MigrationRefusal {
+  try {
+    return { ok: true, drop: loneTableDrop(sql) }
   } catch (err) {
     if (!(err instanceof MigrationParseError)) throw err
     return {
@@ -249,6 +273,25 @@ const tableOf = (p: { args: Record<string, unknown> }) => String(p.args.tableNam
 /** Every table a plan names. */
 export function tablesNamed(planned: PlannedAction[]): string[] {
   return [...new Set(planned.map(tableOf).filter(Boolean))]
+}
+
+/**
+ * What a person should look at in the tables a migration just created: each
+ * one whose default rules let a user add rows under another user's parent row,
+ * with the set_rls call that narrows it (lib/services/rls-parent-ownership.ts).
+ * In `schemaName` when the migration ran on a preview branch. A check that
+ * could not run adds nothing: the migration already applied.
+ */
+export async function createdTableReviewNotes(
+  projectId: string,
+  planned: PlannedAction[],
+  schemaName?: string,
+): Promise<string[]> {
+  const created = tablesNamed(planned.filter((p) => p.tool === 'create_table'))
+  if (created.length === 0) return []
+  const { parentOwnershipGaps, parentOwnershipNote } = await import('@/lib/services/rls-parent-ownership')
+  const gaps = await parentOwnershipGaps(projectId, { schemaName, tables: created }).catch(() => [])
+  return gaps.map(parentOwnershipNote)
 }
 
 /**
@@ -479,13 +522,29 @@ export async function applyMigrationToMain(
   projectId: string,
   userId: string,
   sql: string,
-  opts: { agentSurface?: boolean; workspaceSchema: string },
+  opts: {
+    agentSurface?: boolean
+    workspaceSchema: string
+    /**
+     * A merge a person approved: the endpoints Backenly generates that each
+     * created table may register, by table (lib/branches/engine.ts). Handed to
+     * its CREATE_TABLE, which registers exactly those or fails.
+     */
+    approvedEndpoints?: Record<string, string[]>
+  },
 ): Promise<MigrationOutcome> {
   const plan = planMigration(sql)
   if (!plan.ok) return plan as MigrationRefusal
   const planned = (plan as { ok: true; planned: PlannedAction[] }).planned
   // Production is live: every index it loses goes CONCURRENTLY, whoever asked.
   for (const step of planned) if (step.tool === 'drop_index') step.args = { ...step.args, online: true }
+  if (opts.approvedEndpoints) {
+    for (const step of planned) {
+      if (step.tool !== 'create_table') continue
+      const table = String(step.args.tableName ?? '').toLowerCase().trim()
+      step.args = { ...step.args, approvedEndpoints: opts.approvedEndpoints[table] ?? [] }
+    }
+  }
   const existing = await existingTables(projectId, opts.workspaceSchema, tablesNamed(planned))
   const checked = checkPlan(planned, existing)
   if (!checked.ok) return checked as MigrationRefusal
@@ -594,9 +653,11 @@ export async function applyMigrationToMain(
       return {
         ...success,
         change: recorded,
-        ...(change.status === 'unverified'
-          ? { notes: [...success.notes, 'Applied, but protected verification could not run, so it is not verified.'] }
-          : {}),
+        notes: [
+          ...success.notes,
+          ...(change.status === 'unverified' ? ['Applied, but protected verification could not run, so it is not verified.'] : []),
+          ...(await createdTableReviewNotes(projectId, ok.planned)),
+        ],
       }
     }
 

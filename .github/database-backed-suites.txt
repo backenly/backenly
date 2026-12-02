@@ -1333,12 +1333,24 @@ tests/integration/readiness-reads-never-write.spec.ts
 # trigger check keeps its id and says "Function trigger configuration … All 2
 # functions" (production QA re-test, 2026-11-16, #47).
 tests/integration/deploy-readiness-says-functions.spec.ts
+# The security audit readiness runs fails a project whose function falls back
+# to the user the request names (`callerId || user_id`), says which function,
+# and counts functions as functions. Function rows stored in a real database,
+# read with their trigger, are the property.
+tests/integration/security-audit-reads-function-callers.spec.ts
 # The pages that show readiness (the Overview's /build-status, the Deploy
 # page's GET /readiness) reuse a recent behavioral verification of the backend
 # as it is now: three reads at once verify once, a governed change, five
 # minutes or a fix verify again, and a run that failed is not kept. Real
 # project, tables, end-user auth and HTTP stack are the property.
 tests/integration/readiness-reads-reuse-verification.spec.ts
+# The database checks hold one connection of the project's pool at a time: on
+# a pool of ONE connection, the rental schema that starved a project
+# database's pool of two (bookings -> items -> categories) passes every check,
+# and with no connection free they are reported as not run, a warning that
+# does not stop a publish. The pool and Prisma's own timeout errors are the
+# property, so it needs a real Postgres (production, 2026-12-01).
+tests/integration/readiness-checks-hold-one-connection.spec.ts
 tests/integration/security-scans-need-a-project.spec.ts
 # Connection health counts the last day in the database: bootstraps per
 # origin, key failures per origin, kind and key shape, probes without an
@@ -1575,6 +1587,14 @@ tests/integration/architecture-requests-not-broken-guarantees.spec.ts
 # the next pass instead of being skipped as "already awaiting approval".
 tests/integration/evolution-request-survives-cleanups.spec.ts
 
+# The architecture review's index proposal names only tables the live catalog
+# shows it fits (an owner column and a creation time, by the names they use,
+# and no index over the two), and a scan brings an open row the old fixed
+# template wrote up to date, withdraws it when no table fits, and leaves it as
+# it stands when the catalog could not be read. The statements are then run in
+# the schema. The catalog and the finding rows are the property.
+tests/integration/architecture-review-reads-the-catalog.spec.ts
+
 # Whether a user's coding agent is connected: an MCP key or OAuth connection
 # their agent authenticated with (authenticateMcp's stamp), unexpired, for this
 # user and this project only, and the console status route built on it: owner
@@ -1705,6 +1725,13 @@ tests/integration/agent-connections-revocable.spec.ts
 # approval, finding and notification rows are the property, so it needs a real
 # Postgres.
 tests/integration/parked-approvals-visible.spec.ts
+# The agent's briefing names what can be restored: the latest published version
+# the Deploy page lists and the latest governed change, never the internal
+# schema-snapshot counter it once called "Latest restore point: v48 (16
+# tables)" beside a Deploy page showing v1 to v3 (production, 2026-12-01).
+# Real deployment, change and snapshot rows are the property, so it needs a
+# real Postgres.
+tests/integration/briefing-names-real-restore-points.spec.ts
 # A real data migration asked of backend_chat waits in the Review Queue as the
 # exact call, with the rows the executor's gate counted, and changes nothing;
 # approving the card runs exactly the parked operations, once; no argument the
@@ -1858,6 +1885,13 @@ tests/integration/migrations-drop-index-and-constraint.spec.ts
 # expression calls built-ins only, and a drop runs without CASCADE. Real
 # provisioned project, branch schemas, governed changes and catalog reads.
 tests/integration/migrations-drop-column-and-retype.spec.ts
+# DROP TABLE <name> sent to apply_migration on its own is queued for a person
+# by the MCP route, as the exact call drop_table { tableName }, with no model
+# called (the provider fails if one is): approving drops it as a governed change
+# that keeps its rows and restoring brings them back; a missing table is
+# answered at once; a drop among other statements, CASCADE or a qualified name
+# is refused; protected production queues it too. Real route, key, approval.
+tests/integration/drop-table-waits-without-a-model.spec.ts
 # Names Backenly makes from a column follow it on a rename (its idx_/uniq_
 # indexes and fk_ keys), a name it would choose that another index holds gives
 # the next free one, and an index identical to one that exists is not built
@@ -1882,6 +1916,44 @@ tests/integration/branch-merge-governed.spec.ts
 # statements pinned, and a branch that cannot merge is refused, not queued.
 # Real provisioned project, branch, migrations and approval rows.
 tests/integration/merge-cards-say-what-lands.spec.ts
+
+# Row security and function code ride a branch's merge (field report P3):
+# set_rls { branchId } installs and enforces the rules on the branch only,
+# deploy_code { branchId } checks and stages the code, the merge's card lists
+# every rule and function and pins them, the merge replays statements, then
+# rules, then functions as one governed change, a step staged after approval
+# refuses MERGE_STALE, a merge that stops at a function is recovered, and on a
+# protected production an agent's set_rls / deploy_code / create without a
+# branch waits for a person's approval of the exact call, while its
+# integrations connect wires no function and readiness fixes leave the rules.
+# Real provisioned project, branches, policies, function rows, changes and
+# approvals; only the live provider probe of a key is stubbed.
+tests/integration/branch-staged-rls-and-functions.spec.ts
+
+# On a protected production a person approves exactly what they see (review of
+# field report P3): a create's whole description is on its card; fix_backend
+# deploy and api are held; an agent's words are kept apart from the card's
+# lines; a named template's card says what it installs and its approval or
+# merge installs only that; an expired merge request no longer holds a branch;
+# set_active, an idle delete, generate_api and sync_column wait for a person;
+# rules a person changed after staging, or a function production changed
+# after a deploy was parked, refuse; a merge carrying steps is marked for older
+# servers; a card too long to show answers 413; and a branch from before
+# merges were recorded creates its tables and refuses its steps. Real
+# provisioned project, branches, policies, functions, changes and approvals.
+tests/integration/protected-production-shows-what-runs.spec.ts
+
+# What a person approves on a protected production is what runs (third review
+# of field report P3): a parked call's argument of another kind than its card
+# and its run read it as is refused on every door; a function's name, trigger,
+# table and method, a schedule and a sync are checked and shown as they run; a
+# branch cut before its changes were recorded says what its merge creates and
+# is refused on a protected production; a merge that creates a table lists,
+# pins and registers exactly the endpoints Backenly generates for it; an
+# agent's publish and readiness fixes change no rule or function; generate_api
+# shows the code it replaces. Real provisioned project, branches, policies,
+# functions, changes and approvals.
+tests/integration/parked-cards-match-what-runs.spec.ts
 
 # A merge that would fail on production's rows (NOT NULL over empty values, a
 # UNIQUE over duplicates, a CHECK some rows break, a foreign key to nothing, a
@@ -1916,6 +1988,13 @@ tests/integration/change-restore-dependents.spec.ts
 # fails verification is recovered whole, and a later change to the same item
 # blocks the restore and is named. Real platform database and catalog.
 tests/integration/change-history-everything.spec.ts
+# History says who made a change, what was asked for and where it belongs: a
+# bucket setting changed in the console is the person's and not Backenly's
+# (the route resolves them through withTenantIsolation); a table drop's title
+# reads in words where it is shown and stays the executor's where it is
+# stored; turning on sign-in is filed under Auth as well as Database, and the
+# Auth filter finds it. Real console route and session, executor and ledger.
+tests/integration/history-says-who-and-what.spec.ts
 
 # Restore to a point: everything made after one change undone, newest first,
 # each step an ordinary restore held to its own rules. A restore made after the
@@ -2147,6 +2226,17 @@ tests/integration/v1-errors-carry-code-and-message.spec.ts
 # UNIQUE the SQL declares is a real constraint ON CONFLICT can target. A table
 # the brain designs from a description keeps its inference.
 tests/integration/sql-as-written.spec.ts
+# The "createdAt" and "updatedAt" every table is given are NOT NULL with a
+# default, through apply_migration, the typed create_table and the users table,
+# and a Supabase-imported user with no readable sign-up date is stamped now
+# rather than refused (production, 2026-12-01). The catalog is the property.
+tests/integration/auto-timestamps-are-not-null.spec.ts
+# A child table whose default rules let a user add rows under another user's
+# parent row is said where a person decides: apply_migration's notes, the merge
+# card, readiness, each with a set_rls call that set_rls accepts as written and
+# that closes it (production, 2026-12-01). Real catalog, policies and branch
+# engine; PostgREST registration stubbed.
+tests/integration/child-rows-under-others-parents.spec.ts
 
 # A table or column declared in SQL gets the indexes its SQL declares and no
 # guessed ones (a 7-column table got 7, one beside its own unique index); a key
@@ -2193,6 +2283,12 @@ tests/integration/storage-shows-who-uploaded.spec.ts
 # are active against the limit with merged ones counted apart. Real schemas,
 # real branch engine; PostgREST registration stubbed.
 tests/integration/branch-limit-holds.spec.ts
+# Preview branches are named as git branches are: feature/owner-availability-blocks
+# is created with a schema of its own holding the clone, git's own refusals
+# are kept, and two short names that differ only by - and _ are told apart by
+# name before any clone starts (production, 2026-12-01). Real schemas, real
+# branch engine; PostgREST registration stubbed.
+tests/integration/branch-names-like-git.spec.ts
 
 # A preview key ends with its branch: merging or discarding a branch expires
 # its keys (and no other key), and the agent's key list says which keys ended
@@ -2268,6 +2364,11 @@ tests/integration/function-redeploy-in-history.spec.ts
 # role, on the project's own login, so a checkout takes stock a shopper may not
 # update and still reaches nothing outside the project. Real policies and role.
 tests/integration/function-trusted-work.spec.ts
+# A function's verifyToken honours sign-out and blocking: a session whose jti
+# was revoked, or whose user is blocked, is null to it, as to every data door;
+# a live session and a token with no project claim read as before. Real
+# database, real end-user sessions and the real runner.
+tests/integration/function-verify-token-honours-sign-out.spec.ts
 
 # A function that imports only @backenly/functions and answers with
 # Response.json deploys through deploy_code and answers at /fn as its caller
@@ -2383,6 +2484,12 @@ __tests__/database/grant-tables-are-not-self-writable.test.ts
 # opened by a later migration, the chat blueprint's steps and REGISTER_TABLE.
 tests/integration/grant-tables-on-every-path.spec.ts
 
+# set_rls does not say it opened a write to signed-out callers: a write rule
+# for role anon is refused with why and what does work, and installs nothing; a
+# read rule for anon is installed; a write rule that never reads the signed-in
+# user says whom it covers. Real schema, through the tool an agent calls.
+tests/integration/set-rls-signed-out-cannot-write.spec.ts
+
 # The teams tables enable_teams creates hold to membership, written as the REST
 # API's roles with production's grants: an owner creates an organization with
 # its first membership and invites; another signed-in user can neither join it
@@ -2401,6 +2508,12 @@ tests/integration/grant-tables-on-every-path.spec.ts
 # looks like the old self-join is listed in both modes and never removed. A
 # provisioned project, the real executor, route and change ledger.
 tests/integration/teams-tables-access.spec.ts
+# A custom rule may nest one EXISTS inside another. The text the validator
+# emits is installed as a real policy and PostgreSQL is asked who sees which
+# rows: an order's owner or an admin, and a member of the order's team (the
+# nested clause reads the row the outer one found). A role row-level security
+# binds, a real schema and policy.
+tests/integration/rls-nested-exists-in-postgres.spec.ts
 
 # A rule Backenly guessed from a name, which the request did not ask for, is
 # found on a table made before #654 (UNIQUE on an email column, a CHECK list on
@@ -2477,6 +2590,14 @@ tests/integration/create-table-no-auto-provision.spec.ts
 # one History entry, and the console changes it too. Real routes, executor,
 # History and migration SQL; local storage driver.
 tests/integration/bucket-uploads-follow-the-bucket.spec.ts
+# A bucket's uploads can name the table that lists who may:
+# listed:<table>.<column>. The rule is refused when it is set if the project
+# has no such table or column; a user with a row uploads by every path and one
+# without is answered 403; the user is looked up at every step of an upload; a
+# service-role key always uploads; a list that is gone refuses every user in
+# words that say so; History and the console carry the same value. Real routes,
+# executor, History and catalog; local storage driver.
+tests/integration/bucket-uploads-listed-in-a-table.spec.ts
 # Every API keys response names the key by its kind and never by keyType
 # ("public" for every project key); the list says the window that decides each
 # key's requests. Real key rows through the create, list, read, change and
@@ -2516,6 +2637,12 @@ tests/integration/row-event-check-writes-nothing.spec.ts
 # them (an audit row, a profile). Real provisioned project, users table,
 # capture triggers, customer triggers and verifier.
 tests/integration/verifier-database-checks-write-nothing.spec.ts
+# A test row carries values PostgreSQL says the column's CHECK rules accept: a
+# store whose rating must be 1 to 5 is not failed by Backenly's own row, a
+# table the test cannot build a row for is passed over and named, tables are
+# tried in name order, and a table no row at all can be written to still
+# fails. Real provisioned project, users table and verifier.
+tests/integration/verifier-meets-check-rules.spec.ts
 # Every error an app can get carries a top-level code and message, and /api/v2
 # answers in PostgREST's shape: the errors Next writes itself (the body-size
 # limit in middleware.ts, the v2 route's own refusals, a stored file's public
@@ -2571,6 +2698,13 @@ tests/integration/import-source-reads-real-postgres.spec.ts
 # than the room. Real provisioned project, governed table creation and the
 # project's own database; the source is a stand-in reader.
 tests/integration/import-stops-at-the-plans-room.spec.ts
+# An imported row whose created_at or updated_at is NULL still arrives: the
+# platform's "createdAt" and "updatedAt" are NOT NULL, so such a row takes the
+# time it arrives instead of failing its batch on 23502, and a time the source
+# has is kept exactly (one without a zone as UTC). Real provisioned project,
+# governed table creation and the project's own database; the source is a
+# stand-in reader.
+tests/integration/import-fills-null-source-timestamps.spec.ts
 # The import sandbox end to end: the sandbox task's own code reads a real
 # PostgreSQL source (a look, then a whole move into a provisioned project), and
 # every call it makes goes to the control plane's real handler, which runs each
@@ -2591,3 +2725,10 @@ tests/integration/workspace-routes-create-no-database.spec.ts
 # answered from home; a home project reads the home database as before. Both
 # databases and their catalogs are the property, so it needs a real Postgres.
 tests/integration/build-branch-regional.spec.ts
+
+# /auth/refresh-token never renews a signed-out session: it reads the revocation
+# list /auth/logout writes, and a revocation is kept until the session could no
+# longer be renewed (through a later sign-out's prune). A sign-out whose
+# revocation was not recorded answers 503. Real provisioned project, real routes,
+# real revocation list: the property is the database's.
+tests/integration/end-user-refresh-honours-sign-out.spec.ts

@@ -299,6 +299,20 @@ export async function register() {
         await runScheduledBackOfficeMaintenance()
       })
 
+      // ── Back office that cannot wait a day, every ten minutes from :01 ─────
+      //
+      // The daily pass above suits work whose date is what matters. Some of
+      // Backenly's back office is due a short time after something a person
+      // did, and a daily tick would deliver it up to a day late. Same seam and
+      // same split: this file owns the cadence, the private half owns the work,
+      // and in single-tenant nothing runs. On :01, :11, ... because apart from
+      // the every-minute passes no job starts on those minutes (see the Tier B
+      // note on shared pools).
+      cron.platform('1-59/10 * * * *', async () => {
+        const { runFrequentBackOfficeMaintenance } = await import('./lib/platform-signals')
+        await runFrequentBackOfficeMaintenance()
+      })
+
       // ── Deleted projects, removed for good, 03:30 UTC ──────────────────────
       //
       // Deleting a project keeps it for seven days (lib/projects/deletion.ts).

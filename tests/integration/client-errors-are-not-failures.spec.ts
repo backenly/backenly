@@ -11,13 +11,28 @@
  *   • the reader-switch check judges errors a change can cause (5xx, and 400,
  *     403, 404, 409, 422), never a refused credential (401) or a rate limit (429);
  *   • the agent's metrics give the error rate on 5xx and the 4xx as their own number;
- *   • the per-endpoint numbers Monitoring and the agent read say 5xx and 4xx apart.
+ *   • the per-endpoint numbers Monitoring and the agent read say 5xx and 4xx apart,
+ *     and the route the console's endpoint table reads carries both: it dropped
+ *     the 4xx rate, so the column read 0% for routes that had answered only 401
+ *     or 404 (production QA, 2026-11-21).
  *
- * Real request log rows; nothing else is needed.
+ * Real request log rows, and a real session for the console's route.
  */
 
 import { randomUUID } from 'crypto'
+
+// The console's route reads the signed-in person through requireUser, which a
+// bare request object does not carry. The session behind the token is real.
+let mockSessionToken = ''
+jest.mock('@/lib/auth/server', () => {
+  const actual = jest.requireActual('@/lib/auth/server')
+  return { ...actual, requireUser: jest.fn(async () => actual.userFromToken(mockSessionToken)) }
+})
+
+import '@/tests/helpers/real-web-standard'
 import { prisma } from '@/lib/db/prisma'
+import { createSession } from '@/lib/auth/session'
+import { GET as performanceRoute } from '@/app/api/monitoring/performance/route'
 import { observeSwitch } from '@/lib/autonomy/maintenance/observe'
 import { getPerformanceBreakdown, getRuntimeWindowStats } from '@/lib/services/metrics'
 import { executeAction } from '@/lib/ai/minimal-executor'
@@ -44,10 +59,13 @@ async function served(projectId: string, at: Date, statusCode: number, n: number
 }
 
 beforeAll(async () => {
-  ownerId = (await prisma.user.create({ data: { email: `failures-${randomUUID()}@example.test`, name: 'Failures' }, select: { id: true } })).id
+  const email = `failures-${randomUUID()}@example.test`
+  ownerId = (await prisma.user.create({ data: { email, name: 'Failures' }, select: { id: true } })).id
+  mockSessionToken = (await createSession(ownerId, email, 'user')).token
 })
 
 afterAll(async () => {
+  await prisma.session.deleteMany({ where: { userId: ownerId } }).catch(() => {})
   await prisma.apiRequestLog.deleteMany({ where: { userId: ownerId } }).catch(() => {})
   await prisma.project.deleteMany({ where: { userId: ownerId } }).catch(() => {})
   await prisma.user.deleteMany({ where: { id: ownerId } }).catch(() => {})
@@ -133,5 +151,38 @@ describe('the error rate', () => {
     const [movies] = await getPerformanceBreakdown('1h', 'api', id)
 
     expect(movies).toMatchObject({ id: 'GET /db/movies', requests: 10, errorRate: 20, clientErrorRate: 20 })
+  })
+
+  it('reaches the console’s endpoint table with both, and with every other measure of the breakdown', async () => {
+    const id = await project()
+    const recent = new Date(Date.now() - 20 * 60 * 1000)
+    await served(id, recent, 200, 2, '/db/movies')
+    // A route that answered nothing but refusals and misses: 100% client errors, no failure.
+    await served(id, recent, 401, 3, '/db/secrets')
+    await served(id, recent, 404, 1, '/db/secrets')
+
+    const url = `http://localhost:3000/api/monitoring/performance?timeRange=1h&source=api&projectId=${id}`
+    // As Backenly Cloud runs it: many projects, each read by its own members.
+    const edition = process.env.BACKENLY_EDITION
+    process.env.BACKENLY_EDITION = 'cloud'
+    let res: any
+    try {
+      res = await (performanceRoute as any)(
+        { method: 'GET', url, nextUrl: new URL(url), headers: new Headers(), cookies: { get: () => undefined, getAll: () => [] } },
+        {} as any,
+      )
+    } finally {
+      if (edition === undefined) delete process.env.BACKENLY_EDITION
+      else process.env.BACKENLY_EDITION = edition
+    }
+    expect(res.status).toBe(200)
+    const { data } = await res.json()
+
+    expect(data.find((e: any) => e.endpoint === 'GET /db/secrets')).toMatchObject({ requests: 4, errorRate: 0, clientErrorRate: 100 })
+    expect(data.find((e: any) => e.endpoint === 'GET /db/movies')).toMatchObject({ requests: 2, errorRate: 0, clientErrorRate: 0 })
+
+    // The route adds nothing and leaves nothing out: each row is the breakdown's, its id named `endpoint`.
+    const breakdown = await getPerformanceBreakdown('1h', 'api', id)
+    expect(data).toEqual(breakdown.map(({ id: endpoint, ...measures }) => ({ ...measures, endpoint })))
   })
 })

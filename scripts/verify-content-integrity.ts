@@ -85,6 +85,7 @@ import {
 } from '../app/privacy/data'
 import { AGENTS, AGENT_SLUGS } from '../app/agents/data'
 import sitemap from '../app/sitemap'
+import { robotsGroups } from '../lib/seo/robots'
 
 const failures: string[] = []
 const fail = (m: string) => failures.push(m)
@@ -215,6 +216,8 @@ for (const c of COMPARISON_LIST) {
   dupe('competitor strength titles', c.competitorStrengths.map((s) => s.title))
   dupe('Backenly strength titles', c.backenlyStrengths.map((s) => s.title))
   dupe('FAQ questions', c.faq.map((f) => f.q))
+  // The sources list keys each fact by its URL: two facts from one page are one fact.
+  dupe('fact sources', c.facts.map((f) => f.source))
 
   if (c.migration && c.migration.limits.length < 2) {
     at('migration section names fewer than two things that stay the reader\'s work')
@@ -456,11 +459,9 @@ for (const index of ['/comparisons', '/alternatives', '/privacy']) {
 // /privacy must stay crawlable. It is linked from the signup consent line and
 // from every auth screen, so a stray disallow makes the policy a user is being
 // asked to agree to unreachable to anything but a logged-in browser.
-{
-  const robotsSrc = fs.readFileSync(path.join(process.cwd(), 'app/robots.ts'), 'utf8')
-  const disallow = robotsSrc.slice(robotsSrc.indexOf('disallow'))
-  if (/['"]\/privacy\/?['"]/.test(disallow)) {
-    fail('robots.ts disallows /privacy, which is linked from signup as the policy users must accept')
+for (const group of robotsGroups()) {
+  if (group.disallow.some((p) => /^\/privacy\/?$/.test(p))) {
+    fail(`robots.txt disallows /privacy for ${group.userAgents.join(', ')}, and it is linked from signup as the policy users must accept`)
   }
 }
 

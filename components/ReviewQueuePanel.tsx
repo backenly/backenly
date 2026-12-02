@@ -37,7 +37,9 @@ import { decisionLabels } from '@/lib/core/finding-summaries'
 import { findingOriginLabel } from '@/lib/core/finding-origin'
 import { isEvolutionApprovalFinding } from '@/lib/core/types'
 import { EvolutionRequestRow } from '@/components/autonomy/EvolutionRequestRow'
-import { approvalTitle } from '@/lib/mcp/approval-title'
+import { approvalTitle, BACKENLY_CARDS } from '@/lib/mcp/approval-title'
+import type { ApprovalCard, ApprovalCardGiven } from '@/lib/mcp/approval-card'
+import { EDGE, WELL } from '@/components/console/tokens'
 import { onArchitectureChange } from '@/components/autonomy/architecture-decisions'
 import { MaintenanceLadderRow, useMaintenanceLadder } from '@/components/MaintenanceLadderPanel'
 import { Time } from '@/components/console/Time'
@@ -86,8 +88,11 @@ interface TrustReportShape {
 /**
  * A destructive operation an MCP-connected coding agent asked for. Parked
  * here for the human's call; the agent polls check_approval for the outcome.
+ * Exported with its card (AgentRequestRow) and its decision
+ * (postAgentDecision) for Overview's first build, which shows the agent's
+ * merge request as this same card.
  */
-interface AgentApproval {
+export interface AgentApproval {
   id: string
   status: string
   tool: string
@@ -112,10 +117,18 @@ interface AgentApproval {
   readable?: boolean
   /** The request as this card shows it, sent back with an approval so only what was shown runs. */
   shownDigest?: string | null
+  /** The code each function this request deploys runs, by name and sha256 as the card lists them. */
+  functionCode?: Array<{ name: string; sha256: string; code: string }>
+  /**
+   * Backenly's card as data (lib/mcp/approval-card.ts): its words, the lines
+   * approving applies, what the call carries, and the agent's words, apart.
+   * Absent for a request stored as one text, by an older server.
+   */
+  card?: ApprovalCard
 }
 
 /** Per-row state while a decision is made. */
-type RowState =
+export type RowState =
   | { phase: 'idle' }
   | { phase: 'applying' }
   | { phase: 'dismissing' }
@@ -126,7 +139,7 @@ type RowState =
  * its buttons and the server's own words under the title, until the page is
  * left: the result is read where the question was asked.
  */
-interface Settled {
+export interface Settled {
   /** "Ran", "Restored", "Rejected", "Fixed". */
   word: string
   /** The server's account of what happened, when it gave one. */
@@ -200,13 +213,89 @@ function diagnosisOf(p: PendingApproval): FindingDiagnosis | null {
 }
 
 /** A server result written for agents ("✅ Column `x` dropped…"), without the emoji; backticks stay for TextWithCode. */
-function resultWords(s: string | null | undefined): string | undefined {
+export function resultWords(s: string | null | undefined): string | undefined {
   if (!s) return undefined
   const t = s
     .replace(/[☀-➿⬀-⯿️]|\uD83C[\uDC00-\uDFFF]|\uD83D[\uDC00-\uDFFF]|\uD83E[\uDC00-\uDEFF]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
   return t || undefined
+}
+
+/** What deciding an agent's request came to: the settled words, or why it did not go through. */
+export interface AgentDecision {
+  ok: boolean
+  /** When it went through: what the card says where its buttons were. */
+  settled?: Settled
+  /** When it did not: the server's words, shown as they are. */
+  message?: string
+  /** The HTTP status, or null when the server did not answer. */
+  httpStatus: number | null
+  /** The request's status after the call, when the server said ('failed' for a call that ran and failed). */
+  outcome: string | null
+}
+
+/**
+ * Approve or reject one parked agent request (POST /agent-approvals). The one
+ * decision both the Review Queue and Overview's first build make, so a merge
+ * approved from either reads and runs the same way.
+ */
+export async function postAgentDecision(
+  projectId: string,
+  approvalId: string,
+  decision: 'approve' | 'reject',
+  opts: { shownDigest?: string | null; request?: Pick<AgentApproval, 'tool' | 'requestedBy'> } = {},
+): Promise<AgentDecision> {
+  try {
+    const res = await fetch(`/api/projects/${projectId}/agent-approvals`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      // An approval names the request as this card showed it, so the server
+      // runs only what the human read.
+      body: JSON.stringify({
+        approvalId,
+        decision,
+        ...(decision === 'approve' && opts.shownDigest ? { shownDigest: opts.shownDigest } : {}),
+      }),
+    })
+    const j = await res.json().catch(() => ({} as any))
+
+    if (res.ok && j?.success) {
+      const restore = opts.request?.tool === 'revert_schema_change' || opts.request?.tool === 'rollback_deploy'
+      const fromBackenly = opts.request?.requestedBy === 'backenly'
+      return {
+        ok: true,
+        httpStatus: res.status,
+        outcome: typeof j?.status === 'string' ? j.status : null,
+        settled: decision === 'approve'
+          ? {
+              glyph: 'done',
+              word: restore ? 'Restored' : 'Ran',
+              text: resultWords(j?.resultSummary) ?? 'Your agent sees the result on its next check.',
+            }
+          : {
+              glyph: 'idle',
+              word: restore ? 'Declined' : 'Rejected',
+              text: fromBackenly ? 'The change stays as it is.' : 'Your agent is told not to retry.',
+            },
+      }
+    }
+
+    // A call that ran and failed answers with what happened (resultSummary):
+    // a restore refused because the data moved since, or one applied and not
+    // yet confirmed. Shown as it is; "try again" is not true of either.
+    return {
+      ok: false,
+      httpStatus: res.status,
+      outcome: typeof j?.status === 'string' ? j.status : null,
+      message: j?.error || j?.resultSummary || (decision === 'approve'
+        ? 'The operation could not be executed. Try again in a moment.'
+        : 'Could not reject. Try again.'),
+    }
+  } catch {
+    return { ok: false, httpStatus: null, outcome: null, message: 'Network error. Check your connection and try again.' }
+  }
 }
 
 export function ReviewQueuePanel({
@@ -404,58 +493,19 @@ export function ReviewQueuePanel({
     opts: { quiet?: boolean } = {},
   ): Promise<{ ok: boolean }> => {
     setRow(approvalId, { phase: decision === 'approve' ? 'applying' : 'dismissing' })
-    try {
-      const res = await fetch(`/api/projects/${projectId}/agent-approvals`, {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        // An approval names the request as this card showed it, so the server
-        // runs only what the human read.
-        body: JSON.stringify({
-          approvalId,
-          decision,
-          ...(decision === 'approve' && shownDigest ? { shownDigest } : {}),
-        }),
-      })
-      const j = await res.json().catch(() => ({} as any))
-
-      if (res.ok && j?.success) {
-        const request = agentApprovals.find(a => a.id === approvalId)
-        const restore = request?.tool === 'revert_schema_change' || request?.tool === 'rollback_deploy'
-        const fromBackenly = request?.requestedBy === 'backenly'
-        if (request) setSettledAgents(prev => ({ ...prev, [approvalId]: request }))
-        setRow(approvalId, { phase: 'idle' })
-        settle(approvalId, decision === 'approve'
-          ? {
-              glyph: 'done',
-              word: restore ? 'Restored' : 'Ran',
-              text: resultWords(j?.resultSummary) ?? 'Your agent sees the result on its next check.',
-            }
-          : {
-              glyph: 'idle',
-              word: restore ? 'Declined' : 'Rejected',
-              text: fromBackenly ? 'The change stays as it is.' : 'Your agent is told not to retry.',
-            })
-        if (!opts.quiet) afterDecision()
-        return { ok: true }
-      }
-
-      // A call that ran and failed answers with what happened (resultSummary):
-      // a restore refused because the data moved since, or one applied and not
-      // yet confirmed. Shown as it is; "try again" is not true of either.
-      setRow(approvalId, {
-        phase: 'error',
-        message: j?.error || j?.resultSummary || (decision === 'approve'
-          ? 'The operation could not be executed. Try again in a moment.'
-          : 'Could not reject. Try again.'),
-      })
-      // The request changed under this card, or was decided elsewhere: show it as it is now.
-      if (res.status === 409 && !opts.quiet) void fetchReport()
-      return { ok: false }
-    } catch {
-      setRow(approvalId, { phase: 'error', message: 'Network error. Check your connection and try again.' })
-      return { ok: false }
+    const request = agentApprovals.find(a => a.id === approvalId)
+    const result = await postAgentDecision(projectId, approvalId, decision, { shownDigest, request })
+    if (result.ok && result.settled) {
+      if (request) setSettledAgents(prev => ({ ...prev, [approvalId]: request }))
+      setRow(approvalId, { phase: 'idle' })
+      settle(approvalId, result.settled)
+      if (!opts.quiet) afterDecision()
+      return { ok: true }
     }
+    setRow(approvalId, { phase: 'error', message: result.message ?? 'The operation could not be executed. Try again in a moment.' })
+    // The request changed under this card, or was decided elsewhere: show it as it is now.
+    if (result.httpStatus === 409 && !opts.quiet) void fetchReport()
+    return { ok: false }
   }
 
   // ── Approving several agent requests at once ──────────────────────────────
@@ -533,11 +583,16 @@ export function ReviewQueuePanel({
 
   // The heading's count is the inbox's (useWaitingCount, from /health) once it has one.
   const pendingAgents = agentApprovals.filter(a => a.status === 'pending' && !settled[a.id])
+  // A card Backenly composed (a merge, a change to a protected production's
+  // rules or code, a migration held for review) lists what runs: each is read
+  // and approved on its own, never in a batch whose confirm shows titles only.
   const bulkable = pendingAgents.filter(a =>
     a.readable !== false &&
     a.requestedBy !== 'backenly' &&
     a.tool !== 'revert_schema_change' &&
     a.tool !== 'rollback_deploy' &&
+    !a.card &&
+    !BACKENLY_CARDS.has(a.tool) &&
     (rowState[a.id]?.phase ?? 'idle') === 'idle')
   // An approval the human already granted must not vanish from the queue
   // while it runs — and if its execution died (server reports failed with no
@@ -771,8 +826,9 @@ const DEVELOPERS_DECIDE = 'Only developers and admins can approve fixes.'
  * A destructive op requested by the user's own coding agent over MCP.
  * Deliberately louder about WHAT gets destroyed than the finding rows —
  * the requester is a machine, so the human is the only judgment in the loop.
+ * Overview's first build shows the agent's merge request as this card.
  */
-function AgentRequestRow({
+export function AgentRequestRow({
   projectId,
   request: a,
   state,
@@ -781,6 +837,7 @@ function AgentRequestRow({
   onApprove,
   onReject,
   onResetError,
+  refusal = ADMINS_DECIDE,
 }: {
   projectId: string
   request: AgentApproval
@@ -790,6 +847,8 @@ function AgentRequestRow({
   onApprove: () => void
   onReject: () => void
   onResetError: () => void
+  /** What someone who may not decide reads where the buttons were; null when the page says it already. */
+  refusal?: string | null
 }) {
   const busy = state.phase === 'applying' || state.phase === 'dismissing'
   // Restoring a change reads as what it does, whoever asked for it: Backenly
@@ -804,12 +863,16 @@ function AgentRequestRow({
   // behind "Show the full request" past that.
   const [showFull, setShowFull] = useState(false)
   const [showAgentWords, setShowAgentWords] = useState(false)
-  const { prose, statements } = splitRequest(a.message, a.target)
+  const [showCode, setShowCode] = useState(false)
   // What an agent wrote is its case for the call, not a description of it: the
   // title is Backenly's description, and the agent's words stay closed until
-  // asked for, marked as unchecked.
-  const agentWords = !restore && !fromBackenly && statements.length === 0 && prose && prose !== a.target ? prose : ''
-  const backenlyProse = agentWords ? '' : prose
+  // asked for, marked as unchecked. A card Backenly composed is data: its
+  // words, its lines and the agent's words are separate fields, and nothing
+  // here is told apart by reading one text (shownRequest).
+  const { prose: backenlyProse, linesTitle, lines: statements, given, agentWords } = shownRequest(a, restore, fromBackenly)
+  // The code a function approval deploys, readable here: the card itself
+  // names it only by its sha256 and size.
+  const functionCode = a.functionCode ?? []
   const long = statements.length > 0 ? statements.length > MAX_STATEMENTS : backenlyProse.length > 180
   const shownProse = statements.length === 0 && long && !showFull ? clip(backenlyProse, 180) : backenlyProse
   const shownStatements = showFull ? statements : statements.slice(0, MAX_STATEMENTS)
@@ -851,6 +914,36 @@ function AgentRequestRow({
         </p>
       )}
       {!settled && shownProse && <p className={`${ROW_TEXT} whitespace-pre-wrap`}>{shownProse}</p>}
+      {!settled && shownStatements.length > 0 && linesTitle && (
+        <p className="mt-2.5 text-[12.5px] leading-[18px] text-zinc-400">{linesTitle}</p>
+      )}
+      {!settled && shownStatements.length > 0 && <CardLines lines={shownStatements} />}
+      {!settled && long && (
+        <Disclosure open={showFull} onToggle={() => setShowFull(v => !v)}>
+          {showFull
+            ? 'Show less'
+            : statements.length > MAX_STATEMENTS
+              ? `Show all ${statements.length} lines`
+              : 'Show the full request'}
+        </Disclosure>
+      )}
+      {!settled && functionCode.length > 0 && (
+        <>
+          <Disclosure open={showCode} onToggle={() => setShowCode(v => !v)}>
+            {showCode ? 'Hide the code' : functionCode.length === 1 ? 'Show the code' : `Show the code of the ${functionCode.length} functions`}
+          </Disclosure>
+          {showCode && functionCode.map((f) => (
+            <div key={`${f.name}:${f.sha256}`} className="mt-2">
+              <p className="text-[12.5px] leading-[18px] text-zinc-400">
+                <span className="font-mono text-zinc-300">{f.name}</span> · sha256 <span className="font-mono">{f.sha256.slice(0, 12)}…</span>
+              </p>
+              <CodeBlock>{f.code}</CodeBlock>
+            </div>
+          ))}
+        </>
+      )}
+      {/* What the call carries that Backenly acts on, whole; then the agent's own case for it, closed. */}
+      {!settled && given.map((g, i) => <GivenText key={i} given={g} />)}
       {!settled && agentWords && (
         <>
           <Disclosure open={showAgentWords} onToggle={() => setShowAgentWords(v => !v)}>
@@ -863,12 +956,6 @@ function AgentRequestRow({
             </p>
           )}
         </>
-      )}
-      {!settled && shownStatements.length > 0 && <CodeBlock>{shownStatements.join('\n')}</CodeBlock>}
-      {!settled && long && (
-        <Disclosure open={showFull} onToggle={() => setShowFull(v => !v)}>
-          {showFull ? 'Show less' : 'Show the full request'}
-        </Disclosure>
       )}
       <Facts>
         <Fact>{fromBackenly ? 'From Backenly' : 'From your agent'}</Fact>
@@ -904,7 +991,7 @@ function AgentRequestRow({
           The exact call is kept in the project’s region and could not be read just now. Refresh to try again.
         </p>
       )}
-      {!settled && !canDecide && <p className="mt-2.5 text-[12.5px] leading-[18px] text-faint">{ADMINS_DECIDE}</p>}
+      {!settled && !canDecide && refusal && <p className="mt-2.5 text-[12.5px] leading-[18px] text-faint">{refusal}</p>}
       {state.phase === 'error' && <RefusedLine className="mt-2.5">{state.message}</RefusedLine>}
     </Row>
   )
@@ -913,11 +1000,86 @@ function AgentRequestRow({
 /** Statements shown before "Show the full request". */
 const MAX_STATEMENTS = 6
 
+/** A request as its card shows it: Backenly's words, the lines approving applies, what the call carries, and the agent's words. */
+interface ShownRequest {
+  prose: string
+  linesTitle: string | null
+  lines: string[]
+  given: ApprovalCardGiven[]
+  agentWords: string
+}
+
 /**
- * A request's text, split where a merge lists what it applies: the sentence
- * that introduces them, and the statements, one per line. The headline already
- * names the target, so the sentence that repeats it, and the "Requested by an
- * agent over MCP" prefix the facts say again, are left out of the sentence.
+ * What a request's card shows. A card Backenly composed is rendered from its
+ * fields (lib/mcp/approval-card.ts), so nothing an agent wrote can stand in
+ * for Backenly's words or for a line that runs. A request stored as one text
+ * by an older server is split only where that text is Backenly's own: a merge
+ * and a migration held for review, whose lines are the statements that run.
+ * Any other text may hold an agent's words, so none of it is shown as a line
+ * that runs: it is the agent's, unchecked, unless Backenly or a restore wrote it.
+ */
+function shownRequest(a: AgentApproval, restore: boolean, fromBackenly: boolean): ShownRequest {
+  if (a.card) {
+    return {
+      prose: a.card.prose,
+      linesTitle: a.card.linesTitle ?? null,
+      lines: a.card.lines,
+      given: a.card.given ?? [],
+      agentWords: a.card.agentWrote ?? '',
+    }
+  }
+  if (a.tool === 'merge_branch' || a.tool === 'apply_migration') {
+    const { prose, statements } = splitRequest(a.message, a.target)
+    return { prose, linesTitle: null, lines: statements, given: [], agentWords: '' }
+  }
+  const prose = a.message.replace(/^Requested by an agent[^:\n]*:\s*/, '').trim()
+  const theirs = !restore && !fromBackenly && (BACKENLY_CARDS.has(a.tool) || (!!prose && prose !== a.target))
+  return theirs
+    ? { prose: '', linesTitle: null, lines: [], given: [], agentWords: prose }
+    : { prose, linesTitle: null, lines: [], given: [], agentWords: '' }
+}
+
+/**
+ * What approving applies, one entry per statement, rule or function, each
+ * numbered and set apart, so a line break inside one (a multi-line statement,
+ * a string literal in a predicate) never reads as a line of its own.
+ */
+function CardLines({ lines }: { lines: string[] }) {
+  return (
+    <ol className={`mt-2 max-h-[260px] overflow-auto rounded-[7px] border ${EDGE} ${WELL} font-mono text-[12px] leading-[19px] text-zinc-300`}>
+      {lines.map((line, i) => (
+        <li key={i} className="flex gap-3 border-t border-white/[0.06] px-3.5 py-1.5 first:border-t-0">
+          <span className="w-5 shrink-0 select-none text-right tabular-nums text-faint">{i + 1}</span>
+          <span className="min-w-0 whitespace-pre-wrap break-words">{line}</span>
+        </li>
+      ))}
+    </ol>
+  )
+}
+
+/**
+ * Text the call carries that Backenly acts on without having written it (the
+ * description its model writes a function from), shown whole: a person
+ * approves all of what the model is given, never its first part.
+ */
+function GivenText({ given }: { given: ApprovalCardGiven }) {
+  return (
+    <div className="mt-2.5">
+      <p className="text-[12.5px] leading-[18px] text-zinc-400">
+        {given.label}. <span className="text-faint">Your agent wrote this; Backenly has not checked it.</span>
+      </p>
+      <CodeBlock>{given.text || '(empty)'}</CodeBlock>
+    </div>
+  )
+}
+
+/**
+ * The text an older server stored for a merge or a held migration, split where
+ * it lists what it applies: the sentence that introduces them, and the
+ * statements, one per line. Only those texts are split (shownRequest): they
+ * hold no words of an agent's. The headline already names the target, so the
+ * sentence that repeats it, and the "Requested by an agent over MCP" prefix
+ * the facts say again, are left out of the sentence.
  */
 function splitRequest(message: string, target: string): { prose: string; statements: string[] } {
   const at = message.search(/in order:\s*\n/)

@@ -1,5 +1,5 @@
 import type { Metadata } from 'next'
-import { ArrowUpRight, Rss } from 'lucide-react'
+import { Rss } from 'lucide-react'
 import { pageMetadata } from '@/lib/seo/metadata'
 import { SiteShell } from '@/components/site/SiteShell'
 import { Page, PageHero } from '@/components/site/kit'
@@ -10,10 +10,12 @@ import { CopyLink } from '@/components/changelog/CopyLink'
 import { HighlightVisual } from '@/components/changelog/HighlightVisual'
 import {
   CHANGELOG,
+  CHANGELOG_PAGE,
   CHANGELOG_UPDATED,
   areaCounts,
   areaSlug,
   entrySlug,
+  monthName,
   type ChangelogEntry,
   type ChangelogHighlight,
   type ChangelogKind,
@@ -44,12 +46,10 @@ const base = pageMetadata({
 
 export const metadata: Metadata = {
   ...base,
-  alternates: { ...base.alternates, types: { 'application/rss+xml': [{ url: '/changelog/rss.xml', title: 'Backenly changelog' }] } },
-}
-
-function monthName(month: string) {
-  const [y, m] = month.split('-').map(Number)
-  return new Date(Date.UTC(y, m - 1, 1)).toLocaleDateString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' })
+  alternates: {
+    ...base.alternates,
+    types: { ...base.alternates?.types, 'application/rss+xml': [{ url: '/changelog/rss.xml', title: 'Backenly changelog' }] },
+  },
 }
 
 function dayName(date: string) {
@@ -232,8 +232,8 @@ export default function ChangelogPage() {
       <Page>
         <PageHero
           trail={[{ label: 'Home', href: '/' }, { label: 'Changelog' }]}
-          title="Changelog"
-          lede="What changed in Backenly, newest first. Where the code is open, each change links to the pull requests behind it."
+          title={CHANGELOG_PAGE.title}
+          lede={CHANGELOG_PAGE.lede}
           light={{ art: 'b', reach: 560, strength: 0.5 }}
           rule={false}
           actions={
@@ -241,11 +241,6 @@ export default function ChangelogPage() {
               <a href="/changelog/rss.xml" className={SECONDARY_CTA}>
                 <Rss aria-hidden className="h-[16px] w-[16px]" />
                 RSS feed
-              </a>
-              <a href="https://x.com/Backenly" target="_blank" rel="noopener noreferrer" className={SECONDARY_CTA}>
-                Follow on X
-                <ArrowUpRight aria-hidden className="h-[16px] w-[16px]" />
-                <span className="sr-only"> (opens in a new tab)</span>
               </a>
             </>
           }
@@ -291,7 +286,7 @@ export default function ChangelogPage() {
 
                   {also && also.length > 0 && (
                     <div data-cl-also="" className="mt-[12px] rounded-[10px] border border-white/[0.07] bg-white/[0.02] px-[20px] py-[18px] sm:px-[24px]">
-                      <h3 className="text-[14.5px] font-medium text-zinc-200">Also this month</h3>
+                      <h3 className="text-[14.5px] font-medium text-zinc-200">{CHANGELOG_PAGE.also}</h3>
                       <ul className="mt-[10px] grid gap-[8px]">
                         {also.map((line) => (
                           <li key={line} className="flex gap-[12px] text-[14.5px] leading-[1.6] text-zinc-400">

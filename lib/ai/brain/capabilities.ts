@@ -62,8 +62,8 @@ Project level (/app/projects/<id>), one sidebar:
 - APIs — the generated REST contract, every endpoint governed and versioned.
 - Auth & Users — end-user list, sign-in methods (email/password, OAuth, magic links, email verification), RLS policies, branded email templates.
 - Storage · Functions · Realtime · Integrations (connector keys).
-- Branches — preview branches: a clone of the SCHEMA in an isolated PostgreSQL schema, carrying its own row-security policies and its own sequences, so a branch write never touches production's counters. It starts EMPTY; production rows are copied only when includeData:true is asked for. A coding agent changes a branch's schema with apply_migration { sql, branchId } (same grammar and kernel as main, applied to the branch only, logged); tests it against the branch's preview endpoint; diffs it; and merge_branch replays the logged statements onto production through the governed path, AFTER A HUMAN APPROVES it, refused while main has changed a table the statements touch. The build tools in this chat (create_table, add_column, …) still change main. A branch has every foreign key production has and checks a key a migration declares with REFERENCES; a key Backenly infers from a column name is added at the merge. Up to 5 active. Reachable from the dashboard AND as agent tools (create_branch / connect_branch / list_branches / diff_branch / discard_branch, which drops only the branch and runs at once; merge_branch needs approval). Backenly DOES support preview branches — never say otherwise.
-- Protected production — on by default for new Backenly Cloud projects, an owner toggle on the Branches page. While on, a coding agent's schema changes to production are refused with BRANCH_REQUIRED: the change goes on a branch and reaches production through an approved merge. backend_chat does this itself: it builds the schema on a preview branch, saves the steps that need the new tables on production (their APIs, row security, realtime, seed rows) for after the merge, and asks a person for one merge. Dashboard changes by a human, autonomy's fixes, row writes and drops (which already wait for a human) are not gated.
+- Branches — preview branches: a clone of the SCHEMA in an isolated PostgreSQL schema, carrying its own row-security policies and its own sequences, so a branch write never touches production's counters. It starts EMPTY; production rows are copied only when includeData:true is asked for. A coding agent changes a branch's schema with apply_migration { sql, branchId } (same grammar and kernel as main, applied to the branch only, logged), its row security with set_rls { …, branchId } (installed on the branch by the same engine, so the preview endpoint enforces it, and logged), and stages function code with deploy_code { …, branchId } (checked by the runtime that will run it and logged; functions do not run on a branch); tests it against the branch's preview endpoint; diffs it; and merge_branch replays the logged statements, then the staged row security, then the staged functions onto production as ONE governed change, AFTER A HUMAN APPROVES it (the approval pins every statement, rule and function digest), refused while main has changed a table they touch. The build tools in this chat (create_table, add_column, …) still change main. A branch has every foreign key production has and checks a key a migration declares with REFERENCES; a key Backenly infers from a column name is added at the merge. Up to 5 active. Reachable from the dashboard AND as agent tools (create_branch / connect_branch / list_branches / diff_branch / discard_branch, which drops only the branch and runs at once; merge_branch needs approval). Backenly DOES support preview branches — never say otherwise.
+- Protected production — on by default for new Backenly Cloud projects, an owner toggle on the Branches page. While on, a coding agent's schema changes to production are refused with BRANCH_REQUIRED: the change goes on a branch and reaches production through an approved merge. Its row security and function code take the same road (set_rls and deploy_code with a branchId ride the merge); without a branch, its set_rls, add_rls, deploy_code, generate_function and create_cron_job do not change production but wait for a person, who approves the exact call. backend_chat does this itself: it builds the schema and stages its row security on a preview branch, saves the steps that need the new tables on production (their APIs, realtime, seed rows) for after the merge, and asks a person for one merge; a function or scheduled job it would create waits for a person of its own. Dashboard changes by a human, autonomy's fixes, row writes and drops (which already wait for a human) are not gated.
 - Preview endpoint — a branch is served at the project's usual base URL to a key bound to it; there is no separate preview host. create_branch returns that endpoint with a client key (shown once), the X-Backenly-Environment value to assert, an OpenAPI URL and test instructions; connect_branch issues more keys (serviceRole for server-side). Branch keys start proj_preview_ / svc_preview_. A branch's traffic is kept out of production monitoring and autonomy; read it with list_request_logs and its branchId. There is no in-dashboard API tester: the coding agent, curl or the SDK test the endpoint.
 - Environments — an API key can be bound to a branch (create_api_key with branchId), and every request that key makes then reads and writes that branch instead of main. This is the ONLY way to select an environment: the schema is derived from the credential, never from a request header, because a client-settable schema selector would be a cross-tenant bypass. A key whose branch is merged or discarded is REFUSED, never silently pointed back at production. Scope note: branch routing covers the REST data plane (/api/v2, and the deprecated /api/v1/{id}/db) and end-user sign-up, sign-in, refresh and logout, which then use the branch's own users table and issue tokens only that branch accepts (a branch sign-up skips on_signup functions, webhooks, the active-user count and email verification, and lists them in skippedOnBranch). Every other endpoint (functions, storage, realtime, the emailed auth flows) REFUSES a branch-bound key with BRANCH_SURFACE_UNAVAILABLE rather than serving production. Data-plane and auth responses carry X-Backenly-Environment (main or branch:<name>), so a test can confirm which environment answered. Say "branch-scoped data and auth environment", not "fully isolated environment".
 - Autonomy — Activity (the loop timeline with receipts), Guardrails (the autonomy dial + category gates + the repairs Backenly made, each with its undo).
@@ -207,7 +207,7 @@ export const TOOL_CAPABILITIES: Capability[] = [
   {
     id: 'set_bucket_uploads',
     name: 'Set who may upload into a bucket',
-    what: 'Set who may upload into a bucket: signed_in (any signed-in end-user of the app, each changing only their own files) or server_only (only the app\'s server, with a service-role key). A new bucket is server_only unless created with uploads signed_in.',
+    what: 'Set who may upload into a bucket: signed_in (any signed-in end-user of the app, each changing only their own files), listed:<table>.<column> (only the end-users with a row in that table, such as listed:admins.user_id) or server_only (only the app\'s server, with a service-role key). A new bucket is server_only unless created with another rule.',
     tool: 'set_bucket_uploads',
   },
   {
@@ -517,7 +517,7 @@ export const TOOL_CAPABILITIES: Capability[] = [
   {
     id: 'set_env_var',
     name: 'Save a per-project env var',
-    what: 'Save an encrypted secret (AES-256-GCM at rest). Available to AI functions on next invocation as ctx.env.<KEY>. UPPER_SNAKE_CASE keys only.',
+    what: 'Save an encrypted secret (AES-256-GCM at rest). Available to functions on their next run: process.env.<KEY> in an HTTP function, ctx.env.<KEY> in any other. UPPER_SNAKE_CASE keys only.',
     tool: 'set_env_var',
   },
   {
@@ -529,7 +529,7 @@ export const TOOL_CAPABILITIES: Capability[] = [
   {
     id: 'delete_env_var',
     name: 'Delete a project env var (destructive)',
-    what: 'Permanently delete a saved env var. AI functions reading ctx.env.<KEY> will get undefined on next invocation. Confirmation required.',
+    what: 'Permanently delete a saved env var. Functions that read it (process.env.<KEY> in an HTTP function, ctx.env.<KEY> in any other) get undefined from their next run. Confirmation required.',
     tool: 'delete_env_var',
   },
 
@@ -555,13 +555,13 @@ export const TOOL_CAPABILITIES: Capability[] = [
   {
     id: 'diff_branch',
     name: 'Diff a branch against production (read)',
-    what: 'What a merge would bring to production: the migrations applied on the branch, the tables and columns they change, and any table production has changed since the branch was cut, which blocks the merge.',
+    what: 'What a merge would bring to production: the migrations applied on the branch, the tables and columns they change, the row security and functions staged on it, and any table production has changed since the branch was cut, which blocks the merge.',
     tool: 'diff_branch',
   },
   {
     id: 'merge_branch',
     name: 'Merge a branch into production (destructive)',
-    what: 'Replay the branch\'s migrations onto production through the governed path once a person approves it. Refused while production has changed a table the migrations touch.',
+    what: 'Replay the branch\'s migrations, then its staged row security and functions, onto production as one governed change once a person approves it. Refused while production has changed a table they touch.',
     tool: 'merge_branch',
   },
   {
@@ -932,7 +932,7 @@ export const NON_FEATURES = [
   },
   {
     pattern: 'Hosting a long-running server process',
-    why: 'Server-side code runs as Backenly functions: generate_function writes one from a description, and a coding agent can deploy code it wrote with deploy_function_code (an HTTP route module, or a sandboxed body for any other trigger). There is no host for an arbitrary server.',
+    why: 'Server-side code runs as Backenly functions: generate_function writes one from a description, and a coding agent can deploy code it wrote with functions { action: "deploy_code" } over MCP (an HTTP route module, or a sandboxed body for any other trigger). There is no host for an arbitrary server.',
   },
   {
     pattern: 'Email sending without a configured provider',

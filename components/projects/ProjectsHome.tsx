@@ -17,17 +17,23 @@
  * (GET /api/projects/status). A list that fails to load says so in a panel,
  * with Retry; it never turns into the first-project screen.
  *
- * Starting: on Backenly Cloud, an owner or admin of an organization with no
- * projects is asked once, in a large dialog, to create their first project,
- * with importing from Supabase, Firebase or Postgres as one quiet link
- * (components/onboarding/WelcomeDialog). New project is the form with the same
- * link. A project being moved in says "Importing" on its card until it is done
- * (GET /api/import?orgId=).
+ * Starting (onboarding, 2026-12-02, round 3): on Backenly Cloud, an owner or
+ * admin of an organization with no projects, room on the plan and the first
+ * run not yet answered gets the introduction, a full-viewport layer over this
+ * page (components/onboarding/intro/IntroFlow): Welcome, Build, Approve,
+ * Check, then Create, where the first project is created. `?intro=welcome|
+ * build|approve|check|create` (and the older `project`, for Create) opens it
+ * for anyone (Help > Introduction, ⌘K, the empty page's "Read the
+ * introduction"); for people who already have a project its last Continue is
+ * Back to projects. With no projects, the page itself is
+ * centred and pictured (FirstRun), with the one New project. New project is
+ * the form with the same quiet import link. A project being moved in says
+ * "Importing" on its card until it is done (GET /api/import?orgId=).
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
-import { AlertTriangle, Building2, Database, FolderPlus, Plus, Search, X } from 'lucide-react'
+import { AlertTriangle, Building2, Database, Plus, Search, X } from 'lucide-react'
 import { DeleteRefusedError, deleteProject, type Project, type Reauthentication } from '@/lib/api/projects'
 import { SignInAgain } from '@/components/console/SignInAgain'
 import { RecentlyDeleted } from './RecentlyDeleted'
@@ -43,15 +49,21 @@ import {
   Skeleton,
 } from '@/components/inspector/kit'
 import { FOCUS, PAGE_GUTTER, PAGE_WIDTH } from '@/components/console/tokens'
+import { FirstRun } from '@/components/console/FirstRun'
 import { EmptyLine, Row, RowList, ROW_TEXT, ROW_TITLE } from '@/components/autonomy/rows'
 import { CLOUD_CONTROL_PLANE } from '@cloud/control-plane'
 import { FREE_INCLUDED, PRO_PRICE } from '@/lib/pricing/plan-rows'
 import type { CloudRegionId } from '@/lib/regions'
 import { sharedRead } from '@/lib/client/shared-read'
+import { track } from '@/lib/product-analytics/client'
+import { failureOf } from '@/lib/product-analytics/failure'
 import { MovedNotice } from '@/components/migrate/MovedNotice'
-import { WelcomeDialog } from '@/components/onboarding/WelcomeDialog'
 import { useOrgImports } from '@/components/onboarding/useOrgImports'
 import { useStartChoice } from '@/components/onboarding/useStartChoice'
+import { IntroFlow } from '@/components/onboarding/intro/IntroFlow'
+import { ImportLine } from '@/components/onboarding/intro/ImportLine'
+import { useIntro } from '@/components/onboarding/intro/useIntro'
+import type { ProjectVariant } from '@/components/onboarding/intro/ProjectChapter'
 import { importPath, isRunning } from '@/lib/import/client'
 import type { ImportSourceId } from '@/lib/import/contract'
 import { ProjectCard, ProjectGrid, ProjectsPanel, SkeletonCards } from './ProjectList'
@@ -140,6 +152,8 @@ export function ProjectsHome({
   const [searchQuery, setSearchQuery] = useState('')
   const [showNew, setShowNew] = useState(false)
   const [creating, setCreating] = useState(false)
+  // The introduction's project exists and the page is on its way to it (its road ahead ticks "Create the project").
+  const [introCreated, setIntroCreated] = useState(false)
   const [createError, setCreateError] = useState<string | null>(null)
   const [showLimit, setShowLimit] = useState(false)
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string } | null>(null)
@@ -294,6 +308,14 @@ export function ProjectsHome({
   const fullElsewhere = !!limit && limit.used < limit.max && !!creation?.error
   // Free's limit as this organization's plan row states it, else as Free is sold.
   const freeProjects = limit?.max ?? FREE_INCLUDED.projects
+  // A full plan in words, the same in the limit dialog and in the introduction.
+  const limitTitle = onFree
+    ? `Free includes ${freeProjects.toLocaleString('en-US')} project${freeProjects === 1 ? '' : 's'}`
+    : 'Project limit reached'
+  const limitSentence =
+    onFree && !fullElsewhere
+      ? `Pro has no project limit, for ${PRO_MONTHLY} a month.`
+      : creation?.error ?? 'This plan has no room for another project.'
 
   // The header's one fact, said once it is settled: "1 of 1" at a plan's
   // limit, else the count.
@@ -310,22 +332,47 @@ export function ProjectsHome({
   const importHref = orgId && may.create && imports.available === true ? importPath(orgId) : null
 
   // The first run: an owner or admin, a team with no projects, room on the
-  // plan, and never answered before. Backenly first: "Create your first
-  // project", with importing as a line at the bottom (WelcomeDialog).
+  // plan, and never answered before (the `start-choice` record). It opens the
+  // introduction, which ends on creating the first project (IntroFlow).
   const firstRun = useStartChoice(!!orgId && may.create && showList && !hasProjects && creationSettled && !atLimit)
+  // The introduction: the first run, or `?intro=` for anyone in an organization on Cloud.
+  const intro = useIntro({
+    enabled: CLOUD_CONTROL_PLANE && !!orgId && orgStatus !== 'missing' && orgStatus !== 'failed',
+    firstRun,
+  })
+  // While the introduction covers the page, the page behind it is out of reach and
+  // out of sight: inert for keyboards and screen readers, hidden so nothing under the
+  // opaque layer is laid out against it. The cookie card is outside this page and
+  // stays usable (IntroFlow keeps Tab in the layer and the card).
+  const pageRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (pageRef.current) pageRef.current.inert = intro.open
+  }, [intro.open])
+  // What Your project offers: the form; the limit, said before it is filled in;
+  // or, below admin, who can create. While the role is unknown, the form.
+  const introVariant: ProjectVariant = may.create ? (atLimit ? 'limit' : 'create') : orgMeta ? 'member' : 'create'
 
-  // Both dialogs create the same way: the project, then straight into it.
-  const createAndOpen = async (name: string, chosen: CloudRegionId | null, done: () => void) => {
+  // The introduction and New project create the same way: the project, then
+  // straight into it. `placement` is where it started, for analytics.
+  const createAndOpen = async (
+    name: string,
+    chosen: CloudRegionId | null,
+    done: () => void,
+    placement: 'first-run' | 'projects',
+  ) => {
     setCreating(true)
     setCreateError(null)
+    track('Project Create Started', { placement })
     try {
       const id = await createProject(name, chosen)
       if (id) {
+        track('Project Created', { project_id: id, ...(chosen ? { region: chosen } : {}) })
         cachedProjects.delete(cacheKey)
         done()
         router.push(`/app/projects/${id}`)
       }
     } catch (err) {
+      track('Project Create Failed', failureOf(err))
       const message = err instanceof Error && err.message !== 'Failed to create project' ? err.message : null
       setCreateError(message ?? 'The project could not be created. Try again in a moment.')
     } finally {
@@ -336,6 +383,7 @@ export function ProjectsHome({
   const openNew = () => {
     // A plan limit is said before the form, not after it is filled in.
     if (atLimit) {
+      track('Project Create Failed', { reason: 'limit_reached', code: 'PLAN_LIMIT_EXCEEDED' })
       setShowLimit(true)
       return
     }
@@ -396,18 +444,27 @@ export function ProjectsHome({
       const refusal = await response.json().catch(() => ({}))
       if (!refusal.code || refusal.code === 'PLAN_LIMIT_EXCEEDED') {
         // The plan filled up since the page asked: say so the same way.
+        track('Project Create Failed', { reason: 'limit_reached', code: 'PLAN_LIMIT_EXCEEDED' })
         setCreation({ allowed: false, code: 'PLAN_LIMIT_EXCEEDED', error: refusal.error, currentPlan: refusal.currentPlan })
         setCreationAsked((n) => n + 1)
         setShowNew(false)
-        setShowLimit(true)
+        // In the introduction, Your project turns into the limit in place; elsewhere, the limit dialog.
+        if (!intro.open) setShowLimit(true)
         return null
       }
-      throw new Error(refusal.error || 'You cannot create projects here.')
+      // status and code ride along for analytics (lib/product-analytics/failure.ts); the message is unchanged.
+      throw Object.assign(new Error(refusal.error || 'You cannot create projects here.'), {
+        status: response.status,
+        code: refusal.code,
+      })
     }
     if (!response.ok) {
       // A region that is not open is refused with a sentence worth showing.
       const failure = await response.json().catch(() => ({}))
-      throw new Error(response.status === 400 && failure.code && failure.error ? failure.error : 'Failed to create project')
+      throw Object.assign(
+        new Error(response.status === 400 && failure.code && failure.error ? failure.error : 'Failed to create project'),
+        { status: response.status, code: failure.code },
+      )
     }
     const data = await response.json()
     return data.project?.id || data.data?.id || data.id || null
@@ -471,6 +528,23 @@ export function ProjectsHome({
   }
 
   // ── Header ──────────────────────────────────────────────────────────────────
+  // While there are no projects, New project is on the page itself, once (D14):
+  // the header does not repeat it.
+  const headerNew = may.create && (hasProjects || listFailed)
+  // "Read the introduction": a real link to `?intro=welcome`, opened in place.
+  const readIntro = (
+    <a
+      href="?intro=welcome"
+      onClick={(e) => {
+        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return
+        e.preventDefault()
+        intro.go('welcome')
+      }}
+      className={`inline-flex h-[32px] items-center rounded-[7px] px-3 text-[13px] font-medium text-zinc-300 transition-colors duration-150 hover:bg-white/[0.05] hover:text-zinc-100 ${FOCUS}`}
+    >
+      Read the introduction
+    </a>
+  )
   const header = (
     <PageHeader
       flush
@@ -479,15 +553,12 @@ export function ProjectsHome({
       actions={
         loading ? (
           // The button's place, held while it is not yet known whether this
-          // person may create here: the list below does not move when it lands.
-          orgStatus === 'loading' && !orgMeta && CLOUD_CONTROL_PLANE ? (
+          // person may create here, or whether there is a list for it to head:
+          // nothing moves, and nothing appears only to go, when it lands.
+          (orgStatus === 'loading' && !orgMeta && CLOUD_CONTROL_PLANE) || may.create ? (
             <Skeleton className="h-[36px] w-[132px] rounded-[7px]" />
-          ) : may.create ? (
-            <KitButton variant="primary" size="lg" icon={Plus} onClick={openNew}>
-              New project
-            </KitButton>
           ) : undefined
-        ) : (showList || listFailed) && (may.create || showSearch) ? (
+        ) : (showList || listFailed) && (headerNew || showSearch) ? (
           <>
             {showSearch && (
               <div className="relative min-w-0 flex-1 sm:w-[240px] sm:flex-none">
@@ -516,7 +587,7 @@ export function ProjectsHome({
                 )}
               </div>
             )}
-            {may.create && (
+            {headerNew && (
               <KitButton variant="primary" size="lg" icon={Plus} onClick={openNew}>
                 New project
               </KitButton>
@@ -581,21 +652,36 @@ export function ProjectsHome({
       </ProjectsPanel>
     )
   } else if (!hasProjects) {
-    body = (
+    // Centred and pictured, as every empty build page is (founder rule 6;
+    // onboarding D14): the cards it turns into, in outline, then the one way on.
+    body = CLOUD_CONTROL_PLANE ? (
+      <FirstRun
+        picture="projects"
+        title="No projects yet"
+        sentence={
+          may.create
+            ? 'A project is the backend for one app: Postgres, auth, storage, functions and an API your coding agent builds.'
+            : 'Ask an owner or admin to create one.'
+        }
+        className="sm:min-h-[min(560px,calc(100dvh-220px))]"
+        actions={
+          <>
+            {may.create && (
+              <KitButton variant="primary" icon={Plus} onClick={openNew}>
+                New project
+              </KitButton>
+            )}
+            {orgId && readIntro}
+          </>
+        }
+        footer={importHref ? <ImportLine href={importHref} className="justify-center" /> : undefined}
+      />
+    ) : (
       <ProjectsPanel>
-        {may.create ? (
-          <EmptyLine icon={FolderPlus}>
-            <span className="font-medium text-zinc-100">Create your first project.</span> It’s a Postgres backend with
-            auth, storage, functions and an API that your coding agent builds.
-          </EmptyLine>
-        ) : CLOUD_CONTROL_PLANE ? (
-          <EmptyLine icon={Database}>No projects yet. Ask an owner or admin to create one.</EmptyLine>
-        ) : (
-          <EmptyLine icon={Database}>
-            No project yet. Run <code className="font-mono text-[12px] text-zinc-300">npm run bootstrap</code> on the
-            server, then reload this page.
-          </EmptyLine>
-        )}
+        <EmptyLine icon={Database}>
+          No project yet. Run <code className="font-mono text-[12px] text-zinc-300">npm run bootstrap</code> on the
+          server, then reload this page.
+        </EmptyLine>
       </ProjectsPanel>
     )
   } else {
@@ -655,7 +741,7 @@ export function ProjectsHome({
 
   return (
     <OrgShell>
-      <div className={`${PAGE_WIDTH} ${PAGE_GUTTER} pb-16`}>
+      <div ref={pageRef} aria-hidden={intro.open || undefined} className={`${PAGE_WIDTH} ${PAGE_GUTTER} pb-16 ${intro.open ? 'invisible' : ''}`}>
         {header}
         {body}
         <RecentlyDeleted
@@ -682,24 +768,44 @@ export function ProjectsHome({
             setShowNew(false)
             setCreateError(null)
           }}
-          onCreate={({ name, region: chosen }) => void createAndOpen(name, chosen, () => setShowNew(false))}
+          onCreate={({ name, region: chosen }) => void createAndOpen(name, chosen, () => setShowNew(false), 'projects')}
         />
       )}
 
-      {may.create && (
-        <WelcomeDialog
-          open={firstRun.ask}
-          creating={creating}
-          error={firstRun.ask ? createError : null}
-          importHref={importHref}
-          onClose={() => {
-            if (creating) return
-            firstRun.answer()
-            setCreateError(null)
-          }}
-          onCreate={({ name, region: chosen }) => void createAndOpen(name, chosen, () => firstRun.answer())}
-        />
-      )}
+      <IntroFlow
+        open={intro.open}
+        step={intro.step}
+        mode={intro.mode}
+        orgName={orgMeta?.name || null}
+        withCreate={!hasProjects}
+        onStep={intro.go}
+        onClose={() => {
+          if (creating) return
+          setCreateError(null)
+          intro.close()
+        }}
+        project={{
+          variant: introVariant,
+          creating,
+          created: introCreated,
+          error: intro.open ? createError : null,
+          importHref,
+          limit: { title: limitTitle, sentence: limitSentence },
+          upgrade: { label: onFree ? 'Upgrade to Pro' : 'Billing', href: billingHref },
+          freeProjects: onFree ? freeProjects : null,
+          onCreate: ({ name, region: chosen }) =>
+            void createAndOpen(
+              name,
+              chosen,
+              () => {
+                // Ticks as the page leaves for the project, never before (round3-B §6).
+                setIntroCreated(true)
+                if (firstRun.ask) firstRun.answer()
+              },
+              'first-run'
+            ),
+        }}
+      />
 
       <KitConfirmDialog
         open={!!deleteTarget}
@@ -731,16 +837,8 @@ export function ProjectsHome({
         open={showLimit}
         onClose={() => setShowLimit(false)}
         width="max-w-[420px]"
-        title={
-          onFree
-            ? `Free includes ${freeProjects.toLocaleString('en-US')} project${freeProjects === 1 ? '' : 's'}`
-            : 'Project limit reached'
-        }
-        description={
-          onFree && !fullElsewhere
-            ? `Pro has no project limit, for ${PRO_MONTHLY} a month.`
-            : creation?.error ?? 'This plan has no room for another project.'
-        }
+        title={limitTitle}
+        description={limitSentence}
         footer={
           <>
             <KitButton variant="ghost" onClick={() => setShowLimit(false)}>

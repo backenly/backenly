@@ -375,6 +375,28 @@ export async function runAutoFix(
       if (!compat.allowed) {
         return { findingId, outcome: 'deferred', message: compat.reason ?? 'not permitted' }
       }
+      // A table a person reviewed in a merge lately waits for a person here
+      // too, by the same rule the Authority Decision applies to every
+      // declared class (lib/authority/decision.ts reviewedMergeNarrowing):
+      // several of these change who can read a table or what it streams.
+      if (tableName) {
+        const { reviewedMergesOf } = await import('@/lib/authority/reviewed-merges')
+        const { reviewedMergeNarrowing } = await import('@/lib/authority/decision')
+        const merges = await reviewedMergesOf(projectId, tableName).catch(() => 'unknown' as const)
+        const merged = reviewedMergeNarrowing(tableName, merges)
+        if (merged) {
+          await prisma.healthFinding
+            .update({
+              where: { id: finding.id },
+              data: {
+                status: 'pending_approval',
+                details: { ...details, heldByAuthority: heldByAuthority({ decision: 'PROPOSE_ONLY', narrowings: [merged] }) } as any,
+              },
+            })
+            .catch(() => {})
+          return { findingId, outcome: 'pending_approval', message: `Authority: PROPOSE_ONLY. ${merged.reason}` }
+        }
+      }
       const waiting = await held()
       if (waiting) return waiting
       return _executeAutoFix(finding.id, projectId, type, details, { ...opts, hold })
@@ -546,6 +568,12 @@ export async function executeApprovedFix(
   regionUnavailable?: boolean
   /** Nothing changed because rows already in the table break the rule (lib/db/existing-rows.ts). */
   refusedByRows?: boolean
+  /**
+   * Nothing changed because the fix cannot be made as things are, and asking
+   * again will not change that: the executor's code for why (a foreign key
+   * between two columns whose types do not link, lib/ai/fk-repair.ts).
+   */
+  cannotApply?: string
 }> {
   const finding = await prisma.healthFinding.findUnique({ where: { id: findingId } })
   if (!finding) return { success: false, message: 'Finding not found.' }
@@ -760,6 +788,12 @@ export async function executeApprovedFix(
     const { EXISTING_ROWS_CODES } = await import('@/lib/db/existing-rows')
     if (result.code && EXISTING_ROWS_CODES.has(result.code)) {
       return { success: false, message: result.message, refusedByRows: true }
+    }
+    // A key that cannot be made between these two columns: the executor's own
+    // sentence says which and why, and that is the answer, not a fault.
+    const { KEY_CANNOT_BE_MADE_CODES } = await import('@/lib/ai/fk-repair')
+    if (result.code && KEY_CANNOT_BE_MADE_CODES.has(result.code)) {
+      return { success: false, message: result.message, cannotApply: result.code }
     }
     return { success: false, message: result.error ?? result.message }
   }
@@ -1446,7 +1480,19 @@ export interface ChatResolveResult {
 export async function resolveFindingFromChat(
   findingId: string,
   projectId: string,
-  opts: { confirmed?: boolean; userId?: string; userEmail?: string } = {},
+  opts: {
+    confirmed?: boolean
+    userId?: string
+    userEmail?: string
+    /**
+     * A coding agent asked, on a protected production: a fix it would apply
+     * itself (adding row security, among others) waits for a person like one
+     * that needs approval, since an agent changes neither a protected
+     * production's rules nor its schema without one (lib/branches/protection.ts).
+     * Set by the dispatcher from the door and the project, never from an argument.
+     */
+    forPerson?: boolean
+  } = {},
 ): Promise<ChatResolveResult> {
   const finding = await prisma.healthFinding.findFirst({ where: { id: findingId, projectId } })
   if (!finding) return { outcome: 'not_found', message: 'That issue was not found on this project.' }
@@ -1464,8 +1510,11 @@ export async function resolveFindingFromChat(
     return { outcome: 'notify', message: hint ?? cls.reason, findingId, findingType: finding.type }
   }
 
-  if (cls.decision === 'approval' && !opts.confirmed) {
-    const risk = cls.riskNote ? ` (${cls.riskNote})` : ''
+  const heldForPerson = opts.forPerson === true && cls.decision === 'auto'
+  if ((cls.decision === 'approval' || heldForPerson) && !opts.confirmed) {
+    const risk = heldForPerson
+      ? ' (this project\'s production is protected, so a fix a coding agent asks for waits for a person)'
+      : cls.riskNote ? ` (${cls.riskNote})` : ''
     // No chat message can approve it, so put it where a person can, as the
     // autonomy loop does: the Review Queue lists pending_approval findings only.
     // Inviting a reply of "confirm" instead would reach nothing waiting and

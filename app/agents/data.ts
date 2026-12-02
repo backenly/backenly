@@ -17,10 +17,16 @@
 
 import { ADVERTISED_TOOL_COUNT, INSTALLS, MCP_ENDPOINT, READ_ONLY_TOOL_COUNT } from '@/app/mcp/data'
 
-/** The last real edit to either page's content, for the sitemap and the article dates. */
-export const AGENTS_UPDATED = '2026-10-24'
+/** The last real edit to the agent pages' content, for the sitemap and the article dates. */
+export const AGENTS_UPDATED = '2026-11-30'
 
-export const AGENT_SLUGS = ['claude-code', 'cursor'] as const
+/**
+ * One page per coding agent Backenly documents a setup for
+ * (public/docs/agents/client-setup.md). A host joins only once its setup is
+ * written there and printed by the Connect page, so every block here has been
+ * run against that host.
+ */
+export const AGENT_SLUGS = ['claude-code', 'cursor', 'codex', 'cline', 'antigravity'] as const
 export type AgentSlug = (typeof AGENT_SLUGS)[number]
 
 export type FaqItem = { q: string; a: string }
@@ -57,6 +63,26 @@ export const CLI_FALLBACK = [
   'npx -y @backenly/cli@latest chat "add a likes counter to posts"',
 ].join('\n')
 
+/** Every agent page links the others; this is the other four, for one page. */
+const otherAgents = (self: AgentSlug): NextItem[] =>
+  (
+    [
+      { slug: 'claude-code', meta: 'Claude Code', title: 'Backenly in Claude Code', body: 'Three ways to connect, and what to do before the tools load.' },
+      { slug: 'cursor', meta: 'Cursor', title: 'Backenly in Cursor', body: 'The mcp.json block, and why it belongs in your user config.' },
+      { slug: 'codex', meta: 'Codex', title: 'Backenly in Codex', body: 'One codex mcp add command, or a table in config.toml.' },
+      { slug: 'cline', meta: 'Cline', title: 'Backenly in Cline', body: 'The cline_mcp_settings.json block, and the field Cursor does not need.' },
+      { slug: 'antigravity', meta: 'Antigravity', title: 'Backenly in Antigravity', body: 'The mcp_config.json block, and why it names serverUrl.' },
+    ] as const
+  )
+    .filter((a) => a.slug !== self)
+    .map(({ slug, ...rest }) => ({ href: `/agents/${slug}`, ...rest }))
+
+const NEXT_DOCS: NextItem[] = [
+  { href: '/docs/connect', meta: 'Docs', title: 'Connect, step by step', body: 'Creating a key, every client’s setup, and how your app connects.' },
+  { href: '/mcp', meta: 'MCP server', title: `The ${ADVERTISED_TOOL_COUNT} tools`, body: 'What each tool is for, and which actions wait for a person.' },
+  { href: '/guides/safe-ai-database-changes', meta: 'Guide', title: 'Safe database changes with AI agents', body: 'How a schema change is checked, applied and recovered.' },
+]
+
 /* ── Claude Code ─────────────────────────────────────────────────────────── */
 
 export type ClaudeCodePage = AgentPageBase & {
@@ -70,6 +96,8 @@ export type ClaudeCodePage = AgentPageBase & {
   }
   context: Cell[]
   access: Cell[]
+  /** The section headings, in page order; the page and its Markdown copy both read them. */
+  headings: { install: string; conversation: string; context: string; access: string; faq: string }
 }
 
 const CLAUDE_KEY_FREE = 'claude mcp add backenly -- npx -y @backenly/mcp-server'
@@ -82,6 +110,14 @@ export const CLAUDE_CODE: ClaudeCodePage = {
     'Add Backenly to Claude Code with a key, a browser sign-in or the local package, and keep working before its MCP tools load. Destructive changes wait for you.',
   title: 'A Postgres backend for Claude Code',
   lede: 'Claude Code builds and runs a Backenly project over MCP: tables, row-level security, auth, storage and functions. One command connects it, and anything destructive waits for you.',
+
+  headings: {
+    install: 'Add it in one command. Then start a new session.',
+    conversation: 'Tools arrive next session. The CLI works until then.',
+    context: 'What Claude Code is told. By the server and the repo.',
+    access: 'What the key reaches. Only what you allow.',
+    faq: 'Questions about Claude Code',
+  },
 
   installs: [
     {
@@ -151,7 +187,7 @@ export const CLAUDE_CODE: ClaudeCodePage = {
     },
     {
       title: 'Destructive actions wait for you',
-      body: '`apply_migration` refuses DROP with `DESTRUCTIVE_REFUSED`. Dropping a table, deploying, rolling back and revoking a key are parked on the project’s Autonomy page until a person approves them.',
+      body: 'A `DROP TABLE` sent to `apply_migration` on its own is parked on the project’s Autonomy page until a person approves it, and so are deploying, rolling back and revoking a key. `TRUNCATE`, or a `DROP TABLE` inside a larger migration, is refused with `DESTRUCTIVE_REFUSED`.',
     },
   ],
 
@@ -170,7 +206,7 @@ export const CLAUDE_CODE: ClaudeCodePage = {
     },
     {
       q: 'Can Claude Code drop a table or delete my data?',
-      a: 'Not on its own. apply_migration refuses DROP statements, and a request to drop or empty a table through backend_chat is parked until a person approves it on the Autonomy page. Row inserts, updates and deletes run as normal, and an update or delete needs a non-empty filter.',
+      a: 'Not on its own. A DROP TABLE sent to apply_migration on its own, or a request to drop or empty a table through backend_chat, is parked until a person approves it on the Autonomy page, and apply_migration refuses TRUNCATE or a DROP TABLE inside a larger migration. Row inserts, updates and deletes run as normal, and an update or delete needs a non-empty filter.',
     },
     {
       q: 'Claude Code changed something I did not want. Can I undo it?',
@@ -182,32 +218,7 @@ export const CLAUDE_CODE: ClaudeCodePage = {
     },
   ],
 
-  next: [
-    {
-      href: '/docs/connect',
-      meta: 'Docs',
-      title: 'Connect, step by step',
-      body: 'Creating a key, every client’s setup, and how your app connects.',
-    },
-    {
-      href: '/mcp',
-      meta: 'MCP server',
-      title: `The ${ADVERTISED_TOOL_COUNT} tools`,
-      body: 'What each tool is for, and which actions wait for a person.',
-    },
-    {
-      href: '/guides/safe-ai-database-changes',
-      meta: 'Guide',
-      title: 'Safe database changes with AI agents',
-      body: 'How a schema change is checked, applied and recovered.',
-    },
-    {
-      href: '/agents/cursor',
-      meta: 'Cursor',
-      title: 'Backenly in Cursor',
-      body: 'The mcp.json block, and why it belongs in your user config.',
-    },
-  ],
+  next: [...NEXT_DOCS, ...otherAgents('claude-code')],
 
   close: {
     // A no-break space keeps the product's name on one line of the close.
@@ -224,6 +235,8 @@ export type CursorPage = AgentPageBase & {
   placement: Cell[]
   rules: Cell & { code: string }
   fallback: Cell & { code: string; note: string }
+  /** The section headings, in page order; the page and its Markdown copy both read them. */
+  headings: { config: string; placement: string; context: string; faq: string }
 }
 
 /** The remote block, exactly as /mcp shows it. */
@@ -265,6 +278,13 @@ export const CURSOR: CursorPage = {
     'The mcp.json block that connects Cursor to a Backenly project over MCP, why it belongs in your user config, and the rule file that teaches the agent Backenly.',
   title: 'Connect Cursor to Backenly',
   lede: 'Cursor’s agent reaches Backenly through one block in mcp.json. It then builds and runs a Backenly project: tables, auth, storage and functions, with anything destructive held for you.',
+
+  headings: {
+    config: 'One block in mcp.json. In your user config.',
+    placement: 'Where the key lives. Out of the repository.',
+    context: 'Teach the agent Backenly. Even before the tools load.',
+    faq: 'Questions about Cursor',
+  },
 
   configs: [
     {
@@ -330,7 +350,7 @@ export const CURSOR: CursorPage = {
     },
     {
       q: 'What can the agent not do without me?',
-      a: 'Anything destructive or irreversible. apply_migration refuses DROP statements. Dropping or emptying a table, deleting files or functions, deploying, rolling back and revoking keys are parked on the project’s Autonomy page until a person approves them. The agent can request and poll with check_approval; it cannot approve.',
+      a: 'Anything destructive or irreversible. Dropping or emptying a table, dropping a column, deleting files or functions, deploying, rolling back and revoking keys are parked on the project’s Autonomy page until a person approves them, even when the agent sends the drop as SQL. The agent can request and poll with check_approval; it cannot approve.',
     },
     {
       q: 'Can I undo something the agent changed?',
@@ -338,32 +358,7 @@ export const CURSOR: CursorPage = {
     },
   ],
 
-  next: [
-    {
-      href: '/docs/connect',
-      meta: 'Docs',
-      title: 'Connect, step by step',
-      body: 'Creating a key, every client’s setup, and how your app connects.',
-    },
-    {
-      href: '/mcp',
-      meta: 'MCP server',
-      title: `The ${ADVERTISED_TOOL_COUNT} tools`,
-      body: 'What each tool is for, and which actions wait for a person.',
-    },
-    {
-      href: '/guides/safe-ai-database-changes',
-      meta: 'Guide',
-      title: 'Safe database changes with AI agents',
-      body: 'How a schema change is checked, applied and recovered.',
-    },
-    {
-      href: '/agents/claude-code',
-      meta: 'Claude Code',
-      title: 'Backenly in Claude Code',
-      body: 'Three ways to connect, and what to do before the tools load.',
-    },
-  ],
+  next: [...NEXT_DOCS, ...otherAgents('cursor')],
 
   close: {
     title: 'Try it from Cursor',
@@ -371,9 +366,227 @@ export const CURSOR: CursorPage = {
   },
 }
 
+/* ── Codex, Cline and Antigravity ────────────────────────────────────────── */
+
+/**
+ * A host set up from one command or one block in a config file: Codex, Cline
+ * and Antigravity. Each block is the one the Connect page prints
+ * (components/connect/AgentInstallGuide.tsx) or /mcp shows (app/mcp/data.ts),
+ * with placeholders in; tests/unit/agent-pages-conformance.spec.ts holds them
+ * to those.
+ */
+export type ConfigAgentPage = AgentPageBase & {
+  headings: { config: string; context: string; faq: string }
+  configs: (Cell & { id: 'remote' | 'local'; code: string; language: 'bash' | 'json' | 'toml'; file?: string })[]
+  configNote: string
+  /** What the agent learns about Backenly, from the server and from the guide. */
+  teach: Cell[]
+  fallback: Cell & { code: string; note: string }
+}
+
+/** The stdio block Cursor, Cline and Antigravity share (the Connect page's stdioJson), placeholders in. */
+const STDIO_JSON = CURSOR_LOCAL
+
+const KEY_FREE_INIT = 'npx @backenly/mcp-server init'
+
+/** What every config-file host is told, by the server and by the agent guide. */
+const TEACH: Cell[] = [
+  {
+    title: 'Instructions on connect',
+    body: 'The server sends them when the connection opens: read the backend’s state before changing anything, say which project it is connected to, and never put the `mcp_live_` key in app code.',
+  },
+  {
+    title: 'The docs in one call',
+    body: '`fetch_docs` returns Backenly’s agent guide in full, at most 40,000 characters, or one topic of it, such as `fetch_docs { topic: "database" }`.',
+  },
+  {
+    title: 'The agent guide',
+    body: 'backenly.com/skill.md is the guide Backenly writes for agents: which tool does what, the order that works, the error codes to branch on, and which key an app needs. Point the agent at it, or keep a copy in the repository.',
+  },
+]
+
+const fallbackFor = (name: string): ConfigAgentPage['fallback'] => ({
+  title: 'Before the tools load',
+  body: `${name} reads its MCP servers when a session starts. Until the Backenly tools appear, the agent can run every one of them from the terminal, with the same key and the same approval rules.`,
+  code: CLI_FALLBACK,
+  note: '`link` keeps the key in `.backenly/config.json` and, if the repository has a `.gitignore`, adds `.backenly/` to it.',
+})
+
+/** The answers that hold for every host, as the Cursor page words them. */
+const SHARED_FAQ = {
+  readOnly: (name: string): FaqItem => ({
+    q: `Can I give ${name} read-only access?`,
+    a: `Yes. Choose read-only when you create the key on the Connect page. A read-only key sees ${READ_ONLY_TOOL_COUNT} tools instead of ${ADVERTISED_TOOL_COUNT}, and a write called anyway is refused with READ_ONLY_KEY before it runs. The agent cannot upgrade its own key.`,
+  }),
+  existingPostgres: CURSOR.faq.find((f) => /existing PostgreSQL database/.test(f.q))!,
+  destructive: CURSOR.faq.find((f) => /without me/.test(f.q))!,
+  undo: CURSOR.faq.find((f) => /undo/i.test(f.q))!,
+}
+
+export const CODEX: ConfigAgentPage = {
+  slug: 'codex',
+  name: 'Codex',
+  metaTitle: 'Codex MCP setup for a Postgres backend',
+  metaDescription:
+    'Connect Codex to a Backenly Postgres backend over MCP with one codex mcp add command or a config.toml table. Anything destructive waits for your approval.',
+  title: 'A Postgres backend for Codex',
+  lede: 'Codex builds and runs a Backenly project over MCP: tables, row-level security, auth, storage and functions. One command connects it, and anything destructive waits for you.',
+  headings: {
+    config: 'One command, or one table in config.toml.',
+    context: 'Teach the agent Backenly. Even before the tools load.',
+    faq: 'Questions about Codex',
+  },
+  configs: [
+    {
+      id: 'local',
+      title: 'Local, over stdio',
+      body: 'Registers the `@backenly/mcp-server` package with Codex, on Node.js 20 or later. Run it in a terminal, then relaunch Codex.',
+      code: installCode('codex'),
+      language: 'bash',
+    },
+    {
+      id: 'remote',
+      title: 'Remote, in config.toml',
+      body: 'Nothing to install. `codex mcp add` has no flag for a header, so the key goes in `~/.codex/config.toml` under `http_headers`, and Codex infers HTTP from the `url`. Relaunch Codex after saving; if the server is not picked up, add `[beta] rmcp = true`.',
+      code: `[mcp_servers.backenly]\nurl = "${MCP_ENDPOINT}"\nhttp_headers = { "x-api-key" = "<scoped-key>" }`,
+      language: 'toml',
+      file: '~/.codex/config.toml',
+    },
+  ],
+  configNote: `Your project’s Connect page, under Agents, prints both with the project id and key filled in. To keep the key out of the command, run \`${KEY_FREE_INIT}\` once: it saves the key to \`~/.backenly/mcp.json\`, readable only by you, and the command becomes \`codex mcp add backenly -- npx -y @backenly/mcp-server\`.`,
+  teach: TEACH,
+  fallback: fallbackFor('Codex'),
+  faq: [
+    {
+      q: 'Why does the remote setup need config.toml?',
+      a: 'Backenly’s endpoint reads the key from the x-api-key header, and codex mcp add has no flag for a header. So the remote form is a [mcp_servers.backenly] table in ~/.codex/config.toml with the key under http_headers. The local command needs no file edit.',
+    },
+    SHARED_FAQ.readOnly('Codex'),
+    SHARED_FAQ.existingPostgres,
+    SHARED_FAQ.destructive,
+    SHARED_FAQ.undo,
+    {
+      q: 'Does it work with a self-hosted Backenly?',
+      a: 'Yes. Add --endpoint with your instance’s address to the local command, or use your instance’s /api/mcp as the url in config.toml. Keys and projects come from your own dashboard.',
+    },
+  ],
+  next: [...NEXT_DOCS, ...otherAgents('codex')],
+  close: { title: 'Give Codex a backend', lede: 'One free project, no credit card. Connect it in one command.' },
+}
+
+export const CLINE: ConfigAgentPage = {
+  slug: 'cline',
+  name: 'Cline',
+  metaTitle: 'Cline MCP setup for a Postgres backend',
+  metaDescription:
+    'The cline_mcp_settings.json block that connects Cline to a Backenly Postgres backend over MCP, and the one field it needs that Cursor does not.',
+  title: 'Connect Cline to Backenly',
+  lede: 'Cline reaches Backenly through one block in cline_mcp_settings.json. It then builds and runs a Backenly project: tables, auth, storage and functions, with anything destructive held for you.',
+  headings: {
+    config: 'One block in cline_mcp_settings.json.',
+    context: 'Teach the agent Backenly. Even before the tools load.',
+    faq: 'Questions about Cline',
+  },
+  configs: [
+    {
+      id: 'remote',
+      title: 'Remote',
+      body: 'Nothing to install. The entry must set `"type": "streamableHttp"`: without it Cline falls back to SSE, and the endpoint answers 405.',
+      code: installCode('cline'),
+      language: 'json',
+      file: 'cline_mcp_settings.json',
+    },
+    {
+      id: 'local',
+      title: 'Local, over stdio',
+      body: 'Runs the `@backenly/mcp-server` package through npx, on Node.js 20 or later, in the same block Cursor takes. On a self-hosted Backenly, the args end with `--endpoint` and your instance’s address.',
+      code: STDIO_JSON,
+      language: 'json',
+      file: 'cline_mcp_settings.json',
+    },
+  ],
+  configNote: `MCP hosts read their server configuration when a session starts, so save the file before you start the conversation. To keep the key out of the file, run \`${KEY_FREE_INIT}\` once: it saves the key to \`~/.backenly/mcp.json\`, readable only by you, and the local block then needs no \`--project\` or \`--key\`.`,
+  teach: TEACH,
+  fallback: fallbackFor('Cline'),
+  faq: [
+    {
+      q: 'Why does Cline need "type": "streamableHttp" when Cursor does not?',
+      a: 'Cursor infers the transport from the url. Cline does not: without the type field it connects over SSE, and Backenly’s endpoint answers 405. The local block over stdio needs no type field in either host.',
+    },
+    SHARED_FAQ.readOnly('Cline'),
+    SHARED_FAQ.existingPostgres,
+    SHARED_FAQ.destructive,
+    SHARED_FAQ.undo,
+    {
+      q: 'Does it work with a self-hosted Backenly?',
+      a: 'Yes. Use your instance’s /api/mcp as the url, or end the local block’s args with --endpoint and your instance’s address. Keys and projects come from your own dashboard.',
+    },
+  ],
+  next: [...NEXT_DOCS, ...otherAgents('cline')],
+  close: { title: 'Give Cline a backend', lede: 'One free project, no credit card. Paste one block and start a new task.' },
+}
+
+export const ANTIGRAVITY: ConfigAgentPage = {
+  slug: 'antigravity',
+  name: 'Antigravity',
+  metaTitle: 'Antigravity MCP setup for a Postgres backend',
+  metaDescription:
+    'The mcp_config.json block that connects Antigravity to a Backenly Postgres backend over MCP, and why its remote entry names serverUrl, not url.',
+  title: 'Connect Antigravity to Backenly',
+  lede: 'Antigravity’s agent reaches Backenly through one block in mcp_config.json. It then builds and runs a Backenly project: tables, auth, storage and functions, with anything destructive held for you.',
+  headings: {
+    config: 'One block in mcp_config.json. Then restart.',
+    context: 'Teach the agent Backenly. Even before the tools load.',
+    faq: 'Questions about Antigravity',
+  },
+  configs: [
+    {
+      id: 'remote',
+      title: 'Remote',
+      body: 'Nothing to install. Antigravity names the endpoint `serverUrl`, not `url`, so a block copied from Cursor never connects.',
+      code: `{\n  "mcpServers": {\n    "backenly": {\n      "serverUrl": "${MCP_ENDPOINT}",\n      "headers": {\n        "x-api-key": "<scoped-key>"\n      }\n    }\n  }\n}`,
+      language: 'json',
+      file: 'mcp_config.json',
+    },
+    {
+      id: 'local',
+      title: 'Local, over stdio',
+      body: 'Runs the `@backenly/mcp-server` package through npx, on Node.js 20 or later. On a self-hosted Backenly, the args end with `--endpoint` and your instance’s address.',
+      code: STDIO_JSON,
+      language: 'json',
+      file: 'mcp_config.json',
+    },
+  ],
+  configNote:
+    'Open the file from the Agent panel: ⋯ → MCP Servers → Manage MCP Servers → View raw config. Save it, then restart Antigravity. Your project’s Connect page, under Agents, prints both blocks with the project id and key filled in.',
+  teach: TEACH,
+  fallback: fallbackFor('Antigravity'),
+  faq: [
+    {
+      q: 'Why serverUrl and not url?',
+      a: 'Antigravity’s config has no url field for a remote server: it reads serverUrl. A block written for Cursor, with url, never connects in Antigravity. The local block over stdio is the same in both.',
+    },
+    SHARED_FAQ.readOnly('Antigravity'),
+    SHARED_FAQ.existingPostgres,
+    SHARED_FAQ.destructive,
+    SHARED_FAQ.undo,
+    {
+      q: 'Does it work with a self-hosted Backenly?',
+      a: 'Yes. Use your instance’s /api/mcp as the serverUrl, or end the local block’s args with --endpoint and your instance’s address. Keys and projects come from your own dashboard.',
+    },
+  ],
+  next: [...NEXT_DOCS, ...otherAgents('antigravity')],
+  close: { title: 'Give Antigravity a backend', lede: 'One free project, no credit card. Paste one block and restart.' },
+}
+
+export const CONFIG_AGENTS = { codex: CODEX, cline: CLINE, antigravity: ANTIGRAVITY } as const
+
 export const AGENTS: Record<AgentSlug, AgentPageBase> = {
   'claude-code': CLAUDE_CODE,
   cursor: CURSOR,
+  codex: CODEX,
+  cline: CLINE,
+  antigravity: ANTIGRAVITY,
 }
 
 export { MCP_ENDPOINT }

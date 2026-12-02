@@ -95,7 +95,8 @@ describe('self-healing', () => {
 
 describe('undo and rollback', () => {
   it('states the restore windows the plans and a self-hosted install really keep', () => {
-    const row = /label: 'Schema change restore points kept'.*cells: \['(\d+) days', '(\d+) days', '(\d+) days'\]/.exec(read('app/pricing/page.tsx'))
+    // The pricing page renders its comparison rows from app/pricing/data.ts.
+    const row = /label: 'Schema change restore points kept'.*cells: \['(\d+) days', '(\d+) days', '(\d+) days'\]/.exec(read('app/pricing/data.ts'))
     expect(row).not.toBeNull()
     const [, free, pro, enterprise] = row!
     const selfHosted = selfHostedEntitlements().logRetentionDays

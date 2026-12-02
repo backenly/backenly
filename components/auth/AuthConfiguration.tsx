@@ -211,7 +211,7 @@ export function SignInMethods({ projectId, canWrite, canAdminister, userCount }:
                   >
                     <Facts className="!mt-[2px]">
                       <Fact>Sign in with an emailed link</Fact>
-                      {policy.magicLinksEnabled && !policy.effectiveAppUrl && <span className="font-medium text-zinc-50">Needs an App URL</span>}
+                      {!policy.effectiveAppUrl && <Fact>Needs an App URL first</Fact>}
                     </Facts>
                     {refusedOn('magic')}
                   </Row>

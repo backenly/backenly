@@ -32,7 +32,7 @@ export const GET = withAuth(async (request, { user }) => {
 
   // The Deploy page's read. Its verifier result may be a recent one of the
   // backend as it is now; POST below fixes and verifies afresh.
-  const report = await scoreReadiness(projectId, { autoFix: false, reuseRecentVerification: true })
+  const report = await scoreReadiness(projectId, { autoFix: false, verification: 'reuse' })
   return NextResponse.json({ success: true, report })
 })
 

@@ -39,11 +39,16 @@ import sitemap from '@/app/sitemap'
 
 const APP_URL = 'https://backenly.com'
 
+const read = (file: string): string => require('fs').readFileSync(require('path').join(process.cwd(), file), 'utf8')
+
 describe('the comparison set', () => {
-  it('has the five routes and no duplicates', () => {
+  it('has the eight routes and no duplicates', () => {
     expect(COMPARISON_SLUGS).toEqual([
       'backenly-vs-supabase',
       'backenly-vs-firebase',
+      'backenly-vs-neon',
+      'backenly-vs-convex',
+      'backenly-vs-appwrite',
       'backenly-vs-insforge',
       'backenly-vs-no-code-builders',
       'backenly-vs-traditional-backend-development',
@@ -86,6 +91,8 @@ describe('the comparison set', () => {
   it.each(COMPARISON_LIST.map((c) => [c.slug, c] as const))(
     '%s sources every externally checkable competitor fact',
     (_slug, c) => {
+      // The sources list keys each fact by its URL, so one page is cited once.
+      expect(new Set(c.facts.map((f) => f.source)).size).toBe(c.facts.length)
       for (const fact of c.facts) {
         expect(fact.source).toMatch(/^https:\/\//)
         expect(fact.verifiedOn).toMatch(/^\d{4}-\d{2}-\d{2}$/)
@@ -109,6 +116,38 @@ describe('the comparison set', () => {
     ]) {
       expect(fact.source).toMatch(/^https:\/\/(supabase\.com|firebase\.google\.com|github\.com)\//)
     }
+  })
+
+  it.each([
+    ['backenly-vs-neon', ['neon.com', 'github.com/neondatabase']],
+    ['backenly-vs-convex', ['docs.convex.dev', 'www.convex.dev', 'github.com/get-convex']],
+    ['backenly-vs-appwrite', ['appwrite.io', 'github.com/appwrite']],
+    ['backenly-vs-insforge', ['docs.insforge.dev', 'insforge.dev', 'github.com/InsForge']],
+  ] as const)('%s sources its facts on that vendor’s own pages', (slug, hosts) => {
+    // Docs, pricing or the official repository, never a review or another vendor's page.
+    const facts = COMPARISONS[slug].facts
+    expect(facts.length).toBeGreaterThanOrEqual(3)
+    for (const fact of facts) {
+      expect([fact.source, hosts.some((h) => fact.source.startsWith(`https://${h}/`))]).toEqual([fact.source, true])
+    }
+  })
+
+  it('says “roll back”, never “undo”', () => {
+    // The founders' rule for Backenly's copy. A vendor's own "can't undo" is restated as "cannot be reversed".
+    const corpus = [
+      JSON.stringify(COMPARISON_LIST),
+      JSON.stringify(require('@/app/comparisons/data').COMPARISONS_INDEX),
+      JSON.stringify(require('@/app/comparisons/page').metadata),
+    ].join(' ')
+    expect(corpus).not.toMatch(/\bundo(ne|ing|es|s)?\b|undoable/i)
+  })
+
+  it('describes a drop the way apply_migration handles it', () => {
+    // Since #901 a lone DROP TABLE sent to apply_migration is queued for a person, not refused.
+    const corpus = JSON.stringify(COMPARISON_LIST)
+    expect(corpus).not.toMatch(/apply_migration refuses DROP/i)
+    expect(read('app/api/mcp/tool/route.ts')).toContain('if (asked.drop) return withCors(await parkTableDrop(')
+    expect(corpus).toContain('even when the agent sends the drop as SQL')
   })
 
   it('never states a migration service it cannot honour', () => {

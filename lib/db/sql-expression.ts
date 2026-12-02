@@ -132,11 +132,20 @@ export type ExpressionRejection = Extract<ExpressionCheck, { kind: 'rejected' }>
  *     unknown or cross-schema name is refused rather than qualified;
  *   - every column named must exist on the parent, the alias, or the policy's
  *     own table, so a typo cannot silently widen the rule to a cross join;
- *   - the WHERE clause is re-validated by this same function with `exists`
- *     withheld, so it inherits every rule above it and cannot nest;
+ *   - the WHERE clause is re-validated by this same function, so it inherits
+ *     every rule above it;
  *   - LIMIT / ORDER BY / GROUP BY / HAVING / OFFSET / UNION / JOIN are refused,
  *     because none of them changes whether a row exists and all of them widen
  *     the parse surface.
+ *
+ * An EXISTS may sit inside another's WHERE, MAX_EXISTS_DEPTH deep, each one
+ * held to this same production. A rule two tables away needs it: "an order
+ * item is visible to a member of the team its order belongs to" reads orders
+ * and then team_members by the order's team, which two EXISTS side by side
+ * cannot say. It was refused, in words that told the caller to use set_rls
+ * with EXISTS, which is what it had just done (production QA, 2026-11-21 and
+ * 2026-11-27). A nested clause may name its own table, the tables of the
+ * clauses around it and the table being secured, and nothing else.
  *
  * The emitted SQL is schema-qualified from `schemaName` rather than from
  * anything the author wrote, which is what stops a predicate from reaching
@@ -149,7 +158,16 @@ export interface ExistsContext {
   selfTable: string
   /** Tables this predicate may read, each with its column set. */
   tables: Map<string, Set<string>>
+  /**
+   * Set by the validator, never by a caller: the EXISTS clauses this predicate
+   * is written inside, outermost first, each by the name its table goes by
+   * there. A clause nested in them may refer to their rows.
+   */
+  enclosing?: ReadonlyArray<{ alias: string; table: string }>
 }
+
+/** How deep one EXISTS may sit inside another: three reads a table three steps from the row. */
+export const MAX_EXISTS_DEPTH = 3
 
 /**
  * Every column a predicate references, in first-appearance order.
@@ -282,8 +300,9 @@ export function validateBooleanExpression(
       reason: `it contains the statement keyword "${stmtKeyword[1].toUpperCase()}".`,
       hint: exists
         ? 'The only subquery form accepted here is EXISTS (SELECT 1 FROM parent p WHERE p.id = ' +
-          'this_table.parent_id AND …). Anything else — a scalar subquery, IN (SELECT …), a join — ' +
-          'is refused. Model it as a trigger via backend_chat.'
+          'this_table.parent_id AND …), which may itself hold another EXISTS of the same form in its ' +
+          'WHERE. Anything else — a scalar subquery, IN (SELECT …), a join — is refused. Model it as a ' +
+          'trigger via backend_chat.'
         : 'This expression cannot contain a subquery or another statement. To enforce a rule that ' +
           'has to read a different table, use set_rls, whose predicates accept ' +
           'EXISTS (SELECT 1 FROM parent p WHERE …) — or describe it via backend_chat.',
@@ -600,6 +619,22 @@ function parseExistsBody(
   const aliasRaw = shape[2] ? unquote(shape[2]) : parentRaw
   const where = shape[3].trim()
 
+  // The clauses this one is written inside, and so how deep it sits.
+  const enclosing = ctx.enclosing ?? []
+  if (enclosing.length + 1 > MAX_EXISTS_DEPTH) {
+    return refuse(
+      `EXISTS clauses are nested more than ${MAX_EXISTS_DEPTH} deep.`,
+      'Put conditions that do not depend on each other side by side, joined with AND or OR, instead of one ' +
+      'inside the other. A rule that has to follow a longer chain of tables is a trigger: describe it via backend_chat.',
+    )
+  }
+  if (enclosing.some((outer) => outer.alias === aliasRaw)) {
+    return refuse(
+      `a nested EXISTS clause calls its table "${aliasRaw}", the name the EXISTS around it already uses.`,
+      `Give each table its own alias, e.g. EXISTS (SELECT 1 FROM ${parentRaw} ${parentRaw.slice(0, 1)}2 WHERE …).`,
+    )
+  }
+
   if (!SAFE_IDENT.test(parentRaw)) {
     return refuse(`"${parentRaw}" is not a valid table name.`, 'Name a table in this project.')
   }
@@ -609,11 +644,16 @@ function parseExistsBody(
 
   const parentCols = ctx.tables.get(parentRaw)
   if (!parentCols) {
+    // With no tables to list, "Tables available: ." read as a fault of its own
+    // (production QA, 2026-11-30): the rule was for a table still on a branch.
     const known = [...ctx.tables.keys()].sort().slice(0, 12).join(', ')
     return refuse(
       `an EXISTS clause reads "${parentRaw}", which is not a table in this project.`,
-      `Tables available: ${known}${ctx.tables.size > 12 ? ', …' : ''}. ` +
-      'A predicate can only read this project\'s own tables.',
+      (ctx.tables.size > 0
+        ? `Tables available: ${known}${ctx.tables.size > 12 ? ', …' : ''}. `
+        : 'No table was found in this project to check it against. ') +
+      'A predicate can only read this project\'s own tables, and a table made on a branch is one only once the branch is merged. ' +
+        'Until then, set_rls with that branch\'s branchId sets the rule on the branch, for its merge.',
     )
   }
 
@@ -629,40 +669,52 @@ function parseExistsBody(
     )
   }
 
-  // The inner predicate is held to the SAME grammar, with `exists` withheld so
-  // it cannot nest. `requireColumn` is off: `WHERE p.id = t.pid` is all columns,
-  // but a legitimate rule may compare only against the claim.
-  const inner = validateBooleanExpression(where, { requireColumn: false })
+  // The inner predicate is held to the SAME grammar, and an EXISTS inside it
+  // to this same production, one level deeper, with this clause's table among
+  // those it may refer to. `requireColumn` is off: `WHERE p.id = t.pid` is all
+  // columns, but a legitimate rule may compare only against the claim.
+  const nested: ExistsContext = { ...ctx, enclosing: [...enclosing, { alias: aliasRaw, table: parentRaw }] }
+  const inner = validateBooleanExpression(where, { requireColumn: false, exists: nested })
   if (inner.kind !== 'ok') {
-    return refuse(
-      `the WHERE clause of an EXISTS is not valid: ${inner.reason}`,
-      inner.hint,
-    )
+    // A clause nested in this one says what is wrong with itself; only this
+    // clause's own WHERE needs saying whose it is.
+    return /\bEXISTS\b/.test(inner.reason)
+      ? inner
+      : refuse(`the WHERE clause of an EXISTS is not valid: ${inner.reason}`, inner.hint)
   }
 
-  // Every qualified reference must resolve. An unresolvable prefix is how a
-  // typo turns `p.user_a = sub` into a predicate that reads nothing and a rule
-  // that matches every row.
+  // Every qualified reference in THIS clause's own WHERE must resolve: to its
+  // table, to the table of a clause it sits inside, or to the table being
+  // secured. An unresolvable prefix is how a typo turns `p.user_a = sub` into
+  // a predicate that reads nothing and a rule that matches every row. A nested
+  // clause has checked its own references, against this scope plus its own
+  // table, so they are blanked out of what is read here.
+  const own = extractExistsClauses(where, nested)
+  if (own.kind === 'rejected') return own
   const selfCols = ctx.tables.get(ctx.selfTable)
   const qualRe = /("?[A-Za-z_][A-Za-z0-9_$]*"?)\s*\.\s*("?[A-Za-z_][A-Za-z0-9_$]*"?)/g
   let q: RegExpExecArray | null
-  while ((q = qualRe.exec(where))) {
+  while ((q = qualRe.exec(own.blanked))) {
     const qual = unquote(q[1])
     const col = unquote(q[2])
     const isAlias = qual === aliasRaw || qual === parentRaw
-    const isSelf = qual === ctx.selfTable
-    if (!isAlias && !isSelf) {
+    // Innermost first, as PostgreSQL resolves a name.
+    const outer = isAlias ? undefined : [...enclosing].reverse().find((o) => o.alias === qual)
+    const isSelf = !isAlias && !outer && qual === ctx.selfTable
+    if (!isAlias && !outer && !isSelf) {
+      const around = enclosing.length > 0 ? `, a table of the EXISTS around it (${enclosing.map((o) => `"${o.alias}"`).join(', ')})` : ''
       return refuse(
         `an EXISTS clause references "${qual}.${col}", but "${qual}" is neither the parent ` +
-        `("${parentRaw}"${aliasRaw !== parentRaw ? ` aliased ${aliasRaw}` : ''}) nor the table being secured ("${ctx.selfTable}").`,
+        `("${parentRaw}"${aliasRaw !== parentRaw ? ` aliased ${aliasRaw}` : ''})${around} nor the table being secured ("${ctx.selfTable}").`,
         'A predicate may only join the parent to the row being checked.',
       )
     }
-    const cols = isAlias ? parentCols : selfCols
+    const onTable = isAlias ? parentRaw : outer ? outer.table : ctx.selfTable
+    const cols = isAlias ? parentCols : outer ? ctx.tables.get(outer.table) : selfCols
     if (cols && cols.size > 0 && !cols.has(col)) {
       return refuse(
-        `an EXISTS clause references "${qual}.${col}", which does not exist on "${isAlias ? parentRaw : ctx.selfTable}".`,
-        `Columns on ${isAlias ? parentRaw : ctx.selfTable}: ${[...cols].sort().slice(0, 15).join(', ')}. ` +
+        `an EXISTS clause references "${qual}.${col}", which does not exist on "${onTable}".`,
+        `Columns on ${onTable}: ${[...cols].sort().slice(0, 15).join(', ')}. ` +
         'Check the name with get_table_schema.',
       )
     }

@@ -493,7 +493,7 @@ export async function handleViaPostgrest(
     // PostgREST's own message can name roles, policies and constraint bodies.
     // The full text goes to the log; the caller gets the sanitised mapping.
     console.error(`[postgrest] upstream ${upstream.status} for ${table}:`, text.slice(0, 500))
-    const mapped = toApiError(upstream.status, parsed)
+    const mapped = toApiError(upstream.status, parsed, table)
     // Still refused after the retries above: tell the caller when to try again.
     if (isSchemaCacheRefusal({ upstream, text })) {
       res.setHeader('Retry-After', String(SCHEMA_CACHE_RETRY_AFTER_SECONDS))

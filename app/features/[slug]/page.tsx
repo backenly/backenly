@@ -13,7 +13,7 @@ import { ButtonLink, HorizonClose, JsonLd, NextLinks, Page, PageHero, Section, S
 import { Faq } from '@/components/site/Faq'
 import { StartButton } from '@/components/site/StartButton'
 import { TITLE } from '@/components/site/tokens'
-import { FEATURES, FEATURE_SLUGS } from '../data'
+import { FEATURE_FIGURES, FEATURE_PAGE_LABELS, FEATURES, FEATURE_SLUGS } from '../data'
 
 const APP_URL = 'https://backenly.com'
 
@@ -60,55 +60,25 @@ function AgentSession() {
  * Each page opens with the landing's own figure for its capability (site-wide
  * pass, 2026-11-15), in a lit box whose cells are the page's "What you get".
  * The figures' claims are the landing's, checked when it shipped (#776); the
- * diagrams are components/landing-v8/diagrams.
+ * diagrams are components/landing-v8/diagrams. Each figure's title and caption
+ * live in ../data.ts (FEATURE_FIGURES), which the Markdown copy reads too.
  */
-const FIGURES: Record<string, { title: string; body: string; Visual: ComponentType; light: BoxLight; small?: boolean }> = {
-  'deployment-ready-backends': {
-    title: 'A slow lookup, found and fixed',
-    body: 'Backenly checks every project every minute. Here it adds a missing index at 03:07, then holds your agent’s risky request for a person at 03:12.',
-    Visual: RepairChart,
-    light: { art: 'c' },
-  },
-  'self-restructuring-schema': {
-    title: 'A restructure you approve',
-    body: 'Rehearsed on a copy of the real rows, run in stages while apps keep working, then judged on what it changed.',
-    Visual: RestructurePlan,
-    light: { art: 'a', flip: true },
-  },
-  'undo-and-rollback': {
-    title: 'One project’s day, on the record',
-    body: 'One change is restored, and the change made after it stays.',
-    Visual: HistoryRecord,
-    light: { art: 'b' },
-  },
-  'database-setup': {
-    title: 'One schema per project',
-    body: 'Each project is its own Postgres schema. Isolation is a Postgres grant, not a WHERE clause.',
-    Visual: DatabaseDiagram,
-    light: { art: 'a' },
-    small: true,
-  },
-  'api-generation': {
-    title: 'A table becomes an endpoint',
-    body: 'Every table is served by PostgREST the moment it exists, with filters, related rows and counts.',
-    Visual: RestApiDiagram,
-    light: { art: 'c' },
-    small: true,
-  },
-  authentication: {
-    title: 'A signing secret per project',
-    body: 'Passwords, Google sign-in and magic links, with tokens signed by a secret no other project shares.',
-    Visual: AuthDiagram,
-    light: { art: 'b' },
-    small: true,
-  },
-  'ai-backend-generation': {
-    title: 'Your agent, over MCP',
-    body: 'It reads the backend, changes it with typed tools, and sends anything destructive to a person.',
-    Visual: AgentSession,
-    light: { art: 'a' },
-  },
+const FIGURE_ART: Record<string, { Visual: ComponentType; light: BoxLight; small?: boolean }> = {
+  'deployment-ready-backends': { Visual: RepairChart, light: { art: 'c' } },
+  'self-restructuring-schema': { Visual: RestructurePlan, light: { art: 'a', flip: true } },
+  'undo-and-rollback': { Visual: HistoryRecord, light: { art: 'b' } },
+  'database-setup': { Visual: DatabaseDiagram, light: { art: 'a' }, small: true },
+  'api-generation': { Visual: RestApiDiagram, light: { art: 'c' }, small: true },
+  authentication: { Visual: AuthDiagram, light: { art: 'b' }, small: true },
+  'ai-backend-generation': { Visual: AgentSession, light: { art: 'a' } },
 }
+
+const FIGURES: Record<string, { title: string; body: string; Visual: ComponentType; light: BoxLight; small?: boolean }> =
+  Object.fromEntries(
+    Object.entries(FIGURE_ART)
+      .filter(([slug]) => FEATURE_FIGURES[slug])
+      .map(([slug, art]) => [slug, { ...art, ...FEATURE_FIGURES[slug] }]),
+  )
 
 export function generateStaticParams() {
   return FEATURE_SLUGS.map((slug) => ({ slug }))
@@ -196,7 +166,7 @@ export default async function FeatureSlugPage(props: { params: Promise<{ slug: s
             id="what-you-get"
             layout={figure?.small ? 'split' : 'stacked'}
             tag={{ icon: Icon, label: f.name }}
-            title={figure?.title ?? 'What you get'}
+            title={figure?.title ?? FEATURE_PAGE_LABELS.whatYouGet}
             body={figure?.body ?? f.subheadline}
             visual={
               figure &&
@@ -218,7 +188,7 @@ export default async function FeatureSlugPage(props: { params: Promise<{ slug: s
         <Section aria-labelledby="feature-faq">
           <div className="grid gap-[40px] lg:grid-cols-[minmax(0,4fr)_minmax(0,7fr)] lg:gap-[64px]">
             <div className="lg:sticky lg:top-[112px] lg:self-start">
-              <SectionHead id="feature-faq" title="Questions" />
+              <SectionHead id="feature-faq" title={FEATURE_PAGE_LABELS.faq} />
             </div>
             <Faq items={f.faq} />
           </div>
@@ -227,7 +197,7 @@ export default async function FeatureSlugPage(props: { params: Promise<{ slug: s
         {related.length > 0 && (
           <Section aria-labelledby="related-features">
             <h2 id="related-features" className={`text-[22px] text-white md:text-[26px] ${TITLE}`}>
-              Related features
+              {FEATURE_PAGE_LABELS.related}
             </h2>
             <NextLinks
               className="mt-[32px]"

@@ -4,9 +4,9 @@
 /**
  * The Storage page shows who may upload into the bucket in view, and a person
  * who may change the project's settings changes it there: "Signed-in users of
- * your app" or "Only your server". A bucket says who may upload into it
- * (lib/storage/upload-access.ts); the agent changes it with storage set_uploads,
- * and the console with this.
+ * your app", "Only users listed in a table" or "Only your server". A bucket
+ * says who may upload into it (lib/storage/upload-access.ts); the agent changes
+ * it with storage set_uploads, and the console with this.
  */
 import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import { StorageWorkbench } from '@/components/storage/StorageWorkbench'
@@ -20,7 +20,9 @@ jest.mock('next/navigation', () => ({
 const PROJECT = '00000000-0000-4000-8000-000000000002'
 // The console keeps one role answer per project for the life of the page, so the viewer has a project of their own.
 const VIEWERS_PROJECT = '00000000-0000-4000-8000-000000000003'
-const BUCKET = { id: 'b1', name: 'photos', isPublic: true, accessPolicy: 'public_read', uploads: 'server_only', fileCount: 0, totalSize: 0 }
+// The bucket in view, with the rule the server holds for it now.
+let uploadsNow = 'server_only'
+const bucketNow = () => ({ id: 'b1', name: 'photos', isPublic: true, accessPolicy: 'public_read', uploads: uploadsNow, fileCount: 0, totalSize: 0 })
 
 let role: { role: string; canWrite: boolean; canAdminister: boolean }
 let patches: Array<{ url: string; body: unknown }>
@@ -28,16 +30,17 @@ let patches: Array<{ url: string; body: unknown }>
 beforeEach(() => {
   role = { role: 'OWNER', canWrite: true, canAdminister: true }
   patches = []
+  uploadsNow = 'server_only'
   global.fetch = jest.fn((input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input).split('?')[0]
     if (init?.method === 'PATCH') {
       const body = JSON.parse(String(init.body))
       patches.push({ url: path, body })
-      return Promise.resolve({ ok: true, status: 200, json: async () => ({ bucket: { ...BUCKET, ...body } }) } as Response)
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ bucket: { ...bucketNow(), ...body } }) } as Response)
     }
     const body =
       path === '/api/storage/files' ? { success: true, total: 0, files: [] }
-      : path === '/api/storage/buckets' ? { buckets: [BUCKET] }
+      : path === '/api/storage/buckets' ? { buckets: [bucketNow()] }
       : path === '/api/storage/stats' ? { stats: { totalFiles: 0, totalSize: 0, buckets: [{ name: 'photos', fileCount: 0, totalSize: 0 }] } }
       : path.startsWith('/api/projects/') ? { success: true, data: { id: path.split('/')[3], name: 'shop', ...role } }
       : {}
@@ -70,6 +73,47 @@ it('says who may upload into the bucket in view, and changes it to signed-in use
   fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }))
   await settle()
   expect(patches).toEqual([{ url: '/api/storage/buckets/b1', body: { uploads: 'signed_in' } }])
+})
+
+it('limits uploads to the users listed in a table, once the table and its column are named', async () => {
+  await renderWorkbench()
+  fireEvent.click(screen.getByRole('button', { name: 'Upload access: Your server' }))
+  const dialog = screen.getByRole('dialog')
+  fireEvent.click(within(dialog).getByRole('radio', { name: /Only users listed in a table/ }))
+  const save = within(dialog).getByRole('button', { name: 'Save' })
+  // A list is not one until it names both, by names a table and a column can have.
+  expect(save).toBeDisabled()
+  fireEvent.change(within(dialog).getByLabelText('Table'), { target: { value: 'admins' } })
+  expect(save).toBeDisabled()
+  fireEvent.change(within(dialog).getByLabelText('Column'), { target: { value: 'user id' } })
+  expect(save).toBeDisabled()
+  expect(within(dialog).getByText(/letters, digits and underscores/)).toBeInTheDocument()
+
+  fireEvent.change(within(dialog).getByLabelText('Column'), { target: { value: 'user_id' } })
+  expect(within(dialog).queryByText(/letters, digits and underscores/)).toBeNull()
+  expect(within(dialog).getByText(/Only users with a row in admins can then add files to this bucket/)).toBeInTheDocument()
+  expect(save).toBeEnabled()
+  fireEvent.click(save)
+  await settle()
+  expect(patches).toEqual([{ url: '/api/storage/buckets/b1', body: { uploads: 'listed:admins.user_id' } }])
+})
+
+it('says which table a bucket’s uploaders are listed in, and opens on that list', async () => {
+  uploadsNow = 'listed:admins.user_id'
+  await renderWorkbench()
+  fireEvent.click(screen.getByRole('button', { name: 'Upload access: Users listed in admins' }))
+  const dialog = screen.getByRole('dialog')
+  expect(within(dialog).getByRole('radio', { name: /Only users listed in a table/ })).toBeChecked()
+  expect(within(dialog).getByLabelText('Table')).toHaveValue('admins')
+  expect(within(dialog).getByLabelText('Column')).toHaveValue('user_id')
+  // Nothing to save until something differs, and naming another column is a change.
+  const save = within(dialog).getByRole('button', { name: 'Save' })
+  expect(save).toBeDisabled()
+  fireEvent.change(within(dialog).getByLabelText('Column'), { target: { value: 'member_id' } })
+  expect(save).toBeEnabled()
+  fireEvent.click(save)
+  await settle()
+  expect(patches).toEqual([{ url: '/api/storage/buckets/b1', body: { uploads: 'listed:admins.member_id' } }])
 })
 
 it('offers it in the bucket’s menu beside read access', async () => {

@@ -362,6 +362,7 @@ describe('overlay-allowlist.json', () => {
       [
         '__tests__/analytics/amplitude-config.test.tsx',
         '__tests__/analytics/amplitude-resilience.test.tsx',
+        '__tests__/analytics/mixpanel-config.test.tsx',
         '__tests__/billing/cancellation-and-grace.test.ts',
         '__tests__/billing/free-plan-resolution.test.ts',
         '__tests__/cloud/**',
@@ -399,6 +400,7 @@ describe('overlay-allowlist.json', () => {
         'app/auth/enterprise/**',
         'app/startups/**',
         'components/app/AmplitudeAnalytics.tsx',
+        'components/app/MixpanelAnalytics.tsx',
         'components/cloud/**',
         'config/cloud/**',
         'lib/admin/**',
@@ -464,6 +466,7 @@ describe('overlay-allowlist.json', () => {
       [
         '__tests__/analytics/amplitude-config.test.tsx',
         '__tests__/analytics/amplitude-resilience.test.tsx',
+        '__tests__/analytics/mixpanel-config.test.tsx',
         '__tests__/billing/cancellation-and-grace.test.ts',
         '__tests__/billing/free-plan-resolution.test.ts',
         '__tests__/lib/agent-ops.test.ts',
@@ -473,6 +476,7 @@ describe('overlay-allowlist.json', () => {
         'app/api/projects/[id]/access/route.ts',
         'app/api/users/route.ts',
         'components/app/AmplitudeAnalytics.tsx',
+        'components/app/MixpanelAnalytics.tsx',
         'prisma/seed-billing.ts',
         'tests/auth/email-trust.test.ts',
         'tests/core/autonomy-entitlements-are-seeded.test.ts',

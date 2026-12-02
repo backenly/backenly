@@ -17,12 +17,18 @@
  */
 const mockOnSignupCompleted = jest.fn()
 const mockRunBackOfficeMaintenance = jest.fn()
+const mockRunFrequentBackOfficeMaintenance = jest.fn()
 jest.mock('@cloud/platform-signals', () => ({
   onSignupCompleted: (...a: unknown[]) => mockOnSignupCompleted(...a),
   runScheduledBackOfficeMaintenance: (...a: unknown[]) => mockRunBackOfficeMaintenance(...a),
+  runFrequentBackOfficeMaintenance: (...a: unknown[]) => mockRunFrequentBackOfficeMaintenance(...a),
 }))
 
-import { onSignupCompleted, runScheduledBackOfficeMaintenance } from '@/lib/platform-signals'
+import {
+  onSignupCompleted,
+  runFrequentBackOfficeMaintenance,
+  runScheduledBackOfficeMaintenance,
+} from '@/lib/platform-signals'
 import type { SignupCompleted } from '@/lib/platform-signals'
 
 const SIGNUP: SignupCompleted = {
@@ -138,6 +144,38 @@ describe('scheduled back-office maintenance', () => {
   })
 })
 
+describe('frequent back-office maintenance', () => {
+  it('runs nothing in single-tenant', async () => {
+    // A self-hosted install has no back office, so every ten minutes it must
+    // find nothing to do, without consulting the Cloud provider.
+    process.env.BACKENLY_EDITION = 'single-tenant'
+
+    await runFrequentBackOfficeMaintenance()
+
+    expect(mockRunFrequentBackOfficeMaintenance).not.toHaveBeenCalled()
+  })
+
+  it('delegates to the Cloud provider, and not to the daily pass', async () => {
+    process.env.BACKENLY_EDITION = 'cloud'
+    mockRunFrequentBackOfficeMaintenance.mockResolvedValue(undefined)
+
+    await runFrequentBackOfficeMaintenance()
+
+    expect(mockRunFrequentBackOfficeMaintenance).toHaveBeenCalledTimes(1)
+    // Dunning and the other daily sweeps must not start running every ten
+    // minutes because the frequent pass was wired to the wrong half.
+    expect(mockRunBackOfficeMaintenance).not.toHaveBeenCalled()
+  })
+
+  it('survives a failing pass', async () => {
+    // Same scheduler as autonomy, backups and workspace observation.
+    process.env.BACKENLY_EDITION = 'cloud'
+    mockRunFrequentBackOfficeMaintenance.mockRejectedValue(new Error('mail provider down'))
+
+    await expect(runFrequentBackOfficeMaintenance()).resolves.toBeUndefined()
+  })
+})
+
 describe('the public scheduler does not import billing', () => {
   it('instrumentation.ts schedules through the seam', () => {
     const fs = require('fs') as typeof import('fs')
@@ -148,5 +186,17 @@ describe('the public scheduler does not import billing', () => {
     // module that is about to move private.
     expect(src).not.toContain('lib/billing/grace')
     expect(src).toMatch(/runScheduledBackOfficeMaintenance/)
+  })
+
+  it('schedules the frequent pass every ten minutes, through the seam', () => {
+    const fs = require('fs') as typeof import('fs')
+    const path = require('path') as typeof import('path')
+    const src = fs.readFileSync(path.join(process.cwd(), 'instrumentation.ts'), 'utf8')
+
+    // Whatever the overlay sends on this tick is promised within minutes of
+    // its due time: a daily expression here would send it up to a day late.
+    expect(src).toMatch(
+      /cron\.platform\('1-59\/10 \* \* \* \*', async \(\) => \{\s+const \{ runFrequentBackOfficeMaintenance \} = await import\('\.\/lib\/platform-signals'\)/,
+    )
   })
 })

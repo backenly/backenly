@@ -31,6 +31,8 @@ import { DB_TOOL_FAILURE_CODE, DB_TOOL_REQUESTS, isDbTool, type DbToolName } fro
 import {
   applyMigrationToMain,
   countStatements,
+  existingTables,
+  tableDropRequest,
   type MigrationFailure,
   type MigrationNeedsReview,
   type MigrationRefusal,
@@ -529,6 +531,19 @@ async function handleCall(request: NextRequest, auth: McpGuardAuth, startedAt: n
       const { applyBranchMigration } = await import('@/lib/branches/migrate')
       outcome = await applyBranchMigration(auth.projectId, branchId, sql, auth.userId)
     } else {
+      // One DROP TABLE and nothing else is not a migration to run: it is a
+      // drop to ask a person for, and is queued for them here with no model
+      // in between (parkTableDrop). Written wrongly, it is refused as any
+      // unreadable statement is. Before the protection check, because a drop
+      // that waits for a person is what protected production asks for
+      // (lib/branches/protection.ts).
+      const asked = tableDropRequest(sql)
+      if (asked.ok === false) {
+        const refusal = asked as MigrationRefusal
+        recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 400, tool, error: refusal.code })
+        return withCors(NextResponse.json(jsonSafe(refusal), { status: 400 }))
+      }
+      if (asked.drop) return withCors(await parkTableDrop(auth, asked.drop, startedAt))
       const { isProductionProtected, branchRequired } = await import('@/lib/branches/protection')
       if (await isProductionProtected(auth.projectId)) {
         const refusal = branchRequired('This migration')
@@ -689,8 +704,15 @@ async function handleCall(request: NextRequest, auth: McpGuardAuth, startedAt: n
   // contract and is offered to read-only keys. So a readiness call over MCP
   // fixes nothing unless a read-write key asks for `autoFix: true` in so many
   // words.
+  //
+  // Nor does a read-only key start a run of the behavioral checks, which
+  // writes test rows (rolled back) and signs a test user up: it gets the latest
+  // run's result or the check reported as not run. The executor is told so
+  // from the key (keyReadOnly in the dispatch context, below), never from an
+  // argument; `rerun` is cleared here as well, so the call reads as what runs.
   if (dispatchName === 'get_readiness') {
     dispatchArgs.autoFix = dispatchArgs.autoFix === true && !auth.readOnly
+    dispatchArgs.rerun = dispatchArgs.rerun === true && !auth.readOnly
   }
 
   // Runtime data tools (db_query/insert/update/delete) live in the catalog but
@@ -835,8 +857,15 @@ async function handleCall(request: NextRequest, auth: McpGuardAuth, startedAt: n
     // (agent-native ergonomics). Explicit code from the tool wins; otherwise a
     // generic TOOL_ERROR marks the failure. Success carries none.
     const code = result.ok ? undefined : (result.code ?? 'TOOL_ERROR')
+    // A change to a protected production's access rules or function code that
+    // waits for a person (lib/branches/live-change-request.ts) is answered as
+    // every parked call is: `status` and `approval` at the top, nothing changed.
+    const parked = result.ok && result.code === 'AWAITING_APPROVAL'
+      ? (result.data as { approval?: { id: string; status: string; poll: string } } | undefined)?.approval ?? null
+      : null
     const body = {
       ok: result.ok,
+      ...(parked ? { status: 'awaiting_approval' as const, approval: parked } : {}),
       summary: result.summary,
       data: result.data ?? null,
       needsUser: !!result.needsUser,
@@ -866,8 +895,9 @@ async function handleCall(request: NextRequest, auth: McpGuardAuth, startedAt: n
       {
         statusCode: result.ok ? 200 : 400,
         tool: callLabel,
-        mutation: isMutation,
-        summary: result.summary,
+        // A parked call changed nothing.
+        mutation: isMutation && !parked,
+        summary: parked ? `awaiting approval ${parked.id}` : result.summary,
         error: code,
         data: result.data,
       },
@@ -1110,13 +1140,34 @@ async function parkForApproval(
       timing: { ms: Date.now() - startedAt, heavy: false },
     })
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Could not create the approval request.'
-    recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 500, tool: callLabel, error: 'APPROVAL_FAILED' })
+    return notQueued(auth, callLabel, startedAt, err)
+  }
+}
+
+/**
+ * The answer to a call whose approval request was not created. A request
+ * Backenly refused (lib/mcp/approvals.ts RequestRefusedError: a card longer
+ * than a person can be shown, a merge main has moved under, a change that
+ * could not run) carries its own status and code, and sending the same call
+ * again gets the same refusal, so it is not retryable. Anything else is a
+ * request that could not be written: nothing changed, and the call may be
+ * sent again.
+ */
+async function notQueued(auth: McpGuardAuth, callLabel: string, startedAt: number, err: unknown): Promise<NextResponse> {
+  const { RequestRefusedError } = await import('@/lib/mcp/approvals')
+  if (err instanceof RequestRefusedError) {
+    recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: err.status, tool: callLabel, error: err.code })
     return NextResponse.json(
-      { ok: false, error: message, code: 'APPROVAL_FAILED', retryable: true, hint: 'Nothing was changed. Retry the call.' },
-      { status: 500 },
+      { ok: false, code: err.code, error: err.message, retryable: false, hint: 'Nothing was queued and nothing changed.' },
+      { status: err.status },
     )
   }
+  const message = err instanceof Error ? err.message : 'Could not create the approval request.'
+  recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 500, tool: callLabel, error: 'APPROVAL_FAILED' })
+  return NextResponse.json(
+    { ok: false, error: message, code: 'APPROVAL_FAILED', retryable: true, hint: 'Nothing was changed. Retry the call.' },
+    { status: 500 },
+  )
 }
 
 /**
@@ -1149,6 +1200,15 @@ async function parkMigration(auth: McpGuardAuth, sql: string, review: MigrationN
         `These statements will be applied to production, in order:\n${review.statements.map((s) => `  ${s}`).join('\n')}`,
       danger: { tool: 'apply_migration', target, rowCount: null, reversible: true },
       toolArgs: { sql },
+      // The card as data, one entry per statement: stored whole, as every card
+      // Backenly composes is, since approving runs every statement on it. Its
+      // text used to be cut at 4,000 characters with no mark.
+      card: {
+        v: 1,
+        prose: review.reasons.join(' '),
+        linesTitle: 'These statements will be applied to production, in order:',
+        lines: [...review.statements],
+      },
     })
     recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 200, tool: callLabel, mutation: false, summary: `awaiting approval ${row.id}` })
     return NextResponse.json({
@@ -1170,9 +1230,87 @@ async function parkMigration(auth: McpGuardAuth, sql: string, review: MigrationN
       timing: { ms: Date.now() - startedAt, heavy: false },
     })
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Could not create the approval request.'
-    recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 500, tool: callLabel, error: 'APPROVAL_FAILED' })
-    return NextResponse.json({ ok: false, code: 'APPROVAL_FAILED', error: message, retryable: true, hint: 'Nothing was changed. Retry the call.' }, { status: 500 })
+    return notQueued(auth, callLabel, startedAt, err)
+  }
+}
+
+/**
+ * `DROP TABLE <name>` sent to apply_migration on production, on its own: the
+ * drop is queued for a person's approval as the exact call `drop_table
+ * { tableName }`, the call backend_chat queues when it is asked to drop a
+ * table. Approving runs it verbatim, as one governed change that keeps the
+ * table's rows, so restoring the change brings it back.
+ *
+ * No model reads the request, so it uses no AI credits: asked through
+ * backend_chat, queueing one drop cost about 60 (production QA, 2026-11-27,
+ * report 98). A table that is not there is answered now and nothing is queued:
+ * a person should not be asked to approve what cannot run.
+ */
+async function parkTableDrop(
+  auth: McpGuardAuth,
+  drop: { tableName: string; ifExists: boolean },
+  startedAt: number,
+): Promise<NextResponse> {
+  const callLabel = 'apply_migration'
+  const { tableName } = drop
+  try {
+    const there = await existingTables(auth.projectId, workspaceSchemaName(auth.projectId), [tableName])
+    if (!there.has(tableName)) {
+      if (drop.ifExists) {
+        recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 200, tool: callLabel, mutation: false, summary: 'nothing to drop' })
+        return NextResponse.json({
+          ok: true,
+          summary: `There is no table "${tableName}", so there is nothing to drop. Nothing changed, and nothing waits for approval.`,
+          applied: [],
+          timing: { ms: Date.now() - startedAt, heavy: false },
+        })
+      }
+      recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 400, tool: callLabel, error: 'TABLE_NOT_FOUND' })
+      return NextResponse.json(
+        {
+          ok: false,
+          code: 'TABLE_NOT_FOUND',
+          error: `There is no table "${tableName}" in this project. Nothing was changed, and nothing waits for approval.`,
+          hint: 'read_backend_state { "section": "tables" } lists the tables.',
+          applied: [],
+        },
+        { status: 400 },
+      )
+    }
+
+    const { describeApproval } = await import('@/lib/mcp/approval-describe')
+    const danger = await describeApproval(auth.projectId, 'drop_table', { tableName })
+    const rows = typeof danger.rowCount === 'number' ? ` It holds ${danger.rowCount} row${danger.rowCount === 1 ? '' : 's'}.` : ''
+    const { createApprovalRequest } = await import('@/lib/mcp/approvals')
+    const row = await createApprovalRequest({
+      projectId: auth.projectId,
+      userId: auth.userId,
+      apiKeyId: auth.keyId,
+      message: `Requested by an agent over MCP: drop ${danger.target}.${rows}`,
+      danger: { tool: 'drop_table', target: danger.target, rowCount: danger.rowCount, reversible: danger.reversible },
+      toolArgs: { tableName },
+    })
+    recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 200, tool: callLabel, mutation: false, summary: `awaiting approval ${row.id}` })
+    return NextResponse.json({
+      ok: true,
+      status: 'awaiting_approval',
+      summary:
+        `Dropping ${danger.target} needs a person's approval and is waiting on the project's Autonomy page.${rows} ` +
+        `Nothing has changed yet. No AI credits were used.`,
+      data: { tableName, rowCount: danger.rowCount, reversible: danger.reversible },
+      approval: {
+        id: row.id,
+        status: 'pending',
+        poll: `check_approval with { "id": "${row.id}" }`,
+        note:
+          'The drop runs once a person approves it, and not before. Tell your human it is waiting, then poll ' +
+          'check_approval every 15-30s until it is executed, rejected, failed or expired (24h). Do not send it again meanwhile.',
+      },
+      needsUser: true,
+      timing: { ms: Date.now() - startedAt, heavy: false },
+    })
+  } catch (err) {
+    return notQueued(auth, callLabel, startedAt, err)
   }
 }
 
@@ -1202,15 +1340,28 @@ async function parkBranchMerge(auth: McpGuardAuth, branchId: string, startedAt: 
       // The replay is held to exactly these statements (MERGE_STALE otherwise):
       // the card's text and the executed DDL are the same list by construction.
       toolArgs: m.toolArgs,
+      // Backenly's own card, just built: taken as given, not built again.
+      merge: m,
     })
     recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 200, tool: callLabel, mutation: false, summary: `awaiting approval ${row.id}` })
+    // The row security and functions staged on the branch ride the same merge,
+    // after the statements, and are pinned with them.
+    const rls = m.staged.filter((s) => s.kind === 'rls').length
+    const functions = m.staged.length - rls
+    const steps = m.staged.length
+      ? `, then ${[rls ? `${rls} staged row-security step(s)` : '', functions ? `${functions} staged function(s)` : ''].filter(Boolean).join(' and ')}`
+      : ''
     return NextResponse.json({
       ok: true,
       status: 'awaiting_approval',
       summary:
         `${target} needs a human's approval and is waiting on the project's Autonomy page. ` +
-        `${m.migrations.length} statement(s) will reach production when it is approved. Nothing has changed yet.`,
-      data: { branch: m.branch, migrations: m.migrations },
+        `${m.migrations.length} statement(s)${steps} will reach production when it is approved. Nothing has changed yet.`,
+      data: {
+        branch: m.branch,
+        migrations: m.migrations,
+        ...(m.staged.length ? { staged: m.staged.map((s) => ({ seq: s.seq, kind: s.kind, label: s.label, lines: s.lines, digest: s.digest })) } : {}),
+      },
       approval: {
         id: row.id,
         status: 'pending',
@@ -1223,7 +1374,9 @@ async function parkBranchMerge(auth: McpGuardAuth, branchId: string, startedAt: 
       timing: { ms: Date.now() - startedAt, heavy: false },
     })
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Could not create the approval request.'
-    return refuse(500, { code: 'APPROVAL_FAILED', error: message, retryable: true, hint: 'Nothing was changed. Retry the call.' })
+    // A card too long to put in front of a person (REQUEST_TOO_LONG, 413) is
+    // Backenly's refusal of this merge, not a failure to write it: answered as
+    // such, never as a retryable 500.
+    return notQueued(auth, callLabel, startedAt, err)
   }
 }

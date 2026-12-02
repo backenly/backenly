@@ -175,6 +175,18 @@ export interface PlatformSignalsProvider {
   runScheduledBackOfficeMaintenance(): Promise<void>
 
   /**
+   * Run the share of Backenly's back office that cannot wait for the daily
+   * pass: follow-ups due a short time after something a person did, which a
+   * daily tick would deliver up to a day late.
+   *
+   * Called every ten minutes, in the home region only, so it runs once
+   * however many regions are serving. Same split as the daily pass: the
+   * public scheduler owns the cadence, the private half owns the work, and a
+   * single-tenant install has nothing here to run.
+   */
+  runFrequentBackOfficeMaintenance(): Promise<void>
+
+  /**
    * React to a completed signup.
    *
    * Called after the account exists and before the session is issued. Must

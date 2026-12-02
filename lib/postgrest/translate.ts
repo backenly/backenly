@@ -383,6 +383,26 @@ export const ANONYMOUS_REFUSAL =
   "The table's row-level security or grants do not allow this without a signed-in user. " +
   "Send the user's session token in X-User-Token."
 
+/** What v1 says with an unknown column: how to send the request that works. */
+export const UNKNOWN_COLUMN_HINT =
+  'Send only columns the table has, written exactly as they were created. If the column was added a moment ago, send the request again.'
+
+/**
+ * The column and table a PGRST204 message names: "Could not find the 'email'
+ * column of 'admins' in the schema cache". The table comes without a schema,
+ * should one ever be written before it. Null when the message is not that.
+ */
+function unknownColumnIn(message: string): { column: string; table: string | null } | null {
+  const m = /^Could not find the '(.+?)' column of '(?:[^'.]*\.)?([^']*)' in the schema cache$/.exec(message)
+  if (!m) return null
+  return { column: m[1].slice(0, 100), table: m[2] ? m[2].slice(0, 100) : null }
+}
+
+function sanitizedName(name: string | null | undefined): string | null {
+  const trimmed = typeof name === 'string' ? name.trim().slice(0, 100) : ''
+  return trimmed || null
+}
+
 /**
  * PostgREST's error body → Backenly's `{error, code}` shape.
  *
@@ -395,10 +415,35 @@ export const ANONYMOUS_REFUSAL =
 export function toApiError(
   status: number,
   body: unknown,
+  /** The table the request named, when the caller of this knows it. */
+  table?: string | null,
 ): { status: number; body: StructuredApiError } {
   const b = (body ?? {}) as Record<string, unknown>
   const pgCode = typeof b.code === 'string' ? b.code : undefined
   const message = typeof b.message === 'string' ? b.message : ''
+
+  // PGRST204: a column the write names is not one the table has. PostgREST
+  // checks a write's columns before it runs anything, so this is PostgreSQL's
+  // 42703 said by PostgREST, and it is answered as 42703 is: 400
+  // VALIDATION_ERROR, naming the column, in the words /database/insert uses for
+  // the same mistake (lib/db/query-errors.ts). It fell through to "Request
+  // could not be completed" while /api/v2 named the column for the same insert
+  // (production QA, 2026-11-30). The column is the caller's own, from the body
+  // it sent, and the table is the one its path named.
+  if (pgCode === 'PGRST204') {
+    const named = unknownColumnIn(message)
+    const onTable = sanitizedName(table) ?? named?.table ?? null
+    return {
+      status: 400,
+      body: {
+        error: named
+          ? `Column "${named.column}" does not exist${onTable ? ` on "${onTable}"` : ''}.`
+          : `A column this request names does not exist${onTable ? ` on "${onTable}"` : ''}.`,
+        code: 'VALIDATION_ERROR',
+        hint: UNKNOWN_COLUMN_HINT,
+      },
+    }
+  }
 
   // Checked before the constraint map so a privilege error can never take the
   // message-echoing path. The code says what the status says: a 401 is
@@ -549,12 +594,51 @@ function describesTheRequest(pgCode: string): boolean {
   return /^PGRST1\d\d$/.test(pgCode) || pgCode === 'PGRST204' || pgCode === 'P0001'
 }
 
+/**
+ * PGRST205: the table is not in the data plane's schema cache, which is how
+ * PostgREST says there is no such table.
+ *
+ * It fell through to "Request could not be completed" (production QA,
+ * 2026-11-27), so a caller with a typo in a table's name was told nothing.
+ * PostgREST's own words are not passed on: the message names the schema, and
+ * the hint names another table of the project ("Perhaps you meant the table
+ * …"), which a caller holding only the publishable key has not been shown.
+ * The table's name is the caller's own, from the request's path.
+ */
+export const MISSING_TABLE_HINT =
+  'Check the name: it is written exactly as the table was created. If the table was created a moment ago, send the request again.'
+
+/** The table PostgREST's own PGRST205 message names, without its schema; null when it names none. */
+function tableInMessage(message: unknown): string | null {
+  const m = typeof message === 'string' ? /^Could not find the table '(?:[^'.]*\.)?([^']+)' in the schema cache$/.exec(message) : null
+  return m ? m[1] : null
+}
+
+export function missingTableMessage(table: string | null | undefined): string {
+  const name = typeof table === 'string' ? table.trim().slice(0, 100) : ''
+  return name ? `Could not find the table "${name}" in this project.` : 'Could not find the table this request names in this project.'
+}
+
 export function stripUpstreamError(
   status: number,
   body: unknown,
+  /** The table the request named, when the caller of this knows it. */
+  table?: string | null,
 ): { status: number; body: Record<string, unknown> } {
   const b = (body ?? {}) as Record<string, unknown>
   const pgCode = typeof b.code === 'string' ? b.code : undefined
+
+  if (pgCode === 'PGRST205') {
+    return {
+      status: 404,
+      body: {
+        code: 'PGRST205',
+        message: missingTableMessage(table ?? tableInMessage(b.message)),
+        details: null,
+        hint: MISSING_TABLE_HINT,
+      },
+    }
+  }
 
   if (pgCode === 'PGRST106' || pgCode === 'PGRST002') {
     return {
