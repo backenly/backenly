@@ -13032,8 +13032,9 @@ async function executeListSchemaVersions(projectId: string): Promise<ExecutionRe
         data: { changes: [] },
       }
     }
+    // A branch merge names who merged it and who wrote it (ChangeSummary.merge).
     const lines = changes.map((c) =>
-      `  #${c.seq} · ${c.outcome.state} · ${new Date(c.createdAt).toLocaleString()} · ${c.actor.label}: ${c.summary}`)
+      `  #${c.seq} · ${c.outcome.state} · ${new Date(c.createdAt).toLocaleString()} · ${c.merge?.credit ?? c.actor.label}: ${c.summary}`)
     return {
       success: true,
       message:

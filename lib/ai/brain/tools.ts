@@ -4115,7 +4115,8 @@ export async function dispatchTool(
       }
       const lines = changes.map((c) => {
         const restore = c.action?.available ? `${c.action.kind} available` : c.action?.reason ?? 'no restore available'
-        return `• #${c.seq} (${c.id}) ${c.summary} · ${OUTCOME[c.outcome.state] ?? c.outcome.state} · ${c.actor.label} · ${c.createdAt}` +
+        // A branch merge names who merged it and who wrote it; any other change, who made it.
+        return `• #${c.seq} (${c.id}) ${c.summary} · ${OUTCOME[c.outcome.state] ?? c.outcome.state} · ${c.merge?.credit ?? c.actor.label} · ${c.createdAt}` +
           `${c.outcome.note ? `\n  ${c.outcome.note}` : ''}\n  ${restore}`
       })
       return finalize({
@@ -4127,6 +4128,8 @@ export async function dispatchTool(
           changes: changes.map((c) => ({
             changeId: c.id, seq: c.seq, summary: c.summary, outcome: c.outcome.state, note: c.outcome.note,
             actor: c.actor.label, createdAt: c.createdAt, touched: c.touched,
+            // A branch merge: its branch and who wrote it, apart from `actor`, who merged it.
+            ...(c.merge ? { merge: { branch: c.merge.branch, writtenBy: c.merge.authors.map((a) => a.label), credit: c.merge.credit } } : {}),
             canRestore: !!c.action?.available && c.action.kind === 'restore',
             ...(c.action && !c.action.available ? { whyNot: c.action.reason } : {}),
           })),

@@ -319,13 +319,16 @@ approver, or nothing if the history changed since. The executor's own
 `backend_change_events` is append-only, enforced by a database trigger: no
 update, no delete except with the project. `backend_changes` rows cannot change
 their identity, attribution or evidence once written, and status can only move
-along the lifecycle above. Each event carries the principals
-(`lib/principal`): who requested, who authorised, who executed. Recoveries and
-restores are also written to the audit log as `ROLLBACK_CHANGE_*` rows, so the
-Autonomy page's activity feed shows them; its "Rolled back" count counts undone
-fixes (`HEALTH_FIX_ROLLED_BACK`) only. A reapply (`CHANGE_REAPPLIED`), a change
-kept as it is (`CHANGE_KEPT`) and a recovery waiting for a person
-(`CHANGE_RECOVERY_*`) appear in the feed as well.
+along the lifecycle above. A branch merge's attribution is the person who
+merged it and, apart from them, its branch and who wrote what it brought, each
+person and agent's key once (`authorship`, `lib/changes/authorship.ts`), so
+History never credits a merge's work to the person who approved it. Each event
+carries the principals (`lib/principal`): who requested, who authorised, who
+executed. Recoveries and restores are also written to the audit log as
+`ROLLBACK_CHANGE_*` rows, so the Autonomy page's activity feed shows them; its
+"Rolled back" count counts undone fixes (`HEALTH_FIX_ROLLED_BACK`) only. A
+reapply (`CHANGE_REAPPLIED`), a change kept as it is (`CHANGE_KEPT`) and a
+recovery waiting for a person (`CHANGE_RECOVERY_*`) appear in the feed as well.
 
 ## Regions and residency
 

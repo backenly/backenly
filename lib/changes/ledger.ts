@@ -274,6 +274,11 @@ function keptCheckpoint(database: StoredSnapshot, key: string | null): Prisma.In
  */
 async function allocateRow(input: GovernedChangeInput, attr: ChangeAttribution, checkpoint: StoredSnapshot, key: string | null) {
   const quote = key === null
+  const kind = input.kind ?? 'change'
+  // A merge's branch and authors are attribution: written with the row and
+  // never after. Names and ids only, so the record keeps them in any region.
+  // Only on the merge's own change: a recovery opened inside it is Backenly's.
+  const authorship = kind === 'change' && attr.merge ? (attr.merge as unknown as Prisma.InputJsonValue) : undefined
   // The region holds the definitions before any record digests them.
   const id = randomUUID()
   if (key) await keepCatalogInRegion(input.projectId, id, { key, opened: checkpoint })
@@ -292,12 +297,13 @@ async function allocateRow(input: GovernedChangeInput, attr: ChangeAttribution, 
             id,
             projectId: input.projectId,
             seq: (last?.seq ?? 0) + 1,
-            kind: input.kind ?? 'change',
+            kind,
             source: attr.source,
             title: (quote ? input.title : input.regionalTitle ?? input.title).slice(0, 300),
             actorUserId: attr.actorUserId ?? null,
             apiKeyId: attr.apiKeyId ?? null,
             groupId: attr.groupId ?? null,
+            ...(authorship ? { authorship } : {}),
             parentId: last?.id ?? null,
             status: 'applying',
             checkpoint: keptCheckpoint(checkpoint, key),

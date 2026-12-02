@@ -450,7 +450,8 @@ export class BuildBranch {
       ? (schemaCallSql(tool, args, { liveRowsOnly: true }) as { sql: string }).sql
       : written.sql
     const { applyBranchMigration } = await import('./migrate')
-    const outcome = await applyBranchMigration(this.projectId, branch.id, sql, this.userId)
+    // Logged as the turn's agent key, or without one the key its request came with.
+    const outcome = await applyBranchMigration(this.projectId, branch.id, sql, this.userId, this.apiKeyId)
     const recorded = (outcome as { recorded?: string[] }).recorded ?? []
     this.statements.push(...recorded)
     if (!outcome.ok) {
