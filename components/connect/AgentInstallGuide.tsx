@@ -39,6 +39,26 @@ export function dashboardOrigin(): string {
 /** The remote (Streamable-HTTP) MCP endpoint — app/api/mcp/route.ts. No npx. */
 export const remoteUrl = () => `${dashboardOrigin()}/api/mcp`
 
+/**
+ * What a session that is already open does until its tools load. Every host
+ * loads MCP servers when a session starts, so the conversation that ran the
+ * install never sees Backenly's tools; the CLI calls the same tools, with the
+ * same key and governance, from that session's shell (client-setup.md). That
+ * was only in client-setup.md, which an agent without the tools cannot reach
+ * through fetch_docs, and the install showed nothing of it (production,
+ * 2026-12-01). `--url` only when this dashboard is not Backenly Cloud's, which
+ * the CLI points at by default.
+ */
+export function midSessionCommands(projectId: string, key: string = KEY_PLACEHOLDER): { link: string; call: string; doc: string } {
+  const origin = dashboardOrigin()
+  const url = origin === 'https://backenly.com' ? '' : ` --url ${origin}`
+  return {
+    link: `npx -y @backenly/cli@latest link --project ${projectId} --key ${key}${url}`,
+    call: 'npx -y @backenly/cli@latest call read_backend_state',
+    doc: `${origin}/docs/agents/client-setup.md`,
+  }
+}
+
 export type Transport = 'local' | 'remote'
 
 /**

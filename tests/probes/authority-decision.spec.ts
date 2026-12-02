@@ -442,6 +442,29 @@ describe('the other inputs each narrow, and only narrow', () => {
     expect(d.narrowedBy).not.toContain('recent_conflicting_change')
   })
 
+  // Production, 2026-12-01: an index added 3.5 s after a reviewed merge created
+  // the table, with nobody reviewing it.
+  it('a table a reviewed merge just changed waits for a person, naming the merge and who approved it', () => {
+    const d = decideAuthority(inputs({ recentMerges: [{ seq: 157, approvedBy: 'Adarsh CJ', minutesBefore: 0 }] }))
+    expect(d.decision).toBe('PROPOSE_ONLY')
+    expect(d.narrowedBy).toContain('recently_merged')
+    expect(d.narrowings.find((n) => n.code === 'recently_merged')?.reason).toBe(
+      'orders was changed by a merge Adarsh CJ approved (change #157) moments ago. For a day after a reviewed merge, ' +
+        'a change Backenly would make to its tables waits for a person rather than following the merge unreviewed.',
+    )
+  })
+
+  it('a ledger that could not be read is not "no merge"', () => {
+    const d = decideAuthority(inputs({ recentMerges: 'unknown' }))
+    expect(d.decision).toBe('PROPOSE_ONLY')
+    expect(d.narrowedBy).toContain('recent_merges_unknown')
+  })
+
+  it('no recent merge, or none asked about, narrows nothing', () => {
+    expect(decideAuthority(inputs({ recentMerges: [] })).decision).toBe('AUTO_EXECUTE')
+    expect(decideAuthority(inputs({ recentMerges: undefined })).decision).toBe('AUTO_EXECUTE')
+  })
+
   it('the project dial being off prevents action', () => {
     const d = decideAuthority(inputs({ level: 'OFF' }))
     expect(d.decision).toBe('PROPOSE_ONLY')

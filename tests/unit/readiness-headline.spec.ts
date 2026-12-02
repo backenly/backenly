@@ -4,7 +4,7 @@
  * a failing warning is counted apart from what stops a publish, and each
  * failing check says where it is fixed.
  */
-import { checkName, fixPageFor, readinessSummary, stopsPublish, type HeadlineCheck } from '@/components/deploy/readiness-headline'
+import { checkLines, checkName, fixPageFor, readinessSummary, stopsPublish, type HeadlineCheck } from '@/components/deploy/readiness-headline'
 
 const pass: HeadlineCheck = { status: 'pass', severity: 'blocking' }
 const skip: HeadlineCheck = { status: 'skip', severity: 'warning' }
@@ -43,4 +43,32 @@ it('links a failing check to the page where it is fixed, and names the server ch
   expect(fixPageFor('webhook_security')).toEqual({ path: 'webhooks', label: 'Webhooks' })
   expect(fixPageFor('env_vars')).toBeNull()
   expect(checkName({ id: 'env_vars', name: 'Required environment variables' })).toBe('Server configuration')
+})
+
+// Production, 2026-12-01: "4 of 4 behavioral checks failed" showed four failure
+// lines and nothing of the two checks that were skipped, which the agent's
+// view of the same gate listed with their reasons.
+it('shows every part of a failing check: what failed, what could not run, and what did not apply', () => {
+  const lines = checkLines([
+    '✗ RLS two-user isolation (user A inserts row → user B sees nothing): RLS isolation failure: user B can read user A\'s row (table: bookings)',
+    '    ✗ User B (1234abcd…) returned 1 row(s) — should be 0',
+    '✓ CRUD lifecycle (create → read → update → delete → post-delete read returns nothing)',
+    '⚠ Row-event functions (a row change reaches each function that runs on it): Could not run: no database connection came free in time, on two tries.',
+    '⏭ Webhook HMAC security (invalid signature → 401 rejection): No webhook function or webhook trigger is set up',
+  ])
+  expect(lines.failed).toEqual([
+    'RLS two-user isolation (user A inserts row → user B sees nothing): RLS isolation failure: user B can read user A\'s row (table: bookings)',
+    'User B (1234abcd…) returned 1 row(s) — should be 0',
+  ])
+  expect(lines.warnings).toEqual([
+    'Row-event functions (a row change reaches each function that runs on it): Could not run: no database connection came free in time, on two tries.',
+  ])
+  expect(lines.notApplicable).toEqual([
+    'Webhook HMAC security (invalid signature → 401 rejection): No webhook function or webhook trigger is set up',
+  ])
+})
+
+it('keeps each kind of line to six', () => {
+  const many = Array.from({ length: 9 }, (_, i) => `✗ check ${i}`)
+  expect(checkLines(many).failed).toHaveLength(6)
 })

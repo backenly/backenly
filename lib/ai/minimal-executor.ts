@@ -2653,8 +2653,8 @@ export async function simulateAction(
       
       // Standard columns
       willCreate.push(`  - Column: "id" (UUID, PRIMARY KEY, DEFAULT gen_random_uuid())`)
-      willCreate.push(`  - Column: "createdAt" (TIMESTAMP)`)
-      willCreate.push(`  - Column: "updatedAt" (TIMESTAMP)`)
+      willCreate.push(`  - Column: "createdAt" (TIMESTAMPTZ, NOT NULL, DEFAULT now())`)
+      willCreate.push(`  - Column: "updatedAt" (TIMESTAMPTZ, NOT NULL, DEFAULT now())`)
       
       // User columns
       columns.forEach((col: any) => {
@@ -2785,8 +2785,8 @@ function validateCreateTable(params: any): { errors: string[]; warnings: string[
   // Generate preview
   const preview = `CREATE TABLE "${tableName}" (\n` +
     `  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),\n` +
-    `  createdAt TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,\n` +
-    `  updatedAt TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP` +
+    `  "createdAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,\n` +
+    `  "updatedAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP` +
     (columns.length > 0 ? `,\n  ${columns.map((c: any) => `${c.name} ${c.type}`).join(',\n  ')}` : '') +
     `\n);`
   
@@ -4434,8 +4434,8 @@ async function executeCreateTable(
     // CREATE TABLE statement.
     const columnDefs: string[] = [
       'id UUID PRIMARY KEY DEFAULT gen_random_uuid()',
-      '"createdAt" TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP',
-      '"updatedAt" TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP',
+      '"createdAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP',
+      '"updatedAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP',
       // Soft delete column — allows recovery and prevents data loss on accidental deletes
       '"deleted_at" TIMESTAMP WITH TIME ZONE NULL',
     ]
@@ -5253,7 +5253,7 @@ async function executeCreateJunctionTable(
       )
       if (!check[0]?.exists) {
         await db.$executeRawUnsafe(
-          `CREATE TABLE IF NOT EXISTS "${postgresSchema}"."${tbl}" (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), "createdAt" TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP, "updatedAt" TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP)`
+          `CREATE TABLE IF NOT EXISTS "${postgresSchema}"."${tbl}" (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), "createdAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP, "updatedAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP)`
         )
         createdParents.push(tbl)
         // Register in metadata if missing
@@ -5315,7 +5315,7 @@ async function executeCreateJunctionTable(
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
         ${fkColA},
         ${fkColB},
-        ${extraColumns}"createdAt" TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+        ${extraColumns}"createdAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
         UNIQUE ("${singularA}Id", "${singularB}Id")
       )
     `
@@ -6103,8 +6103,8 @@ async function addColumns(
       await db.$executeRawUnsafe(
         `CREATE TABLE IF NOT EXISTS "${postgresSchema}"."${tableName}" (
            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-           "createdAt" TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-           "updatedAt" TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+           "createdAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+           "updatedAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
          )`
       )
       created.table = tableName
@@ -11357,8 +11357,16 @@ async function executeGetReadiness(params: any, projectId: string): Promise<Exec
     // words. This defaulted to true, so the brain's get_readiness, described
     // as reading the scorecard, enabled RLS policies, generated secrets and
     // switched functions off whenever an agent looked (DEP-06).
-    const autoFix = params?.autoFix === true
-    const report = await scoreReadiness(projectId, { autoFix })
+    // Nor does it run the behavioral checks again unless asked: a run writes
+    // test rows (rolled back) and signs a test user up through the project's
+    // own /auth/signup, so a read serves the latest run's result while it
+    // still covers the backend as it is now. A read-only key never starts a
+    // run and never fixes: `recentOnly` comes from the key (runExecutor,
+    // lib/ai/brain/tools.ts), never from an argument, and wins over both.
+    const recentOnly = params?.recentOnly === true
+    const autoFix = params?.autoFix === true && !recentOnly
+    const verification = recentOnly ? 'recent' : autoFix || params?.rerun === true ? 'fresh' : 'reuse'
+    const report = await scoreReadiness(projectId, { autoFix, verification })
     const summary = formatReadinessReport(report)
 
     return {
@@ -14006,8 +14014,8 @@ async function executeFixAuth(params: any, projectId: string): Promise<Execution
           "email"      TEXT UNIQUE NOT NULL,
           "password"   TEXT,
           "name"       TEXT,
-          "createdAt"  TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-          "updatedAt"  TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+          "createdAt"  TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+          "updatedAt"  TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
         )
       `)
       fixes.push('Recreated missing workspace users table — end-user auth now has a place to store accounts')
@@ -14211,9 +14219,9 @@ async function executeFixTable(params: any, projectId: string): Promise<Executio
         ? [
             `"id" UUID PRIMARY KEY DEFAULT gen_random_uuid()`,
             ...blueprint.map((c: { name: string; type: string }) => `"${c.name}" ${pgTypeFor(c.type)}`),
-            `"createdAt" TIMESTAMP WITH TIME ZONE DEFAULT NOW()`,
+            `"createdAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()`,
           ].join(',\n  ')
-        : `"id" UUID PRIMARY KEY DEFAULT gen_random_uuid(),\n  "createdAt" TIMESTAMP WITH TIME ZONE DEFAULT NOW()`
+        : `"id" UUID PRIMARY KEY DEFAULT gen_random_uuid(),\n  "createdAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()`
 
       await db.$executeRawUnsafe(
         `CREATE TABLE IF NOT EXISTS "${schema}"."${tableName}" (\n  ${colDefs}\n)`

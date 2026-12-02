@@ -242,6 +242,16 @@ export function rowValues(t: PlannedTable, row: unknown[], secret: Buffer): Arra
 }
 
 /**
+ * The platform's own timestamps, NOT NULL DEFAULT now() in every table
+ * CREATE_TABLE makes. A source's created_at or updated_at fills them
+ * (pg-plan.ts), and a source column can be NULL (an updated_at set only on
+ * update, a nullable created_at): such a row takes the time it arrives, as a
+ * row inserted without the column does, instead of failing its whole batch on
+ * the NOT NULL (23502).
+ */
+const NOW_WHEN_NULL = new Set(['createdAt', 'updatedAt'])
+
+/**
  * Insert one batch into `schema`.`table` as the service role, every value a
  * parameter and every name quoted. Exported for the local destination.
  */
@@ -256,7 +266,7 @@ export async function insertBatch(pool: Pool, schema: string, table: string, col
     if (r.length !== width) throw new Error(`A row of ${table} had ${r.length} values for ${width} columns.`)
     for (let i = 0; i < width; i++) {
       params.push(r[i])
-      ph.push(`$${params.length}`)
+      ph.push(NOW_WHEN_NULL.has(columns[i]) ? `COALESCE($${params.length}::timestamptz, now())` : `$${params.length}`)
     }
     tuples.push(`(${ph.join(', ')})`)
   }
