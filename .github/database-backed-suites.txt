@@ -2655,6 +2655,13 @@ tests/integration/import-source-reads-real-postgres.spec.ts
 # than the room. Real provisioned project, governed table creation and the
 # project's own database; the source is a stand-in reader.
 tests/integration/import-stops-at-the-plans-room.spec.ts
+# An imported row whose created_at or updated_at is NULL still arrives: the
+# platform's "createdAt" and "updatedAt" are NOT NULL, so such a row takes the
+# time it arrives instead of failing its batch on 23502, and a time the source
+# has is kept exactly (one without a zone as UTC). Real provisioned project,
+# governed table creation and the project's own database; the source is a
+# stand-in reader.
+tests/integration/import-fills-null-source-timestamps.spec.ts
 # The import sandbox end to end: the sandbox task's own code reads a real
 # PostgreSQL source (a look, then a whole move into a provisioned project), and
 # every call it makes goes to the control plane's real handler, which runs each
