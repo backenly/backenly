@@ -496,7 +496,12 @@ export class BuildBranch {
    * after the schema (./staged-steps.ts). The table may be one production
    * already has: the branch has a copy of it.
    */
-  async stage(tool: string, args: Record<string, unknown>): Promise<{ ok: boolean; summary: string; code?: string; data?: Record<string, unknown> }> {
+  async stage(
+    tool: string,
+    args: Record<string, unknown>,
+    /** The agent key the dispatcher was given for this call, when the turn's own is not known. */
+    via: { apiKeyId?: string | null } = {},
+  ): Promise<{ ok: boolean; summary: string; code?: string; data?: Record<string, unknown> }> {
     // With no branch open yet, a rule for a table production does not have
     // would open one, a copy of production, only to be refused on it: said
     // first, and nothing is opened.
@@ -516,8 +521,13 @@ export class BuildBranch {
         summary: `Nothing was changed: this project's production is protected, so its row security is set on a preview branch, and ${branch.error.replace(/^\w/, (c) => c.toLowerCase()).replace(/\.$/, '')}.`,
       }
     }
+    // The agent key this was done through, whichever knows it: the turn's, the
+    // dispatcher's, or the change attribution the request runs under. A step
+    // an agent staged must never read as the person's own.
+    const { currentAttribution } = await import('@/lib/changes/attribution')
+    const apiKeyId = this.apiKeyId ?? via.apiKeyId ?? currentAttribution()?.apiKeyId ?? null
     const { stageOnBranch } = await import('./staged-steps')
-    const outcome = await stageOnBranch(this.projectId, branch.id, tool, args, { userId: this.userId, apiKeyId: this.apiKeyId ?? null })
+    const outcome = await stageOnBranch(this.projectId, branch.id, tool, args, { userId: this.userId, apiKeyId })
     const label = (outcome.data?.staged as { label?: string } | undefined)?.label
     if (outcome.ok && label) this.staged.push(label)
     return outcome

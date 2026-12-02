@@ -2441,7 +2441,7 @@ async function stageOnBranchInstead(name: string, args: Record<string, unknown>,
     const { isProductionProtected } = await import('@/lib/branches/protection')
     if (!(await isProductionProtected(ctx.projectId))) return null
     const branch = ctx.buildBranch
-    stage = () => branch.stage(name, args)
+    stage = () => branch.stage(name, args, { apiKeyId: ctx.apiKeyId ?? null })
     if (branch.current) where = `preview branch "${branch.current.name}"`
   }
   if (!stage) return null
