@@ -152,7 +152,8 @@ async function handleGET(
         middleware.context.apiKey.serviceRole,
         sql,
         [vecLiteral, limit],
-        middleware.context.endUserRole ?? 'user'
+        middleware.context.endUserRole ?? 'user',
+        middleware.context.endUserClaims ?? null,
       )
     } catch (e: any) {
       return NextResponse.json(
@@ -188,7 +189,8 @@ async function handleGET(
         middleware.context.apiKey.serviceRole,
         `SELECT count(*)::int AS n FROM "${postgresSchema}"."${params.tableName}" WHERE "${embeddingColumn}" IS NULL`,
         [],
-        middleware.context.endUserRole ?? 'user'
+        middleware.context.endUserRole ?? 'user',
+        middleware.context.endUserClaims ?? null,
       ).catch(() => null)
       const unembedded = counted?.[0]?.n ?? 0
       if (unembedded > 0) {

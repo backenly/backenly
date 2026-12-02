@@ -29,6 +29,12 @@
  *
  * Not kept for a project Backenly manages: a table appearing in its schema
  * would be a change it did not ask for.
+ *
+ * Backenly's table carries Backenly's comment (MARKED_PLATFORM_TABLES,
+ * lib/changes/catalog.ts). A table of the same name the project made itself
+ * is never written, read or reconciled (the reconciliation deletes rows it
+ * does not know): every write refuses with StorageObjectsTableTaken, which
+ * says to rename the project's table.
  */
 
 import { prisma } from '@/lib/db/prisma'
@@ -36,8 +42,23 @@ import { sqlStateOf } from '@/lib/db/existing-rows'
 import { workspaceRawClient, type WorkspaceRawClient } from '@/lib/data-plane/regional'
 import { directAccessRoleNames } from '@/lib/services/direct-access'
 import { withFileNames } from '@/lib/storage/file-names'
+import { MARKED_PLATFORM_TABLES } from '@/lib/changes/catalog'
 
 export const STORAGE_OBJECTS_TABLE = 'storage_objects'
+/** The comment that makes a storage_objects table Backenly's. */
+export const STORAGE_OBJECTS_MARKER = MARKED_PLATFORM_TABLES.find((m) => m.name === STORAGE_OBJECTS_TABLE)!.marker
+
+/** The project schema has a storage_objects table of its own: Backenly keeps no record there. */
+export class StorageObjectsTableTaken extends Error {
+  readonly code = 'STORAGE_OBJECTS_TABLE_TAKEN'
+  constructor(schema: string) {
+    super(
+      `${schema}.${STORAGE_OBJECTS_TABLE} is the project's own table, not Backenly's record of its files, so Backenly writes nothing to it. ` +
+        `Rename it, and Backenly makes its own on the next upload or reconciliation.`,
+    )
+    this.name = 'StorageObjectsTableTaken'
+  }
+}
 
 export interface StorageObjectRecord {
   id: string
@@ -90,9 +111,13 @@ const quote = (name: string) => `"${name.replace(/"/g, '""')}"`
 export async function ensureStorageObjectsTable(db: WorkspaceRawClient, projectId: string, schema: string): Promise<void> {
   if (ensured.has(schema)) return
   const table = `${quote(schema)}.${quote(STORAGE_OBJECTS_TABLE)}`
+  const tableText = table.replace(/'/g, "''")
   try {
-    await db.$executeRawUnsafe(`
-      CREATE TABLE IF NOT EXISTS ${table} (
+    // Made, and marked as Backenly's, in one statement, and only where there
+    // is no table of that name: never a comment on a table the project made.
+    await db.$executeRawUnsafe(`DO $backenly$ BEGIN
+      IF to_regclass('${tableText}') IS NULL THEN
+      CREATE TABLE ${table} (
         id              uuid        PRIMARY KEY,
         bucket_id       text        NOT NULL,
         bucket_name     text        NOT NULL,
@@ -107,13 +132,21 @@ export async function ensureStorageObjectsTable(db: WorkspaceRawClient, projectI
         updated_at      timestamptz NOT NULL DEFAULT now(),
         deleted_at      timestamptz,
         metadata        jsonb       NOT NULL DEFAULT '{}'::jsonb
-      )`)
+      );
+      COMMENT ON TABLE ${table} IS '${STORAGE_OBJECTS_MARKER}';
+      END IF;
+    END $backenly$`)
   } catch (e) {
     // Made at the same moment by another upload: it is there.
     if (!['42P07', '23505'].includes(sqlStateOf(e) ?? '')) throw e
   }
+  const [mark] = await db.$queryRawUnsafe<Array<{ note: string | null }>>(
+    `SELECT obj_description(to_regclass($1), 'pg_class') AS note`,
+    table,
+  )
+  if (mark?.note !== STORAGE_OBJECTS_MARKER) throw new StorageObjectsTableTaken(schema)
   await db.$executeRawUnsafe(
-    `CREATE INDEX IF NOT EXISTS "storage_objects_by_path" ON ${table} (bucket_id, path) WHERE deleted_at IS NULL`,
+    `CREATE INDEX IF NOT EXISTS "backenly_storage_objects_by_path" ON ${table} (bucket_id, path) WHERE deleted_at IS NULL`,
   )
   await db.$executeRawUnsafe(`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`)
   await db.$executeRawUnsafe(`REVOKE ALL ON ${table} FROM PUBLIC`)
@@ -163,7 +196,8 @@ async function run(projectId: string, what: string, work: (db: WorkspaceRawClien
       await work(db, schema)
     }
   } catch (e: any) {
-    console.error(`[StorageObjects] ${projectId}: ${what} was not recorded; the reconciliation will repair it:`, e?.message ?? e)
+    if (e instanceof StorageObjectsTableTaken) console.error(`[StorageObjects] ${projectId}: ${what} was not recorded: ${e.message}`)
+    else console.error(`[StorageObjects] ${projectId}: ${what} was not recorded; the reconciliation will repair it:`, e?.message ?? e)
   }
 }
 
@@ -238,6 +272,10 @@ export async function reconcileStorageObjects(projectId: string): Promise<Storag
   if (!(await keepsStorageObjects(projectId))) return null
   const db = await workspaceRawClient(projectId)
   const schema = `workspace_${projectId}`
+  // Looked at again, not taken from memory: this deletes rows it does not
+  // know, so it must be Backenly's table now, not one the project put in its
+  // place since this process last looked.
+  ensured.delete(schema)
   await ensureStorageObjectsTable(db, projectId, schema)
 
   const files = await prisma.storageFile.findMany({

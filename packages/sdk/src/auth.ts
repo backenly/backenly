@@ -1,6 +1,6 @@
 import type { BackenlyClient } from './client.js'
 import type { AuthResponse, User } from './types.js'
-import { normalizeError } from './errors.js'
+import { normalizeError, pathSegment } from './errors.js'
 import { AdminAuthModule, type EndUserSession } from './auth-admin.js'
 
 export class AuthModule {
@@ -142,6 +142,10 @@ export class AuthModule {
    *
    * `scope`: 'local' (the default) ends this session, 'global' every session
    * of the user, and 'others' every session but this one, which stays signed in.
+   * This session is cleared here whatever the server answers, except for
+   * 'others'. Ending only this session never throws; 'others' and 'global'
+   * throw when the server did not sign the other sessions out, since then
+   * they are still signed in.
    *
    * @example
    * await backend.auth.logout()
@@ -149,6 +153,7 @@ export class AuthModule {
    */
   async logout(opts?: { token?: string; scope?: 'local' | 'others' | 'global' }): Promise<void> {
     const keepsThisSession = opts?.scope === 'others'
+    const endsOthers = opts?.scope === 'others' || opts?.scope === 'global'
     try {
       const currentToken = opts?.token ?? this.client.getUserToken()
       await this.client.request(`${this.baseUrl}/logout`, {
@@ -159,10 +164,10 @@ export class AuthModule {
         }),
       })
     } catch (error) {
-      // Logout must never throw — even if the server rejects, clear locally.
-      // Signing out the others is not a logout of this session: a failure
-      // there is the caller's to know, and this session stays.
-      if (keepsThisSession) throw normalizeError(error)
+      // Ending this session never throws: even if the server refuses, it is
+      // cleared here. Signing the others out is a different promise: when the
+      // server did not, they are still signed in, and the caller must know.
+      if (endsOthers) throw normalizeError(error)
     } finally {
       if (!keepsThisSession) this.client.setUserToken(null)
     }
@@ -188,7 +193,7 @@ export class AuthModule {
    */
   async revokeSession(sessionId: string): Promise<void> {
     try {
-      await this.client.request(`${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' })
+      await this.client.request(`${this.baseUrl}/sessions/${pathSegment(sessionId, 'A session id')}`, { method: 'DELETE' })
       // The token names its session (its session_id claim).
       if (this.tokenClaims()?.session_id === sessionId) this.client.setUserToken(null)
     } catch (error) {
@@ -308,19 +313,20 @@ export class AuthModule {
    * Sign-in by emailed code, step one: emails the user a six-digit code to
    * type into the app. It answers the same whether or not the address has an
    * account; a new address gets one when its code is verified, unless the
-   * project's sign-ups are closed. Email codes must be turned on for the
-   * project (Auth, in the console), with a working sender.
+   * project's sign-ups are closed or `createUser` is false (codes then go
+   * only to addresses that have an account). Email codes must be turned on
+   * for the project (Auth, in the console), with a working sender.
    *
    * @example
    * await backend.auth.requestEmailCode({ email })
    * // …the user types the code from the email…
    * const { user } = await backend.auth.verifyEmailCode({ email, code })
    */
-  async requestEmailCode(opts: { email: string }): Promise<{ message: string }> {
+  async requestEmailCode(opts: { email: string; createUser?: boolean }): Promise<{ message: string }> {
     try {
       const response = await this.client.request(`${this.baseUrl}/otp`, {
         method: 'POST',
-        body: JSON.stringify({ email: opts.email }),
+        body: JSON.stringify({ email: opts.email, ...(opts.createUser !== undefined ? { createUser: opts.createUser } : {}) }),
       })
       return response?.data ?? response
     } catch (error) {

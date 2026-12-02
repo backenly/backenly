@@ -325,8 +325,15 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       maxBytes: MAX_SIGNED_UPLOAD_BYTES,
       storagePath,
       name: objectName,
-      // What the upload sends with it: the file's name, and exact when it must not be written over.
-      fields: { bucket: bucketName, path: objectName, ...(exact ? { exact: 'true' } : {}) },
+      // What the upload sends with it: the file's name, exact when it must not
+      // be written over, whether it is public, and the checksum it was signed with.
+      fields: {
+        bucket: bucketName,
+        path: objectName,
+        ...(exact ? { exact: 'true' } : {}),
+        isPublic: String(isPublic),
+        ...(checksumSha256 ? { checksumSha256 } : {}),
+      },
       note: process.env.STORAGE_DRIVER !== 's3'
         ? 'Development mode: upload via POST /storage/upload with this token. Configure STORAGE_DRIVER=s3 for production direct-to-S3 uploads.'
         : 'S3 credentials not configured — see STORAGE_S3_BUCKET, STORAGE_S3_REGION, STORAGE_S3_ENDPOINT env vars.',

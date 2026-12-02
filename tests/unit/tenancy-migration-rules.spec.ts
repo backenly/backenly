@@ -12,6 +12,7 @@ import {
   LONGEST_REQUEST_MS,
   UsageError,
   catalogDifferences,
+  customerManagedSql,
   defaultWaits,
   describeOutcome,
   dropPoliciesSql,
@@ -22,6 +23,7 @@ import {
   privilegeDifferences,
   privilegeStatements,
   splitRestoreList,
+  splitSchemaEntries,
   withPolicyRoles,
 } from '@/lib/data-plane/tenancy-migration-rules'
 import type { CatalogSnapshot, TableState } from '@/lib/changes/catalog'
@@ -90,6 +92,24 @@ describe('two catalogs of a moved schema', () => {
     const before = catalog([table('notes', { oid: 10, grants: [{ grantee: 'bkn_ro_aaaaaaaaaaaa', privilege: 'SELECT' }] })])
     const after = catalog([table('notes', { oid: 99, grants: [] })])
     expect(catalogDifferences(before, after)).toEqual([])
+  })
+
+  it("compare the data plane's soft-delete policy and owner default only for a project whose migrations write its rules", () => {
+    const softDelete = { name: 'bkn_pgrst_soft_delete', cmd: 'r', permissive: false, roles: ['public'], using: '(deleted_at IS NULL)', check: null }
+    const plain = table('posts', {
+      columns: [{ name: 'user_id', attnum: 2, type: 'uuid', notNull: false, default: null, identity: '', generated: null }],
+    })
+    // What the project database's event triggers add to a restored table they take for a managed project's.
+    const added = table('posts', {
+      columns: [
+        { name: 'user_id', attnum: 2, type: 'uuid', notNull: false, default: '("workspace_x".backenly_jwt_claim(\'sub\'::text))::uuid', identity: '', generated: null },
+      ],
+      policies: [softDelete],
+    })
+    expect(catalogDifferences(catalog([plain]), catalog([added]))).toEqual([])
+    expect(catalogDifferences(catalog([plain]), catalog([added]), { dataPlane: true })).toEqual(['table posts differs'])
+    // Carried from the source, they are the same in both.
+    expect(catalogDifferences(catalog([added]), catalog([added]), { dataPlane: true })).toEqual([])
   })
 
   it('name each table missing, extra or different, and each object', () => {
@@ -231,6 +251,25 @@ describe('the replay restores the policies last', () => {
     expect([...entries(rest), ...entries(policies)].sort()).toEqual(entries(list).sort())
   })
 
+  it('restores the schemas apart, first, so a statement can run before anything is made in them', () => {
+    const { rest } = splitRestoreList(list)
+    const { schemas, rest: inThem } = splitSchemaEntries(rest)
+    const entries = (text: string) => text.split('\n').filter((l) => /^\d+;/.test(l)).map((l) => l.split(';')[0])
+    expect(entries(schemas)).toEqual(['6'])
+    expect(entries(inThem)).toEqual(['220', '221', '3401', '3250', '3402', '3406'])
+    expect(schemas.startsWith(';\n; Archive created')).toBe(true)
+    expect(inThem.startsWith(';\n; Archive created')).toBe(true)
+  })
+
+  it("tells the project database a customer-managed project's mode by its canonical schema, and nothing else", () => {
+    const canonical = `workspace_${randomUUID()}`
+    const sql = customerManagedSql(canonical)
+    expect(sql).toContain(`PERFORM public.backenly_pgrst_set_security_mode('${canonical}', 'customer');`)
+    expect(sql.trim().endsWith('$backenly_replay$;')).toBe(true)
+    expect(() => customerManagedSql(`${canonical}_br_preview`)).toThrow()
+    expect(() => customerManagedSql("workspace_x'); DROP TABLE t; --")).toThrow()
+  })
+
   it('drops only the policies of the moved schemas, by their names', () => {
     const sql = dropPoliciesSql(['workspace_0b1c', 'workspace_0b1c_br_preview'])
     expect(sql).toContain("WHERE schemaname = ANY (ARRAY['workspace_0b1c', 'workspace_0b1c_br_preview']::text[])")
@@ -275,6 +314,13 @@ describe("PUBLIC's and the API roles' privileges, carried exactly", () => {
     expect(privilegeDifferences(source, source)).toEqual([])
   })
 
+  it("names a column by its table and its name, and a column's own grants apart from its table's", () => {
+    const body = { kind: 'column' as const, identity: 'workspace_0b1c.posts', column: 'body', grants: ['anon SELECT'] }
+    const source = new Map([['column workspace_0b1c.posts.body', body]])
+    const target = new Map([['column workspace_0b1c.posts.body', { ...body, grants: [] }]])
+    expect(privilegeDifferences(source, target)).toEqual(['column workspace_0b1c.posts.body: lacks anon SELECT'])
+  })
+
   it('makes the copy hold exactly the source privileges: everything taken from the carried grantees, then given back', () => {
     expect(privilegeStatements(notes)).toEqual([
       'REVOKE ALL ON TABLE workspace_0b1c.notes FROM PUBLIC, anon, authenticated, service_role',
@@ -287,6 +333,18 @@ describe("PUBLIC's and the API roles' privileges, carried exactly", () => {
       'REVOKE ALL ON SEQUENCE workspace_0b1c.notes_id_seq FROM PUBLIC, anon, authenticated, service_role',
       'GRANT USAGE ON SEQUENCE workspace_0b1c.notes_id_seq TO service_role',
     ])
+    // A schema's own grants, and a column's, named with it: pg_dump without privileges keeps neither.
+    expect(privilegeStatements({ kind: 'schema', identity: '"workspace_0b1c"', grants: ['anon USAGE', 'service_role USAGE'] })).toEqual([
+      'REVOKE ALL ON SCHEMA "workspace_0b1c" FROM PUBLIC, anon, authenticated, service_role',
+      'GRANT USAGE ON SCHEMA "workspace_0b1c" TO anon',
+      'GRANT USAGE ON SCHEMA "workspace_0b1c" TO service_role',
+    ])
+    expect(privilegeStatements({ kind: 'column', identity: 'workspace_0b1c.posts', column: 'body', grants: ['anon SELECT', 'authenticated SELECT', 'authenticated UPDATE'] })).toEqual([
+      'REVOKE ALL (body) ON TABLE workspace_0b1c.posts FROM PUBLIC, anon, authenticated, service_role',
+      'GRANT SELECT (body) ON TABLE workspace_0b1c.posts TO anon',
+      'GRANT SELECT (body), UPDATE (body) ON TABLE workspace_0b1c.posts TO authenticated',
+    ])
+    expect(() => privilegeStatements({ kind: 'column', identity: 'workspace_0b1c.posts', grants: [] })).toThrow()
     // Only the carried grantees and plain privilege names are ever written into a statement.
     expect(() => privilegeStatements({ ...notes, grants: ['postgres SELECT'] })).toThrow()
     expect(() => privilegeStatements({ ...notes, grants: ['anon SELECT; DROP TABLE x'] })).toThrow()

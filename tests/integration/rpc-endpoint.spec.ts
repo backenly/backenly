@@ -6,7 +6,8 @@
  *
  * The gateway (server/routes/rpc-handler.ts, lib/postgrest/rpc.ts), through the
  * runtime app, with a stand-in for PostgREST that records what it was sent:
- * off until turned on, on for a customer-managed project; Backenly's helper
+ * off until turned on, customer-managed or not; a call spends the key's rate
+ * limit; Backenly's helper
  * names refused before anything is sent; the call forwarded to /rpc/{fn} with
  * the caller's role and verified claims in the internal token and the project
  * schema's profile; the result passed through as data; errors in PostgREST's
@@ -82,7 +83,7 @@ async function listen(s: http.Server): Promise<string> {
   return `http://127.0.0.1:${(s.address() as AddressInfo).port}`
 }
 
-async function makeKey(opts: { serviceRole?: boolean; permissions?: string[] }): Promise<string> {
+async function makeKey(opts: { serviceRole?: boolean; permissions?: string[]; rateLimit?: number }): Promise<string> {
   const raw = `proj_live_${randomBytes(24).toString('hex')}`
   await prisma.apiKey.create({
     data: {
@@ -96,7 +97,7 @@ async function makeKey(opts: { serviceRole?: boolean; permissions?: string[] }):
       keyType: 'public',
       scope: 'runtime',
       serviceRole: opts.serviceRole === true,
-      rateLimit: 1000,
+      rateLimit: opts.rateLimit ?? 1000,
     },
   })
   return raw
@@ -202,10 +203,16 @@ describe('the gateway', () => {
     expect(seen).toHaveLength(0)
   })
 
-  it('takes calls on a customer-managed project whatever the switch says', async () => {
-    await setRpc(false, 'customer')
+  it('takes calls on a customer-managed project while switched on, and none once its owner turns it off', async () => {
+    await setRpc(true, 'customer')
     replies = [{ status: 200, body: 1 }]
     expect((await rpc('publish_backup', { body: {} })).status).toBe(200)
+    expect(seen).toHaveLength(1)
+
+    await setRpc(false, 'customer')
+    const r = await rpc('publish_backup', { body: {} })
+    expect(r.status).toBe(404)
+    expect(r.body).toMatchObject({ code: 'RPC_DISABLED' })
     expect(seen).toHaveLength(1)
     await setRpc(false, 'managed')
   })
@@ -213,6 +220,19 @@ describe('the gateway', () => {
   describe('with RPC on', () => {
     beforeAll(async () => {
       await setRpc(true)
+    })
+
+    it("spends the key's rate limit, and past it answers 429 without calling the function", async () => {
+      // A service-role key counts per key (a publishable key counts per address).
+      const limited = await makeKey({ serviceRole: true, rateLimit: 2 })
+      replies = [{ status: 200, body: 1 }, { status: 200, body: 2 }]
+      expect((await rpc('publish_backup', { key: limited, body: {} })).status).toBe(200)
+      expect((await rpc('publish_backup', { key: limited, body: {} })).status).toBe(200)
+      const third = await rpc('publish_backup', { key: limited, body: {} })
+      expect(third.status).toBe(429)
+      expect(third.body).toMatchObject({ error: { code: 'RATE_LIMIT_EXCEEDED' } })
+      expect(third.headers.get('retry-after')).toBeTruthy()
+      expect(seen).toHaveLength(2)
     })
 
     it('forwards the call to /rpc/{fn} as the anonymous role, with the project schema, and passes the result through as data', async () => {

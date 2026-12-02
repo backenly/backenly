@@ -280,6 +280,34 @@ describe('a mode the application does not know', () => {
   })
 })
 
+describe('a mode that cannot be read', () => {
+  // Read as customer-managed, the auto-RLS path used to leave a new table
+  // alone, while a managed project's database had granted the API roles on it:
+  // a table the publishable key could read. It is closed instead.
+  it('closes a new table with row-level security and no policy, opening nothing and writing no rule', async () => {
+    const blip = await project('unreadable-mode', 'managed')
+    try {
+      await ddl(`CREATE TABLE "${blip.schema}".notes (id serial PRIMARY KEY, body text)`)
+      // The one read that fails is the mode's (a platform-database blip); the table and its schema are real.
+      jest.spyOn(prisma.project, 'findUnique').mockRejectedValueOnce(new Error('connection terminated unexpectedly'))
+      const outcome = await autoApplyRlsIfNeeded(blip.id, 'notes', [], {}, { closeWhenUndecidable: true })
+      expect(outcome).toMatchObject({ applied: true, closedByDefault: true, template: null })
+      expect(outcome.notice).toMatch(/could not be read/)
+      const [rls] = await prisma.$queryRawUnsafe<Array<{ enabled: boolean }>>(
+        `SELECT relrowsecurity AS enabled FROM pg_class WHERE oid = to_regclass($1)`,
+        `"${blip.schema}".notes`,
+      )
+      expect(rls.enabled).toBe(true)
+      expect(await policiesOn(blip.schema, 'notes')).toEqual([])
+    } finally {
+      jest.restoreAllMocks()
+      await ddl(`DROP SCHEMA IF EXISTS "${blip.schema}" CASCADE`).catch(() => {})
+      await prisma.workspace.deleteMany({ where: { projectId: blip.id } }).catch(() => {})
+      await prisma.project.deleteMany({ where: { id: blip.id } }).catch(() => {})
+    }
+  })
+})
+
 // ── The setting itself, on a project with a database of its own ─────────────
 
 describe('choosing who manages a project\'s security', () => {
@@ -353,9 +381,12 @@ describe('choosing who manages a project\'s security', () => {
   }, 120_000)
 
   it('writes the project row and its database, and records who changed it', async () => {
+    expect((await prisma.project.findUnique({ where: { id: own }, select: { rpcEnabled: true } }))?.rpcEnabled).toBe(false)
     const result = await setSecurityMode(own, 'customer', { userId: ownerId })
     expect(result).toEqual({ mode: 'customer', changed: true })
     expect(await getSecurityMode(own)).toBe('customer')
+    // Its functions may be called over HTTP from now on, until its owner turns that off.
+    expect((await prisma.project.findUnique({ where: { id: own }, select: { rpcEnabled: true } }))?.rpcEnabled).toBe(true)
     expect(await securityModeMirrorAgrees(own)).toBe(true)
     const [row] = await on<{ c: boolean }>(withHelpers, `SELECT public.backenly_pgrst_is_customer_managed($1) AS c`, [`workspace_${own}`])
     expect(row.c).toBe(true)

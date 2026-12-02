@@ -137,6 +137,30 @@ describe('auth.admin manages accounts with the admin users API', () => {
     expect(await admin.revokeSessions(USER_ID)).toBe(2)
   })
 
+  it('creates an account blocked, in the create itself', async () => {
+    serve({ 'POST /auth/admin/users': { status: 201, body: { data: { user: { ...ADMIN_USER, blocked: true } } } } })
+    const user = await client().auth.admin.createUser({ email: 'ana@example.test', blocked: true })
+    expect(sent).toHaveLength(1)
+    expect(sent[0].body).toEqual({ email: 'ana@example.test', blocked: true })
+    expect(user.blocked).toBe(true)
+  })
+
+  it('never sends an id that would reach another route', async () => {
+    serve({})
+    const c = client()
+    for (const id of ['..', '.', '']) {
+      await expect(c.auth.admin.deleteUser(id)).rejects.toMatchObject({ code: 'INVALID_ID' })
+      await expect(c.storage.delete(id)).rejects.toMatchObject({ code: 'INVALID_ID' })
+      await expect(c.auth.revokeSession(id)).rejects.toMatchObject({ code: 'INVALID_ID' })
+    }
+    expect(sent).toHaveLength(0)
+
+    // A "/" stays inside its segment.
+    serve({ [`DELETE /storage/files/..%2F..%2Fauth%2Fadmin%2Fusers%2F${USER_ID}`]: { status: 404, body: { error: { code: 'NOT_FOUND', message: 'File not found' } } } })
+    await expect(c.storage.delete(`../../auth/admin/users/${USER_ID}`)).rejects.toMatchObject({ code: 'NOT_FOUND' })
+    expect(sent[0].url.pathname).toBe(`/api/v1/${PROJECT}/storage/files/..%2F..%2Fauth%2Fadmin%2Fusers%2F${USER_ID}`)
+  })
+
   it('throws the API refusal as a BackenlyError with its code and status', async () => {
     serve({
       'GET /auth/admin/users': {
@@ -161,6 +185,11 @@ describe('sign-in by emailed code', () => {
       message: 'If that address can sign in, a code is on its way.',
     })
     expect(sent[0].body).toEqual({ email: 'ana@example.test' })
+
+    // Only to an address that has an account.
+    await c.auth.requestEmailCode({ email: 'ana@example.test', createUser: false })
+    expect(sent[1].body).toEqual({ email: 'ana@example.test', createUser: false })
+    sent.splice(1, 1)
 
     const signedIn = await c.auth.verifyEmailCode({ email: 'ana@example.test', code: '123456' })
     expect(signedIn.token).toBe(TOKEN)
@@ -217,6 +246,14 @@ describe('the signed-in user’s sessions', () => {
     await expect(c.auth.logout({ scope: 'others' })).rejects.toMatchObject({ code: 'SIGN_OUT_FAILED' })
     expect(c.getUserToken()).toBe(TOKEN)
     await expect(c.auth.logout()).resolves.toBeUndefined()
+    expect(c.getUserToken()).toBeNull()
+  })
+
+  it('reports a failure to sign out everywhere, and still forgets this session', async () => {
+    serve({ 'POST /auth/logout': { status: 503, body: { error: { code: 'SIGN_OUT_FAILED', message: 'Try again.' } } } })
+    const c = client(TOKEN)
+    await expect(c.auth.logout({ scope: 'global' })).rejects.toMatchObject({ code: 'SIGN_OUT_FAILED' })
+    expect(sent[0].body).toEqual({ token: TOKEN, scope: 'global' })
     expect(c.getUserToken()).toBeNull()
   })
 })
@@ -351,6 +388,43 @@ describe('storage: exact names, checksums and signed links', () => {
   })
 })
 
+describe('a signed upload on a deployment that stores files on its own disk', () => {
+  it('uploads with what the link was signed for: the name, exact, public or not, and the checksum', async () => {
+    serve({
+      'POST /storage/signed-upload': {
+        body: {
+          data: {
+            uploadUrl: `${API}/api/v1/${PROJECT}/storage/upload`,
+            fileId: FILE_ID,
+            method: 'POST',
+            name: 'r1/receipt.jpg',
+            fields: { bucket: 'receipts', path: 'r1/receipt.jpg', exact: 'true', isPublic: 'false', checksumSha256: 'c2hh' },
+          },
+        },
+      },
+      'POST /storage/upload': { status: 201, body: { data: { id: FILE_ID, path: 'r1/receipt.jpg', url: '/api/storage/files/x', size: 3 } } },
+    })
+    const c = client()
+    const signed = await c.storage.createSignedUploadUrl({
+      bucket: 'receipts',
+      path: 'r1',
+      filename: 'receipt.jpg',
+      contentType: 'image/jpeg',
+      contentLength: 3,
+      isPublic: false,
+      checksumSha256: 'c2hh',
+      exact: true,
+    })
+    await c.storage.uploadToSignedUrl(signed, new Blob(['abc'], { type: 'image/jpeg' }))
+    const form = sent[1].body as FormData
+    expect(form.get('bucket')).toBe('receipts')
+    expect(form.get('path')).toBe('r1/receipt.jpg')
+    expect(form.get('exact')).toBe('true')
+    expect(form.get('isPublic')).toBe('false')
+    expect(sent[1].headers['x-amz-checksum-sha256']).toBe('c2hh')
+  })
+})
+
 describe('the supabase-js compatible entry point', () => {
   it('rpc() resolves { data, error } and never throws', async () => {
     serve({
@@ -380,6 +454,10 @@ describe('the supabase-js compatible entry point', () => {
     expect(verified.error).toBeNull()
     expect(verified.data.session?.access_token).toBe(TOKEN)
     expect(sent[1].body).toEqual({ email: 'ana@example.test', code: '123456' })
+
+    // shouldCreateUser: false, as supabase-js sends it.
+    await sb.auth.signInWithOtp({ email: 'ana@example.test', options: { shouldCreateUser: false } })
+    expect(sent[2].body).toEqual({ email: 'ana@example.test', createUser: false })
 
     expect((await sb.auth.signInWithOtp({ phone: '+15550100' })).error?.code).toBe('UNSUPPORTED')
     expect((await sb.auth.verifyOtp({ email: 'ana@example.test', token: '1', type: 'recovery' })).error?.code).toBe('UNSUPPORTED')
@@ -417,6 +495,10 @@ describe('the supabase-js compatible entry point', () => {
 
     await admin.updateUserById(USER_ID, { ban_duration: '876000h' })
     expect(sent[1].body).toEqual({ blocked: true })
+    // On create too, which the API takes.
+    await admin.createUser({ email: 'ben@example.test', ban_duration: '24h' })
+    expect(sent[2].body).toEqual({ email: 'ben@example.test', blocked: true })
+    sent.splice(2, 1)
 
     expect((await admin.listUsers({ page: 1, perPage: 1 })).data).toMatchObject({ total: 2, nextPage: 2, lastPage: 2 })
 
@@ -440,5 +522,22 @@ describe('the supabase-js compatible entry point', () => {
 
     await bucket.upload('r1/a.jpg', new Blob(['abc']), { upsert: false })
     expect((sent[2].body as FormData).get('exact')).toBe('true')
+
+    // A path the server does not keep exactly as given is stored as without
+    // upsert, as before, rather than refused.
+    for (const path of ['r1/my receipt.jpg', 'r1/reçu.jpg']) {
+      await bucket.upload(path, new Blob(['abc']), { upsert: false })
+      expect((sent[sent.length - 1].body as FormData).get('exact')).toBeNull()
+      expect((sent[sent.length - 1].body as FormData).get('path')).toBe(path)
+    }
+  })
+
+  it('signOut takes supabase-js scope, and answers an error when the others were not signed out', async () => {
+    serve({ 'POST /auth/logout': { status: 503, body: { error: { code: 'SIGN_OUT_FAILED', message: 'Try again.' } } } })
+    const sb = compat()
+    expect((await sb.auth.signOut({ scope: 'global' })).error).toMatchObject({ code: 'SIGN_OUT_FAILED' })
+    expect((sent[0].body as any).scope).toBe('global')
+    expect((await sb.auth.signOut()).error).toBeNull()
+    expect((sent[1].body as any).scope).toBeUndefined()
   })
 })

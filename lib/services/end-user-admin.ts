@@ -136,6 +136,8 @@ const CREATE_INPUT = z
     name: name.optional(),
     role: role.optional(),
     emailVerified: z.boolean({ invalid_type_error: 'emailVerified must be true or false.' }).optional(),
+    // Created blocked (Supabase's ban_duration): it cannot sign in until unblocked.
+    blocked: z.boolean({ invalid_type_error: 'blocked must be true or false.' }).optional(),
     metadata: metadata.optional(),
     // Supabase's names for the same things, so a port keeps working.
     email_confirm: z.boolean({ invalid_type_error: 'email_confirm must be true or false.' }).optional(),
@@ -328,6 +330,8 @@ export async function adminCreateUser(ctx: AdminContext, raw: unknown): Promise<
       password_hash: hashed,
       ...(input.role !== undefined && { role: input.role }),
       ...(verified !== undefined && { email_verified: verified }),
+      // In the same insert: never a moment when it could sign in.
+      ...(input.blocked !== undefined && { is_blocked: input.blocked }),
       // As JSON text: the insert binds a json column as $n::jsonb.
       ...(meta !== undefined && { metadata: JSON.stringify(meta) }),
     })
@@ -483,14 +487,20 @@ export async function adminUpdateUser(ctx: AdminContext, userId: unknown, raw: u
     if (schema.updatedAtColumn) sets.push(`"${schema.updatedAtColumn}" = NOW()`)
 
     values.push(userId)
-    let updated: Array<{ id: unknown }>
+    // The row as it was beside the row as it is, so a sign-out follows only a
+    // change: the same email or role sent again (a form saved whole) signs nobody out.
+    const role = schema.hasRole
+    let updated: Array<{ id: unknown; email_before: string | null; email_after: string | null; role_before?: string | null; role_after?: string | null }>
     try {
-      updated = await executeWithUserContext<{ id: unknown }>(
+      updated = await executeWithUserContext(
         ctx.projectId,
         '',
         true,
-        `UPDATE "${ctx.env.schemaName}"."users" SET ${sets.join(', ')}
-          WHERE "id" = $${values.length}${userIdCast(schema)} RETURNING "id"`,
+        `UPDATE "${ctx.env.schemaName}"."users" AS u SET ${sets.join(', ')}
+           FROM (SELECT "id", "email"${role ? ', "role"' : ''} FROM "${ctx.env.schemaName}"."users"
+                  WHERE "id" = $${values.length}${userIdCast(schema)}) AS before
+          WHERE u."id" = before."id"
+          RETURNING u."id", before."email" AS email_before, u."email" AS email_after${role ? ', before."role" AS role_before, u."role" AS role_after' : ''}`,
         values,
       )
     } catch (error: any) {
@@ -499,6 +509,30 @@ export async function adminUpdateUser(ctx: AdminContext, userId: unknown, raw: u
       throw error
     }
     if (updated.length === 0) return notFound()
+
+    // A new password, address or role ends every session the user has, as
+    // their own password reset does: a session started with the old password
+    // or address, or a token still naming the old role (which their policies
+    // read until it is refreshed), stops at once rather than at its expiry.
+    const row = updated[0]
+    const emailChanged = (row.email_before ?? '').trim().toLowerCase() !== (row.email_after ?? '').trim().toLowerCase()
+    const roleChanged = role && (row.role_before ?? null) !== (row.role_after ?? null)
+    const reason =
+      input.password !== undefined ? 'password_changed' : emailChanged ? 'email_changed' : roleChanged ? 'role_changed' : null
+    if (reason) {
+      try {
+        const db = await workspaceRawClient(ctx.projectId)
+        await revokeUserSessions(db, ctx.env.schemaName, String(userId), { reason })
+      } catch (revokeError: any) {
+        console.error('[AdminUsers] updated, but their sessions were not ended:', revokeError?.message ?? revokeError)
+        return err(
+          'SESSIONS_NOT_ENDED',
+          "The change was saved, but the user's sessions were not ended, so a session from before it still works. " +
+            `Sign them out with DELETE /auth/admin/users/${String(userId)}/sessions.`,
+          500,
+        )
+      }
+    }
 
     // A blocked user's sessions end too, as BLOCK_USER ends them, so
     // unblocking them later does not bring an old session back.

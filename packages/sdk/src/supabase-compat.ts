@@ -47,8 +47,10 @@
  *     to subscribe()'s callback.
  *   • storage.from(bucket).upload(path, file) stores the file in that bucket
  *     under that path; with { upsert: false } under exactly that path or not
- *     at all. Backenly addresses a file by its id, so the `path` it resolves
- *     is that id, which getPublicUrl(), createSignedUrl() and remove() take.
+ *     at all, for a path of letters, digits, ".", "_", "-" and "/" (any other
+ *     is stored as without it). Backenly addresses a file by its id, so the
+ *     `path` it resolves is that id, which getPublicUrl(), createSignedUrl()
+ *     and remove() take.
  *   • rpc(fn, args) calls one of the project's own PostgreSQL functions at
  *     /api/v1/{projectId}/rpc/{fn}, once the project has turned RPC on.
  */
@@ -520,7 +522,13 @@ class CompatAuth {
       }
     }
     try {
-      await this.backend.auth.requestEmailCode({ email: opts.email })
+      // supabase-js's shouldCreateUser (default true): false sends a code only
+      // to an address that has an account.
+      const shouldCreateUser = opts.options?.shouldCreateUser
+      await this.backend.auth.requestEmailCode({
+        email: opts.email,
+        ...(typeof shouldCreateUser === 'boolean' ? { createUser: shouldCreateUser } : {}),
+      })
       return { data: { user: null, session: null }, error: null }
     } catch (e) {
       return { data: { user: null, session: null }, error: fromException(e) }
@@ -549,9 +557,14 @@ class CompatAuth {
     return new CompatAdmin(this.backend)
   }
 
-  async signOut() {
+  /**
+   * `scope` as supabase-js names it: 'local' (the default here, as before)
+   * ends this session, 'global' every session of the user, 'others' every
+   * session but this one. An error when the others were not signed out.
+   */
+  async signOut(opts?: { scope?: 'global' | 'local' | 'others' }) {
     try {
-      await this.backend.auth.logout()
+      await this.backend.auth.logout(opts?.scope ? { scope: opts.scope } : undefined)
       return { error: null }
     } catch (e) {
       return { error: fromException(e) }
@@ -629,6 +642,21 @@ function adminInput(attrs: CompatUserAttributes): Record<string, unknown> {
     ...(role !== undefined ? { role } : {}),
     ...(attrs.ban_duration !== undefined ? { blocked: attrs.ban_duration !== 'none' } : {}),
   }
+}
+
+/** One segment of a name the server stores exactly as given (lib/storage/object-claims.ts, exactObjectName). */
+const EXACT_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/
+
+/** Whether the server takes `path` as an exact name: folders and a file name of letters, digits, ".", "_" and "-". */
+function takesExactName(path: string): boolean {
+  const name = path.trim().replace(/^\/+/, '')
+  const segments = name.split('/')
+  return (
+    name.length > 0 &&
+    name.length <= 1024 &&
+    segments.length <= 32 &&
+    segments.every((s) => EXACT_SEGMENT.test(s) && !/^\.+$/.test(s))
+  )
 }
 
 class CompatAdmin {
@@ -815,8 +843,12 @@ class CompatStorage {
       async upload(path: string, file: File | Blob, options?: { upsert?: boolean; contentType?: string; cacheControl?: string }) {
         try {
           // FormData sends a Blob as it sends a File. { upsert: false } stores
-          // the file under exactly `path`, refused if another file holds it.
-          const res = await backend.storage.upload(file as File, path, { bucket, ...(options?.upsert === false ? { exact: true } : {}) })
+          // the file under exactly `path`, refused if another file holds it,
+          // as supabase-js does, when the path is one the server keeps exactly
+          // as given. Any other path (a space, an accent) is stored as before,
+          // under the name the server makes of it, rather than refused.
+          const exact = options?.upsert === false && takesExactName(path)
+          const res = await backend.storage.upload(file as File, path, { bucket, ...(exact ? { exact: true } : {}) })
           const id = res.id ?? null
           return { data: { path: id, id, fullPath: id }, error: null }
         } catch (e) {

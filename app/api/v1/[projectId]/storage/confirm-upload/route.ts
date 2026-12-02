@@ -8,7 +8,7 @@ import { incrementStorageUsed } from '@/lib/services/storageQuota'
 import { storageService } from '@/lib/services/storage'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
 import { getS3Client, getS3Config, isS3Configured } from '@/lib/services/s3-config'
-import { fileExistsError, mustNotOverwrite, stillHoldsName } from '@/lib/storage/object-claims'
+import { confirmClaim, fileExistsError, mustNotOverwrite } from '@/lib/storage/object-claims'
 import { recordStorageObject } from '@/lib/storage/object-metadata'
 import { withFileName } from '@/lib/storage/file-names'
 
@@ -132,10 +132,18 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       }
     }
 
-    // A name that must not be written over is still this upload's, or the
-    // upload is refused and its object removed: its claim ran out and another
-    // upload took the name meanwhile.
-    if (mustNotOverwrite(fileRecord.bucket, meta.exact === true) && !(await stillHoldsName(fileRecord.bucketId, fileRecord.name, fileRecord.id))) {
+    // Marked complete. A name that must not be written over is checked and
+    // marked under its lock in one transaction: still this upload's, or the
+    // upload is refused and its object removed, since its claim ran out and
+    // another upload took the name meanwhile.
+    const stored = {
+      size,
+      metadata: { ...meta, status: 'complete', url, ...(etag ? { etag } : {}), ...(checksumSha256 ? { checksumSha256 } : {}) },
+    }
+    const kept = mustNotOverwrite(fileRecord.bucket, meta.exact === true)
+      ? await confirmClaim(fileRecord.bucketId, fileRecord.name, fileRecord.id, stored)
+      : (await prisma.storageFile.update({ where: { id: fileRecord.id }, data: stored }), true)
+    if (!kept) {
       await prisma.storageFile.update({
         where: { id: fileRecord.id },
         data: { deletedAt: new Date(), metadata: { ...meta, status: 'conflict' } },
@@ -149,15 +157,6 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       const named = await withFileName(context.projectId, { id: fileRecord.id, name: fileRecord.name })
       return createErrorResponse(ErrorCodes.CONFLICT, fileExistsError(named.name).message, 409)
     }
-
-    // Mark as complete
-    await prisma.storageFile.update({
-      where: { id: fileRecord.id },
-      data: {
-        size,
-        metadata: { ...meta, status: 'complete', url, ...(etag ? { etag } : {}), ...(checksumSha256 ? { checksumSha256 } : {}) },
-      },
-    })
 
     // Its record in the project's own database, for a customer-managed project,
     // before the upload reports success.
