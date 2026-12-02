@@ -470,22 +470,54 @@ export async function mergeBranch(
   }
   const d = result as Extract<Awaited<ReturnType<typeof diffBranch>>, { ok: true }>
 
-  if (approvedMigrations) {
+  // An approval of a merge that carries staged steps marks its statements
+  // (./merge-request.ts MERGE_CARRIES_STEPS), so that a server from before
+  // steps could be staged, which replays the statements alone and closes the
+  // branch, refuses it as stale instead of dropping the rules and functions a
+  // person approved. The mark is set aside here, and such an approval must
+  // carry the steps it pins.
+  const { MERGE_CARRIES_STEPS } = await import('./merge-request')
+  const marked = approvedMigrations?.[0] === MERGE_CARRIES_STEPS
+  const approvedStatements = marked ? approvedMigrations!.slice(1) : approvedMigrations
+  if (marked && !approvedSteps) {
+    return {
+      ok: false as const,
+      code: 'MERGE_STALE' as const,
+      error: 'This merge was approved with staged steps, but the approval names none. Nothing was applied. Ask for a new merge.',
+    }
+  }
+
+  if (approvedStatements) {
     const now = d.migrations.join('\n')
-    const approved = approvedMigrations.join('\n')
+    const approved = approvedStatements.join('\n')
     if (now !== approved) {
       return {
         ok: false as const,
         code: 'MERGE_STALE' as const,
         error:
           `The branch's migration log changed after the merge was approved ` +
-          `(approved ${approvedMigrations.length} statement(s), the log now holds ${d.migrations.length}). ` +
+          `(approved ${approvedStatements.length} statement(s), the log now holds ${d.migrations.length}). ` +
           `Nothing was applied. Ask for a new merge so a human reads the statements that would actually run.`,
       }
     }
   }
 
-  const pinnedSteps = approvedSteps ?? (approvedMigrations ? [] : undefined)
+  // A branch cut before Backenly recorded what a branch changes merges the
+  // older additive way, which replays no staged step. Nothing can be staged on
+  // one (./staged-steps.ts refuses it), so steps found on one are refused here,
+  // whoever asks for the merge, rather than dropped while the branch closes.
+  if (!d.recorded && d.staged.length > 0) {
+    return {
+      ok: false as const,
+      code: 'BRANCH_TOO_OLD' as const,
+      error:
+        `Preview branch "${d.branch}" was cut before Backenly recorded what a branch changes, so its merge cannot ` +
+        `carry the ${d.staged.length} row-security or function step(s) staged on it. Nothing was applied. Create a ` +
+        `new branch with branch { "action": "create" }, and apply and stage the change there.`,
+    }
+  }
+
+  const pinnedSteps = approvedSteps ?? (approvedStatements ? [] : undefined)
   if (pinnedSteps) {
     const { pinnedDigests } = await import('./staged-steps')
     // From each step's exact call, as it would run now, never from a stored digest.

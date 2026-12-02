@@ -17,11 +17,31 @@
  * function with its trigger, the sha256 of its code and its size. They are
  * pinned the same way (`approvedSteps`, each step's digest), so what executes
  * is exactly what the person read.
+ *
+ * The card is data as well as text (lib/mcp/approval-card.ts): Backenly's
+ * sentences and the lines the merge applies, one entry per statement, rule or
+ * function, so the Review Queue never finds the lines by parsing the text.
+ *
+ * An approval of a merge that carries staged steps marks its statements with
+ * MERGE_CARRIES_STEPS. A server from before steps could be staged replays the
+ * statements alone and closes the branch: it reads the mark as a statement
+ * the branch never ran and refuses the merge as stale (MERGE_STALE, nothing
+ * applied), instead of dropping the rules and functions a person approved,
+ * should an old task run the approval while a release rolls out.
  */
 
 import { prisma } from '@/lib/db/prisma'
+import type { ApprovalCard } from '@/lib/mcp/approval-card'
 import { impactText, mergeImpact } from './merge-impact'
-import { pinnedDigests, stepLines, stepView, type StagedStepView } from './staged-steps'
+import { pinnedDigests, stepEntries, stepLines, stepView, type StagedStepView } from './staged-steps'
+
+/**
+ * The first of a merge's approved statements when it also carries staged
+ * steps: never a statement a branch can log (not SQL), so a server that does
+ * not know steps refuses the approval as stale, and lib/branches/engine.ts
+ * mergeBranch sets it aside. Kept exactly as written: approvals carry it.
+ */
+export const MERGE_CARRIES_STEPS = '[backenly] this merge also carries staged row security and functions (merge v2)'
 
 export type MergeRequest =
   | {
@@ -33,6 +53,8 @@ export type MergeRequest =
       /** The row security and functions the merge replays after the statements, in that order. */
       staged: StagedStepView[]
       toolArgs: { branchId: string; approvedMigrations: string[]; approvedSteps: string[] }
+      /** The card as data: Backenly's sentences and the lines the merge applies, one entry each. */
+      card: ApprovalCard
     }
   | { kind: 'refused'; status: number; code: string; error: string; hint?: string }
 
@@ -83,7 +105,12 @@ export async function mergeRequest(projectId: string, branchId: string, requeste
   const what = impactText(impact)
   const target = `Merge preview branch "${d.branch}" into production`
   const staged = d.staged.map(stepView)
-  const toolArgs = { branchId, approvedMigrations: d.migrations, approvedSteps: pinnedDigests(d.staged) }
+  const approvedSteps = pinnedDigests(d.staged)
+  const toolArgs = {
+    branchId,
+    approvedMigrations: approvedSteps.length ? [MERGE_CARRIES_STEPS, ...d.migrations] : d.migrations,
+    approvedSteps,
+  }
 
   if (staged.length === 0) {
     const statements = d.migrations.length
@@ -98,6 +125,12 @@ export async function mergeRequest(projectId: string, branchId: string, requeste
       migrations: d.migrations,
       staged,
       toolArgs,
+      card: {
+        v: 1,
+        prose: d.migrations.length ? what : [what, 'No schema changes: the merge only closes the branch.'].filter(Boolean).join('\n'),
+        ...(d.migrations.length ? { linesTitle: 'These statements will be applied to production, in order:' } : {}),
+        lines: [...d.migrations],
+      },
     }
   }
 
@@ -111,17 +144,25 @@ export async function mergeRequest(projectId: string, branchId: string, requeste
     functions ? `${functions} function${functions === 1 ? '' : 's'}, deployed last` : '',
   ].filter(Boolean)
   const lines = [...d.migrations, ...d.staged.flatMap((s) => stepLines(s))].map((l) => `  ${l}`).join('\n')
+  const sentence =
+    `As one change, production receives ${parts.join(', then ')}. Each rule is listed with its predicates as the ` +
+    `agent sent them, or as its template installed them on the branch, and each function's code is the code with ` +
+    `that sha256 and size, staged on the branch.`
   return {
     kind: 'ok',
     branch: d.branch,
     target,
     message:
       `${requestedBy}: ${target}.${what ? `\n${what}\n` : ' '}` +
-      `As one change, production receives ${parts.join(', then ')}. Each rule is listed with its predicates as the ` +
-      `agent sent them, and each function's code is the code with that sha256 and size, staged on the branch. ` +
-      `These will be applied to production, in order:\n${lines}`,
+      `${sentence} These will be applied to production, in order:\n${lines}`,
     migrations: d.migrations,
     staged,
     toolArgs,
+    card: {
+      v: 1,
+      prose: [what, sentence].filter(Boolean).join('\n'),
+      linesTitle: 'These will be applied to production, in order:',
+      lines: [...d.migrations, ...d.staged.flatMap((s) => stepEntries(s))],
+    },
   }
 }
