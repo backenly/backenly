@@ -37,7 +37,7 @@ import { KitButtonLink } from '@/components/inspector/kit'
 import { EDGE, GRID_HEAD, PLATE, RAIL, RULE, R_PANEL, WELL } from './tokens'
 import { AskYourAgent, docsHref, type AgentState } from './states'
 
-export type FirstRunPicture = 'tables' | 'users' | 'files' | 'functions' | 'events'
+export type FirstRunPicture = 'tables' | 'users' | 'files' | 'functions' | 'events' | 'projects'
 
 export interface FirstRunProps {
   /** Which page to draw in outline. */
@@ -46,15 +46,21 @@ export interface FirstRunProps {
   title: string
   /** What the section holds, in at most two lines. */
   sentence: string
-  /** The request to send the agent: one, as the five pages each give (1-3 fit). */
-  requests: readonly string[]
-  /** For Connect agent's link. */
-  projectId: string
+  /** The request to send the agent: one, as the five pages each give (1-3 fit). None on the Projects page. */
+  requests?: readonly string[]
+  /** For Connect agent's link. Absent on the Projects page, where there is no project yet. */
+  projectId?: string
   /** useAgentConnection's answer; null or loading while unknown, so nothing flashes the wrong offer. */
   agent?: AgentState | null
   /** An owner or admin, who can connect an agent. Others are told who can. */
   canConnect?: boolean
-  docs: { label: string; slug: DocSlug }
+  docs?: { label: string; slug: DocSlug }
+  /**
+   * The page's own buttons in place of Connect agent and the docs (the Projects
+   * page: New project, Read the introduction), and a quiet line under them.
+   */
+  actions?: ReactNode
+  footer?: ReactNode
   /** The title's level in the page outline: h2 under the page's bar. */
   headingLevel?: 2 | 3
   className?: string
@@ -69,6 +75,8 @@ export function FirstRun({
   agent,
   canConnect = true,
   docs,
+  actions,
+  footer,
   headingLevel = 2,
   className = '',
 }: FirstRunProps) {
@@ -82,24 +90,33 @@ export function FirstRun({
       <Heading className="mt-[20px] text-[16px] font-medium leading-[24px] tracking-[-0.012em] text-white [text-wrap:balance]">{title}</Heading>
       <p className="mt-[6px] max-w-[480px] text-[14px] leading-[22px] tracking-[-0.006em] text-zinc-400 [text-wrap:balance]">{sentence}</p>
       {/* The requests are prose to copy, so they read left to right inside the centred column. */}
-      <div className="mt-[24px] w-full max-w-[480px] text-left">
-        <AskYourAgent requests={requests} label={client ? `Ask ${client}` : 'Ask your agent'} />
-      </div>
+      {requests && requests.length > 0 && (
+        <div className="mt-[24px] w-full max-w-[480px] text-left">
+          <AskYourAgent requests={requests} label={client ? `Ask ${client}` : 'Ask your agent'} />
+        </div>
+      )}
       {disconnected && !canConnect && (
         <p className="mt-[16px] max-w-[480px] text-[13px] leading-[20px] text-faint">Only an owner or admin can connect an agent to this project.</p>
       )}
-      <div className="mt-[20px] flex flex-wrap items-center justify-center gap-[8px]">
-        {disconnected && canConnect && (
-          <KitButtonLink href={`/app/projects/${projectId}/connect`} variant="primary" icon={Cable}>
-            Connect agent
-          </KitButtonLink>
-        )}
-        {/* In a new tab, so the console keeps its place. */}
-        <KitButtonLink href={docsHref(docs.slug)} variant="ghost" external>
-          {docs.label}
-          <ArrowUpRight aria-hidden className="h-[14px] w-[14px]" strokeWidth={2} />
-        </KitButtonLink>
-      </div>
+      {actions ? (
+        <div className="mt-[24px] flex flex-wrap items-center justify-center gap-[8px]">{actions}</div>
+      ) : (
+        <div className="mt-[20px] flex flex-wrap items-center justify-center gap-[8px]">
+          {disconnected && canConnect && projectId && (
+            <KitButtonLink href={`/app/projects/${projectId}/connect`} variant="primary" icon={Cable}>
+              Connect agent
+            </KitButtonLink>
+          )}
+          {/* In a new tab, so the console keeps its place. */}
+          {docs && (
+            <KitButtonLink href={docsHref(docs.slug)} variant="ghost" external>
+              {docs.label}
+              <ArrowUpRight aria-hidden className="h-[14px] w-[14px]" strokeWidth={2} />
+            </KitButtonLink>
+          )}
+        </div>
+      )}
+      {footer && <div className="mt-[28px]">{footer}</div>}
     </div>
   )
 }
@@ -370,10 +387,45 @@ function EventsPicture() {
   )
 }
 
+/**
+ * Projects: the grid of project cards it becomes, three across, each with its
+ * name, its state mark, a line about it and where it runs at the foot.
+ */
+function ProjectsPicture() {
+  const cards: Array<[string, string, string, number]> = [
+    ['62%', '84%', '58%', 34],
+    ['48%', '72%', '66%', 42],
+    ['56%', '78%', '50%', 30],
+  ]
+  return (
+    <div aria-hidden className={`${FRAME} gap-[10px] p-[12px]`}>
+      {cards.map(([name, line, second, meta], i) => (
+        <In key={i} d={80 + i * 70} className={`flex min-w-0 flex-1 flex-col overflow-hidden rounded-[8px] border ${EDGE} bg-white/[0.02] px-[10px] pt-[12px]`}>
+          <div className="flex items-center justify-between gap-[8px]">
+            <Bar w={name} tone="strong" />
+            <span className="block h-[8px] w-[8px] flex-shrink-0 rounded-full border border-white/[0.20]" />
+          </div>
+          <span className="mt-[14px] block">
+            <Bar w={line} tone="base" h={5} />
+          </span>
+          <span className="mt-[7px] block">
+            <Bar w={second} tone="base" h={5} />
+          </span>
+          <div className={`mt-[22px] flex items-center gap-[8px] border-t ${RULE} pt-[10px]`}>
+            <Chip w={meta} />
+            <Bar w="30%" tone="faint" h={5} />
+          </div>
+        </In>
+      ))}
+    </div>
+  )
+}
+
 const PICTURES: Record<FirstRunPicture, ComponentType> = {
   tables: TablesPicture,
   users: UsersPicture,
   files: FilesPicture,
   functions: FunctionsPicture,
   events: EventsPicture,
+  projects: ProjectsPicture,
 }
