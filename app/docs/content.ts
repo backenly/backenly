@@ -193,6 +193,7 @@ await backend.tasks.create({ title: 'Ship onboarding', status: 'todo' })`,
       'A request without a signed-in user’s token reads zero rows from a protected table instead of failing. If a list is unexpectedly empty, check the `X-User-Token` header before the data.',
       'Every table Backenly creates gets `id`, `"createdAt"`, `"updatedAt"` and `deleted_at`. Rows with a `deleted_at` time are left out of API reads unless the request asks for `include_deleted=true`.',
       'Dropping a table or a column never runs straight from your agent. It waits in the [Autonomy](/docs/autonomy) review queue until a person approves it.',
+      'To write the access rules yourself, as on Supabase, choose "Security managed by your migrations" in [Settings](/docs/settings). Your SQL migrations, run over the project’s read-write database connection, then write the grants, policies and column defaults, and Backenly changes none of them: a new table gets no grants of Backenly’s, no policy comes from a template, no owner column gets a default, and its checks report what they find instead of repairing it. `apply_migration` does not run on such a project, because it adds Backenly’s own columns to every table it creates. Turning it on changes nothing that exists; Backenly’s own tables, `users` and the ones starting with `_`, stay closed to the REST API either way.',
       'There is no `rpc()` endpoint for SQL functions. Server-side logic runs as a [Function](/docs/functions).',
     ],
   },
@@ -780,6 +781,10 @@ export function isFromBackenly(rawBody, signatureHeader, secret) {
       {
         title: 'General',
         body: 'The project’s name and description, its id, the API base URL, the region it runs in, and deleting the project.',
+      },
+      {
+        title: 'Security',
+        body: 'Who writes the project’s access rules. Managed by Backenly, the default: Backenly grants the REST API access to each table and writes row-level security from its templates. Managed by your migrations: your own SQL migrations write the grants, policies and column defaults, and Backenly changes none of them. Only an owner or admin can switch.',
       },
       {
         title: 'API keys',

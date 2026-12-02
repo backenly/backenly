@@ -241,3 +241,35 @@ export async function deleteProject(id: string, confirm: string): Promise<void> 
   projectCache.delete(id)
 }
 
+/** Who writes a project's access rules (lib/security/security-mode.ts). */
+export type SecurityMode = 'managed' | 'customer'
+
+export interface SecurityModeState {
+  mode: SecurityMode
+  /** Whether the project's database says the same; null when it cannot say. */
+  databaseAgrees: boolean | null
+}
+
+export async function getSecurityModeSetting(id: string): Promise<SecurityModeState> {
+  const response = await fetch(`/api/projects/${id}/security-mode`)
+  const data = await response.json().catch(() => ({}))
+  if (!response.ok) throw new Error(data.error || 'Could not read who manages this project’s security.')
+  return data as SecurityModeState
+}
+
+/** `confirm` is required to switch back to Backenly-managed security (the server says why). */
+export async function setSecurityModeSetting(
+  id: string,
+  mode: SecurityMode,
+  confirm = false,
+): Promise<{ mode: SecurityMode; changed: boolean }> {
+  const response = await fetch(`/api/projects/${id}/security-mode`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode, confirm }),
+  })
+  const data = await response.json().catch(() => ({}))
+  if (!response.ok) throw new Error(data.error || 'Could not change who manages this project’s security.')
+  return data
+}
+

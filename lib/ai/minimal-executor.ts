@@ -11807,7 +11807,9 @@ async function executeSetPermission(params: any, projectId: string): Promise<Exe
         success: false,
         message: `No policy was applied to "${tableName}". ${result.message}`,
         error: result.message,
-        code: 'RLS_NOT_APPLIED',
+        // A project whose migrations write its policies says so in its own
+        // code, so an agent can tell "not here, ever" from "try again".
+        code: result.code ?? 'RLS_NOT_APPLIED',
       }
     }
 
@@ -11897,6 +11899,11 @@ async function executeRemovePermission(params: any, projectId: string): Promise<
       ...(state.rlsEnabled && state.policyCount === 0 ? { code: 'RLS_LOCKED_OUT' } : {}),
     }
   } catch (error: any) {
+    // A project whose migrations write its policies: nothing was attempted, so
+    // nothing failed, and the refusal is the whole answer.
+    if (error?.code === 'CUSTOMER_MANAGED_SECURITY') {
+      return { success: false, message: error.message, error: error.message, code: 'CUSTOMER_MANAGED_SECURITY' }
+    }
     return { success: false, message: `Failed to remove permission: ${error.message}`, error: error.message, code: 'RLS_REMOVE_FAILED' }
   }
 }

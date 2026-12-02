@@ -406,6 +406,11 @@ export async function applyCandidate(
   projectId: string,
 ): Promise<{ success: boolean; message: string }> {
   try {
+    // A project whose migrations write its access rules gets only the repairs
+    // that touch none of them (lib/security/security-mode.ts).
+    const { autonomousRepairRefusal } = await import('@/lib/security/security-mode')
+    const refusal = await autonomousRepairRefusal(projectId, fix.action)
+    if (refusal) return { success: false, message: refusal }
     // Backenly's own repair, as the reconciler's are: held while an architecture
     // change carries itself out on the table it would change, or on any table
     // when it names none (lib/evolution-engine/holds.ts), asked inside the

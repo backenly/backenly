@@ -5,6 +5,7 @@
  *
  *   Settings
  *   General          name, description; project ID, region, created
+ *   Security         who writes the access rules: Backenly, or the project's migrations
  *   Access  2        who can open this project       [Manage members]  (Cloud)
  *   Delete project   one row, then a dialog that asks for the name
  *
@@ -26,7 +27,19 @@ import { useCallback, useEffect, useId, useState, type ReactNode } from 'react'
 import Link from 'next/link'
 import { useParams, useRouter } from 'next/navigation'
 import { setCurrentProjectId } from '@/lib/api/client'
-import { DeleteRefusedError, deleteProject, forgetProjectReads, getProject, updateProject, type Project, type Reauthentication } from '@/lib/api/projects'
+import {
+  DeleteRefusedError,
+  deleteProject,
+  forgetProjectReads,
+  getProject,
+  getSecurityModeSetting,
+  setSecurityModeSetting,
+  updateProject,
+  type Project,
+  type Reauthentication,
+  type SecurityMode,
+  type SecurityModeState,
+} from '@/lib/api/projects'
 import { SignInAgain } from '@/components/console/SignInAgain'
 import {
   CopyField,
@@ -126,6 +139,7 @@ export default function ProjectSettingsPage() {
     body = (
       <div className="space-y-[36px]">
         <General project={project} role={role} onSaved={setProject} />
+        <Security projectId={projectId} role={role} />
         {CLOUD_CONTROL_PLANE && <Access projectId={projectId} organizationId={role.organizationId} canAdminister={role.canAdminister} />}
         <DeleteProject project={project} role={role} onDeleted={() => router.push('/app')} />
       </div>
@@ -254,6 +268,166 @@ function General({ project, role, onSaved }: { project: Project; role: ProjectRo
       {!role.canWrite && !role.loading && (
         <p className="mt-[10px] text-[12.5px] leading-[18px] text-faint">Only developers and admins can change these.</p>
       )}
+    </Section>
+  )
+}
+
+// ── Security ──────────────────────────────────────────────────────────────────
+// Who writes the project's grants, row-level security and column defaults
+// (lib/security/security-mode.ts). Everyone sees it; admins change it, as the
+// server requires. Switching back to Backenly asks first, because it grants
+// the REST API's roles every table again at once.
+
+const SECURITY_CHOICES: ReadonlyArray<{ mode: SecurityMode; label: string; detail: string }> = [
+  {
+    mode: 'managed',
+    label: 'Security managed by Backenly',
+    detail:
+      'Backenly grants the REST API access to each table, writes row-level security from its templates, and repairs the access rules its checks find wrong.',
+  },
+  {
+    mode: 'customer',
+    label: 'Security managed by your migrations',
+    detail:
+      'Your own SQL migrations write grants, policies and column defaults, as on Supabase. Backenly changes none of them and reports what its checks find instead of repairing it. Switching changes nothing that exists.',
+  },
+]
+
+function Security({ projectId, role }: { projectId: string; role: ProjectRoleState }) {
+  const groupName = useId()
+  const [state, setState] = useState<SecurityModeState | null>(null)
+  const [load, setLoad] = useState<'loading' | 'ready' | 'error'>('loading')
+  const [retrying, setRetrying] = useState(false)
+  const [choice, setChoice] = useState<SecurityMode>('managed')
+  const [saving, setSaving] = useState(false)
+  const [saved, setSaved] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [confirming, setConfirming] = useState(false)
+
+  const read = useCallback(async () => {
+    try {
+      const s = await getSecurityModeSetting(projectId)
+      setState(s)
+      setChoice(s.mode)
+      setLoad('ready')
+    } catch {
+      setLoad((prev) => (prev === 'ready' ? 'ready' : 'error'))
+    } finally {
+      setRetrying(false)
+    }
+  }, [projectId])
+
+  useEffect(() => {
+    void read()
+  }, [read])
+
+  async function save(confirm: boolean) {
+    if (!state || saving) return
+    setSaving(true)
+    setSaved(false)
+    setError(null)
+    try {
+      const result = await setSecurityModeSetting(projectId, choice, confirm)
+      setState({ mode: result.mode, databaseAgrees: true })
+      setChoice(result.mode)
+      setConfirming(false)
+      setSaved(true)
+      setTimeout(() => setSaved(false), 2500)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not save. Try again.')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  if (role.loading) return null
+
+  let body: ReactNode
+  if (load === 'error') {
+    body = (
+      <ErrorRow
+        things="who manages this project’s security"
+        onRetry={() => {
+          setRetrying(true)
+          void read()
+        }}
+        retrying={retrying}
+      />
+    )
+  } else if (load === 'loading' || !state) {
+    body = <RowSkeleton rows={2} lead="none" />
+  } else {
+    const dirty = choice !== state.mode
+    body = (
+      <form
+        onSubmit={(e) => {
+          e.preventDefault()
+          if (!dirty) return
+          if (state.mode === 'customer' && choice === 'managed') setConfirming(true)
+          else void save(false)
+        }}
+      >
+        <fieldset disabled={!role.canAdminister || saving} className="divide-y divide-white/[0.06]">
+          <legend className="sr-only">Who writes this project’s access rules</legend>
+          {SECURITY_CHOICES.map((c) => (
+            <label key={c.mode} className="flex cursor-pointer items-start gap-[12px] px-[20px] py-[12px] has-[:disabled]:cursor-default">
+              <input
+                type="radio"
+                name={groupName}
+                value={c.mode}
+                checked={choice === c.mode}
+                onChange={() => setChoice(c.mode)}
+                className={`mt-[3px] h-[14px] w-[14px] shrink-0 accent-zinc-200 ${FOCUS}`}
+              />
+              <span className="min-w-0">
+                <span className="block text-[13px] leading-[20px] text-zinc-200">{c.label}</span>
+                <span className="block text-[12.5px] leading-[18px] text-zinc-400">{c.detail}</span>
+              </span>
+            </label>
+          ))}
+        </fieldset>
+        {role.canAdminister && (
+          <div className={`flex flex-wrap items-center justify-end gap-x-[12px] gap-y-[8px] border-t ${RULE} px-[20px] py-[12px]`}>
+            {error ? (
+              <RefusedLine className="mr-auto">{error}</RefusedLine>
+            ) : saved ? (
+              <p role="status" className="mr-auto text-[12.5px] leading-[18px] text-zinc-300">
+                Saved
+              </p>
+            ) : state.databaseAgrees === false ? (
+              <p className="mr-auto text-[12.5px] leading-[18px] text-zinc-300">
+                The project’s database does not say the same yet. Save to put it right.
+              </p>
+            ) : null}
+            <KitButton type="submit" variant="primary" loading={saving} disabled={!dirty && state.databaseAgrees !== false}>
+              Save
+            </KitButton>
+          </div>
+        )}
+      </form>
+    )
+  }
+
+  return (
+    <Section id="security" title="Security">
+      <Panel>{body}</Panel>
+      {!role.canAdminister && load === 'ready' && (
+        <p className="mt-[10px] text-[12.5px] leading-[18px] text-faint">Only an owner or admin can change this.</p>
+      )}
+      <KitConfirmDialog
+        open={confirming}
+        onCancel={() => {
+          if (!saving) setConfirming(false)
+        }}
+        onConfirm={() => void save(true)}
+        busy={saving}
+        danger
+        title="Let Backenly manage security again?"
+        description="Backenly grants the REST API access to every table at once, as it does for every project it manages. A table your migrations closed with grants alone, without row-level security, becomes readable with the publishable key."
+        confirmLabel="Switch to Backenly"
+      >
+        {error && <RefusedLine>{error}</RefusedLine>}
+      </KitConfirmDialog>
     </Section>
   )
 }

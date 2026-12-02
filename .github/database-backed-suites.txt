@@ -2682,3 +2682,22 @@ tests/integration/workspace-routes-create-no-database.spec.ts
 # answered from home; a home project reads the home database as before. Both
 # databases and their catalogs are the property, so it needs a real Postgres.
 tests/integration/build-branch-regional.spec.ts
+# Customer-managed security, the database side: on a schema whose project
+# writes its own grants, the next CREATE TABLE widens no grant, registration
+# (every self-heal) adds no soft-delete policy and no owner default, the
+# platform's default privileges are withdrawn, and a release's SQL install
+# leaves policies, grants and function grants byte for byte as they were; the
+# managed control beside each case still behaves as before. Revoking a
+# read-write login hands its SECURITY DEFINER function to the project's owner
+# role, never the platform's, and a snapshot restore gives functions back their
+# owner and grants. Event triggers, roles and privileges are the property, so
+# it needs a real Postgres, in a database of its own.
+tests/integration/customer-managed-security-sql.spec.ts
+# Customer-managed security, the application side: applyPermissionPolicy,
+# set_rls, remove_permission, the auto-RLS paths, adoption, the autonomy loop
+# and apply_migration all refuse or report on such a project and change no
+# policy, default or table; the setting is written to the project row and its
+# own database, and switched back to Backenly only with a confirmation. Live
+# policies, defaults and a second database are the property, so it needs a
+# real Postgres.
+tests/integration/customer-managed-security-app.spec.ts

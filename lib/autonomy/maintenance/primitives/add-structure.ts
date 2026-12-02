@@ -146,6 +146,10 @@ export async function executeMaintenanceAddStructure(spec: AddStructureSpec): Pr
   if (!(ALLOWED_COLUMN_TYPES as readonly string[]).includes(columnType)) {
     return refuse(`column type "${columnType}" is not in the allowed set (${ALLOWED_COLUMN_TYPES.join(', ')})`)
   }
+  // A project whose own migrations define its tables gets no column it did
+  // not write (lib/security/security-mode.ts), approved plan or not.
+  const { isCustomerManaged, customerManagedRefusal } = await import('@/lib/security/security-mode')
+  if (await isCustomerManaged(projectId)) return refuse(customerManagedRefusal(`The column "${table}.${column}"`))
 
   const schema = await resolveWorkspaceSchema(projectId)
   // The catalog is the one in the project's region. Resolved before any read

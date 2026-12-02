@@ -1,0 +1,76 @@
+/**
+ * Who writes a project's access rules (lib/security/security-mode.ts).
+ *
+ *   GET /api/projects/[id]/security-mode   { mode, databaseAgrees }
+ *   PUT /api/projects/[id]/security-mode   { mode: "managed" | "customer", confirm? }
+ *
+ * "customer": the project's own migrations write its grants, policies and
+ * column defaults, and no automation changes them. Turning it on changes
+ * nothing that exists.
+ *
+ * "managed": Backenly's model, as for every project by default. Switching back
+ * to it grants the REST API's roles every table again at once, so it needs
+ * `confirm: true`: a table a migration closed with grants alone, and left
+ * without row-level security, becomes readable with the publishable key.
+ *
+ * ADMIN to change: the setting decides who may write the project's security.
+ * Any member may read it.
+ */
+
+import { NextRequest, NextResponse } from 'next/server'
+import { withProjectValidation } from '@/lib/middleware/projectValidation'
+import {
+  getSecurityMode,
+  isSecurityMode,
+  securityModeMirrorAgrees,
+  SecurityModeUnavailableError,
+  setSecurityMode,
+} from '@/lib/security/security-mode'
+
+export async function GET(request: NextRequest) {
+  return withProjectValidation<any>(request, async (validated) => {
+    const mode = await getSecurityMode(validated.projectId)
+    // Null when the database cannot say (it has not taken the release that
+    // knows the setting, or cannot be reached right now).
+    const databaseAgrees = await securityModeMirrorAgrees(validated.projectId)
+    return NextResponse.json({ mode, databaseAgrees })
+  })
+}
+
+export async function PUT(request: NextRequest) {
+  return withProjectValidation<any>(request, async (validated) => {
+    const body = await request.json().catch(() => ({}))
+    const mode = body?.mode
+    if (!isSecurityMode(mode)) {
+      return NextResponse.json({ error: 'mode must be "managed" or "customer"' }, { status: 400 })
+    }
+    const current = await getSecurityMode(validated.projectId)
+    if (mode === 'managed' && current === 'customer' && body?.confirm !== true) {
+      return NextResponse.json(
+        {
+          error:
+            'Switching back to "Security managed by Backenly" grants the REST API\'s roles every table again, at once: ' +
+            'a table your migrations closed with grants alone, without row-level security, becomes readable with the ' +
+            'publishable key. Send confirm: true to switch.',
+          code: 'CONFIRM_REQUIRED',
+        },
+        { status: 409 },
+      )
+    }
+    try {
+      const result = await setSecurityMode(validated.projectId, mode, { userId: validated.userId })
+      return NextResponse.json(result)
+    } catch (err) {
+      if (err instanceof SecurityModeUnavailableError) {
+        return NextResponse.json({ error: err.message, code: 'SECURITY_MODE_UNAVAILABLE' }, { status: 503 })
+      }
+      console.error('[security-mode] change failed:', (err as Error)?.message)
+      // Not "nothing changed": a step that failed half way is put back, but
+      // putting it back can fail too, and the GET says where it stands.
+      return NextResponse.json(
+        { error: "Could not change who manages this project's security. Reload the setting to see where it stands, then try again." },
+        { status: 500 },
+      )
+    }
+  }, { floor: 'administer' })
+}

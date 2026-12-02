@@ -16,6 +16,15 @@
       }
     },
     {
+      "key": "event_trigger backenly_pgrst_drop_sync",
+      "expect": {
+        "event": "sql_drop",
+        "enabled": "O",
+        "function": "public.backenly_pgrst_on_drop",
+        "tags": null
+      }
+    },
+    {
       "key": "routine public.backenly_pgrst_on_ddl()",
       "expect": {
         "result": "event_trigger",
@@ -28,7 +37,23 @@
         "config": [
           "search_path=pg_catalog, public"
         ],
-        "body_sha256": "jCpb2eoVrjlR6A6gaZYJMM8D1jLA8n0F9NjWs/nKgUw="
+        "body_sha256": "VvqC1GD2TJ43XcYSst/Diqr1nuxj8V28PcumBIxBs6A="
+      }
+    },
+    {
+      "key": "routine public.backenly_pgrst_on_drop()",
+      "expect": {
+        "result": "event_trigger",
+        "kind": "f",
+        "language": "plpgsql",
+        "security_definer": true,
+        "volatility": "v",
+        "strict": false,
+        "leakproof": false,
+        "config": [
+          "search_path=pg_catalog, public"
+        ],
+        "body_sha256": "AxbbhJosBiT+h669AyCjl0YUCIsLc6GOrAd+k4cbUmA="
       }
     },
     {
@@ -44,7 +69,7 @@
         "config": [
           "search_path=pg_catalog, public"
         ],
-        "body_sha256": "p6NabgVsSxqXEXWShX1j0bPWNm9DtxeFNVLQFF24LMQ="
+        "body_sha256": "8KvMyIBiDv74MzHLKMzQcAC2Bf/zIfAJHhFFuZqp+M8="
       }
     }
   ]

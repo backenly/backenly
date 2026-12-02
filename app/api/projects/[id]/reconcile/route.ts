@@ -59,6 +59,27 @@ export async function POST(
       })
     }
 
+    // A project whose own migrations define its schema is not rewritten to
+    // match Backenly's record of it: these migrations add columns, defaults
+    // and row-level security its migrations never wrote. The report and a dry
+    // run stay available, so the difference can be carried into a migration.
+    if (apply && !dryRun) {
+      const { isCustomerManaged, customerManagedRefusal, CUSTOMER_MANAGED_CODE } = await import('@/lib/security/security-mode')
+      if (await isCustomerManaged(validated.projectId)) {
+        return NextResponse.json(
+          {
+            projectId: validated.projectId,
+            status: 'refused',
+            code: CUSTOMER_MANAGED_CODE,
+            error: customerManagedRefusal('The schema reconciliation'),
+            migrations: report.migrations,
+            report,
+          },
+          { status: 409 },
+        )
+      }
+    }
+
     // Step 2: apply if requested
     if (apply || dryRun) {
       const result = await applyReconciliationMigrations(

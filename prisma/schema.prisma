@@ -189,6 +189,14 @@ model Project {
   // On for new Backenly Cloud projects (provisioning sets it); self-hosted
   // installs have no branches, so it is never set there. See lib/branches/protection.ts.
   protectedProduction     Boolean                @default(false)
+  // Who writes this project's access rules (lib/security/security-mode.ts).
+  // 'managed': Backenly grants the REST API's roles each table and installs
+  // row-level security from its templates, as for every project before this
+  // setting existed. 'customer': the project's own migrations write its grants,
+  // policies and column defaults, and no automation changes them. Mirrored into
+  // the project's database (public.backenly_schema_security_mode,
+  // scripts/sql/postgrest-schema-registry.sql), where the event triggers read it.
+  securityMode            String                 @default("managed")
   isDeployed              Boolean                @default(false)
   isBackendGenerated      Boolean                @default(false)
   isFrontendConnected     Boolean                @default(false)

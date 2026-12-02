@@ -171,6 +171,8 @@ BEGIN
       ('public.backenly_pgrst_reload()',                                true),
       ('public.backenly_pgrst_revoke_internal(text)',                   true),
       ('public.backenly_pgrst_prepare_schema(text)',                    true),
+      ('public.backenly_schema_is_customer_managed(text)',              true),
+      ('public.backenly_set_schema_security_mode(text,text)',           true),
       ('public.backenly_fn_role_sync(text,text)',                       true),
       ('public.backenly_fn_role_drop(text)',                            true),
       ('public.backenly_fn_role_retire(text)',                          true),

@@ -451,14 +451,26 @@ async function checkRlsApplied(
 
   const undecidableDetails = undecidable.map((u) => `✗ ${u.tableName} — ${u.reason}`)
 
-  if (!autoFix) {
+  // A project whose migrations write its policies is told what is missing and
+  // given nothing: every go-live deploy runs this with autoFix, and the rules
+  // belong in its next migration.
+  const { isCustomerManaged } = await import('@/lib/security/security-mode')
+  const customerManaged = autoFix && (await isCustomerManaged(projectId))
+
+  if (!autoFix || customerManaged) {
     const total = needsRls.length + undecidable.length
     return {
       ...base,
       status: 'fail',
-      message: `${total} table${total > 1 ? 's are' : ' is'} missing RLS`,
+      message:
+        `${total} table${total > 1 ? 's are' : ' is'} missing RLS` +
+        (customerManaged ? ': security is managed by your migrations, so Backenly applied nothing' : ''),
       details: [
-        ...needsRls.map((t) => `✗ ${t.tableName} — will apply ${t.plan.template}: ${t.plan.reason}`),
+        ...needsRls.map((t) =>
+          customerManaged
+            ? `✗ ${t.tableName}: no row-level security policy`
+            : `✗ ${t.tableName} — will apply ${t.plan.template}: ${t.plan.reason}`,
+        ),
         ...undecidableDetails,
       ],
       fixApplied: false,

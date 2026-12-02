@@ -725,6 +725,25 @@ export async function restoreWorkspace(
       )
     }
 
+    // The dump carries no owners and no privileges, so the replay made the
+    // project's own functions the platform's, callable by PUBLIC, and a
+    // customer-managed project's grants are gone. Both come back from the
+    // schema the restore replaced (lib/security/restore-access.ts), read here
+    // while it is still beside the restored one and applied after the grants
+    // sync below. A schema that could not be read leaves `captured` null, and
+    // the functions it would have vouched for are closed rather than opened.
+    let captured: import('@/lib/security/restore-access').AccessCapture | null = null
+    try {
+      const { captureAccess } = await import('@/lib/security/restore-access')
+      const [aside] = await db.$queryRawUnsafe<Array<{ present: boolean }>>(
+        `SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1) AS present`,
+        asideName,
+      )
+      if (aside?.present) captured = await captureAccess(db, asideName)
+    } catch (captureErr: any) {
+      console.warn(`[Restore] ${projectId}: the replaced schema's owners and grants could not be read: ${sanitizeError(captureErr?.message ?? '')}`)
+    }
+
     // From here the restore has happened: nothing below may report it failed.
     const [{ count }] = await db.$queryRawUnsafe<{ count: bigint | string }[]>(
       `SELECT count(*)::bigint AS count
@@ -767,6 +786,32 @@ export async function restoreWorkspace(
       console.warn(
         `[Restore] Restored ${projectId}, but its grants were not made again: ` +
           `${sanitizeError(grantErr?.message ?? '')}. Its snapshots fail until they are synced.`
+      )
+    }
+
+    // The owners and grants read from the replaced schema above, now that the
+    // sync has handed the restored schema to the project's owner role (a
+    // function can only be given an owner able to create in its schema).
+    // Logged, never a failed restore: the restored data is in place.
+    try {
+      const { restoreAccess } = await import('@/lib/security/restore-access')
+      const { isCustomerManaged } = await import('@/lib/security/security-mode')
+      const { directAccessRoleNames } = await import('@/lib/services/direct-access')
+      const access = await restoreAccess(db, {
+        schema: schemaName,
+        captured,
+        ownerRole: directAccessRoleNames(projectId).owner,
+        customerManaged: await isCustomerManaged(projectId),
+      })
+      for (const closed of access.functionsClosed) console.warn(`[Restore] ${projectId}: ${closed}`)
+      if (access.problems.length > 0) {
+        console.error(
+          `[Restore] Restored ${projectId}, but not every owner and grant came back: ${sanitizeError(access.problems.join('; '))}`,
+        )
+      }
+    } catch (accessErr: any) {
+      console.error(
+        `[Restore] Restored ${projectId}, but its function owners and grants were not put back: ${sanitizeError(accessErr?.message ?? '')}`,
       )
     }
 
