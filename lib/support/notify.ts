@@ -93,12 +93,13 @@ export async function notifyCustomerOfCaseUpdate(
   ticket: TicketRef,
   title: string,
   body: string,
+  event: 'replied' | 'resolved' = 'replied',
 ): Promise<void> {
   await createPlatformNotification({
     userId,
     type: 'support_update',
     title,
     body,
-    metadata: { ticketId: ticket.id, caseNumber: ticket.caseNumber, subject: ticket.subject },
+    metadata: { ticketId: ticket.id, caseNumber: ticket.caseNumber, subject: ticket.subject, event },
   })
 }
