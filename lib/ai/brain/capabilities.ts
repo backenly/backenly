@@ -647,7 +647,7 @@ export const TOOL_CAPABILITIES: Capability[] = [
   {
     id: 'set_auth_email_policy',
     name: 'Auth email policy',
-    what: 'Set the app name and URL auth emails use, whether sign-in requires a verified email, and whether magic links are on. Requiring verification needs a working sender first, and existing users are recorded as verified when it is turned on.',
+    what: 'Set the app name and URL auth emails use, whether sign-in requires a verified email, whether magic links are on, and how many days a session lasts however often it is refreshed. Requiring verification needs a working sender first, and existing users are recorded as verified when it is turned on.',
     tool: 'set_auth_email_policy',
   },
 

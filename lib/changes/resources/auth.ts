@@ -34,6 +34,8 @@ export const authAdapter: ResourceAdapter = {
         fields: {
           appName: settings.appName, appUrl: settings.appUrl,
           requireEmailVerification: settings.requireEmailVerification, magicLinksEnabled: settings.magicLinksEnabled,
+          // Only when set: the settings recorded before it existed read the same as a project that set none.
+          ...(settings.sessionLifetimeDays != null && { sessionLifetimeDays: settings.sessionLifetimeDays }),
         },
       }
     }
@@ -86,7 +88,10 @@ export const authAdapter: ResourceAdapter = {
     if (op.key === 'auth:settings') {
       if (!op.before) await tx.projectAuthConfig.deleteMany({ where: { projectId } })
       else {
-        const data = { appName: f.appName, appUrl: f.appUrl, requireEmailVerification: f.requireEmailVerification, magicLinksEnabled: f.magicLinksEnabled }
+        const data = {
+          appName: f.appName, appUrl: f.appUrl, requireEmailVerification: f.requireEmailVerification, magicLinksEnabled: f.magicLinksEnabled,
+          sessionLifetimeDays: f.sessionLifetimeDays ?? null,
+        }
         await tx.projectAuthConfig.upsert({ where: { projectId }, create: { projectId, ...data }, update: data })
       }
       return

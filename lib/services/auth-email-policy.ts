@@ -1,7 +1,9 @@
 /**
- * The four end-user auth email settings a project owns: the app name and URL
- * its auth emails link back to, whether sign-in requires a verified address,
- * and whether magic links are offered.
+ * The end-user sign-in settings a project owns: the app name and URL its auth
+ * emails link back to, whether sign-in requires a verified address, whether
+ * magic links are offered, and how many days a session lasts however often it
+ * is refreshed (lib/auth/end-user-sessions.ts; it applies to sessions started
+ * from then on, each keeping the limit it started with).
  *
  * The runtime reads them on every sign-up and sign-in (getAuthEmailContext),
  * and the Auth page and the agent's auth tool both write them through here,
@@ -27,6 +29,7 @@ import { getSmtpConfigView } from '@/lib/email/project-smtp'
 import { workspaceSchemaName } from '@/lib/security/workspace-schema'
 import { ensureEmailVerifiedColumn } from '@/lib/services/end-user-auth-flows'
 import { linkableAppUrl, magicLinksOffered } from '@/lib/services/end-user-auth-email'
+import { MAX_SESSION_LIFETIME_DAYS, MIN_SESSION_LIFETIME_DAYS } from '@/lib/auth/end-user-sessions'
 
 export interface AuthEmailPolicyView {
   appName: string | null
@@ -42,6 +45,12 @@ export interface AuthEmailPolicyView {
    * with no App URL, reset links open the page Backenly hosts.
    */
   effectiveAppUrl: string | null
+  /**
+   * Days a session lasts however often it is refreshed, as the project set it;
+   * null when it set none: then a session has no limit, or 30 days on a project
+   * whose own migrations manage its security (projectSessionLifetimeDays).
+   */
+  sessionLifetimeDays: number | null
 }
 
 export const AUTH_EMAIL_POLICY_INPUT = z.object({
@@ -58,6 +67,7 @@ export const AUTH_EMAIL_POLICY_INPUT = z.object({
     .or(z.literal('').transform(() => null)),
   requireEmailVerification: z.boolean().optional(),
   magicLinksEnabled: z.boolean().optional(),
+  sessionLifetimeDays: z.number().int().min(MIN_SESSION_LIFETIME_DAYS).max(MAX_SESSION_LIFETIME_DAYS).nullable().optional(),
 })
 
 export type SaveAuthEmailPolicyResult =
@@ -90,6 +100,7 @@ export async function getAuthEmailPolicy(projectId: string): Promise<AuthEmailPo
     magicLinksEnabled: magicLinksOffered(cfg),
     effectiveAppName: cfg?.appName || project.name,
     effectiveAppUrl: linkableAppUrl(cfg?.appUrl),
+    sessionLifetimeDays: cfg?.sessionLifetimeDays ?? null,
   }
 }
 
@@ -111,7 +122,7 @@ async function writeAuthEmailPolicy(projectId: string, raw: unknown): Promise<Sa
       problems,
     }
   }
-  const { appName, appUrl, requireEmailVerification, magicLinksEnabled } = parsed.data
+  const { appName, appUrl, requireEmailVerification, magicLinksEnabled, sessionLifetimeDays } = parsed.data
 
   const current = await getAuthEmailPolicy(projectId)
   if (!current) return { ok: false, code: 'PROJECT_NOT_FOUND', message: 'Project not found.' }
@@ -144,6 +155,7 @@ async function writeAuthEmailPolicy(projectId: string, raw: unknown): Promise<Sa
     ...(appUrl !== undefined && { appUrl: appUrl || null }),
     ...(requireEmailVerification !== undefined && { requireEmailVerification }),
     magicLinksEnabled: nextMagicLinks,
+    ...(sessionLifetimeDays !== undefined && { sessionLifetimeDays }),
   }
   // history: governed by saveAuthEmailPolicy
   await prisma.projectAuthConfig.upsert({
