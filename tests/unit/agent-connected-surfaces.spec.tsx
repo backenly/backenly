@@ -160,7 +160,9 @@ describe('Overview of an empty project', () => {
       render(<MainWorkspace projectId="p1" />)
       await settle()
       expect(screen.queryByText('Waiting for the sign-in and the first call')).toBeNull()
-      fireEvent.click(screen.getByRole('button', { name: 'Copy' }))
+      // The command's own Copy; the page has others (the first request to send).
+      const command = screen.getByLabelText('Claude Code command').parentElement!
+      fireEvent.click(within(command).getByRole('button', { name: 'Copy' }))
       await settle()
       expect(screen.getByText('Waiting for the sign-in and the first call')).toBeInTheDocument()
     } finally {
