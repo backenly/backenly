@@ -447,6 +447,40 @@ function effectiveView(row: {
   return { status: row.status, resultSummary: row.resultSummary }
 }
 
+/**
+ * A project's merge requests that can still run, newest first, each with the
+ * branch it names. One counts while it is pending and not past its expiry, or
+ * approved and still within the time its run may take (effectiveView): expiry
+ * is worked out when a row is read, so an expired request stays `pending` in
+ * its row, and counting the raw status kept a branch "waiting for a person"
+ * for good, refusing every step staged on it (lib/branches/staged-steps.ts).
+ *
+ * A project kept in another region keeps the request's call there, its row
+ * only the call's shape: the branch is read back from the region. `branchId`
+ * is undefined for a request whose region could not be read, which may be any
+ * branch's; null for one that names none.
+ */
+export async function openMergeRequests(
+  projectId: string,
+): Promise<Array<{ id: string; status: string; branchId: string | null | undefined }>> {
+  const rows = await prisma.agentApprovalRequest.findMany({
+    where: { projectId, tool: 'merge_branch', status: { in: ['pending', 'approved'] } },
+    select: { id: true, status: true, toolArgs: true, expiresAt: true, decidedAt: true, resultSummary: true },
+    orderBy: { createdAt: 'desc' },
+  })
+  const open = rows.filter((r) => {
+    const status = effectiveView(r).status
+    return status === 'pending' || status === 'approved'
+  })
+  if (open.length === 0) return []
+  const read = await withApprovalRequests(projectId, open)
+  return read.map((r) => {
+    if (!r.readable) return { id: r.id, status: r.status, branchId: undefined }
+    const args = (r.toolArgs ?? {}) as Record<string, unknown>
+    return { id: r.id, status: r.status, branchId: typeof args.branchId === 'string' ? args.branchId : null }
+  })
+}
+
 /** Poll shape returned to the agent — never leaks approver identity. */
 export async function getApprovalForProject(projectId: string, id: string) {
   const found = await prisma.agentApprovalRequest.findFirst({

@@ -292,17 +292,18 @@ async function productionHasTable(projectId: string, table: string): Promise<boo
   }
 }
 
-/** Whether a merge of this branch is waiting for, or being run by, a person. */
+/**
+ * Whether a merge of this branch is waiting for, or being run by, a person:
+ * a request that can still run (not expired, nor an approval whose run is long
+ * over) and names this branch (lib/mcp/approvals.ts openMergeRequests). A
+ * regional project's request is read back from its region for the branch it
+ * names; one whose region cannot be read may be this branch's, so it counts,
+ * until it can be read or expires.
+ */
 export async function mergeAwaited(projectId: string, branchId: string): Promise<{ id: string; status: string } | null> {
-  const rows = await prisma.agentApprovalRequest.findMany({
-    where: { projectId, tool: 'merge_branch', status: { in: ['pending', 'approved'] } },
-    select: { id: true, status: true, toolArgs: true },
-    orderBy: { createdAt: 'desc' },
-  })
-  for (const r of rows) {
-    const args = (r.toolArgs ?? {}) as Record<string, unknown>
-    // A request kept in another region holds a stand-in here; it may be this branch's.
-    if (args.branchId === branchId || typeof args.branchId !== 'string') return { id: r.id, status: r.status }
+  const { openMergeRequests } = await import('@/lib/mcp/approvals')
+  for (const r of await openMergeRequests(projectId)) {
+    if (r.branchId === branchId || r.branchId === undefined) return { id: r.id, status: r.status }
   }
   return null
 }
