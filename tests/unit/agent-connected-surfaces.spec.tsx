@@ -132,9 +132,20 @@ describe('Functions (the reported surface)', () => {
 })
 
 describe('Overview of an empty project', () => {
+  // The browser sign-in can finish only where the OAuth server's origin (the
+  // build's NEXT_PUBLIC_APP_URL) is the page's own: these pages are served there.
+  const appUrl = process.env.NEXT_PUBLIC_APP_URL
+  beforeEach(() => {
+    process.env.NEXT_PUBLIC_APP_URL = window.location.origin
+  })
+  afterEach(() => {
+    if (appUrl === undefined) delete process.env.NEXT_PUBLIC_APP_URL
+    else process.env.NEXT_PUBLIC_APP_URL = appUrl
+  })
+
   // Since the project console rebuild (2026-11-16) the setup is on the page:
-  // the command with a key one click away, then the first request to send.
-  // No stepper, no second "Connect agent" link.
+  // the command, then the first request to send. No stepper, no second
+  // "Connect agent" link.
   it('puts the setup on the page for a user without a connected agent', async () => {
     render(<MainWorkspace projectId="p1" />)
     await settle()
@@ -144,13 +155,40 @@ describe('Overview of an empty project', () => {
     expect(screen.getByRole('radio', { name: 'Sign in' })).toHaveAttribute('aria-checked', 'true')
     expect(screen.getByLabelText('Claude Code command').textContent).toMatch(/^claude mcp add --transport http backenly \S+\/api\/mcp$/)
     expect(screen.queryByRole('button', { name: 'Generate key' })).toBeNull()
+    // It names the project to choose on the consent screen, and offers no command that needs a key.
+    expect(screen.getByText('shop', { selector: 'strong' })).toBeInTheDocument()
+    expect(screen.getByText(/Calling them from this session.s terminal instead takes a key/)).toBeInTheDocument()
+    expect(document.body.textContent).not.toMatch(/link --project p1 --key/)
     // A key form is one click away.
     fireEvent.click(screen.getByRole('radio', { name: 'Local' }))
     expect(screen.getByRole('button', { name: 'Generate key' })).toBeInTheDocument()
+    expect(document.body.textContent).toMatch(/link --project p1 --key/)
     expect(screen.getByRole('heading', { name: 'Then ask it to build' })).toBeInTheDocument()
     expect(screen.getByText(/Build the backend for a task tracker/)).toBeInTheDocument()
     expect(screen.queryByRole('link', { name: /Connect agent/ })).toBeNull()
     expect(screen.queryByText(/Step 2/)).toBeNull()
+  })
+
+  it('leads with a key on a self-host opened at another address than its OAuth origin', async () => {
+    process.env.NEXT_PUBLIC_APP_URL = 'https://backend.example.internal'
+    render(<MainWorkspace projectId="p1" />)
+    await settle()
+    expect(screen.queryByRole('radio', { name: 'Sign in' })).toBeNull()
+    expect(screen.getByRole('radio', { name: 'Local' })).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByRole('button', { name: 'Generate key' })).toBeInTheDocument()
+  })
+
+  it('keeps a key made on one agent in view when another agent is picked and then the first again', async () => {
+    render(<MainWorkspace projectId="p1" />)
+    await settle()
+    fireEvent.click(screen.getByRole('radio', { name: 'Local' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Generate key' }))
+    await settle()
+    expect(screen.getByRole('button', { name: 'New key' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('radio', { name: 'Cursor' }))
+    fireEvent.click(screen.getByRole('radio', { name: 'Claude Code' }))
+    expect(screen.getByRole('radio', { name: 'Local' })).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByRole('button', { name: 'New key' })).toBeInTheDocument()
   })
 
   it('watches for the agent once the sign-in command is copied', async () => {

@@ -42,7 +42,8 @@ import { EDGE, FOCUS, FOCUS_INSET, PLATE, RULE, R_CONTROL, R_PANEL, WELL } from 
 import { RefusedLine, docsHref } from '@/components/console/states'
 import { Time } from '@/components/console/Time'
 import { refreshAgentConnection, useAgentConnection } from '@/lib/hooks/useAgentConnection'
-import { AGENTS, KEY_PLACEHOLDER, midSessionCommands, transportsOf, variantOf, type Agent, type Transport } from './AgentInstallGuide'
+import { AGENTS, KEY_PLACEHOLDER, claudeSignInNext, midSessionCommands, transportsOf, variantOf, type Agent, type Transport } from './AgentInstallGuide'
+import { getProject } from '@/lib/api/projects'
 import { AGENT_ICON, GenericAgentIcon } from './AgentBrandIcons'
 import { CliText, JsonText } from './CodeSurface'
 import { track } from '@/lib/product-analytics/client'
@@ -305,8 +306,20 @@ function NextLine({ children }: { children: ReactNode }) {
  * common first report, and its answer was only in a doc that session could
  * not fetch.
  */
-function MidSessionLine({ projectId }: { projectId: string }) {
+function MidSessionLine({ projectId, signIn = false }: { projectId: string; signIn?: boolean }) {
   const { link, call, doc } = midSessionCommands(projectId)
+  // The CLI takes a key and the sign-in makes none: say so, instead of a command that cannot run.
+  if (signIn) {
+    return (
+      <div className={`border-t ${RULE} px-[16px] py-[10px]`}>
+        <NextLine>
+          Already in a session? Its tools appear in the next one, after Authenticate. Calling them from this
+          session&apos;s terminal instead takes a key: choose Local or Remote to make one. Agents can read how at{' '}
+          <code className="[overflow-wrap:anywhere]">{doc}</code>.
+        </NextLine>
+      </div>
+    )
+  }
   return (
     <div className={`border-t ${RULE} px-[16px] py-[10px]`}>
       <NextLine>
@@ -461,6 +474,7 @@ export function AgentSetup({
   projectId,
   onKeyCreated,
   onTested,
+  onConnected,
   className = '',
 }: {
   projectId: string
@@ -472,21 +486,40 @@ export function AgentSetup({
    * up: the key is in the command and is not shown again.
    */
   onTested?: () => void
+  /** When the agent first connects while the panel is open: a sign-in made its own row, which a keys list fetches. */
+  onConnected?: () => void
   className?: string
 }) {
   const agentConnection = useAgentConnection(projectId)
   const [agentId, setAgentId] = useState<string>(AGENTS[0].id)
-  // The browser sign-in first where the agent has one (AGENTS[0], Claude Code, does).
+  // The browser sign-in first where the agent has one (AGENTS[0], Claude Code, does) and it can finish here.
   const [chosen, setTransport] = useState<Transport>(transportsOf(AGENTS[0])[0])
   const [key, setKey] = useState<MintedKey | null>(null)
   const [minting, setMinting] = useState(false)
   const [mintError, setMintError] = useState<string | null>(null)
   const [test, setTest] = useState<TestState>({ phase: 'idle' })
-  // A sign-in command copied: from then on the agent's first call is watched for, as after a key.
+  // A sign-in command copied: its status line shows from then on.
   const [signInCopied, setSignInCopied] = useState(false)
+  // When the watch for the agent's first call last (re)started: a new key or a copy of the sign-in.
+  const [watchFrom, setWatchFrom] = useState<number | null>(null)
+  // The project the consent screen should be set to, by the name it lists.
+  const [projectName, setProjectName] = useState<string | null>(null)
   const agent = agentById(agentId)
   const transport = effectiveTransport(agent, chosen)
   const signIn = transport === 'browser'
+
+  useEffect(() => {
+    let live = true
+    getProject(projectId).then(
+      (p) => {
+        if (live) setProjectName(typeof p?.name === 'string' && p.name ? p.name : null)
+      },
+      () => {},
+    )
+    return () => {
+      live = false
+    }
+  }, [projectId])
 
   // Analytics (lib/product-analytics): the setup was shown, and the moment the
   // console sees the agent connect while it is open. A no-op without consent.
@@ -498,28 +531,30 @@ export function AgentSetup({
   useEffect(() => {
     if (agentConnection.connected && !wasConnected.current) {
       track('Agent Connected', { placement, project_id: projectId })
+      onConnected?.()
     }
     wasConnected.current = agentConnection.connected
-  }, [agentConnection.connected, projectId])
+  }, [agentConnection.connected, projectId, onConnected])
   const chooseAgent = (id: string) => {
+    // Keep the form on screen: a key made for one agent's Local stays in view on the next agent's.
+    setTransport(transport)
     setAgentId(id)
     track('Agent Client Selected', { client: id, placement, project_id: projectId })
   }
 
-  // The live switch: once a key exists, or a sign-in command was copied, watch for the agent's first call.
-  const watching = !!key || signInCopied
+  // The live switch: once a key exists, or a sign-in command was copied, watch for the agent's first call,
+  // for WATCH_FOR_MS from the latest of them.
   useEffect(() => {
-    if (!watching || agentConnection.connected) return
-    const started = Date.now()
+    if (watchFrom === null || agentConnection.connected) return
     const timer = setInterval(() => {
-      if (Date.now() - started > WATCH_FOR_MS) {
+      if (Date.now() - watchFrom > WATCH_FOR_MS) {
         clearInterval(timer)
         return
       }
       if (!document.hidden) void refreshAgentConnection(projectId)
     }, WATCH_EVERY_MS)
     return () => clearInterval(timer)
-  }, [watching, agentConnection.connected, projectId])
+  }, [watchFrom, agentConnection.connected, projectId])
 
   async function generate() {
     setMinting(true)
@@ -529,6 +564,7 @@ export function AgentSetup({
       track('Agent Key Created', { client: agent.id, placement, project_id: projectId })
       setKey(minted)
       setTest({ phase: 'idle' })
+      setWatchFrom(Date.now())
       onKeyCreated?.(minted)
     } catch (err) {
       track('Agent Key Failed', { placement, ...failureOf(err) })
@@ -572,7 +608,10 @@ export function AgentSetup({
           transport={transport}
           rawKey={key?.rawKey ?? null}
           onCopied={() => {
-            if (signIn) setSignInCopied(true)
+            if (signIn) {
+              setSignInCopied(true)
+              setWatchFrom(Date.now())
+            }
             track('Agent Setup Copied', {
               what: variantOf(agent, transport).kind === 'json' ? 'config' : 'command',
               placement,
@@ -583,7 +622,7 @@ export function AgentSetup({
           }}
         />
         <div className={`flex flex-col gap-[10px] border-t ${RULE} px-[16px] py-[12px] sm:flex-row sm:items-center sm:justify-between sm:gap-[16px]`}>
-          <NextLine>{variantOf(agent, transport).next}</NextLine>
+          <NextLine>{signIn && agent.id === 'claude-code' ? claudeSignInNext(projectName) : variantOf(agent, transport).next}</NextLine>
           {!signIn && (
             <KitButton
               variant={key ? 'secondary' : 'primary'}
@@ -595,7 +634,7 @@ export function AgentSetup({
             </KitButton>
           )}
         </div>
-        <MidSessionLine projectId={projectId} />
+        <MidSessionLine projectId={projectId} signIn={signIn} />
         {mintError && !signIn && (
           <div className={`border-t ${RULE} px-[16px] py-[10px]`}>
             <RefusedLine>{mintError}</RefusedLine>

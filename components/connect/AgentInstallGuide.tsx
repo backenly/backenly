@@ -40,6 +40,18 @@ export function dashboardOrigin(): string {
 export const remoteUrl = () => `${dashboardOrigin()}/api/mcp`
 
 /**
+ * Whether the browser sign-in can finish from this dashboard. The OAuth server
+ * names one origin for everything (lib/mcp/oauth.ts appOrigin: the build's
+ * NEXT_PUBLIC_APP_URL) and refuses a resource at any other, so a self-host
+ * opened at another address would lead with a sign-in that cannot complete.
+ * There the key forms lead, as before.
+ */
+export function signInWorksHere(): boolean {
+  const oauthOrigin = (process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000').replace(/\/+$/, '')
+  return dashboardOrigin() === oauthOrigin
+}
+
+/**
  * What a session that is already open does until its tools load. Every host
  * loads MCP servers when a session starts, so the conversation that ran the
  * install never sees Backenly's tools; the CLI calls the same tools, with the
@@ -98,7 +110,22 @@ export interface Agent {
 
 /** The forms an agent offers, the one to lead with first. */
 export function transportsOf(agent: Agent): Transport[] {
-  return agent.browser ? ['browser', 'local', 'remote'] : ['local', 'remote']
+  return agent.browser && signInWorksHere() ? ['browser', 'local', 'remote'] : ['local', 'remote']
+}
+
+/**
+ * The line under Claude Code's sign-in command. The consent screen lists the
+ * person's projects with the newest chosen, so it names the one to pick.
+ */
+export function claudeSignInNext(projectName: string | null): ReactNode {
+  return (
+    <>
+      Run it in a terminal, start a new Claude Code session, run <code>/mcp</code>, pick <code>backenly</code> and choose
+      Authenticate. On Backenly, choose {projectName ? <strong className="font-medium text-zinc-200">{projectName}</strong> : 'this project'}{' '}
+      and approve; Read-only access starts checked, so clear it to let Claude Code make changes. No key goes in the command
+      or in Claude Code&apos;s config.
+    </>
+  )
 }
 
 /** One agent's install for a transport, its first form when the agent has none for it. */
@@ -176,13 +203,7 @@ export const AGENTS: Agent[] = [
     // app/mcp/data.ts claude-code-oauth, and client-setup.md.
     browser: {
       kind: 'cli',
-      next: (
-        <>
-          Run it in a terminal, start a new Claude Code session, run <code>/mcp</code>, pick <code>backenly</code> and choose
-          Authenticate. You approve it on Backenly and pick this project there; Read-only access starts checked, so clear it
-          to let Claude Code make changes. No key goes in the command or in Claude Code&apos;s config.
-        </>
-      ),
+      next: claudeSignInNext(null),
       build: () => `claude mcp add --transport http backenly ${remoteUrl()}`,
     },
     local: { kind: 'cli', next: RUN_THEN_NEW_SESSION, build: (p, k) => `claude mcp add backenly -- npx -y @backenly/mcp-server --project ${p} --key ${k}` },
