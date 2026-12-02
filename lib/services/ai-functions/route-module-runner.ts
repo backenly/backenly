@@ -264,8 +264,21 @@ const MAX_TOKEN_CANDIDATES = 32
  * query. The runner's verifyToken and jsonwebtoken.verify accept these and no
  * others, which is what they would have answered with the secret in hand,
  * for every token a request can bring.
+ *
+ * An end user's session (a token that names the project) must also be live:
+ * not signed out and its user not blocked, by the check every data door and
+ * the caller's own database identity use (server/lib/end-user-identity.ts).
+ * A signature alone kept a signed-out or blocked user's token working for a
+ * function that calls verifyToken and then acts as the service role, for up
+ * to the token's seven days (review of #931). A token without a project claim
+ * is read as resolveCallerIdentity reads it: by its signature, as always.
  */
-function projectSignedTokens(headers: Record<string, string>, data: Record<string, unknown>, auth: ProjectFnAuth): string[] {
+async function projectSignedTokens(
+  projectId: string,
+  headers: Record<string, string>,
+  data: Record<string, unknown>,
+  auth: ProjectFnAuth,
+): Promise<string[]> {
   if (!auth.jwtSecret) return []
   const candidates = new Set<string>()
   const offer = (value: unknown) => {
@@ -289,12 +302,19 @@ function projectSignedTokens(headers: Record<string, string>, data: Record<strin
 
   const verified: string[] = []
   for (const token of [...candidates].slice(0, MAX_TOKEN_CANDIDATES)) {
+    let payload: unknown
     try {
-      const payload = realJwt().verify(token, auth.jwtSecret, { algorithms: ['HS256'] })
-      if (payload && typeof payload === 'object') verified.push(token)
+      payload = realJwt().verify(token, auth.jwtSecret, { algorithms: ['HS256'] })
     } catch {
-      // not this project's
+      continue // not this project's
     }
+    if (!payload || typeof payload !== 'object') continue
+    if (typeof (payload as { projectId?: unknown }).projectId === 'string') {
+      // A status that cannot be read is no session either, as for the caller's identity.
+      const endUser = await resolveEndUserFromToken(projectId, token).catch(() => null)
+      if (!endUser || endUser === 'blocked') continue
+    }
+    verified.push(token)
   }
   return verified
 }
@@ -668,7 +688,7 @@ export async function executeRouteModuleFunction(
         headers,
         env: projectEnv,
         testRun,
-        verifiedTokens: projectSignedTokens(headers, data, auth),
+        verifiedTokens: await projectSignedTokens(projectId, headers, data, auth),
         adminKey: presentedAdminKey(headers, auth),
         db: {
           sessionSql: FUNCTION_DB_SESSION_SQL,

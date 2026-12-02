@@ -2326,6 +2326,11 @@ tests/integration/function-redeploy-in-history.spec.ts
 # role, on the project's own login, so a checkout takes stock a shopper may not
 # update and still reaches nothing outside the project. Real policies and role.
 tests/integration/function-trusted-work.spec.ts
+# A function's verifyToken honours sign-out and blocking: a session whose jti
+# was revoked, or whose user is blocked, is null to it, as to every data door;
+# a live session and a token with no project claim read as before. Real
+# database, real end-user sessions and the real runner.
+tests/integration/function-verify-token-honours-sign-out.spec.ts
 
 # A function that imports only @backenly/functions and answers with
 # Response.json deploys through deploy_code and answers at /fn as its caller
