@@ -89,12 +89,28 @@ export function sessionLifetimeDays(chosen: number | null | undefined): number {
   return Math.min(MAX_SESSION_LIFETIME_DAYS, Math.max(MIN_SESSION_LIFETIME_DAYS, Math.floor(chosen)))
 }
 
+/** Schemas this process has seen holding a sessions table, so a sign-in does not ask again. */
+const ensured = new Set<string>()
+
 /**
  * Create the project's sessions table if it is missing. Two sign-ins creating
  * it at the same moment is fine: the loser finds it there.
+ *
+ * Asked before anything is created, and remembered: every sign-in calls this,
+ * and DDL on each one would take locks and wake the schema's event triggers
+ * for nothing.
  */
 export async function ensureSessionsTable(db: WorkspaceRawClient, schemaName: string): Promise<void> {
+  if (ensured.has(schemaName)) return
   const table = qs(schemaName)
+  const [present] = await db.$queryRawUnsafe<Array<{ t: boolean }>>(
+    `SELECT to_regclass($1) IS NOT NULL AS t`,
+    `"${schemaName.replace(/"/g, '""')}"."${SESSIONS_TABLE}"`,
+  )
+  if (present?.t) {
+    ensured.add(schemaName)
+    return
+  }
   try {
     await db.$executeRawUnsafe(`
       CREATE TABLE IF NOT EXISTS ${table} (
@@ -120,6 +136,7 @@ export async function ensureSessionsTable(db: WorkspaceRawClient, schemaName: st
   } catch (e) {
     if (!hasSqlState(e, ['42P07', '23505'])) throw e
   }
+  ensured.add(schemaName)
 }
 
 export interface StartedSession {
@@ -149,20 +166,33 @@ export async function startEndUserSession(input: {
   await ensureSessionsTable(db, schemaName)
   const jti = crypto.randomUUID()
   const days = sessionLifetimeDays(input.lifetimeDays)
-  const [row] = await db.$queryRawUnsafe<Array<{ id: string; auth_time: string | number; not_after: string | number }>>(
-    `INSERT INTO ${qs(schemaName)} (user_id, amr, current_jti, not_after, user_agent, ip)
-     VALUES ($1, jsonb_build_array(jsonb_build_object('method', $2::text, 'timestamp', floor(extract(epoch FROM now()))::bigint)),
-             $3, now() + make_interval(days => $4::int), $5, $6)
-     RETURNING id::text AS id,
-               floor(extract(epoch FROM auth_time))::bigint AS auth_time,
-               floor(extract(epoch FROM not_after))::bigint AS not_after`,
-    String(input.user.id),
-    input.method,
-    jti,
-    days,
-    (input.userAgent ?? null)?.slice(0, 512) ?? null,
-    (input.ip ?? null)?.slice(0, 64) ?? null,
-  )
+  const insert = () =>
+    db.$queryRawUnsafe<Array<{ id: string; auth_time: string | number; not_after: string | number }>>(
+      `INSERT INTO ${qs(schemaName)} (user_id, amr, current_jti, not_after, user_agent, ip)
+       VALUES ($1, jsonb_build_array(jsonb_build_object('method', $2::text, 'timestamp', floor(extract(epoch FROM now()))::bigint)),
+               $3, now() + make_interval(days => $4::int), $5, $6)
+       RETURNING id::text AS id,
+                 floor(extract(epoch FROM auth_time))::bigint AS auth_time,
+                 floor(extract(epoch FROM not_after))::bigint AS not_after`,
+      String(input.user.id),
+      input.method,
+      jti,
+      days,
+      (input.userAgent ?? null)?.slice(0, 512) ?? null,
+      (input.ip ?? null)?.slice(0, 64) ?? null,
+    )
+  let rows: Awaited<ReturnType<typeof insert>>
+  try {
+    rows = await insert()
+  } catch (e) {
+    // The schema was replaced since this process saw its table (a snapshot
+    // restore from before sessions): make it again, once.
+    if (!hasSqlState(e, ['42P01'])) throw e
+    ensured.delete(schemaName)
+    await ensureSessionsTable(db, schemaName)
+    rows = await insert()
+  }
+  const [row] = rows
   const authTime = Number(row.auth_time)
   const claims: SessionClaims = {
     sub: String(input.user.id),
@@ -467,4 +497,5 @@ export async function projectSessionLifetimeDays(projectId: string): Promise<num
 /** Forget every cached session read, so the next check reads the table: for tests and tools that change rows directly. */
 export function clearSessionCache(): void {
   cache.clear()
+  ensured.clear()
 }
