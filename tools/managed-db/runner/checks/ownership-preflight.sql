@@ -16,12 +16,18 @@
 -- catalog before Prisma started, so this asks the catalog first.
 --
 -- It does not parse migrations. It checks the whole class instead: every
--- object Prisma manages in `public` (tables, sequences, views, and user-defined
--- types) must be alterable by current_user, meaning owned by it or by a role
--- whose privileges it inherits, which is PostgreSQL's own ownership test.
--- Pending migrations can only ALTER objects that already exist, and every
--- existing one is in this set, so a clean pass covers any pending migration
--- without reading it.
+-- object a migration may alter or replace in `public` (tables, sequences,
+-- views, user-defined types, and the functions migrations create) must be
+-- alterable by current_user, meaning owned by it or by a role whose privileges
+-- it inherits, which is PostgreSQL's own ownership test. Pending migrations can
+-- only alter objects that already exist, and every existing one is in this
+-- set, so a clean pass covers any pending migration without reading it.
+--
+-- Functions are in the set because a migration may replace one an earlier
+-- migration created: `CREATE OR REPLACE FUNCTION` on an existing function needs
+-- its owner, exactly as `ALTER TYPE` does (42501 "must be owner of function"),
+-- and Prisma writes the same FAILED row when it is refused. The first was
+-- 20261203120000_merge_authorship, which replaces backend_changes_guard.
 --
 -- Excluded, each for a stated reason:
 --   extension members           they follow their extension; RDS owns
@@ -32,6 +38,12 @@
 --                               provisioning, not migrations. It stays with the
 --                               elevated role on purpose (see
 --                               tools/managed-db/sql/app-role-cutover.sql).
+--   backenly_* functions        provisioning, not migrations: scripts/sql,
+--                               scripts/setup-direct-access.sql and
+--                               tools/managed-db/sql create them, several
+--                               SECURITY DEFINER and owned by the elevated role
+--                               on purpose. No migration creates or replaces a
+--                               function with that prefix.
 --   workspace_* schemas         tenant objects with per-project owners; no
 --                               platform migration touches them.
 --
@@ -68,6 +80,14 @@ BEGIN
        AND c.relname <> 'backenly_pgrst_schema_registry'
        AND NOT EXISTS (SELECT 1 FROM pg_depend d
                         WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype IN ('e', 'i'))
+    UNION ALL
+    SELECT 'function', format('%I.%I(%s)', n.nspname, p.proname, pg_get_function_identity_arguments(p.oid)), p.proowner
+      FROM pg_proc p
+      JOIN pg_namespace n ON n.oid = p.pronamespace
+     WHERE n.nspname = 'public'
+       AND p.proname NOT LIKE 'backenly\_%'
+       AND NOT EXISTS (SELECT 1 FROM pg_depend d
+                        WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
      ORDER BY 1, 2
   LOOP
     IF NOT pg_has_role(current_user, r.owner, 'USAGE') THEN

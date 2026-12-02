@@ -759,6 +759,14 @@ tests/integration/selfhost-failed-migration.spec.ts
 # attempt, and the enum repair converges and is idempotent. Real runner
 # entrypoint, real Prisma CLI, real PostgreSQL. Needs CREATE DATABASE/ROLE.
 tests/integration/migration-ownership-recovery.spec.ts
+#
+# The same preflight for functions: a migration that re-issues a function an
+# earlier migration created (CREATE OR REPLACE FUNCTION, as
+# 20261203120000_merge_authorship does for backend_changes_guard) needs its
+# owner. Proves a guard owned by another role refuses the deploy before Prisma
+# writes history, that without the preflight Prisma leaves the failed row, and
+# that provisioning's backenly_ functions never refuse. Needs CREATE DATABASE/ROLE.
+tests/integration/migration-preflight-functions.spec.ts
 
 # ── Regional database initialisation ────────────────────────────────────────
 #
