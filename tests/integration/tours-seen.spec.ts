@@ -9,7 +9,7 @@
 
 import crypto from 'crypto'
 import { prisma } from '@/lib/db/prisma'
-import { isTourId, markTourSeen, readToursSeen } from '@/lib/tours/seen'
+import { INTRODUCTION_SINCE, isTourId, markTourSeen, readToursSeen } from '@/lib/tours/seen'
 
 const RUN = crypto.randomBytes(4).toString('hex')
 const users: string[] = []
@@ -49,6 +49,20 @@ describe('tours seen', () => {
     await markTourSeen(u.id, 'console')
     await prisma.user.delete({ where: { id: u.id } })
     expect(await prisma.userTourSeen.count({ where: { userId: u.id } })).toBe(0)
+  })
+
+  it('reads the first-run question as answered for an account made before the introduction shipped', async () => {
+    const old = await makeUser('existing-account')
+    await prisma.user.update({ where: { id: old.id }, data: { createdAt: new Date(INTRODUCTION_SINCE.getTime() - 24 * 60 * 60 * 1000) } })
+    expect(await readToursSeen(old.id)).toEqual({ available: true, seen: ['start-choice'] })
+    // Marking it for real changes nothing and never doubles it.
+    await markTourSeen(old.id, 'start-choice')
+    expect(await readToursSeen(old.id)).toEqual({ available: true, seen: ['start-choice'] })
+  })
+
+  it('leaves the first-run question open for an account made after it shipped', async () => {
+    const fresh = await makeUser('new-account')
+    expect((await readToursSeen(fresh.id)).seen).not.toContain('start-choice')
   })
 
   it('only accepts tours the console knows', () => {
