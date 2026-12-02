@@ -22,7 +22,8 @@
  *       MERGE_STALE, as does an approval pinned to statements alone;
  *   (e) on a protected production an agent's set_rls and deploy_code without
  *       a branchId change nothing until a person approves the exact call, and
- *       then run exactly it; a create waits too;
+ *       then run exactly it; a create waits too, and a branchId on a call
+ *       with no branch form does not carry it past the wait;
  *   (f) an unprotected production runs them at once, as before;
  *   and a merge that stops at a staged function says what reached production,
  *   restores the rest to the checkpoint (policies included), and deploys no
@@ -628,6 +629,20 @@ describe('(e) on a protected production, an agent\'s change without a branch', (
     expect(request.tool).toBe('generate_function')
     expect(request.message).toContain('The code is not written yet')
     expect(await prisma.aiFunction.count({ where: { projectId, name: { in: ['welcome-mail', 'welcome_mail'] } } })).toBe(0)
+  }, 60_000)
+
+  it('a branchId on a call with no branch form stages nothing, so the call still waits', async () => {
+    // generate_function takes no branchId (the MCP door refuses one), but a
+    // model can send any argument: it must not carry the call past the gate.
+    const r = await dispatchTool(
+      'generate_function',
+      { name: 'sneaky-greet', description: 'Send a welcome email to each new end user', trigger: 'on_signup', branchId: 'any-branch' },
+      { projectId, userId: ownerId, agentSurface: true, createdThisTurn: new Set<string>() },
+    )
+    expect(r).toMatchObject({ ok: true, code: 'AWAITING_APPROVAL', needsUser: true })
+    const request = await prisma.agentApprovalRequest.findUniqueOrThrow({ where: { id: (r.data as any).approval.id } })
+    expect(request.tool).toBe('generate_function')
+    expect(await prisma.aiFunction.count({ where: { projectId, name: { in: ['sneaky-greet', 'sneaky_greet'] } } })).toBe(0)
   }, 60_000)
 
   it('a person in the dashboard is not held', async () => {

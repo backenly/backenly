@@ -30,6 +30,8 @@ it('reads a protected production\'s held access rules and function code as the s
   expect(approvalTitle('deploy_function_code', 'Deploy function notify-owner to production')).toBe('Deploy function notify-owner to production')
   expect(approvalTitle('generate_function', 'Create function greet in production (on_signup), its code written by Backenly\'s model'))
     .toBe('Create function greet in production (on_signup), its code written by Backenly\'s model')
+  expect(approvalTitle('create_cron_job', 'Schedule a job in production (every day at 4am), its code written by Backenly\'s model'))
+    .toBe('Schedule a job in production (every day at 4am), its code written by Backenly\'s model')
 })
 
 it('names the tool only for a call it has no verb for', () => {
