@@ -318,12 +318,17 @@ export function needsApproval(target: string): boolean {
  * needsApproval for one call, asked by both doors (the MCP tool route and the
  * brain's gate). Deleting a function nothing calls, one switched off or not
  * run in 7 days, runs at once: History keeps its code, and restoring the
- * change brings it back (lib/services/ai-functions/delete-rule.ts). Every
- * other call answers as needsApproval does.
+ * change brings it back (lib/services/ai-functions/delete-rule.ts). On a
+ * protected production it waits for a person all the same: nothing an agent
+ * does alone changes the code production runs there, and a function idle for
+ * a week (a monthly job, a rarely fired row trigger) is still production's
+ * (lib/branches/protection.ts). Every other call answers as needsApproval does.
  */
 export async function approvalNeededFor(target: string, args: Record<string, unknown>, projectId: string): Promise<boolean> {
   if (!needsApproval(target)) return false
   if (target === 'delete_ai_function') {
+    const { isProductionProtected } = await import('@/lib/branches/protection')
+    if (await isProductionProtected(projectId)) return true
     const { deleteWaitsForPerson } = await import('@/lib/services/ai-functions/delete-rule')
     return deleteWaitsForPerson(projectId, args)
   }

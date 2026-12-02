@@ -5398,7 +5398,26 @@ async function executeGenerateAPI(
       message: 'Table name is required',
     }
   }
-  
+
+  // A call a person approved from a card listing the endpoints it writes
+  // (lib/branches/live-change-request.ts) carries them, by name and code
+  // sha256. When the generator would now write anything else, the code is not
+  // what the person read, so nothing is registered.
+  if (Array.isArray(params.approvedEndpoints)) {
+    const { endpointPins, planDomainEndpoints } = await import('@/lib/services/domain-endpoints')
+    const now = endpointPins(await planDomainEndpoints(projectId, tableName))
+    if (now.join('\n') !== (params.approvedEndpoints as unknown[]).map(String).sort().join('\n')) {
+      return {
+        success: false,
+        message:
+          `No endpoint was registered for "${tableName}": the code Backenly would generate for it now is not what was ` +
+          `approved, because the project changed since. Ask for it again so a person reads what it would register now.`,
+        error: 'Generated endpoints changed since approval',
+        code: 'ENDPOINTS_CHANGED_SINCE_APPROVAL',
+      }
+    }
+  }
+
   try {
     const { prisma } = await import('@/lib/db')
 

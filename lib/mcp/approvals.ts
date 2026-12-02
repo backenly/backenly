@@ -641,13 +641,23 @@ export async function listApprovals(projectId: string) {
 }
 
 /**
- * The code a pending request deploys: a parked deploy_code's own code, or the
- * functions a merge's approval pins (each staged step whose digest it lists).
- * Read from the exact call, never from the card's words.
+ * The code a pending request deploys: a parked deploy_code's own code, the
+ * functions a merge's approval pins (each staged step whose digest it lists),
+ * or the endpoints a parked generate_api registers (generated again, and only
+ * those whose code is the code its card pins). Read from the exact call, never
+ * from the card's words.
  */
-async function functionCodeOf(r: { tool: string; toolArgs: unknown }): Promise<Array<{ name: string; sha256: string; code: string }>> {
-  if (r.tool !== 'deploy_function_code' && r.tool !== 'merge_branch') return []
+async function functionCodeOf(r: { projectId: string; tool: string; toolArgs: unknown }): Promise<Array<{ name: string; sha256: string; code: string }>> {
+  if (r.tool !== 'deploy_function_code' && r.tool !== 'merge_branch' && r.tool !== 'generate_api') return []
   const args = (r.toolArgs ?? {}) as Record<string, unknown>
+  if (r.tool === 'generate_api') {
+    if (typeof args.tableName !== 'string' || !Array.isArray(args.approvedEndpoints)) return []
+    const pinned = new Set((args.approvedEndpoints as unknown[]).map(String))
+    const { planDomainEndpoints } = await import('@/lib/services/domain-endpoints')
+    return (await planDomainEndpoints(r.projectId, args.tableName))
+      .filter((p) => pinned.has(`${p.name}:${p.sha256}`))
+      .map((p) => ({ name: p.name, sha256: p.sha256, code: p.code }))
+  }
   const { codeDigest, stepDigest } = await import('@/lib/branches/staged-steps')
   if (r.tool === 'deploy_function_code' && typeof args.code === 'string') {
     return [{ name: String(args.name ?? ''), sha256: codeDigest(args.code), code: args.code }]

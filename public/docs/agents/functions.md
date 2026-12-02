@@ -20,7 +20,7 @@ Call as `functions { action: "<action>", … }`.
 | `get` | one function in full: its code, trigger, endpoint, state and last error | nothing | yes | no |
 | `invoke` | run it once now and get its answer, return value and log lines; a failure is reported, never auto-repaired | nothing | no | no |
 | `logs` | recent runs from every trigger, with errors and ctx.log lines | nothing | yes | no |
-| `set_active` | turn a function on or off | `active` | no | no |
+| `set_active` | turn a function on or off | `active` | no | waits for a human on a protected production |
 | `delete` | remove a function | nothing | no | waits for a human |
 | `schedule` | a job on a schedule ("every 15 minutes" or 5-field cron), its code written from your description by Backenly's model | `description`, `schedule` | no | waits for a human on a protected production |
 | `list_schedules` | every scheduled job | nothing | yes | no |
@@ -95,7 +95,7 @@ With `branchId`, `deploy_code` runs the same checks, looks for a row trigger's `
 
 ### On a protected production
 
-On a project whose production is protected (the default for new Backenly Cloud projects), a `deploy_code` without a `branchId` does not deploy: it is checked as above, then waits for a person with its exact arguments (`status: "awaiting_approval"`, with an approval id to poll with `check_approval`), and approving deploys exactly the code you sent. A `create` or a `schedule` waits the same way before Backenly's model writes anything; approving it has the model write the code then. A person deploying from the dashboard is not held.
+On a project whose production is protected (the default for new Backenly Cloud projects), a `deploy_code` without a `branchId` does not deploy: it is checked as above, then waits for a person with its exact arguments (`status: "awaiting_approval"`, with an approval id to poll with `check_approval`), and approving deploys exactly the code you sent. If production's function of that name runs other code by then, nothing is deployed and the request fails (`PRODUCTION_CHANGED`): ask again. A `create` or a `schedule` waits the same way before Backenly's model writes anything, its card showing your whole description; approving it has the model write the code then. `set_active` waits too, and `delete` always does there, however long the function has been idle. A person deploying from the dashboard is not held.
 
 ## Running and reading runs
 

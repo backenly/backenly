@@ -12,6 +12,7 @@
  * that restore puts them back (lib/changes/recovery.ts).
  */
 
+import { createHash } from 'crypto'
 import type { Prisma } from '@prisma/client'
 import { prisma } from '@/lib/db/prisma'
 import { generateDomainEndpoints, type GeneratedEndpoint } from '@/lib/ai/build-runtime/domain-business-logic'
@@ -62,31 +63,120 @@ export function isGeneratedEndpoint(
   return routes.get(fn.name)?.has(fn.triggerTable) ?? false
 }
 
-/** Register the table's generated endpoints, rewriting the ones that exist, as GENERATE_API always has. */
+/**
+ * What registering a table's generated endpoints does to each, as GENERATE_API
+ * would do it now, without doing it:
+ *   create   no function has the name: it is created, on;
+ *   refresh  Backenly's own generated endpoint, whose code is rewritten (it
+ *            stays on or off as it is);
+ *   same     Backenly's own, already this code: nothing changes;
+ *   taken    a function the project made itself has the name (code an agent
+ *            deployed, or another trigger or route): it keeps its code.
+ */
+export interface PlannedEndpoint {
+  name: string
+  method: string
+  route: string
+  description: string
+  code: string
+  sha256: string
+  bytes: number
+  effect: 'create' | 'refresh' | 'same' | 'taken'
+}
+
+function codeSha(code: string): string {
+  return createHash('sha256').update(code, 'utf8').digest('hex')
+}
+
+/** Whether an existing function is the endpoint the generator registered under this name and route. */
+function isOwnGenerated(fn: { codeOrigin: string | null; triggerType: string | null; triggerTable: string | null }, route: string): boolean {
+  return fn.codeOrigin !== 'agent' && fn.triggerType === 'manual' && fn.triggerTable === route
+}
+
+/** What GENERATE_API registers for a table now (PlannedEndpoint), from the platform's table registry. */
+export async function planDomainEndpoints(projectId: string, tableName: string, allTables?: string[]): Promise<PlannedEndpoint[]> {
+  const tables = allTables ?? (await prisma.table.findMany({ where: { projectId }, select: { name: true } })).map((t) => t.name)
+  const endpoints = generateDomainEndpoints(tableName, projectId, tables)
+  if (endpoints.length === 0) return []
+  const existing = await prisma.aiFunction.findMany({
+    where: { projectId, name: { in: endpoints.map((ep) => ep.name) } },
+    select: { name: true, codeOrigin: true, triggerType: true, triggerTable: true, generatedCode: true },
+  })
+  const byName = new Map(existing.map((f) => [f.name, f]))
+  return endpoints.map((ep) => {
+    const route = routeOf(projectId, ep)
+    const fn = byName.get(ep.name)
+    const effect: PlannedEndpoint['effect'] = !fn
+      ? 'create'
+      : !isOwnGenerated(fn, route)
+        ? 'taken'
+        : fn.generatedCode === ep.code ? 'same' : 'refresh'
+    return {
+      name: ep.name,
+      method: ep.method,
+      route,
+      description: ep.description,
+      code: ep.code,
+      sha256: codeSha(ep.code),
+      bytes: Buffer.byteLength(ep.code, 'utf8'),
+      effect,
+    }
+  })
+}
+
+/** The endpoints a plan creates or rewrites, as an approval of them is pinned: name and code sha256, sorted. */
+export function endpointPins(planned: PlannedEndpoint[]): string[] {
+  return planned.filter((p) => p.effect === 'create' || p.effect === 'refresh').map((p) => `${p.name}:${p.sha256}`).sort()
+}
+
+/**
+ * Register the table's generated endpoints: create the ones that are not
+ * there, and rewrite the code of the ones that are Backenly's own. A function
+ * of the project's own that has one of their names (code an agent deployed,
+ * another trigger or route) keeps its code, its trigger and whether it is on;
+ * it used to be overwritten and switched on, so generate_api on a users table
+ * replaced an agent's auth-reset-password, and turned back on a function a
+ * person had switched off. A generated endpoint a person switched off stays
+ * off. Returns the endpoints that are the generator's after it.
+ */
 export async function registerDomainEndpoints(
   projectId: string,
   tableName: string,
   allTables: string[],
 ): Promise<GeneratedEndpoint[]> {
   const endpoints = generateDomainEndpoints(tableName, projectId, allTables)
+  const registered: GeneratedEndpoint[] = []
   for (const ep of endpoints) {
     try {
-      const data = {
-        description: ep.description,
-        generatedCode: ep.code,
-        triggerType: 'manual',
-        triggerTable: routeOf(projectId, ep),
-        status: 'active',
-      }
-      const existing = await prisma.aiFunction.findFirst({ where: { projectId, name: ep.name }, select: { id: true } })
+      const route = routeOf(projectId, ep)
+      const existing = await prisma.aiFunction.findFirst({
+        where: { projectId, name: ep.name },
+        select: { id: true, codeOrigin: true, triggerType: true, triggerTable: true },
+      })
+      if (existing && !isOwnGenerated(existing, route)) continue
       // history: a table's generated endpoints follow the table (lib/changes/recovery.ts generatedEndpointsFollow)
-      if (existing) await prisma.aiFunction.update({ where: { id: existing.id }, data })
-      else await prisma.aiFunction.create({ data: { projectId, name: ep.name, ...data } })
+      if (existing) {
+        await prisma.aiFunction.update({ where: { id: existing.id }, data: { description: ep.description, generatedCode: ep.code } })
+      } else {
+        // history: a table's generated endpoints follow the table (lib/changes/recovery.ts generatedEndpointsFollow)
+        await prisma.aiFunction.create({
+          data: {
+            projectId,
+            name: ep.name,
+            description: ep.description,
+            generatedCode: ep.code,
+            triggerType: 'manual',
+            triggerTable: route,
+            status: 'active',
+          },
+        })
+      }
+      registered.push(ep)
     } catch (err: any) {
       console.warn(`[DomainEndpoints] Could not register "${ep.name}":`, err?.message ?? err)
     }
   }
-  return endpoints
+  return registered
 }
 
 /** A generated endpoint as it was when a restore removed it, enough to put back exactly that row. */
