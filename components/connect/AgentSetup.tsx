@@ -106,7 +106,8 @@ export async function testAgentKey(rawKey: string): Promise<TestResult> {
     const res = await fetch('/api/mcp/health', { headers: { 'x-api-key': rawKey } })
     const data = await readBody(res)
     if (!res.ok || !data) return { ok: false, message: data?.error || `The key was refused (HTTP ${res.status}).` }
-    return { ok: true, message: `Connected. ${data.toolCount} tools on ${data.project?.name ?? data.projectId}.` }
+    // The key works; the agent itself has not called yet (the test is not its call).
+    return { ok: true, message: `The key works: ${data.toolCount} tools on ${data.project?.name ?? data.projectId}.` }
   } catch {
     return { ok: false, message: 'Could not reach Backenly. Check your connection and try again.' }
   }
@@ -156,7 +157,8 @@ function AgentPicker({ value, onChange }: { value: string; onChange: (id: string
   return (
     <>
       <div className="flex min-w-0 flex-1 items-center gap-[8px] pl-[14px] sm:hidden">
-        <AgentMark id={value} size={15} />
+        {/* Under 360px the name needs the mark's room ("Claude Cod"). */}
+        <AgentMark id={value} size={15} className="max-[359px]:hidden" />
         <KitSelect variant="quiet" aria-label="Coding agent" value={value} onChange={(e) => onChange(e.target.value)} wrapperClassName="min-w-0">
           {AGENTS.map((a) => (
             <option key={a.id} value={a.id}>
@@ -340,9 +342,10 @@ function KeyStatus({
   test,
   onTest,
   followAgent = true,
+  waitLine,
 }: {
   projectId: string
-  rawKey: string
+  rawKey: string | null
   test: TestState
   onTest: () => void
   /**
@@ -350,9 +353,16 @@ function KeyStatus({
    * already connected (Add agent), that would describe the old key, not this one.
    */
   followAgent?: boolean
+  /**
+   * The wait in the page's own words (Overview's first build: whose call it
+   * waits for, when it last checked, Check again). It replaces "Waiting for
+   * the first call" and "Connected", and stays under a passed test: a test is
+   * not the agent's call.
+   */
+  waitLine?: ReactNode
 }) {
   const agent = useAgentConnection(projectId)
-  let line: ReactNode
+  let line: ReactNode = null
   if (test.phase === 'done' && !test.ok) {
     line = (
       <>
@@ -367,6 +377,8 @@ function KeyStatus({
         <span className="min-w-0 text-zinc-200">{test.message}</span>
       </>
     )
+  } else if (waitLine) {
+    line = null
   } else if (!followAgent) {
     line = (
       <>
@@ -397,12 +409,17 @@ function KeyStatus({
       </>
     )
   }
+  const canTest = rawKey !== null && !(test.phase === 'done' && test.ok)
   return (
     <div className={`flex flex-wrap items-center justify-between gap-x-[16px] gap-y-[8px] border-t ${RULE} px-[16px] py-[10px]`}>
-      <p role="status" aria-live="polite" className="flex min-w-0 flex-1 items-center gap-[8px] text-[13px] leading-[20px]">
-        {line}
-      </p>
-      {!(test.phase === 'done' && test.ok) && (
+      <div className="min-w-0 flex-1 space-y-[6px]">
+        {/* Rendered empty first, so a test's result is announced when it lands. */}
+        <p role="status" aria-live="polite" className={`flex min-w-0 items-center gap-[8px] text-[13px] leading-[20px] ${line ? '' : 'sr-only'}`}>
+          {line}
+        </p>
+        {waitLine}
+      </div>
+      {canTest && rawKey && (
         <KitButton size="sm" onClick={onTest} loading={test.phase === 'testing'} aria-label={`Test connection with ${rawKey.slice(0, 16)}…`}>
           Test connection
         </KitButton>
@@ -475,6 +492,9 @@ export function AgentSetup({
   onKeyCreated,
   onTested,
   onConnected,
+  onSignInCopied,
+  waitLine,
+  earlierKey = null,
   className = '',
 }: {
   projectId: string
@@ -488,6 +508,24 @@ export function AgentSetup({
   onTested?: () => void
   /** When the agent first connects while the panel is open: a sign-in made its own row, which a keys list fetches. */
   onConnected?: () => void
+  /**
+   * When a sign-in command is copied, with the agent's name: there is no key,
+   * so a page that watches for the first call itself (Overview's first build)
+   * starts its watch here, as it does on a new key.
+   */
+  onSignInCopied?: (agentName: string) => void
+  /**
+   * The page watches for the agent's first call itself and says so in its own
+   * words (Overview's first build). The panel then neither asks the server on
+   * its own timer nor says "Waiting for the first call" or "Connected", for a
+   * key or a sign-in.
+   */
+  waitLine?: ReactNode
+  /**
+   * A key made for this project on an earlier visit and never used. It was
+   * shown once, so the panel says when it was made and offers a new one.
+   */
+  earlierKey?: { label: string; createdAt: string } | null
   className?: string
 }) {
   const agentConnection = useAgentConnection(projectId)
@@ -543,9 +581,10 @@ export function AgentSetup({
   }
 
   // The live switch: once a key exists, or a sign-in command was copied, watch for the agent's first call,
-  // for WATCH_FOR_MS from the latest of them.
+  // for WATCH_FOR_MS from the latest of them (unless the page watches itself, on its own schedule).
+  const pageWatches = waitLine !== undefined
   useEffect(() => {
-    if (watchFrom === null || agentConnection.connected) return
+    if (pageWatches || watchFrom === null || agentConnection.connected) return
     const timer = setInterval(() => {
       if (Date.now() - watchFrom > WATCH_FOR_MS) {
         clearInterval(timer)
@@ -554,7 +593,7 @@ export function AgentSetup({
       if (!document.hidden) void refreshAgentConnection(projectId)
     }, WATCH_EVERY_MS)
     return () => clearInterval(timer)
-  }, [watchFrom, agentConnection.connected, projectId])
+  }, [pageWatches, watchFrom, agentConnection.connected, projectId])
 
   async function generate() {
     setMinting(true)
@@ -611,6 +650,7 @@ export function AgentSetup({
             if (signIn) {
               setSignInCopied(true)
               setWatchFrom(Date.now())
+              onSignInCopied?.(keyLabelFor(agent))
             }
             track('Agent Setup Copied', {
               what: variantOf(agent, transport).kind === 'json' ? 'config' : 'command',
@@ -621,16 +661,25 @@ export function AgentSetup({
             })
           }}
         />
+        {key && !signIn && (
+          // The key is in the command above, once: say so where it is shown.
+          <div className={`animate-fade-in border-t ${RULE} px-[16px] py-[10px] [animation-delay:80ms] [animation-fill-mode:both]`}>
+            <p className="text-[13px] font-medium leading-[20px] text-zinc-100">Copy it now. It won’t be shown again.</p>
+            <NextLine>
+              Using <code>npx @backenly/mcp-server init</code>? Paste this key when it asks.
+            </NextLine>
+          </div>
+        )}
         <div className={`flex flex-col gap-[10px] border-t ${RULE} px-[16px] py-[12px] sm:flex-row sm:items-center sm:justify-between sm:gap-[16px]`}>
           <NextLine>{signIn && agent.id === 'claude-code' ? claudeSignInNext(projectName) : variantOf(agent, transport).next}</NextLine>
           {!signIn && (
             <KitButton
-              variant={key ? 'secondary' : 'primary'}
+              variant={key || earlierKey ? 'secondary' : 'primary'}
               loading={minting}
               onClick={generate}
               className="self-start sm:self-auto"
             >
-              {key ? 'New key' : 'Generate key'}
+              {key || earlierKey ? 'New key' : 'Generate key'}
             </KitButton>
           )}
         </div>
@@ -641,10 +690,19 @@ export function AgentSetup({
           </div>
         )}
         {signIn ? (
-          signInCopied && <SignInStatus projectId={projectId} />
-        ) : (
-          key && <KeyStatus projectId={projectId} rawKey={key.rawKey} test={test} onTest={runTest} />
-        )}
+          // A sign-in has no key to test. Where the page watches (Overview's first build) its own line says what it waits for.
+          signInCopied &&
+          (pageWatches ? <div className={`border-t ${RULE} px-[16px] py-[10px]`}>{waitLine}</div> : <SignInStatus projectId={projectId} />)
+        ) : key ? (
+          <KeyStatus projectId={projectId} rawKey={key.rawKey} test={test} onTest={runTest} waitLine={waitLine} />
+        ) : earlierKey ? (
+          <div className={`space-y-[6px] border-t ${RULE} px-[16px] py-[10px]`}>
+            <p className="text-[13px] leading-[20px] text-zinc-300">
+              A key for {earlierKey.label} was made <Time iso={earlierKey.createdAt} />. It was shown once. If you didn’t copy it, make a new one.
+            </p>
+            {waitLine}
+          </div>
+        ) : null}
       </div>
       <SetupFootnote className="mt-[10px]" />
     </div>

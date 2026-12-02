@@ -11,7 +11,9 @@
  * "managed": Backenly's model, as for every project by default. Switching back
  * to it grants the REST API's roles every table again at once, so it needs
  * `confirm: true`: a table a migration closed with grants alone, and left
- * without row-level security, becomes readable with the publishable key.
+ * without row-level security, becomes readable with the publishable key. So
+ * does writing managed to a database that still says customer while the
+ * project's row already says managed.
  *
  * ADMIN to change: the setting decides who may write the project's security.
  * Any member may read it.
@@ -45,7 +47,13 @@ export async function PUT(request: NextRequest) {
       return NextResponse.json({ error: 'mode must be "managed" or "customer"' }, { status: 400 })
     }
     const current = await getSecurityMode(validated.projectId)
-    if (mode === 'managed' && current === 'customer' && body?.confirm !== true) {
+    // Asked too when the row already says managed but the database still says
+    // customer (a switch that failed half way, a restore): writing managed
+    // there grants every table just the same.
+    const grantsEveryTable =
+      mode === 'managed' &&
+      (current === 'customer' || (await securityModeMirrorAgrees(validated.projectId)) === false)
+    if (grantsEveryTable && body?.confirm !== true) {
       return NextResponse.json(
         {
           error:

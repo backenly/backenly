@@ -23,7 +23,6 @@ import { startSessionFor } from '@/lib/auth/end-user-session'
 import { mainAuthEnvironment } from '@/lib/branches/auth-environment'
 import { clientIpFromNodeRequest } from '@/lib/security/client-ip'
 import { SIGNUP_CLOSED_CODE, SIGNUP_CLOSED_MESSAGE, signUpsAllowed } from '@/lib/services/end-user-signup-policy'
-import { endUserExists } from '@/lib/services/end-user-auth-flows'
 
 /**
  * END-USER OAUTH RUNTIME (Express)
@@ -348,7 +347,22 @@ async function fetchProviderUser(provider: string, accessToken: string): Promise
  */
 async function oauthIdentityHasAccount(projectId: string, user: ProviderUser): Promise<boolean> {
   const schemaName = `workspace_${projectId}`
-  if (user.email && (await endUserExists(projectId, schemaName, user.email))) return true
+  // The address in any case: a team that created "ana@example.com" is not
+  // refused because the provider spells it "Ana@Example.com".
+  if (user.email) {
+    try {
+      const byEmail = await executeWithUserContext<{ found: number }>(
+        projectId,
+        '',
+        true,
+        `SELECT 1 AS found FROM "${schemaName}"."users" WHERE LOWER(email) = LOWER($1) LIMIT 1`,
+        [user.email],
+      )
+      if (byEmail.length > 0) return true
+    } catch {
+      /* no users table: no account by that address */
+    }
+  }
   try {
     const rows = await executeWithUserContext<{ found: number }>(
       projectId,
@@ -498,8 +512,10 @@ async function handleOAuthCallback(req: Request, res: Response) {
       return jsonError(res, 401, `Failed to exchange OAuth code: ${tokenData.error || 'unknown error'}`, 'UNAUTHORIZED')
     }
 
-    // 2. Fetch the provider profile.
+    // 2. Fetch the provider profile. The address as every other sign-in keeps
+    // it: trimmed and in lower case.
     const providerUser = await fetchProviderUser(provider, tokenData.access_token)
+    if (typeof providerUser.email === 'string') providerUser.email = providerUser.email.trim().toLowerCase()
 
     // The addresses of Backenly's own check accounts are signed up by its
     // signed probe only, which never signs in with a provider
@@ -541,7 +557,7 @@ async function handleOAuthCallback(req: Request, res: Response) {
       projectId,
       '',
       true,
-      `SELECT id, email, name${schema.hasIsBlocked ? ', is_blocked' : ''} FROM "${schemaName}"."users" WHERE oauth_id = $1 OR email = $2 LIMIT 1`,
+      `SELECT id, email, name${schema.hasIsBlocked ? ', is_blocked' : ''} FROM "${schemaName}"."users" WHERE oauth_id = $1 OR LOWER(email) = LOWER($2) LIMIT 1`,
       [providerUser.id, providerUser.email],
     )
 
