@@ -2190,12 +2190,16 @@ async function tableExistencePreflight(
   return null
 }
 
-/** The calls that set a security rule. Both install it on production's tables. */
+/**
+ * The calls that set a security rule. Without a branchId both install it on
+ * production's tables; with one, set_rls stages it on that branch instead
+ * (stageOnBranchInstead), and this preflight never sees it.
+ */
 const RULE_TOOLS: ReadonlySet<string> = new Set(['set_rls', 'add_rls'])
 
 /**
  * Refuse a rule whose table, or a table its EXISTS reads, production does not
- * have: naming the open branch that has it, and the calls that get the rule on
+ * have: naming the open branch that has it, and how the rule gets on
  * (lib/branches/unmerged-tables.ts), or, where no branch has the table either,
  * as a table that does not exist, as the other schema calls say it. Null when
  * every table is on production, or when the catalog could not be read: then
@@ -2407,8 +2411,9 @@ async function buildOnBranch(name: string, args: Record<string, unknown>, ctx: T
  * events name the branch, so nothing reads it as a change to production.
  */
 async function stageOnBranchInstead(name: string, args: Record<string, unknown>, ctx: ToolDispatchContext, title: string): Promise<ToolResult | null> {
-  const { STAGED_TOOLS, branchIdOf, stageOnBranch } = await import('@/lib/branches/staged-steps')
-  if (!(name in STAGED_TOOLS)) return null
+  const { stepKindOf, branchIdOf, stageOnBranch } = await import('@/lib/branches/staged-steps')
+  const kind = stepKindOf(name)
+  if (!kind) return null
   const branchId = branchIdOf(args)
   let stage: (() => Promise<ToolResult>) | null = null
   let where = 'a preview branch'
@@ -2416,7 +2421,7 @@ async function stageOnBranchInstead(name: string, args: Record<string, unknown>,
     const { currentAttribution } = await import('@/lib/changes/attribution')
     const who = { userId: ctx.userId ?? '', apiKeyId: ctx.apiKeyId ?? currentAttribution()?.apiKeyId ?? null }
     stage = () => stageOnBranch(ctx.projectId, branchId, name, args, who)
-  } else if (ctx.agentSurface && ctx.buildBranch && STAGED_TOOLS[name] === 'rls') {
+  } else if (ctx.agentSurface && ctx.buildBranch && kind === 'rls') {
     const { isProductionProtected } = await import('@/lib/branches/protection')
     if (!(await isProductionProtected(ctx.projectId))) return null
     const branch = ctx.buildBranch
@@ -2478,6 +2483,18 @@ export async function dispatchTool(
   const staged = await stageOnBranchInstead(name, args, ctx, title)
   if (staged) return staged
 
+  // ── A rule without a branch goes on production's tables ───────────────────
+  // set_rls and add_rls sent without a branchId install on production. Asked
+  // for a table only an open branch has (or an EXISTS reading one), the rule
+  // was refused "not a table in this project. Tables available: ." (production
+  // QA, 2026-11-30). Refused here instead, before any change opens and before
+  // a protected production puts it to a person, naming the branch, and the
+  // set_rls with its branchId that stages the rule there for the merge.
+  if (RULE_TOOLS.has(name)) {
+    const refusal = await ruleTablesPreflight(name, args, ctx.projectId)
+    if (refusal) return refusal
+  }
+
   // ── Protected production: an agent changes the schema on a branch ─────────
   if (ctx.agentSurface) {
     const { GATED_SCHEMA_TOOLS, isProductionProtected, branchRequired, liveChangeWaits } = await import('@/lib/branches/protection')
@@ -2493,16 +2510,17 @@ export async function dispatchTool(
     if (await liveChangeWaits(name, args, ctx)) return await parkLiveChangeCall(name, args, ctx, title)
     // A step on a table only the turn's branch has cannot run on production
     // before the merge brings the table there: it is saved to run after it.
-    // So is a rule whose EXISTS reads such a table, even when the table it
-    // secures is on production already.
+    // Row security is not among them (AFTER_MERGE_TOOLS): it was staged on the
+    // turn's branch above, where a table its EXISTS reads is as well, and it
+    // rides the merge itself.
     if (ctx.buildBranch && typeof args.tableName === 'string' && args.tableName) {
       const { AFTER_MERGE_TOOLS } = await import('@/lib/branches/build-branch')
-      if (AFTER_MERGE_TOOLS.has(name) && (await isProductionProtected(ctx.projectId))) {
-        const { tablesReadByExists, rulePredicates } = await import('@/lib/branches/unmerged-tables')
-        const needed = [args.tableName, ...(RULE_TOOLS.has(name) ? tablesReadByExists(rulePredicates(args)) : [])]
-        for (const table of needed) {
-          if (await ctx.buildBranch.onlyOnBranch(table)) return ctx.buildBranch.defer({ label: title, tool: name, args })
-        }
+      if (
+        AFTER_MERGE_TOOLS.has(name) &&
+        (await isProductionProtected(ctx.projectId)) &&
+        (await ctx.buildBranch.onlyOnBranch(args.tableName))
+      ) {
+        return ctx.buildBranch.defer({ label: title, tool: name, args })
       }
     }
   }
@@ -2518,17 +2536,6 @@ export async function dispatchTool(
   // keep their idempotent create.
   if (name === 'create_table' || NEEDS_EXISTING_TABLE.has(name)) {
     const refusal = await tableExistencePreflight(name, args, ctx.projectId)
-    if (refusal) return refusal
-  }
-
-  // ── A rule goes on production's tables ────────────────────────────────────
-  // set_rls and add_rls install on production, and a merge carries a branch's
-  // migrations, not its rules. Asked for a table only an open branch has (or an
-  // EXISTS reading one), the rule was refused "not a table in this project.
-  // Tables available: ." (production QA, 2026-11-30). Refused here instead,
-  // before any change opens, naming the branch and the calls that get it on.
-  if (RULE_TOOLS.has(name)) {
-    const refusal = await ruleTablesPreflight(name, args, ctx.projectId)
     if (refusal) return refusal
   }
 
@@ -2607,7 +2614,7 @@ export async function dispatchTool(
         '',
         '## 2. Build',
         '- **Building an app?** Design its whole data model before writing any of it: every table its features need, with foreign keys, CHECKs and indexes. Send it as ONE `apply_migration`, parents first; it lands as one governed, verified, reversible change, with REST and row-level security on every table. Then `storage { action: "create_bucket" }` for each kind of upload, with `uploads: "signed_in"` where the app\'s users upload (profile photos, attachments), `auth { action: "enable" }`, and realtime on the tables that update live. A table at a time, or the app described to `backend_chat`, takes many more calls to reach the same backend.',
-        '- On a project whose production is protected, `apply_migration` without a `branchId` is refused with BRANCH_REQUIRED: build the schema on a branch (below) and merge it. `set_rls` and `functions { action: "deploy_code" }` take a `branchId` too, and ride the same merge; without one, they and `functions { action: "create" }` wait for a person (`status: "awaiting_approval"`) instead of changing production. `backend_chat` builds on a branch of its own.',
+        '- On a project whose production is protected, `apply_migration` without a `branchId` is refused with BRANCH_REQUIRED: build the schema on a branch (below) and merge it. `set_rls` and `functions { action: "deploy_code" }` take a `branchId` too, and ride the same merge; without one, they, `functions { action: "create" }` and `functions { action: "schedule" }` wait for a person (`status: "awaiting_approval"`) instead of changing production. `backend_chat` builds on a branch of its own.',
         '- `apply_migration { sql }` for schema. Ordinary PostgreSQL DDL: CREATE TABLE, ALTER TABLE ADD COLUMN / RENAME COLUMN / ADD CONSTRAINT, CREATE INDEX, and CREATE EXTENSION for an extension on Backenly\'s allowlist, such as pg_trgm for fast ILIKE and similarity search or citext (`read_backend_state { section: "schema" }` lists them). An extension is installed for the whole database, so every project on it can use it, and it is never removed. Multiple statements, semicolon-separated. Your DDL is applied AS WRITTEN — declared NOT NULL, DEFAULT and nullability are honoured exactly. Every table also gets `id`, `"createdAt"`, `"updatedAt"` (camelCase) and `"deleted_at"`; a declared `id`, `created_at` or `updated_at` is skipped in their favour and reported, so order by `"createdAt"`.',
         '- One tool per dashboard section, each with an `action`: `auth`, `storage`, `functions`, `realtime`, `integrations`, `monitoring`, `autonomy`, `webhooks`, `deploy`, `connect`. Each tool\'s description lists its actions and the arguments they need, e.g. `auth { action: "enable" }`, `storage { action: "create_bucket", bucketName }`, `integrations { action: "connect", integrationId, apiKey }`.',
         '- `set_rls` for row-level security as exact SQL; `generate_types` for TypeScript types after a schema change.',

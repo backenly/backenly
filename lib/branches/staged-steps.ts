@@ -54,6 +54,22 @@ export const STAGED_TOOLS: Readonly<Record<string, StepKind>> = {
   deploy_function_code: 'function',
 }
 
+/** The kind of step `tool` stages as, or null when it has no branch form. Own keys only: never "toString". */
+export function stepKindOf(tool: string): StepKind | null {
+  return Object.prototype.hasOwnProperty.call(STAGED_TOOLS, tool) ? STAGED_TOOLS[tool] : null
+}
+
+/** SET_PERMISSION's names for a rule written for signed-out callers (lib/ai/minimal-executor.ts). */
+const SIGNED_OUT_ROLES = new Set(['anon', 'anonymous', 'public'])
+
+/**
+ * Who a set_rls rule is written for, as a card says it: "anon" for every name
+ * SET_PERMISSION takes for signed-out callers, nothing for the default.
+ */
+export function ruleRole(role: unknown): 'anon' | undefined {
+  return typeof role === 'string' && SIGNED_OUT_ROLES.has(role.trim().toLowerCase()) ? 'anon' : undefined
+}
+
 /** The four commands, in the order a card lists them. */
 const COMMANDS = ['select', 'insert', 'update', 'delete'] as const
 
@@ -188,7 +204,7 @@ export async function stageOnBranch(
   args: Record<string, unknown>,
   who: StagedBy,
 ): Promise<StageOutcome> {
-  const kind = STAGED_TOOLS[tool]
+  const kind = stepKindOf(tool)
   if (!kind) return { ok: false, code: 'NOT_STAGEABLE', summary: `${tool} has no preview-branch form. Nothing was staged.` }
   const branch = await prisma.workspaceBranch.findFirst({
     where: { id: branchId, projectId, status: 'active' },
@@ -340,12 +356,12 @@ async function stageFunction(
 async function rlsShown(tool: string, call: Record<string, unknown>, table: string, live: LivePolicyRow[]): Promise<RlsShown> {
   if (tool === 'set_rls') {
     const { commandClauses } = await import('@/lib/services/workspace-rls')
-    const rules = COMMANDS.filter((c) => call[c] !== undefined).map((c) => ({
+    const rules = COMMANDS.filter((c) => call[c] !== undefined && call[c] !== null).map((c) => ({
       command: c.toUpperCase(),
       ...commandClauses(c, call[c] as Parameters<typeof commandClauses>[1]),
     }))
-    const role = typeof call.role === 'string' && call.role.trim() ? call.role.trim().toLowerCase() : undefined
-    return { kind: 'rls', table, rules, ...(role && role !== 'authenticated' ? { role } : {}) }
+    const role = ruleRole(call.role)
+    return { kind: 'rls', table, rules, ...(role ? { role } : {}) }
   }
   // add_rls: a template resolves against the table, so what it installed on
   // the branch is shown, read back from the branch's catalog.
