@@ -39,7 +39,7 @@ const VERBS: Record<string, string> = {
  */
 const SENTENCES = new Set([
   'apply_migration', 'revert_schema_change', 'rollback_deploy',
-  'set_rls', 'add_rls', 'deploy_function_code', 'generate_function',
+  'set_rls', 'add_rls', 'deploy_function_code', 'generate_function', 'create_cron_job',
 ])
 
 export function approvalTitle(tool: string, target: string): string {

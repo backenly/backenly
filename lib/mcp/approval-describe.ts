@@ -241,6 +241,8 @@ export async function describeApproval(
       return { tool, target: `new code for the function \`${namedThing ?? 'unknown'}\` in production`, rowCount: null, reversible: kept, confirmPhrase: 'Confirm — deploy the function' }
     case 'generate_function':
       return { tool, target: `a new function \`${namedThing ?? 'unknown'}\` in production, its code written by Backenly's model`, rowCount: null, reversible: kept, confirmPhrase: 'Confirm — create the function' }
+    case 'create_cron_job':
+      return { tool, target: `a job scheduled ${str('schedule') ?? 'on a schedule'} in production, its code written by Backenly's model`, rowCount: null, reversible: kept, confirmPhrase: 'Confirm — schedule the job' }
     case 'merge_branch':
     case 'discard_branch': {
       // The approval card is the only thing the human reads before a branch

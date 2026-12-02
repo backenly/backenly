@@ -79,6 +79,8 @@ import { memorySpendLedger, setSpendLedgerForTests } from '@/lib/ai/llm/spend'
 import { thisMonth } from '@/lib/entitlements/policy'
 import { creditAccountOf } from '@/lib/usage/account'
 import { POST } from '@/app/api/mcp/tool/route'
+import { decideApproval } from '@/lib/mcp/approvals'
+import { forgetProtection } from '@/lib/branches/protection'
 
 const KEY = `mcp_live_${crypto.randomBytes(20).toString('hex')}`
 const originalEdition = process.env.BACKENLY_EDITION
@@ -158,6 +160,11 @@ beforeAll(async () => {
   const project = await createProvisionedProject({ name: 'model-spend', userId: ownerId })
   projectId = project.id
   schema = project.postgresSchema
+  // What a call spends is measured where it runs at once. On a protected
+  // production functions.schedule waits for a person first (field report P3),
+  // and its spend comes with the approval: the last describe below.
+  await prisma.project.update({ where: { id: projectId }, data: { protectedProduction: false } })
+  forgetProtection(projectId)
   await prisma.apiKey.create({
     data: {
       name: 'agent', keyPrefix: KEY.slice(0, 12), keyHash: hashApiKey(KEY), userId: ownerId, projectId,
@@ -276,4 +283,41 @@ describe('a typed call is never handed to a model for a different action', () =>
     await settle()
     expect(await charged()).toBe(0)
   }, 60_000)
+})
+
+describe('functions.schedule on a protected production (field report P3)', () => {
+  beforeAll(async () => {
+    await prisma.project.update({ where: { id: projectId }, data: { protectedProduction: true } })
+    forgetProtection(projectId)
+  })
+  afterAll(async () => {
+    await prisma.project.update({ where: { id: projectId }, data: { protectedProduction: false } })
+    forgetProtection(projectId)
+  })
+
+  it('waits for a person and spends nothing; the approval runs it and is charged exactly what it used', async () => {
+    const provider = script([reply(CRON_BODY, 300), reply('purge_expired_sessions', 7)])
+    const jobs = () => prisma.aiFunction.count({ where: { projectId, triggerType: 'cron' } })
+    const before = await jobs()
+    const r = await call('functions', { action: 'schedule', description: 'purge expired sessions', schedule: 'every day at 4am' })
+    expect(r.status).toBe(200)
+    expect(r.body).toMatchObject({ ok: true, status: 'awaiting_approval', approval: { status: 'pending' } })
+    // Nothing is written by Backenly's model until a person says so.
+    expect(provider.calls).toHaveLength(0)
+    expect(await jobs()).toBe(before)
+    await settle()
+    expect(await charged()).toBe(0)
+    const request = await prisma.agentApprovalRequest.findUniqueOrThrow({ where: { id: r.body.approval.id } })
+    expect(request.tool).toBe('create_cron_job')
+    expect(request.toolArgs).toEqual({ description: 'purge expired sessions', schedule: 'every day at 4am' })
+    expect(request.message).toContain('The code is not written yet')
+
+    const decided = await decideApproval({ projectId, approvalId: request.id, approverUserId: ownerId, decision: 'approve' })
+    expect(decided.status).toBe('executed')
+    expect(provider.calls).toHaveLength(2)
+    expect(await jobs()).toBe(before + 1)
+    const { tokens, rows } = await turnCloses(307, 2)
+    expect(tokens).toBe(307)
+    expect(rows.every((h) => h.status === 'charged')).toBe(true)
+  }, 120_000)
 })

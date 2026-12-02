@@ -218,14 +218,25 @@ export async function createApprovalRequest(input: {
   }
 
   // An agent's change to a protected production's access rules or function
-  // code (set_rls, add_rls, deploy_code, generate_function) is parked with
-  // Backenly's card for the exact call, whichever door asked: every rule as it
-  // will be installed, or the code's digest and size. Words the door passed (a
-  // backend_chat turn's message) are quoted as the agent's.
+  // code (set_rls, add_rls, deploy_code, generate_function, create_cron_job)
+  // is parked with Backenly's card for the exact call, whichever door asked:
+  // every rule as sent, or the code's digest and size. Words the door passed (a
+  // backend_chat turn's message) are quoted as the agent's. A call that could
+  // not happen (rules the installer refuses, code the runtime refuses) is
+  // refused here as the typed door refuses it, and nothing is queued.
   const { GATED_LIVE_TOOLS } = await import('@/lib/branches/protection')
   if (GATED_LIVE_TOOLS.has(danger.tool)) {
-    const { liveChangeMessage, liveChangeRequest } = await import('@/lib/branches/live-change-request')
-    const card = input.liveChange ?? (await liveChangeRequest(input.projectId, danger.tool, toolArgs, { userId: input.userId }))
+    const { checkLiveChange, liveChangeMessage, liveChangeRequest } = await import('@/lib/branches/live-change-request')
+    let card = input.liveChange
+    if (!card) {
+      const checked = await checkLiveChange(input.projectId, danger.tool, toolArgs, input.userId)
+      if (!checked.ok) {
+        const refused = checked as Extract<typeof checked, { ok: false }>
+        throw new RequestRefusedError(400, refused.code, refused.summary)
+      }
+      const deploy = (checked as Extract<typeof checked, { ok: true }>).deploy
+      card = await liveChangeRequest(input.projectId, danger.tool, toolArgs, { userId: input.userId, deploy })
+    }
     danger = { ...danger, target: card.target, rowCount: null, reversible: true }
     message = liveChangeMessage(card, input.liveChange ? undefined : input.message)
   }

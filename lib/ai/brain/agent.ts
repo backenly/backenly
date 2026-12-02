@@ -1652,8 +1652,8 @@ async function runAgentLoop(
         `declared: nothing is inferred from a column's name, so give each foreign key with fkTo and each unique ` +
         `column unique: true. add_rls and set_rls are installed on that branch too and staged for the merge, so ` +
         `the person approving it reads every rule. generate_api, enable_realtime and create_trigger on a table only ` +
-        `the branch has are saved and run on production after the merge. generate_function is not run: it waits for ` +
-        `a person's approval of its own. Do not call merge_branch. enable_teams, enable_vector_search and ` +
+        `the branch has are saved and run on production after the merge. generate_function and create_cron_job are ` +
+        `not run: each waits for a person's approval of its own. Do not call merge_branch. enable_teams, enable_vector_search and ` +
         `run_data_migration cannot be built on the branch here: say so if the request needs them.\n`
       : schemaOnBranch
       ? `PRODUCTION IS PROTECTED on this project: ${[...GATED_SCHEMA_TOOLS].join(', ')} are refused here, and ` +

@@ -13,10 +13,10 @@
  *     and the merge replays them after the schema, as one governed change
  *     (lib/branches/staged-steps.ts). backend_chat stages its own set_rls and
  *     add_rls on its turn's branch (lib/branches/build-branch.ts);
- *   - set_rls, add_rls, deploy_code and generate_function (GATED_LIVE_TOOLS)
- *     without a branch are not applied: each is parked for a person with its
- *     exact arguments (lib/mcp/approvals.ts), and a person's approval runs that
- *     call verbatim. Unprotected projects run them as before.
+ *   - set_rls, add_rls, deploy_code, generate_function and create_cron_job
+ *     (GATED_LIVE_TOOLS) without a branch are not applied: each is parked for a
+ *     person with its exact arguments (lib/mcp/approvals.ts), and a person's
+ *     approval runs that call verbatim. Unprotected projects run them as before.
  *
  * The gate is the coding agent's door, not every door:
  *   - a human in the dashboard is the reviewer, so their changes are not gated;
@@ -55,13 +55,16 @@ export const GATED_SCHEMA_TOOLS: ReadonlySet<string> = new Set([
 /**
  * Brain tools that change production's access rules or the code its functions
  * run without waiting for a human. On a protected production an agent's call
- * to one of them without a branch waits for a person.
+ * to one of them without a branch waits for a person. create_cron_job is
+ * functions { action: "schedule" }: Backenly's model writes a function's code
+ * for it, as generate_function's does.
  */
 export const GATED_LIVE_TOOLS: ReadonlySet<string> = new Set([
   'set_rls',
   'add_rls',
   'deploy_function_code',
   'generate_function',
+  'create_cron_job',
 ])
 
 /** The row-security tools among them, which backend_chat stages on its turn's branch. */
@@ -103,10 +106,13 @@ export function branchRequired(what: string): { code: typeof BRANCH_REQUIRED; er
 
 /**
  * Whether this call, on this door, waits for a person rather than changing
- * production: an agent's set_rls, add_rls, deploy_code or generate_function on
- * a protected production, sent without a branch to stage it on. A call with a
- * branchId stages on that branch instead, and backend_chat's row security
- * stages on its turn's branch (`buildBranch`), so neither waits here.
+ * production: an agent's set_rls, add_rls, deploy_code, generate_function or
+ * create_cron_job on a protected production, not staged on a branch. A call
+ * with a branchId to a tool that has a branch form stages on that branch
+ * instead, and backend_chat's row security stages on its turn's branch
+ * (`buildBranch`), so neither waits here. A branchId on a tool with no branch
+ * form (generate_function, create_cron_job) stages nothing, so it waits: an
+ * argument the tool does not take never lets a call past the gate.
  */
 export async function liveChangeWaits(
   name: string,
@@ -114,7 +120,8 @@ export async function liveChangeWaits(
   ctx: { projectId: string; agentSurface?: boolean; buildBranch?: unknown },
 ): Promise<boolean> {
   if (!ctx.agentSurface || !GATED_LIVE_TOOLS.has(name)) return false
-  if (typeof args.branchId === 'string' && args.branchId.trim()) return false
+  const { stepKindOf } = await import('./staged-steps')
+  if (stepKindOf(name) && typeof args.branchId === 'string' && args.branchId.trim()) return false
   if (ctx.buildBranch && RLS_TOOLS.has(name)) return false
   return isProductionProtected(ctx.projectId)
 }

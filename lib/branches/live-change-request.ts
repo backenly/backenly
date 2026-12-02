@@ -4,19 +4,21 @@
  *
  * set_rls, add_rls, deploy_code and generate_function used to change a
  * protected production directly: only the schema waited for a person (field
- * report P3). An agent's call to one of them without a branch now waits
- * (./protection.ts liveChangeWaits), whichever door it came through: the MCP
- * tool route's typed call and the brain's dispatcher park it here, and
- * backend_chat's loop hands it to the approval queue as a stopped call
- * (lib/mcp/chat-turn.ts), which builds the same card (lib/mcp/approvals.ts).
+ * report P3). create_cron_job (functions schedule) writes function code the
+ * same way generate_function does. An agent's call to one of them without a
+ * branch now waits (./protection.ts liveChangeWaits), whichever door it came
+ * through: the MCP tool route's typed call and the brain's dispatcher park it
+ * here, and backend_chat's loop hands it to the approval queue as a stopped
+ * call (lib/mcp/chat-turn.ts), which builds the same card and makes the same
+ * checks (lib/mcp/approvals.ts).
  *
  * The request pins the exact call, and its card is built from that call, not
  * from anything an agent wrote: every rule with its USING and WITH CHECK as
- * they will be installed, or the code's sha256 and size. Approving runs that
- * call verbatim (runApprovedCall), as one governed change under the person's
- * name. Rules for a table production does not have or that the installer would
- * refuse, and code the runtime would refuse, are refused now, before anyone is
- * asked.
+ * sent, or the code's sha256 and size. Approving runs that call verbatim
+ * (runApprovedCall), as one governed change under the person's name. Rules for
+ * a table production does not have or that the installer would refuse, and
+ * code the runtime would refuse, are refused now, before anyone is asked
+ * (checkLiveChange).
  */
 
 import type { PreparedDeploy } from '@/lib/services/ai-functions/agent-actions'
@@ -37,10 +39,13 @@ const WHY =
 const str = (args: Record<string, unknown>, key: string) =>
   typeof args[key] === 'string' && (args[key] as string).trim() ? (args[key] as string).trim() : null
 
+/** Backenly's model writes the code these call for when they run: nothing can be shown before. */
+const MODEL_WRITTEN = new Set(['generate_function', 'create_cron_job'])
+
 /**
  * The card for `tool` called with `args` on production. `deploy` is a
- * deploy_code call its caller has just checked (prepareFunctionDeploy); left
- * out, it is checked here, as `userId`.
+ * deploy_code call its caller has just checked (checkLiveChange); left out, it
+ * is checked here, as `userId`.
  */
 export async function liveChangeRequest(
   projectId: string,
@@ -48,18 +53,18 @@ export async function liveChangeRequest(
   args: Record<string, unknown>,
   opts: { userId?: string; deploy?: PreparedDeploy } = {},
 ): Promise<LiveChangeCard> {
-  const { stepLines } = await import('./staged-steps')
+  const { stepLines, ruleRole } = await import('./staged-steps')
   const table = str(args, 'tableName') ?? 'a table'
 
   if (tool === 'set_rls') {
     const { commandClauses } = await import('@/lib/services/workspace-rls')
     const commands = (['select', 'insert', 'update', 'delete'] as const).filter((c) => args[c] !== undefined && args[c] !== null)
-    const role = str(args, 'role')?.toLowerCase()
+    const role = ruleRole(args.role)
     const shown: StepShown = {
       kind: 'rls',
       table,
       rules: commands.map((c) => ({ command: c.toUpperCase(), ...commandClauses(c, args[c] as Parameters<typeof commandClauses>[1]) })),
-      ...(role && role !== 'authenticated' ? { role } : {}),
+      ...(role ? { role } : {}),
     }
     return {
       target: `Set row security on ${table} in production (${commands.map((c) => c.toUpperCase()).join(', ') || 'no command named'})`,
@@ -114,6 +119,18 @@ export async function liveChangeRequest(
     }
   }
 
+  const description = `“${(str(args, 'description') ?? '').slice(0, 600)}”`
+  if (tool === 'create_cron_job') {
+    const schedule = str(args, 'schedule') ?? 'a schedule'
+    return {
+      target: `Schedule a job in production (${schedule}), its code written by Backenly's model`,
+      prose:
+        `${WHY} The code is not written yet, so it cannot be shown: approving has Backenly's model write it from the ` +
+        `agent's description, which draws AI credits, and schedules it. The description: ${description}.`,
+      lines: [],
+    }
+  }
+
   // generate_function: the code does not exist yet.
   const name = str(args, 'name') ?? 'a function'
   const trigger = str(args, 'trigger') ?? 'http'
@@ -123,7 +140,7 @@ export async function liveChangeRequest(
     prose:
       `${WHY} The code is not written yet, so it cannot be shown: approving has Backenly's model write it from the ` +
       `agent's description, which draws AI credits, and creates the function with it. The description: ` +
-      `“${(str(args, 'description') ?? '').slice(0, 600)}”. Code an agent writes itself can be read before it runs: ` +
+      `${description}. Code an agent writes itself can be read before it runs: ` +
       `deploy_code with a branchId stages it for a branch's merge.`,
     lines: [],
   }
@@ -137,9 +154,6 @@ export function liveChangeMessage(card: LiveChangeCard, agentWrote?: string): st
     : ''
   return `Requested by an agent: ${card.target}. ${card.prose}${quoted}${lines}`
 }
-
-/** SET_PERMISSION's names for a rule written for signed-out callers (lib/ai/minimal-executor.ts). */
-const SIGNED_OUT = new Set(['anon', 'anonymous', 'public'])
 
 /**
  * Why row security for production would be refused when a person approved
@@ -168,7 +182,8 @@ async function refusedRules(projectId: string, tool: string, args: Record<string
   const { TOOL_TO_ACTION } = await import('@/lib/ai/brain/tools')
   const params = TOOL_TO_ACTION.set_rls(args).params as { commands?: Record<string, unknown>; role?: string }
   const writes = Object.keys(params.commands ?? {}).filter((c) => c !== 'select')
-  if (SIGNED_OUT.has(String(params.role ?? '').trim().toLowerCase()) && writes.length > 0) {
+  const { ruleRole } = await import('./staged-steps')
+  if (ruleRole(params.role) && writes.length > 0) {
     return {
       code: 'SIGNED_OUT_CANNOT_WRITE',
       summary: `A rule for signed-out callers covers select only: ${writes.join(', ')} cannot be opened to them.`,
@@ -180,12 +195,59 @@ async function refusedRules(projectId: string, tool: string, args: Record<string
   return check.ok ? null : { code: 'RLS_NOT_APPLIED', summary: `These rules for "${table}" would be refused: ${(check as { reason: string }).reason}` }
 }
 
+/** Whether a parked change could happen, checked before anyone is asked. */
+export type LiveChangeCheck =
+  | { ok: true; deploy?: PreparedDeploy }
+  | { ok: false; code: string; summary: string; data?: unknown }
+
+/**
+ * Refuse now what a person could not usefully approve: rules for a table
+ * production does not have or that the installer refuses, and code the
+ * runtime refuses (with deploy_code's checked deploy, for its card). A call
+ * whose code Backenly's model writes later is not checked here: it is checked
+ * as it always is when it runs.
+ */
+export async function checkLiveChange(
+  projectId: string,
+  tool: string,
+  args: Record<string, unknown>,
+  userId?: string,
+): Promise<LiveChangeCheck> {
+  if (tool === 'set_rls' || tool === 'add_rls') {
+    const refused = await refusedRules(projectId, tool, args)
+    return refused ? { ok: false, ...refused } : { ok: true }
+  }
+  if (tool === 'deploy_function_code') {
+    const { prepareFunctionDeploy } = await import('@/lib/services/ai-functions/agent-actions')
+    const prepared = await prepareFunctionDeploy({ userId, projectId }, args)
+    if (!prepared.ok) {
+      const refused = (prepared as Extract<typeof prepared, { ok: false }>).refused
+      return { ok: false, code: refused.code ?? 'INVALID_ARGUMENT', summary: refused.summary, ...(refused.data ? { data: refused.data } : {}) }
+    }
+    return { ok: true, deploy: (prepared as Extract<typeof prepared, { ok: true }>).deploy }
+  }
+  return { ok: true }
+}
+
 export interface ParkedLiveChange {
   ok: boolean
   summary: string
   code?: string
   needsUser?: boolean
   data?: unknown
+}
+
+/** What an agent can do instead of waiting: the branch form of the same change, where there is one. */
+function branchAlternative(tool: string): string | null {
+  switch (tool) {
+    case 'set_rls': return 'set_rls with the same arguments and a "branchId" stages the rules on a preview branch instead'
+    case 'add_rls': return 'set_rls with the rules written out and a "branchId" stages them on a preview branch instead'
+    case 'deploy_function_code':
+      return 'functions { "action": "deploy_code" } with the same arguments and a "branchId" stages the code on a preview branch instead'
+    case 'generate_function':
+      return 'writing the code and sending functions { "action": "deploy_code", …, "branchId" } stages it on a preview branch instead'
+    default: return null
+  }
 }
 
 /**
@@ -198,22 +260,18 @@ export async function parkLiveChange(
   tool: string,
   args: Record<string, unknown>,
 ): Promise<ParkedLiveChange> {
-  // Rules the installer would refuse, and code the runtime would refuse, are
-  // refused now: a person should not be asked to approve what cannot happen.
-  if (tool === 'set_rls' || tool === 'add_rls') {
-    const refused = await refusedRules(ctx.projectId, tool, args)
-    if (refused) return { ok: false, code: refused.code, summary: `${refused.summary} Nothing was queued for approval.` }
-  }
-  let deploy: PreparedDeploy | undefined
-  if (tool === 'deploy_function_code') {
-    const { prepareFunctionDeploy } = await import('@/lib/services/ai-functions/agent-actions')
-    const prepared = await prepareFunctionDeploy({ userId: ctx.userId, projectId: ctx.projectId }, args)
-    if (!prepared.ok) {
-      const refused = (prepared as Extract<typeof prepared, { ok: false }>).refused
-      return { ...refused, summary: `${refused.summary} Nothing was queued for approval.` }
+  // A person should not be asked to approve what cannot happen.
+  const checked = await checkLiveChange(ctx.projectId, tool, args, ctx.userId)
+  if (!checked.ok) {
+    const refused = checked as Extract<LiveChangeCheck, { ok: false }>
+    return {
+      ok: false,
+      code: refused.code,
+      summary: `${refused.summary} Nothing was queued for approval.`,
+      ...(refused.data ? { data: refused.data } : {}),
     }
-    deploy = (prepared as Extract<typeof prepared, { ok: true }>).deploy
   }
+  const deploy = (checked as Extract<LiveChangeCheck, { ok: true }>).deploy
   const card = await liveChangeRequest(ctx.projectId, tool, args, { userId: ctx.userId, deploy })
   const { AWAITING_APPROVAL } = await import('./protection')
   try {
@@ -228,13 +286,7 @@ export async function parkLiveChange(
       toolArgs: { ...args },
       liveChange: card,
     })
-    const alternative = tool === 'set_rls'
-      ? 'set_rls with the same arguments and a "branchId" stages the rules on a preview branch instead'
-      : tool === 'deploy_function_code'
-        ? 'functions { "action": "deploy_code" } with the same arguments and a "branchId" stages the code on a preview branch instead'
-        : tool === 'add_rls'
-          ? 'set_rls with the rules written out and a "branchId" stages them on a preview branch instead'
-          : 'writing the code and sending functions { "action": "deploy_code", …, "branchId" } stages it on a preview branch instead'
+    const alternative = branchAlternative(tool)
     return {
       ok: true,
       needsUser: true,
@@ -243,12 +295,15 @@ export async function parkLiveChange(
         `${card.target} waits for a person: this project's production is protected. It is in the approval queue on ` +
         `the project's Autonomy page as request "${row.id}", exactly as sent, and nothing has changed yet. Tell your ` +
         `human it is waiting, then poll check_approval with { "id": "${row.id}" } every 15-30s until it is executed, ` +
-        `rejected, failed or expired (24h). To test it before production: ${alternative}, and the branch's merge, ` +
-        `which a person approves, brings it to production with the schema.`,
+        `rejected, failed or expired (24h).` +
+        (alternative
+          ? ` To test it before production: ${alternative}, and the branch's merge, which a person approves, brings ` +
+            `it to production with the schema.`
+          : ''),
       data: {
         awaitingApproval: true,
         approval: { id: row.id, status: 'pending', poll: `check_approval with { "id": "${row.id}" }` },
-        branchAlternative: alternative,
+        ...(alternative ? { branchAlternative: alternative } : {}),
       },
     }
   } catch (err) {

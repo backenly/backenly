@@ -603,9 +603,10 @@ describe('(e) on a protected production, an agent\'s change without a branch', (
 
   it('rules the installer would refuse are refused at once, and nothing waits', async () => {
     const pending = await prisma.agentApprovalRequest.count({ where: { projectId, status: 'pending' } })
+    // A table that is nowhere is answered by the rule preflight, before anything could wait.
     const missing = await call('set_rls', { tableName: 'no_such_table', select: { using: 'true' } })
     expect(missing.body).toMatchObject({ ok: false, code: 'TABLE_NOT_FOUND' })
-    expect(missing.body.summary).toContain('Nothing was queued for approval')
+    expect(missing.body.summary).toContain('Nothing was changed')
     const bad = await call('set_rls', { tableName: 'items', select: { using: 'owner_id = (SELECT 1)' } })
     expect(bad.body).toMatchObject({ ok: false, code: 'RLS_NOT_APPLIED' })
     expect(bad.body.summary).toContain('Nothing was queued for approval')
