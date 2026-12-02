@@ -79,6 +79,7 @@ import { createProvisionedProject } from '@/lib/projects/provision'
 import { POST } from '@/app/api/mcp/tool/route'
 import { dispatchTool } from '@/lib/ai/brain/tools'
 import { createBranch, diffBranch, discardBranch, mergeBranch } from '@/lib/branches/engine'
+import { MERGE_CARRIES_STEPS } from '@/lib/branches/merge-request'
 import { forgetProtection } from '@/lib/branches/protection'
 import { stepDigest } from '@/lib/branches/staged-steps'
 import { withChangeAttribution } from '@/lib/changes/ledger'
@@ -433,7 +434,11 @@ describe('a branch carrying a table, its row security and its functions', () => 
       expect(parked.body.summary).toContain('1 statement(s), then 2 staged row-security step(s) and 2 staged function(s)')
       const staged = (request.toolArgs as any).approvedSteps as string[]
       expect(staged).toHaveLength(4)
-      expect((request.toolArgs as any).approvedMigrations).toEqual(['CREATE TABLE item_blackout_dates (item_id uuid NOT NULL, owner_id uuid, starts_on date NOT NULL)'])
+      // Marked first, so a server that replays statements alone refuses it as stale.
+      expect((request.toolArgs as any).approvedMigrations).toEqual([
+        MERGE_CARRIES_STEPS,
+        'CREATE TABLE item_blackout_dates (item_id uuid NOT NULL, owner_id uuid, starts_on date NOT NULL)',
+      ])
     })
 
     it('lists every rule with its USING and WITH CHECK verbatim, and every function by name, trigger, sha256 and size', () => {
@@ -577,7 +582,7 @@ describe('a merge an agent asks for with pins of its own', () => {
     })
     expect(row.toolArgs).toEqual({
       branchId: branch.id,
-      approvedMigrations: [],
+      approvedMigrations: [MERGE_CARRIES_STEPS],
       approvedSteps: [stepDigest('set_rls', { tableName: 'items', delete: { using: OWNER } })],
     })
     expect(row.message).toContain(`row security on items, DELETE: USING (${OWNER})`)
@@ -762,7 +767,8 @@ describe('(e) on a protected production, an agent\'s change without a branch', (
     expect(await prisma.aiFunction.count({ where: { projectId, name: 'gated-fn' } })).toBe(0)
     const request = await prisma.agentApprovalRequest.findUniqueOrThrow({ where: { id: r.body.approval.id } })
     expect(request).toMatchObject({ tool: 'deploy_function_code', target: 'Deploy function gated-fn to production' })
-    expect(request.toolArgs).toEqual({ name: 'gated-fn', trigger: 'manual', code })
+    // With Backenly's pin of what production ran when it was asked for: nothing.
+    expect(request.toolArgs).toEqual({ name: 'gated-fn', trigger: 'manual', code, replacesSha256: null })
     expect(request.message).toContain(`function gated-fn (manual, new): code sha256 ${sha(code)}, ${Buffer.byteLength(code)} bytes`)
 
     const decided = await decideApproval({ projectId, approvalId: request.id, approverUserId: ownerId, decision: 'approve' })

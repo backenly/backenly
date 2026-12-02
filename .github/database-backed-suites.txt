@@ -1930,6 +1930,19 @@ tests/integration/merge-cards-say-what-lands.spec.ts
 # approvals; only the live provider probe of a key is stubbed.
 tests/integration/branch-staged-rls-and-functions.spec.ts
 
+# On a protected production a person approves exactly what they see (review of
+# field report P3): a create's whole description is on its card; fix_backend
+# deploy and api are held; an agent's words are kept apart from the card's
+# lines; a named template's card says what it installs and its approval or
+# merge installs only that; an expired merge request no longer holds a branch;
+# set_active, an idle delete, generate_api and sync_column wait for a person;
+# rules a person changed after staging, or a function production changed
+# after a deploy was parked, refuse; a merge carrying steps is marked for older
+# servers; a card too long to show answers 413; and a branch from before
+# merges were recorded creates its tables and refuses its steps. Real
+# provisioned project, branches, policies, functions, changes and approvals.
+tests/integration/protected-production-shows-what-runs.spec.ts
+
 # A merge that would fail on production's rows (NOT NULL over empty values, a
 # UNIQUE over duplicates, a CHECK some rows break, a foreign key to nothing, a
 # NOT NULL column with no default) is refused before anyone is asked, through
