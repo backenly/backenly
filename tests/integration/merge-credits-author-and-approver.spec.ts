@@ -667,7 +667,7 @@ describe('(d) changes that are not merges', () => {
       const { entry, line } = await agentReads(id)
       expect(entry.actor).toBe(who)
       expect(entry).not.toHaveProperty('merge')
-      expect(line).toMatch(new RegExp(` · ${who} · ${entry.createdAt.replace(/[.]/g, '\\.')}$`))
+      expect(line.endsWith(` · ${who} · ${entry.createdAt}`)).toBe(true)
     }
   }, 60_000)
 
