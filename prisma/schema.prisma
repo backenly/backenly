@@ -3929,7 +3929,8 @@ model ProjectAuthConfig {
   requireEmailVerification Boolean  @default(false)
   magicLinksEnabled        Boolean  @default(true)
   // How many days an end user's session lasts before they must sign in again,
-  // however often it is refreshed (lib/auth/end-user-sessions.ts). Null: 30.
+  // however often it is refreshed (lib/auth/end-user-sessions.ts). Null: no
+  // limit, or 30 days on a project whose migrations manage its security.
   sessionLifetimeDays      Int?
   // Whether anyone may create an account by signing up (open), or only the
   // project's own server through the admin users API (closed). Closed refuses

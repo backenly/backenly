@@ -202,7 +202,7 @@ afterAll(async () => {
 
 describe('a project that never chose', () => {
   it('is open: sign-up works on both runtimes, as it always did', async () => {
-    expect(await getAuthEmailPolicy(projectId)).toMatchObject({ allowSignUps: true, sessionLifetimeDays: 30 })
+    expect(await getAuthEmailPolicy(projectId)).toMatchObject({ allowSignUps: true, sessionLifetimeDays: null })
     expect((await runtimeSignUp(address('open-runtime'))).status).toBe(201)
     expect((await nextSignUp(address('open-next'))).status).toBe(201)
   }, 60_000)
@@ -445,6 +445,50 @@ describe('the admin users API', () => {
     expect((await runtimeSignIn(email, newPassword)).status).toBe(200)
   }, 60_000)
 
+  it('signs an account out everywhere on a new password, address or role, and on nothing else', async () => {
+    const email = address('credentials')
+    const id = (await admin('POST', '', { email, password: PASSWORD, role: 'user' })).body.data.user.id as string
+    const live = async (token: string) => {
+      clearSessionCache()
+      const identity = await resolveEndUserFromToken(projectId, token, null, { countActivity: false })
+      return identity !== null && identity !== 'blocked'
+    }
+    const signIn = async (address: string, password = PASSWORD) => {
+      const r = await runtimeSignIn(address, password)
+      expect(r.status).toBe(200)
+      return r.body.data.token as string
+    }
+
+    // A name, metadata, and the same address and role sent again (a form saved whole) sign nobody out.
+    let token = await signIn(email)
+    expect((await admin('PATCH', `/${id}`, { name: 'Same Person', metadata: { plan: 'pro' }, email, role: 'user' })).status).toBe(200)
+    expect(await live(token)).toBe(true)
+
+    // A new role: their token names the old one, which their policies would read until a refresh.
+    expect((await admin('PATCH', `/${id}`, { role: 'admin' })).status).toBe(200)
+    expect(await live(token)).toBe(false)
+    token = await signIn(email)
+    expect((jwt.decode(token) as any).role).toBe('admin')
+
+    // A new password.
+    const newPassword = 'Third-Horse-5-battery'
+    expect((await admin('PATCH', `/${id}`, { password: newPassword })).status).toBe(200)
+    expect(await live(token)).toBe(false)
+    token = await signIn(email, newPassword)
+
+    // A new address.
+    const moved = address('credentials-moved')
+    expect((await admin('PATCH', `/${id}`, { email: moved })).status).toBe(200)
+    expect(await live(token)).toBe(false)
+    expect(await live(await signIn(moved, newPassword))).toBe(true)
+
+    const [reasons] = await prisma.$queryRawUnsafe<Array<{ reasons: string[] }>>(
+      `SELECT array_agg(DISTINCT revoked_reason ORDER BY revoked_reason) AS reasons FROM "${schema}"."_sessions" WHERE user_id = $1 AND revoked_at IS NOT NULL`,
+      id,
+    )
+    expect(reasons.reasons).toEqual(['email_changed', 'password_changed', 'role_changed'])
+  }, 60_000)
+
   it('blocks an account, ending its sessions, and signs one out everywhere', async () => {
     const email = address('blocked')
     const id = (await admin('POST', '', { email, password: PASSWORD })).body.data.user.id as string
@@ -518,6 +562,6 @@ describe('the session lifetime setting', () => {
       session_id,
     )
     expect(Number(row.days)).toBeCloseTo(7, 1)
-    expect(await saveAuthEmailPolicy(projectId, { sessionLifetimeDays: 30 })).toMatchObject({ ok: true })
+    expect(await saveAuthEmailPolicy(projectId, { sessionLifetimeDays: null })).toMatchObject({ ok: true, policy: { sessionLifetimeDays: null } })
   }, 60_000)
 })

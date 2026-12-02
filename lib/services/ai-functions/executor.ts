@@ -50,6 +50,7 @@ import { enforceAiFunctionInvocation, trackAiFunctionInvocation } from '@/lib/en
 import { recordUsage } from '@/lib/usage/ledger'
 import { accountOf } from '@/lib/usage/account'
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
+import type { EndUserSqlClaims } from '@/lib/services/rls-session'
 import { safeFetch } from '@/lib/security/outbound-guard'
 import { issueEndUserSession } from '@/lib/auth/end-user-session'
 import { isReservedTestEmail } from '@/lib/services/end-user-auth-table'
@@ -110,6 +111,8 @@ export interface FunctionExecutionResult {
 export interface FunctionCallerContext {
   endUserId?: string | null
   endUserRole?: string | null
+  /** The rest of what the caller's verified token tells SQL (lib/services/rls-session.ts). */
+  endUserClaims?: EndUserSqlClaims | null
   serviceRole?: boolean
   /**
    * Auth/signature headers from the real HTTP request (authorization,
@@ -241,6 +244,7 @@ function buildDbProxy(projectId: string, caller: FunctionCallerContext = {}) {
   const serviceRole = caller.serviceRole ?? true
   const endUserId = caller.endUserId ?? ''
   const endUserRole = caller.endUserRole ?? 'user'
+  const endUserClaims = caller.endUserClaims ?? null
 
   return {
     async 'db.query'([table, where, opts]: [string, Record<string, any> | undefined, { limit?: unknown; offset?: unknown; orderBy?: unknown } | undefined]) {
@@ -264,7 +268,8 @@ function buildDbProxy(projectId: string, caller: FunctionCallerContext = {}) {
           serviceRole,
           `SELECT * FROM "${schemaName}"."${safeName}" WHERE ${conditions} ${page}`,
           keys.map((c) => coerceValue(types.get(c), where[c])),
-          endUserRole
+          endUserRole,
+          endUserClaims,
         )
       }
       return executeWithUserContext<any>(
@@ -273,7 +278,8 @@ function buildDbProxy(projectId: string, caller: FunctionCallerContext = {}) {
         serviceRole,
         `SELECT * FROM "${schemaName}"."${safeName}" ${page}`,
         [],
-        endUserRole
+        endUserRole,
+        endUserClaims,
       )
     },
 
@@ -291,7 +297,8 @@ function buildDbProxy(projectId: string, caller: FunctionCallerContext = {}) {
         serviceRole,
         `INSERT INTO "${schemaName}"."${safeName}" (${colList}) VALUES (${placeholders}) RETURNING *`,
         cols.map(c => coerceValue(types.get(c), data[c])),
-        endUserRole
+        endUserRole,
+        endUserClaims,
       )
       return result[0]
     },
@@ -314,7 +321,8 @@ function buildDbProxy(projectId: string, caller: FunctionCallerContext = {}) {
           ...setCols.map(c => coerceValue(types.get(c), data[c])),
           ...whereCols.map(c => coerceValue(types.get(c), where[c])),
         ],
-        endUserRole
+        endUserRole,
+        endUserClaims,
       )
     },
 
@@ -330,7 +338,8 @@ function buildDbProxy(projectId: string, caller: FunctionCallerContext = {}) {
         serviceRole,
         `DELETE FROM "${schemaName}"."${safeName}" WHERE ${conditions}`,
         cols.map(c => coerceValue(types.get(c), where[c])),
-        endUserRole
+        endUserRole,
+        endUserClaims,
       )
       return null
     },
