@@ -1,6 +1,6 @@
 {
   "name": "@backenly/mcp-server",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "mcpName": "io.github.backenly/backenly",
   "description": "Backenly MCP server: Claude Code, Cursor, Codex and Cline build and run a Backenly backend (Postgres, REST APIs, auth, storage, functions), with destructive actions held for a person's approval.",
   "license": "MIT",
