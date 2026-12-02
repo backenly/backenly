@@ -92,11 +92,32 @@ export function computeSchemaDiff(main: WorkspaceSchema, branch: WorkspaceSchema
   }
 }
 
-/** Slug rule for branch names — becomes part of a Postgres schema identifier. */
+/** The longest branch name accepted. Git's own limit is the filesystem's; this one is for people. */
+export const BRANCH_NAME_MAX = 100
+
+/**
+ * Branch names as git names branches: `feature/owner-availability-blocks`.
+ *
+ * A name is lowercased and becomes part of no identifier as written unless it
+ * fits one (branchSchemaName), so it may use what git branch names use. It
+ * used to be 2-31 characters of letters, numbers, `_` and `-`, so a team's
+ * `feature/owner-availability-blocks` was refused and renamed by hand
+ * (production, 2026-12-01). Git's own refusals are kept: `//`, `..`, `/.`, a
+ * name ending in `/`, `.` or `.lock`, and `@{`.
+ */
 export function validateBranchName(name: string): string | null {
   const slug = name.trim().toLowerCase()
-  if (!/^[a-z][a-z0-9_-]{1,30}$/.test(slug)) {
-    return 'Branch names are 2-31 chars: letters, numbers, _ or -, starting with a letter.'
+  if (slug.length < 2 || slug.length > BRANCH_NAME_MAX) {
+    return `Branch names are 2 to ${BRANCH_NAME_MAX} characters.`
+  }
+  if (!/^[a-z0-9][a-z0-9._/-]*$/.test(slug)) {
+    return (
+      'Branch names start with a letter or number and use letters, numbers, -, _, . and /, ' +
+      'as git branch names do: feature/owner-availability-blocks.'
+    )
+  }
+  if (/\/\/|\.\.|\/\.|\/$|\.$|\.lock$|@\{/.test(slug)) {
+    return "Branch names cannot contain //, .. or /., or end in /, . or .lock: git's own rules for branch names."
   }
   return null
 }
@@ -106,10 +127,12 @@ export function branchSchemaName(projectId: string, name: string): string {
   const prefix = `workspace_${projectId}_br_`
   const legacy = `${prefix}${slug.replace(/-/g, '_')}`
   // PostgreSQL truncates identifiers above 63 bytes. A canonical UUID leaves
-  // only 13 ASCII characters for the branch suffix, although the display name
-  // may contain 31. Keep every existing name that fits; stored schemaName is
-  // still authoritative for branches that already exist.
-  if (legacy.length <= 63) return legacy
+  // only 13 ASCII characters for the branch suffix. Keep every existing name
+  // that fits; stored schemaName is still authoritative for branches that
+  // already exist. A name with a character no identifier is written with
+  // (`/`, `.`) is never written into one: it is hashed below, so
+  // `feature/x` and `feature-x` can never share a schema.
+  if (/^[a-z0-9_-]+$/.test(slug) && legacy.length <= 63) return legacy
 
   // Hash the original slug so long names differing after the first 13 chars,
   // or by '-' versus '_', do not collapse to the same truncated identifier.

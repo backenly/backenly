@@ -276,6 +276,25 @@ export function tablesNamed(planned: PlannedAction[]): string[] {
 }
 
 /**
+ * What a person should look at in the tables a migration just created: each
+ * one whose default rules let a user add rows under another user's parent row,
+ * with the set_rls call that narrows it (lib/services/rls-parent-ownership.ts).
+ * In `schemaName` when the migration ran on a preview branch. A check that
+ * could not run adds nothing: the migration already applied.
+ */
+export async function createdTableReviewNotes(
+  projectId: string,
+  planned: PlannedAction[],
+  schemaName?: string,
+): Promise<string[]> {
+  const created = tablesNamed(planned.filter((p) => p.tool === 'create_table'))
+  if (created.length === 0) return []
+  const { parentOwnershipGaps, parentOwnershipNote } = await import('@/lib/services/rls-parent-ownership')
+  const gaps = await parentOwnershipGaps(projectId, { schemaName, tables: created }).catch(() => [])
+  return gaps.map(parentOwnershipNote)
+}
+
+/**
  * Check every statement against the tables that actually exist.
  *
  * The executors were never asked. create_table answered "Created table …" for
@@ -618,9 +637,11 @@ export async function applyMigrationToMain(
       return {
         ...success,
         change: recorded,
-        ...(change.status === 'unverified'
-          ? { notes: [...success.notes, 'Applied, but protected verification could not run, so it is not verified.'] }
-          : {}),
+        notes: [
+          ...success.notes,
+          ...(change.status === 'unverified' ? ['Applied, but protected verification could not run, so it is not verified.'] : []),
+          ...(await createdTableReviewNotes(projectId, ok.planned)),
+        ],
       }
     }
 

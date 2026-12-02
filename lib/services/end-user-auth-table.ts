@@ -376,8 +376,8 @@ export async function ensureAuthUsersTable(
       "role"         TEXT NOT NULL DEFAULT 'user',
       "is_blocked"   BOOLEAN NOT NULL DEFAULT FALSE,
       "last_login"   TIMESTAMP WITH TIME ZONE,
-      "createdAt"    TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-      "updatedAt"    TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+      "createdAt"    TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+      "updatedAt"    TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
     )
   `)
 
@@ -402,9 +402,9 @@ export async function ensureAuthUsersTable(
   if (!have.has('last_login') && !have.has('lastLogin'))
     heal.push(`ADD COLUMN IF NOT EXISTS "last_login" TIMESTAMP WITH TIME ZONE`)
   if (!have.has('createdAt') && !have.has('created_at'))
-    heal.push(`ADD COLUMN IF NOT EXISTS "createdAt" TIMESTAMP WITH TIME ZONE DEFAULT NOW()`)
+    heal.push(`ADD COLUMN IF NOT EXISTS "createdAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()`)
   if (!have.has('updatedAt') && !have.has('updated_at'))
-    heal.push(`ADD COLUMN IF NOT EXISTS "updatedAt" TIMESTAMP WITH TIME ZONE DEFAULT NOW()`)
+    heal.push(`ADD COLUMN IF NOT EXISTS "updatedAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()`)
 
   if (heal.length > 0) {
     await db.$executeRawUnsafe(

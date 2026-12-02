@@ -198,8 +198,10 @@ const GROUP_TITLES: Record<string, (n: number, d: Record<string, unknown>) => st
     `${n} ${plural(n, 'table')} ${plural(n, 'stores', 'store')} user data with no RLS policy`,
   missing_fk: (n) =>
     `${n} ${plural(n, 'relation')} ${plural(n, 'has', 'have')} no foreign key constraint`,
+  // One finding per column, from the catalog or a common filter: nothing here
+  // measures a scan, so none is claimed (finding-summaries.ts).
   missing_fk_index: (n) =>
-    `Sequential scans on ${n} ${plural(n, 'table')} (no index)`,
+    `${n} ${plural(n, 'column')} used to join or filter ${plural(n, 'has', 'have')} no index`,
   missing_api_definition: (n) =>
     `${n} ${plural(n, 'table')} ${plural(n, 'has', 'have')} no generated API`,
   missing_api_crud: (n) =>
