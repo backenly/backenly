@@ -49,6 +49,7 @@ import { WorkspaceOAuthService } from '@/lib/services/workspaceOAuth'
 import { internalTrafficHeaders } from '@/lib/traffic/request-recorder'
 import { flushRecordedRequests } from '@/lib/traffic/request-recorder'
 import { POST as nextSignupRoute } from '@/app/api/v1/[projectId]/auth/signup/route'
+import { BackenlyClient, createSupabaseCompatClient } from '@backenly/sdk'
 
 let server: http.Server
 let base: string
@@ -500,6 +501,44 @@ describe('the admin users API', () => {
       id,
     )
     expect(session).toMatchObject({ revoked_reason: 'user_deleted' })
+  }, 60_000)
+
+  it("is what the SDK's auth.admin and its supabase-js entry point call", async () => {
+    const sdk = new BackenlyClient({ projectId, apiKey: serviceKey, apiUrl: base })
+    const email = address('sdk')
+    const created = await sdk.auth.admin.createUser({ email, password: PASSWORD, role: 'staff', metadata: { team: 'north' } })
+    expect(created).toMatchObject({ email, role: 'staff', metadata: { team: 'north' }, blocked: false })
+    expect(created).not.toHaveProperty('password')
+    expect((await runtimeSignIn(email)).status).toBe(200)
+
+    expect((await sdk.auth.admin.listUsers({ email })).users.map((u) => u.id)).toEqual([created.id])
+    expect(await sdk.auth.admin.getUser(created.id)).toMatchObject({ id: created.id, email })
+    expect((await sdk.auth.admin.listSessions(created.id)).length).toBeGreaterThan(0)
+    expect((await sdk.auth.admin.updateUser(created.id, { blocked: true, metadata: { team: null } })).metadata).toEqual({})
+    expect(await sdk.auth.admin.listSessions(created.id)).toEqual([])
+    expect(await sdk.auth.admin.revokeSessions(created.id)).toBe(0)
+    await expect(sdk.auth.admin.getUser(randomUUID())).rejects.toMatchObject({ status: 404 })
+    expect(await sdk.auth.admin.deleteUser(created.id)).toEqual({ id: created.id, deleted: true })
+
+    const sb = createSupabaseCompatClient(`${base}/api/v1/${projectId}`, serviceKey)
+    const viaCompat = await sb.auth.admin.createUser({
+      email: address('compat'),
+      password: PASSWORD,
+      user_metadata: { plan: 'pro' },
+      app_metadata: { role: 'editor' },
+    })
+    expect(viaCompat.error).toBeNull()
+    expect(viaCompat.data.user).toMatchObject({ user_metadata: { plan: 'pro' }, app_metadata: { role: 'editor' } })
+    const id = String(viaCompat.data.user!.id)
+    expect((await sb.auth.admin.updateUserById(id, { ban_duration: '24h' })).data.user).toMatchObject({ blocked: true })
+    expect((await sb.auth.admin.updateUserById(id, { ban_duration: 'none' })).data.user).toMatchObject({ blocked: false })
+    expect((await sb.auth.admin.getUserById(id)).data.user).toMatchObject({ id })
+    expect((await sb.auth.admin.deleteUser(id)).error).toBeNull()
+    expect((await sb.auth.admin.getUserById(id)).error).toMatchObject({ code: 'NOT_FOUND' })
+
+    // A publishable key gets the API's refusal as { data, error }, never a throw.
+    const fromApp = createSupabaseCompatClient(`${base}/api/v1/${projectId}`, publicKey)
+    expect((await fromApp.auth.admin.listUsers()).error).toMatchObject({ code: 'SERVICE_ROLE_REQUIRED' })
   }, 60_000)
 })
 

@@ -53,6 +53,7 @@ import { flushRecordedRequests } from '@/lib/traffic/request-recorder'
 import { POST as nextRequestCode } from '@/app/api/v1/[projectId]/auth/otp/route'
 import { POST as nextVerifyCode } from '@/app/api/v1/[projectId]/auth/otp/verify/route'
 import { SmtpSink, trustCertificate } from '../helpers/smtp-sink'
+import { BackenlyClient, createSupabaseCompatClient } from '@backenly/sdk'
 
 jest.setTimeout(120_000)
 
@@ -401,4 +402,31 @@ describe('with codes on', () => {
     expect(verified.status).toBe(200)
     expect((await verified.json()).data.token).toEqual(expect.any(String))
   })
+
+  it('is what the SDK and its supabase-js entry point call', async () => {
+    const email = await member('sdk')
+    const sdk = new BackenlyClient({ projectId, apiKey: serviceKey, apiUrl: base })
+    expect(await sdk.auth.requestEmailCode({ email })).toEqual({ message: expect.any(String) })
+    const { code } = await codeMail(email)
+    await expect(sdk.auth.verifyEmailCode({ email, code: code === '000000' ? '111111' : '000000' })).rejects.toMatchObject({
+      code: 'INVALID_CODE',
+      status: 400,
+    })
+    expect(sdk.getUserToken()).toBeNull()
+    const signedIn = await sdk.auth.verifyEmailCode({ email, code })
+    expect(sdk.getUserToken()).toBe(signedIn.token)
+    const sessions = await sdk.auth.listSessions()
+    expect(sessions.filter((s) => s.current)).toHaveLength(1)
+    await sdk.auth.revokeSession(sessions.find((s) => s.current)!.id)
+    expect(sdk.getUserToken()).toBeNull()
+
+    const other = await member('sdk-compat')
+    const sb = createSupabaseCompatClient(`${base}/api/v1/${projectId}`, serviceKey)
+    expect(await sb.auth.signInWithOtp({ email: other })).toEqual({ data: { user: null, session: null }, error: null })
+    const mail = await codeMail(other)
+    const verified = await sb.auth.verifyOtp({ email: other, token: mail.code, type: 'email' })
+    expect(verified.error).toBeNull()
+    expect(verified.data.session?.access_token).toEqual(expect.any(String))
+    expect((await sb.auth.verifyOtp({ email: other, token: mail.code, type: 'email' })).error).toMatchObject({ code: 'INVALID_CODE' })
+  }, 60_000)
 })

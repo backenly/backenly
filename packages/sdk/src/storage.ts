@@ -1,6 +1,6 @@
 import type { BackenlyClient } from './client.js'
 import type { StorageUploadResponse } from './types.js'
-import { errorFromResponse, normalizeError } from './errors.js'
+import { BackenlyError, errorFromResponse, normalizeError } from './errors.js'
 
 export interface StorageUploadOptions {
   /** Bucket name to upload into. Defaults to 'default'. */
@@ -15,6 +15,51 @@ export interface StorageUploadOptions {
   format?: 'webp' | 'jpeg' | 'png'
   /** JPEG/WebP quality 1–100. Defaults to 85. */
   quality?: number
+  /**
+   * Store the file under exactly `path` (folders with "/"), or not at all:
+   * refused with a 409 FILE_EXISTS BackenlyError if another file holds that
+   * name or is being uploaded to it, never renamed or replaced.
+   */
+  exact?: boolean
+  /** Base64 SHA-256 of the bytes. The server refuses the upload (400 CHECKSUM_MISMATCH) when they differ. */
+  checksumSha256?: string
+}
+
+/** A signed link to one file. */
+export interface SignedUrl {
+  fileId: string
+  path: string
+  signedUrl: string
+  /** When the link stops working; null for a public file, whose address does not expire. */
+  expiresAt: string | null
+}
+
+export interface SignedUploadOptions {
+  bucket?: string
+  /** A folder inside the bucket; the file's name is path + "/" + filename. */
+  path?: string
+  filename: string
+  contentType: string
+  contentLength: number
+  isPublic?: boolean
+  /** Claim the exact name now: a second signer for it gets a 409 at once. */
+  exact?: boolean
+  /** Base64 SHA-256 of the bytes; the upload must carry exactly these bytes. */
+  checksumSha256?: string
+}
+
+/** What createSignedUploadUrl() returns, for uploadToSignedUrl(). */
+export interface SignedUpload {
+  uploadUrl: string
+  fileId: string
+  expiresAt: string
+  method: 'PUT' | 'POST'
+  maxBytes: number
+  name: string
+  /** Headers the PUT must send. */
+  headers?: Record<string, string>
+  /** Form fields a POST upload sends (a deployment storing files on its own disk). */
+  fields?: Record<string, string>
 }
 
 export class StorageModule {
@@ -49,6 +94,9 @@ export class StorageModule {
       if (options?.isPublic !== undefined) {
         formData.append('isPublic', String(options.isPublic))
       }
+      if (options?.exact) {
+        formData.append('exact', 'true')
+      }
 
       // Upload rides raw fetch (FormData), not client.request(), so resolve
       // the auto-fetched anon key ourselves before building headers.
@@ -61,6 +109,9 @@ export class StorageModule {
       }
       if (userToken) {
         headers['X-User-Token'] = userToken
+      }
+      if (options?.checksumSha256) {
+        headers['x-amz-checksum-sha256'] = options.checksumSha256
       }
 
       // Build query string for optional image processing
@@ -86,9 +137,7 @@ export class StorageModule {
       // v1 API wraps response in { data: { ... } }
       const data = json.data ?? json
       return {
-        // A deployment storing files on its own disk answers with a path on its
-        // own origin, which a page on any other origin cannot load as it is.
-        url: typeof data.url === 'string' && /^\/(?!\/)/.test(data.url) ? `${this.client.getApiUrl()}${data.url}` : data.url,
+        url: this.absolute(data.url),
         path: data.path,
         size: data.size,
         id: data.id,
@@ -130,5 +179,121 @@ export class StorageModule {
    */
   getUrl(fileId: string): string {
     return `${this.client.getApiUrl()}/api/storage/files/${encodeURIComponent(fileId)}/download`
+  }
+
+  /**
+   * A link to one file that works for `expiresIn` seconds (10 to 604800; an
+   * hour when absent). Longer than an hour only for a service-role key or the
+   * file's uploader. On Backenly Cloud an S3 link lasts at most 24 hours.
+   *
+   * @example
+   * const { signedUrl } = await backend.storage.createSignedUrl(fileId, 60)
+   */
+  async createSignedUrl(fileId: string, expiresIn?: number): Promise<SignedUrl> {
+    try {
+      const projectId = this.client.getProjectId()
+      const query = expiresIn !== undefined ? `?expiresIn=${encodeURIComponent(String(expiresIn))}` : ''
+      const response = await this.client.request(
+        `/api/v1/${projectId}/storage/files/${encodeURIComponent(fileId)}${query}`,
+        { method: 'GET' },
+      )
+      const data = response?.data ?? response
+      return {
+        fileId: data.id,
+        path: data.name ?? data.path,
+        signedUrl: this.absolute(data.url),
+        expiresAt: data.expiresAt ?? null,
+      }
+    } catch (error) {
+      throw normalizeError(error)
+    }
+  }
+
+  /**
+   * Links to up to 100 files at once, by id or by name in one bucket, each
+   * lasting `expiresIn` seconds. It signs any file of the project, so it takes
+   * a service-role key, from your server, after it has checked who may see
+   * the files. Each entry is a link, or `{ error }` for a file not found.
+   *
+   * @example
+   * const links = await admin.storage.createSignedUrls({ bucket: 'submissions', paths }, 60)
+   */
+  async createSignedUrls(
+    files: { fileIds: string[] } | { bucket: string; paths: string[] },
+    expiresIn?: number,
+  ): Promise<Array<SignedUrl | { fileId?: string; path?: string; error: string }>> {
+    try {
+      const projectId = this.client.getProjectId()
+      const response = await this.client.request(`/api/v1/${projectId}/storage/sign`, {
+        method: 'POST',
+        body: JSON.stringify({ ...files, ...(expiresIn !== undefined ? { expiresIn } : {}) }),
+      })
+      const data: any[] = response?.data ?? response
+      return data.map((entry) => ('signedUrl' in entry ? { ...entry, signedUrl: this.absolute(entry.signedUrl) } : entry))
+    } catch (error) {
+      throw normalizeError(error)
+    }
+  }
+
+  /**
+   * A link the client uploads one file to directly, for files too large to
+   * send through upload(). With `exact`, the name is claimed now. Hand the
+   * answer to uploadToSignedUrl() with the file.
+   */
+  async createSignedUploadUrl(opts: SignedUploadOptions): Promise<SignedUpload> {
+    try {
+      const projectId = this.client.getProjectId()
+      const response = await this.client.request(`/api/v1/${projectId}/storage/signed-upload`, {
+        method: 'POST',
+        body: JSON.stringify({ bucket: 'default', ...opts }),
+      })
+      return response?.data ?? response
+    } catch (error) {
+      throw normalizeError(error)
+    }
+  }
+
+  /**
+   * Upload a file to a link from createSignedUploadUrl(), then confirm it,
+   * which records the stored file. Resolves to the stored file.
+   */
+  async uploadToSignedUrl(signed: SignedUpload, file: Blob): Promise<StorageUploadResponse> {
+    try {
+      if (signed.method === 'POST') {
+        // A deployment storing files on its own disk takes the file through upload().
+        const fields = signed.fields ?? {}
+        return await this.upload(file as File, fields.path ?? signed.name, {
+          bucket: fields.bucket,
+          exact: fields.exact === 'true',
+        })
+      }
+      const put = await fetch(signed.uploadUrl, { method: 'PUT', headers: signed.headers ?? {}, body: file })
+      if (!put.ok) {
+        throw new BackenlyError(`Upload to the signed link failed with status ${put.status}`, 'UPLOAD_FAILED', put.status)
+      }
+      const projectId = this.client.getProjectId()
+      const response = await this.client.request(`/api/v1/${projectId}/storage/confirm-upload`, {
+        method: 'POST',
+        body: JSON.stringify({ fileId: signed.fileId }),
+      })
+      const data = response?.data ?? response
+      return {
+        url: this.absolute(data.url),
+        path: data.path,
+        size: data.size,
+        id: data.id,
+        contentType: file.type || undefined,
+      } as StorageUploadResponse
+    } catch (error) {
+      throw normalizeError(error)
+    }
+  }
+
+  /**
+   * A deployment storing files on its own disk answers with a path on its own
+   * origin, which a page on any other origin cannot load as it is.
+   */
+  private absolute(url: unknown): string {
+    return typeof url === 'string' && /^\/(?!\/)/.test(url) ? `${this.client.getApiUrl()}${url}` : (url as string)
   }
 }

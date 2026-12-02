@@ -45,6 +45,59 @@ policies read the second one. If you are writing a client by hand instead of
 using this SDK, see the [REST reference](https://backenly.com/docs/agents/client-setup.md) — the
 two-header scheme is documented there and is not guessable.
 
+### Sign-in by emailed code
+
+Once email codes are on for the project (Auth in the console, with a working
+sender), a user signs in with a six-digit code typed into your app:
+
+```ts
+await backend.auth.requestEmailCode({ email })
+// …the user types the code from the email…
+const { user } = await backend.auth.verifyEmailCode({ email, code })
+```
+
+A code lasts 10 minutes (5 to 15, set per project) and stops working after
+five wrong tries.
+
+### Sessions
+
+```ts
+const sessions = await backend.auth.listSessions() // the signed-in user's devices; `current` marks this one
+await backend.auth.revokeSession(sessions[1].id)    // sign one device out
+await backend.auth.logout({ scope: 'others' })      // every other device; this one stays signed in
+await backend.auth.logout({ scope: 'global' })      // every device
+```
+
+### Managing accounts from your server
+
+With a service-role key, which the API refuses from a browser:
+
+```ts
+const admin = createClient({ projectId, apiKey: process.env.BACKENLY_SERVICE_ROLE_KEY! })
+
+const user = await admin.auth.admin.createUser({ email, password, role: 'staff', emailVerified: true })
+const { users, total } = await admin.auth.admin.listUsers({ page: 1, perPage: 50 })
+await admin.auth.admin.updateUser(user.id, { blocked: true }) // also ends their sessions
+await admin.auth.admin.revokeSessions(user.id)
+await admin.auth.admin.deleteUser(user.id)
+```
+
+For an app whose team creates the accounts, turn off "Allow new sign-ups" in
+the console: sign-up is then refused, and only your server creates accounts.
+
+## Database functions
+
+```ts
+const slot = await backend.rpc('reserve_slot', { p_slot_id: id })
+const open = await backend.rpc('open_slots', { day }, { get: true }) // a STABLE function, with GET
+```
+
+Calls one of the project's own PostgreSQL functions as the signed-in user,
+whose `EXECUTE` grants decide whether it may. Turn it on in the project's
+Settings, under Security. A failure throws a `BackenlyError` with
+PostgreSQL's code (for example `P0001` from `RAISE EXCEPTION`), message and
+hint.
+
 ## Realtime
 
 In the browser, a table's inserts, updates and deletes as they happen:
@@ -100,6 +153,27 @@ uploaded them.
 `delete(id)` removes a file. Only the end user who uploaded it, or a
 service-role key, may.
 
+```ts
+// Under exactly this name, or a 409 FILE_EXISTS: never renamed, never replaced.
+await backend.storage.upload(file, 'reservations/r1/receipt.jpg', { bucket: 'receipts', exact: true, checksumSha256 })
+
+// A link for 60 seconds; from your server, up to 100 files at once.
+const { signedUrl, expiresAt } = await backend.storage.createSignedUrl(id, 60)
+const links = await admin.storage.createSignedUrls({ bucket: 'receipts', paths }, 60)
+
+// A large file, straight to storage, under a name claimed when the link is made.
+const signed = await backend.storage.createSignedUploadUrl({
+  bucket: 'receipts', path: 'reservations/r1', filename: 'receipt.jpg',
+  contentType: file.type, contentLength: file.size, exact: true,
+})
+const stored = await backend.storage.uploadToSignedUrl(signed, file)
+```
+
+`checksumSha256` is the base64 SHA-256 of the bytes; the upload is refused
+when they differ. A link lasts 10 seconds to 7 days, an hour by default, and
+longer than an hour only for a service-role key or the file's uploader. On
+Backenly Cloud an S3 link lasts at most 24 hours.
+
 ## Migrating from supabase-js
 
 A compatibility shim maps the supabase-js surface onto Backenly, so an existing
@@ -112,9 +186,17 @@ const supabase = createClient('https://backenly.com/api/v1/<PROJECT_ID>', '<BACK
 ```
 
 `.from().select().eq()`, `.or()`, embedded resources (`select('*, author(*)')`),
-`.overlaps()`, `upsert(..., { onConflict })`, `auth.signInWithPassword` and
-channel subscriptions all work. The `{ data, error }` contract is preserved and
-nothing throws.
+`.overlaps()`, `upsert(..., { onConflict })`, `rpc(fn, args)`,
+`auth.signInWithPassword`, `auth.signInWithOtp` / `auth.verifyOtp` (an
+emailed code), `auth.admin` and channel subscriptions all work. The
+`{ data, error }` contract is preserved and nothing throws.
+
+`rpc()` resolves a promise rather than a filter builder. `auth.admin` takes
+`email_confirm`, `user_metadata`, `app_metadata.role` and `ban_duration`
+(`'none'` unblocks; any other value blocks until unblocked), and answers users
+with `user_metadata`, `app_metadata`, `created_at` and `email_confirmed_at`
+(Backenly records whether an address is verified, not when, so that is the
+account's last change).
 
 `channel().on('postgres_changes', …)` hands a handler the changed row in `new`,
 and a deleted row in `old`. A client without a service-role key receives a
@@ -124,8 +206,11 @@ on the stream reaches `subscribe()`'s callback as `CHANNEL_ERROR`.
 `storage.from(bucket).upload(path, file)` stores the file in that bucket under
 that path. The bucket must exist, except `default`, which is private. Backenly
 addresses a stored file by its id, so the `data.path` that `upload()` resolves
-is that id: pass it, not your own path, to `getPublicUrl()` and `remove()`. As
-in Supabase, that URL serves the file to anyone only when its bucket is public.
+is that id: pass it, not your own path, to `getPublicUrl()`, `createSignedUrl()`
+and `remove()`. As in Supabase, that URL serves the file to anyone only when its
+bucket is public. `upload(path, file, { upsert: false })` stores the file under
+exactly `path` or answers an error. `createSignedUrls(paths, expiresIn)` signs up
+to 100 files by id, or by name in the bucket, with a service-role key.
 
 ## Typed clients
 

@@ -105,6 +105,9 @@ await backend.posts.create({ title: "Hello" })
 await backend.posts.list({ filter: { published: true }, search: "launch" })
 await backend.storage.upload(file)
 backend.posts.subscribe((event) => { /* event.type, event.data, event.old */ })
+await backend.rpc("reserve_slot", { p_slot_id: id })       // a PostgreSQL function, once RPC is on
+await backend.auth.requestEmailCode({ email })               // then auth.verifyEmailCode({ email, code })
+await admin.auth.admin.createUser({ email, role: "staff" })  // a service-role key, from your server
 ```
 
 Query operators include `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in`, `isNull`, `ilike`, `search`, `count`, `sum`, `avg`. A supabase-js compatible entry point is `@backenly/sdk/supabase`. For a plain HTML page with no build step there are bundles at `https://backenly.com/backenly-sdk.js` and `https://backenly.com/backenly-sdk.esm.js`.

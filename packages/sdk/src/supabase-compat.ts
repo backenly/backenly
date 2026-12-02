@@ -39,19 +39,22 @@
  *   • upsert() honours onConflict and ignoreDuplicates via Prefer: resolution=…
  *   • count: 'exact' uses Prefer: count=exact and reads Content-Range.
  *   • auth.signUp / signInWithPassword / signOut / getUser / getSession map
- *     onto Backenly end-user auth (JWT sessions).
+ *     onto Backenly end-user auth (JWT sessions). signInWithOtp / verifyOtp
+ *     map onto sign-in by emailed six-digit code, and auth.admin onto the
+ *     admin users API (a service-role key, from a server).
  *   • channel().on('postgres_changes', …) maps onto Backenly realtime, with the
  *     row in `new` (in `old` for a delete), and the stream's errors reported
  *     to subscribe()'s callback.
  *   • storage.from(bucket).upload(path, file) stores the file in that bucket
- *     under that path. Backenly addresses a file by its id, so the `path` it
- *     resolves is that id, which getPublicUrl() and remove() take.
- *   • rpc() is still refused — Backenly exposes no SQL functions by design —
- *     with the Backenly equivalent named. That is a real platform boundary,
- *     which is exactly why it is the only one left.
+ *     under that path; with { upsert: false } under exactly that path or not
+ *     at all. Backenly addresses a file by its id, so the `path` it resolves
+ *     is that id, which getPublicUrl(), createSignedUrl() and remove() take.
+ *   • rpc(fn, args) calls one of the project's own PostgreSQL functions at
+ *     /api/v1/{projectId}/rpc/{fn}, once the project has turned RPC on.
  */
 
 import { BackenlyClient } from './client.js'
+import type { AdminUser } from './auth-admin.js'
 import type { ConnectedEvent, DBChangeEvent, StreamErrorEvent } from './realtime.js'
 
 // ── result & error shapes (supabase-js conventions) ───────────────────────────
@@ -504,6 +507,48 @@ class CompatAuth {
     }
   }
 
+  /**
+   * Sign-in by emailed code: emails a six-digit code (Backenly sends a code,
+   * with a link to the app, rather than a magic link alone). Email codes must
+   * be on for the project. A phone number is not supported.
+   */
+  async signInWithOtp(opts: { email?: string; phone?: string; options?: Record<string, unknown> }) {
+    if (!opts?.email) {
+      return {
+        data: { user: null, session: null },
+        error: err('Sign-in by code takes an email address; Backenly does not send codes by SMS.', 'UNSUPPORTED'),
+      }
+    }
+    try {
+      await this.backend.auth.requestEmailCode({ email: opts.email })
+      return { data: { user: null, session: null }, error: null }
+    } catch (e) {
+      return { data: { user: null, session: null }, error: fromException(e) }
+    }
+  }
+
+  /** The code the user typed: { email, token, type: 'email' }. */
+  async verifyOtp(opts: { email?: string; phone?: string; token: string; type?: string }) {
+    const type = opts?.type ?? 'email'
+    if (!opts?.email || !['email', 'signup', 'magiclink'].includes(type)) {
+      return {
+        data: { user: null, session: null },
+        error: err(`verifyOtp takes { email, token, type: 'email' }: the code from the email.`, 'UNSUPPORTED'),
+      }
+    }
+    try {
+      const res: any = await this.backend.auth.verifyEmailCode({ email: opts.email, code: opts.token })
+      return this.sessionResult(res)
+    } catch (e) {
+      return { data: { user: null, session: null }, error: fromException(e) }
+    }
+  }
+
+  /** The admin users API. It takes a service-role key, from your server. */
+  get admin(): CompatAdmin {
+    return new CompatAdmin(this.backend)
+  }
+
   async signOut() {
     try {
       await this.backend.auth.logout()
@@ -541,6 +586,105 @@ class CompatAuth {
     const token = res?.token ?? res?.data?.token ?? (this.backend as any).getUserToken?.() ?? null
     const session: CompatSession | null = token ? { access_token: token, token_type: 'bearer', user } : null
     return { data: { user, session }, error: null }
+  }
+}
+
+/**
+ * An admin-API account in supabase-js's user shape, keeping Backenly's own
+ * fields as well. Backenly records whether an address is verified, not when:
+ * email_confirmed_at is the account's last change for a verified address.
+ */
+function compatUser(u: AdminUser | null | undefined) {
+  if (!u) return null
+  return {
+    ...u,
+    user_metadata: u.metadata ?? {},
+    app_metadata: { provider: u.provider, role: u.role },
+    email_confirmed_at: u.emailVerified ? u.updatedAt ?? u.createdAt : null,
+    created_at: u.createdAt,
+    updated_at: u.updatedAt,
+    last_sign_in_at: u.lastSignInAt,
+  }
+}
+
+type CompatUserAttributes = {
+  email?: string
+  password?: string
+  email_confirm?: boolean
+  user_metadata?: Record<string, unknown>
+  app_metadata?: { role?: string } & Record<string, unknown>
+  role?: string
+  /** 'none' lets a blocked user sign in again; any other value blocks the user until then. */
+  ban_duration?: string
+}
+
+/** supabase-js's attributes as the admin users API names them. */
+function adminInput(attrs: CompatUserAttributes): Record<string, unknown> {
+  const role = attrs.role ?? attrs.app_metadata?.role
+  return {
+    ...(attrs.email !== undefined ? { email: attrs.email } : {}),
+    ...(attrs.password !== undefined ? { password: attrs.password } : {}),
+    ...(attrs.email_confirm !== undefined ? { emailVerified: attrs.email_confirm } : {}),
+    ...(attrs.user_metadata !== undefined ? { metadata: attrs.user_metadata } : {}),
+    ...(role !== undefined ? { role } : {}),
+    ...(attrs.ban_duration !== undefined ? { blocked: attrs.ban_duration !== 'none' } : {}),
+  }
+}
+
+class CompatAdmin {
+  constructor(private backend: BackenlyClient) {}
+
+  async createUser(attrs: CompatUserAttributes & { email: string }) {
+    try {
+      const user = await this.backend.auth.admin.createUser(adminInput(attrs) as any)
+      return { data: { user: compatUser(user) }, error: null }
+    } catch (e) {
+      return { data: { user: null }, error: fromException(e) }
+    }
+  }
+
+  async listUsers(params?: { page?: number; perPage?: number }) {
+    try {
+      const page = await this.backend.auth.admin.listUsers(params)
+      const lastPage = Math.max(1, Math.ceil(page.total / page.perPage))
+      return {
+        data: {
+          users: page.users.map((u) => compatUser(u)),
+          total: page.total,
+          nextPage: page.page < lastPage ? page.page + 1 : null,
+          lastPage,
+        },
+        error: null,
+      }
+    } catch (e) {
+      return { data: { users: [] }, error: fromException(e) }
+    }
+  }
+
+  async getUserById(id: string) {
+    try {
+      return { data: { user: compatUser(await this.backend.auth.admin.getUser(id)) }, error: null }
+    } catch (e) {
+      return { data: { user: null }, error: fromException(e) }
+    }
+  }
+
+  async updateUserById(id: string, attrs: CompatUserAttributes) {
+    try {
+      const user = await this.backend.auth.admin.updateUser(id, adminInput(attrs) as any)
+      return { data: { user: compatUser(user) }, error: null }
+    } catch (e) {
+      return { data: { user: null }, error: fromException(e) }
+    }
+  }
+
+  async deleteUser(id: string) {
+    try {
+      await this.backend.auth.admin.deleteUser(id)
+      return { data: { user: { id } }, error: null }
+    } catch (e) {
+      return { data: { user: null }, error: fromException(e) }
+    }
   }
 }
 
@@ -659,16 +803,20 @@ class CompatChannel {
 // clampIsPublic). So, as in Supabase, a file in a public bucket is served to
 // anyone at getPublicUrl(), and one in any other bucket is not.
 
+/** A file id, which is what upload() resolves as `path`. */
+const FILE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
 class CompatStorage {
   constructor(private backend: BackenlyClient) {}
 
   from(bucket: string) {
     const backend = this.backend
     return {
-      async upload(path: string, file: File | Blob) {
+      async upload(path: string, file: File | Blob, options?: { upsert?: boolean; contentType?: string; cacheControl?: string }) {
         try {
-          // FormData sends a Blob as it sends a File.
-          const res = await backend.storage.upload(file as File, path, { bucket })
+          // FormData sends a Blob as it sends a File. { upsert: false } stores
+          // the file under exactly `path`, refused if another file holds it.
+          const res = await backend.storage.upload(file as File, path, { bucket, ...(options?.upsert === false ? { exact: true } : {}) })
           const id = res.id ?? null
           return { data: { path: id, id, fullPath: id }, error: null }
         } catch (e) {
@@ -679,6 +827,38 @@ class CompatStorage {
       // storage.getFileUrl() the SDK never had, so publicUrl was always null.
       getPublicUrl(path: string) {
         return { data: { publicUrl: backend.storage.getUrl(path) } }
+      },
+      // `path` is a file id, as upload() resolves it. A name in the bucket is
+      // signed through /storage/sign, which takes a service-role key.
+      async createSignedUrl(path: string, expiresIn: number) {
+        try {
+          if (FILE_ID.test(path)) {
+            const link = await backend.storage.createSignedUrl(path, expiresIn)
+            return { data: { signedUrl: link.signedUrl }, error: null }
+          }
+          const [link] = await backend.storage.createSignedUrls({ bucket, paths: [path] }, expiresIn)
+          if (!link || 'error' in link) return { data: null, error: err(link?.error ?? 'File not found', 'NOT_FOUND') }
+          return { data: { signedUrl: link.signedUrl }, error: null }
+        } catch (e) {
+          return { data: null, error: fromException(e) }
+        }
+      },
+      // Up to 100 at once, by file id or by name in this bucket; a service-role key.
+      async createSignedUrls(paths: string[], expiresIn: number) {
+        try {
+          const byId = paths.every((p) => FILE_ID.test(p))
+          const links = await backend.storage.createSignedUrls(byId ? { fileIds: paths } : { bucket, paths }, expiresIn)
+          return {
+            data: links.map((link, i) =>
+              'error' in link
+                ? { path: paths[i], signedUrl: null, error: link.error }
+                : { path: paths[i], signedUrl: link.signedUrl, error: null },
+            ),
+            error: null,
+          }
+        } catch (e) {
+          return { data: null, error: fromException(e) }
+        }
       },
       async remove(paths: string[]) {
         try {
@@ -719,17 +899,60 @@ export class BackenlySupabaseCompat {
     this.channels = this.channels.filter((c) => c !== ch)
   }
 
-  async rpc(fn: string): Promise<CompatResult<never>> {
-    return {
-      data: null,
-      error: err(
-        `rpc("${fn}") is not supported — Backenly has no exposed SQL functions by design. ` +
-        `Create an HTTP AI function in the Backenly dashboard and call it via fetch instead.`,
-        'UNSUPPORTED',
-      ),
-      count: null,
-      status: 400,
-      statusText: 'Bad Request',
+  /**
+   * Call one of the project's own PostgreSQL functions. Resolves the function's
+   * result as `data`, or PostgreSQL's error ({ message, code, details, hint }).
+   * It answers with a promise, not a filter builder: filter a set-returning
+   * function's rows in the function, or select from it with from().
+   */
+  async rpc<T = any>(
+    fn: string,
+    args: Record<string, unknown> = {},
+    opts?: { head?: boolean; get?: boolean; count?: 'exact' | 'planned' | 'estimated' },
+  ): Promise<CompatResult<T>> {
+    const method = opts?.head ? 'HEAD' : opts?.get ? 'GET' : 'POST'
+    const qs = new URLSearchParams()
+    if (method !== 'POST') {
+      for (const [k, v] of Object.entries(args)) qs.set(k, typeof v === 'string' ? v : JSON.stringify(v))
+    }
+    const query = qs.toString()
+    const path = `/api/v1/${this.backend.getProjectId()}/rpc/${encodeURIComponent(fn)}${query ? `?${query}` : ''}`
+    try {
+      const res = await this.backend.rawRequest(path, {
+        method,
+        ...(opts?.count ? { headers: { Prefer: `count=${opts.count}` } } : {}),
+        ...(method === 'POST' ? { body: JSON.stringify(args) } : {}),
+      })
+      const count = parseContentRange(res.headers.get('content-range'))
+      const text = method === 'HEAD' ? '' : await res.text()
+      const parsed = text ? safeJson(text) : null
+      if (!res.ok) {
+        const body: any = parsed ?? {}
+        return {
+          data: null,
+          error: {
+            message:
+              body.message ??
+              (typeof body.error === 'string' ? body.error : body.error?.message) ??
+              `Request failed with ${res.status}`,
+            code: body.code ?? body.error?.code ?? String(res.status),
+            details: body.details ?? null,
+            hint: body.hint ?? null,
+          },
+          count,
+          status: res.status,
+          statusText: res.statusText,
+        }
+      }
+      return {
+        data: (parsed as T) ?? null,
+        error: null,
+        count: opts?.count ? count : null,
+        status: res.status,
+        statusText: res.statusText,
+      }
+    } catch (e) {
+      return { data: null, error: fromException(e), count: null, status: 400, statusText: 'Bad Request' }
     }
   }
 
