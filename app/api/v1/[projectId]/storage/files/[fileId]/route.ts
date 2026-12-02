@@ -8,10 +8,13 @@ import { prisma } from '@/lib/db'
 import { isStorageUnavailable } from '@/lib/storage/errors'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
 import { withFileName } from '@/lib/storage/file-names'
+import { effectiveLinkSeconds, linkLifetime } from '@/lib/storage/link-lifetime'
 
 /**
- * GET /v1/{projectId}/storage/files/{fileId}
- * Get file metadata
+ * GET /v1/{projectId}/storage/files/{fileId}[?expiresIn=seconds]
+ * Get file metadata, and a link to the file. A private file's link lasts an
+ * hour, or `expiresIn` seconds: 10 to 604800, longer than the hour only for a
+ * server key or the file's uploader (lib/storage/link-lifetime.ts).
  */
 async function handleGET(
   request: NextRequest,
@@ -71,13 +74,22 @@ async function handleGET(
       return createErrorResponse(ErrorCodes.NOT_FOUND, 'File not found', 404)
     }
 
+    // ?expiresIn=: how long a private file's link lasts (lib/storage/link-lifetime.ts).
+    // Longer than the default only for the project's server or the file's uploader.
+    const mayExtend =
+      context.apiKey.serviceRole || context.apiKey.role === 'admin' || (!!context.endUserId && row.uploadedBy === context.endUserId)
+    const lifetime = linkLifetime(request.nextUrl.searchParams.get('expiresIn'), mayExtend)
+    if ('error' in lifetime) return createErrorResponse(ErrorCodes.BAD_REQUEST, lifetime.error, 400)
+
     // Get file URL
-    const url = await storageService.getFileUrl(params.fileId, context.projectId)
+    const url = await storageService.getFileUrl(params.fileId, context.projectId, lifetime.seconds)
 
     return createSuccessResponse({
       id: params.fileId,
       path: row.path,
       url,
+      // When a private file's link stops working; a public file's does not.
+      ...(row.isPublic ? {} : { expiresAt: new Date(Date.now() + effectiveLinkSeconds(lifetime.seconds) * 1000).toISOString() }),
       size: Number(row.size),
       contentType: row.mimeType,
       // A regional project's name is kept in its region (lib/storage/file-names.ts).

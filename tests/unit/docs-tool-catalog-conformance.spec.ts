@@ -121,6 +121,8 @@ describe('the agent docs describe the real MCP surface', () => {
       'user_metadata', 'email_confirm',
       // Prefixes of Backenly's own functions, which /rpc refuses (lib/postgrest/rpc.ts).
       'backenly_', 'bkn_', 'pgrst_',
+      // A customer-managed project's file records and their columns (lib/storage/object-metadata.ts).
+      'storage_objects', 'bucket_id', 'bucket_name', 'mime_type', 'checksum_sha256', 'uploaded_by',
     ])
     // The RLS template names come from the add_rls enum itself, so documenting
     // a new template never needs this list edited, and a template that is

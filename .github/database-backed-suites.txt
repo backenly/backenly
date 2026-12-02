@@ -2757,3 +2757,11 @@ tests/integration/email-codes.spec.ts
 # narrow EXECUTE, rollback, compare-and-set under FOR UPDATE). Needs a real
 # Postgres for the roles, policies, locks and the project's rows.
 tests/integration/rpc-endpoint.spec.ts
+# Storage from the app's server: link lifetimes (60 s works at 59 s, not at
+# 61 s; longer only for a server key or the uploader), batch signing for
+# service-role keys only, no file written over a name another holds on the
+# form, signed and multipart uploads (two racing for one name: one wins),
+# SHA-256 recorded and a mismatched one refused, and a customer-managed
+# project's storage_objects following upload, delete, restore and removal,
+# reconciled, lockable by a function. Needs a real Postgres.
+tests/integration/storage-objects.spec.ts

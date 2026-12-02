@@ -12,6 +12,11 @@ import { recordedV1 } from '@/lib/traffic/recorded-v1'
 import { clampIsPublic } from '@/lib/storage/access-policy'
 import { apiUploader } from '@/lib/storage/uploader'
 import { keepFileNames, storedFileName } from '@/lib/storage/file-names'
+import { createClaimedRow, exactObjectName, fileExistsError, mustNotOverwrite, nameHeld } from '@/lib/storage/object-claims'
+import { isUploadRejected } from '@/lib/storage/upload-policy'
+
+/** A SHA-256 as S3 takes it in x-amz-checksum-sha256: 32 bytes, base64. */
+const SHA256_BASE64 = /^[A-Za-z0-9+/]{43}=$/
 
 const ALLOWED_VIDEO_TYPES = new Set([
   'video/mp4', 'video/webm', 'video/ogg', 'video/quicktime',
@@ -55,6 +60,11 @@ const SIGNED_URL_TTL_SECONDS = parseInt(
  *                            // comes from a service-role key, which creates it.
  *   path?: string,           // optional path prefix inside bucket
  *   isPublic?: boolean,      // default: the bucket's access policy
+ *   exact?: boolean,         // the file's name is exactly path + "/" + filename, claimed
+ *                            // now: 409 FILE_EXISTS if another file holds it or is being
+ *                            // uploaded to it (lib/storage/object-claims.ts)
+ *   checksumSha256?: string, // base64 SHA-256 of the bytes; S3 refuses a PUT whose bytes
+ *                            // differ, and it is recorded with the file
  * }
  *
  * Response: {
@@ -64,6 +74,7 @@ const SIGNED_URL_TTL_SECONDS = parseInt(
  *   expiresAt: string,       // ISO timestamp when the URL expires
  *   method: 'PUT' | 'POST',
  *   maxBytes: number,
+ *   headers?: object,        // headers the PUT must send (Content-Type, the checksum)
  * }
  */
 async function handlePOST(request: NextRequest, props: { params: Promise<{ projectId: string }> }) {
@@ -88,6 +99,11 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     }
 
     const { filename, contentType, contentLength, bucket: bucketName = 'videos', path: pathPrefix = '' } = body
+    const exact = body.exact === true
+    const checksumSha256: string | null = typeof body.checksumSha256 === 'string' ? body.checksumSha256.trim() : null
+    if (checksumSha256 !== null && !SHA256_BASE64.test(checksumSha256)) {
+      return createErrorResponse(ErrorCodes.BAD_REQUEST, '"checksumSha256" must be the base64 SHA-256 of the file (44 characters).', 400)
+    }
     const requestedPublic = body.isPublic === undefined || body.isPublic === null ? undefined : body.isPublic === true || body.isPublic === 'true'
 
     if (!filename || typeof filename !== 'string') {
@@ -166,6 +182,18 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     const safeFilename = filename.replace(/[^a-zA-Z0-9._\-]/g, '_')
     const uploadId = crypto.randomUUID()
     const prefix = pathPrefix.replace(/^\/+|\/+$/g, '')
+
+    // The file's name in the bucket. Exact: the folder and file name as given,
+    // checked rather than rewritten. Otherwise the cleaned file name, as before.
+    let objectName = safeFilename
+    if (exact) {
+      const checked = exactObjectName(prefix ? `${prefix}/${filename}` : filename)
+      if (typeof checked !== 'string') return createErrorResponse(ErrorCodes.BAD_REQUEST, checked.message, 400)
+      objectName = checked
+    }
+    // An exact upload, or a bucket that refuses overwrites, claims its name
+    // now, so a second signer for it is refused before anything is sent.
+    const noOverwrite = mustNotOverwrite(bucketRecord, exact)
     // The path is recorded on the platform row, so a regional project's folder
     // and file name appear in it only as stand-ins (lib/storage/file-names.ts).
     const storagePath = [
@@ -192,6 +220,8 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
           Key: s3Key,
           ContentType: contentType,
           ContentLength: contentLength,
+          // Signed in: S3 refuses a PUT whose bytes do not have this SHA-256.
+          ...(checksumSha256 ? { ChecksumSHA256: checksumSha256 } : {}),
           Metadata: {
             projectId: context.projectId,
             bucketId: bucketRecord.id,
@@ -199,7 +229,11 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
           },
         })
 
-        const uploadUrl = await getSignedUrl(s3Client, command, { expiresIn: SIGNED_URL_TTL_SECONDS })
+        // The checksum stays a header the PUT must send, so S3 checks the bytes against it.
+        const uploadUrl = await getSignedUrl(s3Client, command, {
+          expiresIn: SIGNED_URL_TTL_SECONDS,
+          ...(checksumSha256 ? { unhoistableHeaders: new Set(['x-amz-checksum-sha256']) } : {}),
+        })
 
         // Create a pending file record in DB so we can track the upload.
         //
@@ -211,8 +245,8 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
         // undownloadable. The real download URL is minted at confirm-upload
         // time via getFileUrl, so we no longer store a bogus amazonaws.com URL.
         const fileId = crypto.randomUUID()
-        const stored = await keepFileNames(context.projectId, fileId, { name: safeFilename, originalName: '' })
-        const fileRecord = await prisma.storageFile.create({
+        const stored = await keepFileNames(context.projectId, fileId, { name: objectName, originalName: '' })
+        const createRow = (db: Pick<typeof prisma, 'storageFile'>) => db.storageFile.create({
           data: {
             id: fileId,
             bucketId: bucketRecord.id,
@@ -226,9 +260,25 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
             // user, else the key. The end user is the uploader owner_only
             // buckets compare against, as with the form upload.
             uploadedBy: context.endUserId ?? null,
-            metadata: { uploadId, status: 'pending', s3Key, uploader: { ...apiUploader(context) } },
+            metadata: {
+              uploadId,
+              status: 'pending',
+              s3Key,
+              uploader: { ...apiUploader(context) },
+              ...(exact ? { exact: true } : {}),
+              ...(checksumSha256 ? { checksumSha256 } : {}),
+            },
           },
         })
+        let fileRecord: Awaited<ReturnType<typeof createRow>>
+        try {
+          fileRecord = noOverwrite
+            ? await createClaimedRow(bucketRecord.id, stored.name, objectName, (tx) => createRow(tx))
+            : await createRow(prisma)
+        } catch (claimErr) {
+          if (isUploadRejected(claimErr)) return createErrorResponse(ErrorCodes.CONFLICT, claimErr.message, 409)
+          throw claimErr
+        }
 
         return createSuccessResponse({
           uploadUrl,
@@ -237,7 +287,9 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
           method: 'PUT',
           maxBytes: MAX_SIGNED_UPLOAD_BYTES,
           storagePath,
-          instructions: 'PUT the file directly to uploadUrl with the correct Content-Type header. No authentication header needed.',
+          name: objectName,
+          headers: { 'Content-Type': contentType, ...(checksumSha256 ? { 'x-amz-checksum-sha256': checksumSha256 } : {}) },
+          instructions: 'PUT the file directly to uploadUrl with the headers listed in "headers". No authentication header needed. Then call POST /storage/confirm-upload with the fileId.',
         })
       } catch (s3Err: any) {
         console.error('[SignedUpload] S3 pre-sign error:', s3Err)
@@ -248,6 +300,11 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     // ── Local / development fallback ──────────────────────────────────────
     // Issue a one-time token that the client uses with POST /storage/upload.
     // This is NOT production-grade for large files but works in dev/staging.
+    // A name that must not be written over is refused now when it is taken;
+    // the upload then claims it under its lock (POST /storage/upload, exact).
+    if (noOverwrite && (await nameHeld(prisma, bucketRecord.id, await storedFileName(context.projectId, objectName)))) {
+      return createErrorResponse(ErrorCodes.CONFLICT, fileExistsError(objectName).message, 409)
+    }
     const oneTimeToken = crypto.randomBytes(32).toString('hex')
     const tokenExpiry = expiresAt.toISOString()
 
@@ -267,6 +324,9 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       method: 'POST',
       maxBytes: MAX_SIGNED_UPLOAD_BYTES,
       storagePath,
+      name: objectName,
+      // What the upload sends with it: the file's name, and exact when it must not be written over.
+      fields: { bucket: bucketName, path: objectName, ...(exact ? { exact: 'true' } : {}) },
       note: process.env.STORAGE_DRIVER !== 's3'
         ? 'Development mode: upload via POST /storage/upload with this token. Configure STORAGE_DRIVER=s3 for production direct-to-S3 uploads.'
         : 'S3 credentials not configured — see STORAGE_S3_BUCKET, STORAGE_S3_REGION, STORAGE_S3_ENDPOINT env vars.',

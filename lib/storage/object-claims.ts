@@ -1,0 +1,139 @@
+/**
+ * NO FILE IS EVER WRITTEN OVER A NAME ANOTHER FILE HOLDS
+ * =====================================================
+ *
+ * A stored file is found by its name in its bucket (storage_files.name: the
+ * path inside the bucket, as the app gave it). The bytes always go to a key of
+ * their own (a random part in every storage key), so no upload can clobber
+ * another's bytes. What could happen was two files under one name: a bucket
+ * that refuses overwrites ('deny') was asked only by the form upload, and the
+ * signed and multipart uploads never asked at all.
+ *
+ * Now every write path claims the name when it creates the row that holds it,
+ * in one transaction under a lock on (bucket, name), whenever the upload must
+ * not overwrite: the bucket refuses overwrites, or the request said `exact`
+ * (the name exactly as given, refused if taken, never renamed or replaced, as
+ * Supabase's upload without upsert). Two uploads racing for one name: one
+ * creates its row, the other is refused (409 FILE_EXISTS).
+ *
+ * An upload still in flight holds its name too, so a second signer is refused
+ * at signing rather than at the end: a signed upload until its link could no
+ * longer be in use, a multipart upload for a day or until it is aborted. A
+ * claim past that is free again; the upload that held it is told so if it
+ * confirms later (lib/storage/object-claims.ts, confirmClaim).
+ */
+
+import { createHash } from 'crypto'
+import type { Prisma } from '@prisma/client'
+import { prisma } from '@/lib/db/prisma'
+import { UploadRejectedError } from '@/lib/storage/upload-policy'
+
+/** How long a signed upload that has not confirmed still holds its name: its link's life and then some. */
+export const SIGNED_UPLOAD_CLAIM_MS = 2 * 60 * 60 * 1000
+/** How long a multipart upload that has not completed still holds its name. */
+export const MULTIPART_UPLOAD_CLAIM_MS = 24 * 60 * 60 * 1000
+
+/** One name segment the `exact` form accepts: what a content-addressed or app-chosen name is made of. */
+const SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/
+
+/**
+ * A name given with `exact`, checked rather than rewritten: an app that names
+ * a file by its content must find it under exactly that name. Folders with
+ * `/`, no empty or dot-only segment, at most 1,024 characters.
+ */
+export function exactObjectName(raw: unknown): string | UploadRejectedError {
+  const name = typeof raw === 'string' ? raw.trim().replace(/^\/+/, '') : ''
+  const segments = name.split('/')
+  if (!name || name.length > 1024 || segments.length > 32 || !segments.every((s) => SEGMENT.test(s) && !/^\.+$/.test(s))) {
+    return new UploadRejectedError(
+      'INVALID_OBJECT_NAME',
+      'An exact name is folders and a file name separated by "/", each of letters, digits, ".", "_" or "-", starting with a letter or digit, at most 1,024 characters in all.',
+    )
+  }
+  return name
+}
+
+/** Whether this upload must not take a name another file holds. */
+export function mustNotOverwrite(bucket: { overwriteStrategy?: string | null }, exact: boolean): boolean {
+  return exact || bucket.overwriteStrategy === 'deny'
+}
+
+export function fileExistsError(name: string): UploadRejectedError {
+  return new UploadRejectedError(
+    'FILE_EXISTS',
+    `A file named "${name}" already exists in this bucket, or is being uploaded. Files are never written over here: choose another name, or delete that file first.`,
+  )
+}
+
+/** Hold the lock on one name in one bucket until the transaction ends. */
+export async function lockObjectName(tx: Prisma.TransactionClient, bucketId: string, storedName: string): Promise<void> {
+  await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, `storage-name:${bucketId}:${storedName}`)
+}
+
+type MetaRow = { id: string; metadata: unknown; createdAt: Date }
+
+/** Whether this row still holds its name: a stored file, or an upload still in time. */
+function holdsName(row: MetaRow, now: number): boolean {
+  const status = (row.metadata as { status?: unknown } | null)?.status
+  if (status === 'pending') return now - row.createdAt.getTime() < SIGNED_UPLOAD_CLAIM_MS
+  if (status === 'uploading') return now - row.createdAt.getTime() < MULTIPART_UPLOAD_CLAIM_MS
+  if (status === 'aborted' || status === 'failed' || status === 'conflict') return false
+  return true
+}
+
+/** Whether another row holds this (stored) name in this bucket. */
+export async function nameHeld(
+  db: Prisma.TransactionClient | typeof prisma,
+  bucketId: string,
+  storedName: string,
+  exceptId?: string,
+): Promise<boolean> {
+  const rows: MetaRow[] = await db.storageFile.findMany({
+    where: { bucketId, name: storedName, deletedAt: null, ...(exceptId ? { NOT: { id: exceptId } } : {}) },
+    select: { id: true, metadata: true, createdAt: true },
+  })
+  const now = Date.now()
+  return rows.some((row) => holdsName(row, now))
+}
+
+/**
+ * Create the row that holds a name, refusing (FILE_EXISTS) when another row
+ * holds it: the check and the insert under one lock, in one transaction, so
+ * of two uploads racing for the name exactly one gets it.
+ */
+export async function createClaimedRow<T>(
+  bucketId: string,
+  storedName: string,
+  displayName: string,
+  create: (tx: Prisma.TransactionClient) => Promise<T>,
+): Promise<T> {
+  return prisma.$transaction(async (tx) => {
+    await lockObjectName(tx, bucketId, storedName)
+    if (await nameHeld(tx, bucketId, storedName)) throw fileExistsError(displayName)
+    return create(tx)
+  })
+}
+
+/**
+ * At the end of an upload that claimed its name: whether it still holds it.
+ * False when its claim ran out and another upload took the name meanwhile;
+ * the caller then removes what it stored and answers FILE_EXISTS.
+ */
+export async function stillHoldsName(bucketId: string, storedName: string, rowId: string): Promise<boolean> {
+  return prisma.$transaction(async (tx) => {
+    await lockObjectName(tx, bucketId, storedName)
+    return !(await nameHeld(tx, bucketId, storedName, rowId))
+  })
+}
+
+/** The base64 SHA-256 of these bytes, refusing them when the client declared another. */
+export function checksumOf(buffer: Buffer, declared?: string | null): string {
+  const actual = createHash('sha256').update(buffer).digest('base64')
+  if (declared && declared.trim() !== actual) {
+    throw new UploadRejectedError(
+      'CHECKSUM_MISMATCH',
+      "The file's SHA-256 does not match the one sent with it (x-amz-checksum-sha256): nothing was stored.",
+    )
+  }
+  return actual
+}

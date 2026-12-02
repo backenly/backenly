@@ -16,6 +16,8 @@ import { cacheControlFor, clampIsPublic } from '@/lib/storage/access-policy'
 import { apiUploader, uploaderOf } from '@/lib/storage/uploader'
 import { forgetFileNames, keepFileNames, storedFileName, withFileName } from '@/lib/storage/file-names'
 import { assertFileAllowed, isUploadRejected } from '@/lib/storage/upload-policy'
+import { createClaimedRow, exactObjectName, fileExistsError, mustNotOverwrite, nameHeld, stillHoldsName } from '@/lib/storage/object-claims'
+import { recordStorageObject } from '@/lib/storage/object-metadata'
 
 const CHUNK_UPLOAD_DIR = process.env.CHUNK_TEMP_DIR || path.join(os.tmpdir(), 'backenly-chunks')
 // Maximum total assembled file size (2 GB)
@@ -95,6 +97,14 @@ async function handleInitiate(request: NextRequest, context: { projectId: string
   }
 
   const { filename, contentType, contentLength, bucket: bucketName = 'videos' } = body
+  // exact: the file's name is exactly `filename` (folders with "/"), claimed
+  // now and refused (409 FILE_EXISTS) if another file holds it or is being
+  // uploaded to it (lib/storage/object-claims.ts).
+  const exact = body.exact === true
+  if (exact) {
+    const checked = exactObjectName(filename)
+    if (typeof checked !== 'string') return createErrorResponse(ErrorCodes.BAD_REQUEST, checked.message, 400)
+  }
   const requestedPublic = body.isPublic === undefined || body.isPublic === null ? undefined : body.isPublic === true || body.isPublic === 'true'
 
   if (!filename || !contentType || !contentLength) {
@@ -160,6 +170,17 @@ async function handleInitiate(request: NextRequest, context: { projectId: string
   // Who is sending it, recorded on the tracking row and carried to the file
   // (lib/storage/uploader.ts): the signed-in end user, else the key.
   const uploader = apiUploader(context)
+  // The name in the bucket, and whether it must not be written over: then the
+  // tracking row claims it under its lock, so a second upload of it is refused now.
+  const objectName: string = exact ? String(filename).trim().replace(/^\/+/, '') : filename.replace(/[^a-zA-Z0-9._\-]/g, '_')
+  const noOverwrite = mustNotOverwrite(bucketRecord, exact)
+  const claimed = <T>(storedName: string, create: (db: Pick<typeof prisma, 'storageFile'>) => Promise<T>): Promise<T> =>
+    noOverwrite ? createClaimedRow(bucketRecord!.id, storedName, objectName, (tx) => create(tx)) : create(prisma)
+  // Asked before anything is opened, so a name already held costs nothing;
+  // the claim under the lock below settles a race.
+  if (noOverwrite && (await nameHeld(prisma, bucketRecord.id, await storedFileName(context.projectId, objectName)))) {
+    return createErrorResponse(ErrorCodes.CONFLICT, fileExistsError(objectName).message, 409)
+  }
 
   // S3 multipart initiation
   if (process.env.STORAGE_DRIVER === 's3' && isS3Configured()) {
@@ -171,6 +192,8 @@ async function handleInitiate(request: NextRequest, context: { projectId: string
       const uploadId = crypto.randomUUID()
       // The key is recorded on the platform row (its path), so a regional
       // project's names only by their stand-in (lib/storage/file-names.ts).
+      // Its last part is always the cleaned file name: the key is unique by
+      // its upload id, whatever the file's name in the bucket.
       const s3Key = `projects/${context.projectId}/buckets/${bucketName}/${uploadId}/${await storedFileName(context.projectId, safeFilename)}`
       // A public object says how long it may be kept, as the S3 driver's
       // uploads do (lib/services/s3Storage.ts): set here, on the object the
@@ -190,11 +213,11 @@ async function handleInitiate(request: NextRequest, context: { projectId: string
       // it verbatim as the Key). Storing the shorter `{uploadId}/{filename}`
       // made completed multipart uploads undownloadable → NoSuchKey.
       const fileId = crypto.randomUUID()
-      const stored = await keepFileNames(context.projectId, fileId, { name: safeFilename, originalName: '' })
-      const fileRecord = await prisma.storageFile.create({
+      const stored = await keepFileNames(context.projectId, fileId, { name: objectName, originalName: '' })
+      const fileRecord = await claimed(stored.name, (db) => db.storageFile.create({
         data: {
           id: fileId,
-          bucketId: bucketRecord.id,
+          bucketId: bucketRecord!.id,
           projectId: context.projectId,
           name: stored.name,
           path: s3Key,
@@ -204,8 +227,15 @@ async function handleInitiate(request: NextRequest, context: { projectId: string
           // The end user who started it (requireStorageWriter): it may be aborted
           // by them, and the finished file is theirs under owner_only.
           uploadedBy: context.endUserId ?? null,
-          metadata: { uploadId, s3UploadId, s3Key, status: 'uploading', uploader: { ...uploader } },
+          metadata: { uploadId, s3UploadId, s3Key, status: 'uploading', uploader: { ...uploader }, ...(exact ? { exact: true } : {}) },
         },
+      })).catch(async (claimErr: unknown) => {
+        // Lost the race for the name: the upload just opened is closed again.
+        if (isUploadRejected(claimErr)) {
+          const { AbortMultipartUploadCommand } = await import('@aws-sdk/client-s3')
+          await s3.send(new AbortMultipartUploadCommand({ Bucket: s3Bucket, Key: s3Key, UploadId: s3UploadId })).catch(() => null)
+        }
+        throw claimErr
       })
 
       return createSuccessResponse({
@@ -217,6 +247,8 @@ async function handleInitiate(request: NextRequest, context: { projectId: string
         instructions: 'Upload each part via PUT /storage/upload-multipart?action=upload&uploadId=...&partNumber=N&totalParts=N then call ?action=complete',
       })
     } catch (err: any) {
+      // A name another file holds is the caller's answer, not a reason to try the local path.
+      if (isUploadRejected(err)) return createErrorResponse(ErrorCodes.CONFLICT, err.message, err.status)
       console.error('[Multipart] S3 initiate error:', err)
     }
   }
@@ -256,11 +288,12 @@ async function handleInitiate(request: NextRequest, context: { projectId: string
   await fs.mkdir(chunkDir, { recursive: true })
 
   const fileId = crypto.randomUUID()
-  const stored = await keepFileNames(context.projectId, fileId, { name: safeFilename, originalName: '' })
-  await prisma.storageFile.create({
+  const stored = await keepFileNames(context.projectId, fileId, { name: objectName, originalName: '' })
+  try {
+  await claimed(stored.name, (db) => db.storageFile.create({
     data: {
       id: fileId,
-      bucketId: bucketRecord.id,
+      bucketId: bucketRecord!.id,
       projectId: context.projectId,
       name: stored.name,
       path: `${uploadId}/${stored.name}`,
@@ -268,9 +301,14 @@ async function handleInitiate(request: NextRequest, context: { projectId: string
       mimeType: contentType,
       isPublic,
       uploadedBy: context.endUserId ?? null,
-      metadata: { uploadId, chunkDir, status: 'uploading', contentType, bucketId: bucketRecord.id, uploader: { ...uploader } },
+      metadata: { uploadId, chunkDir, status: 'uploading', contentType, bucketId: bucketRecord!.id, uploader: { ...uploader }, ...(exact ? { exact: true } : {}) },
     },
-  })
+  }))
+  } catch (err: any) {
+    await fs.rm(chunkDir, { recursive: true, force: true }).catch(() => null)
+    if (isUploadRejected(err)) return createErrorResponse(ErrorCodes.CONFLICT, err.message, err.status)
+    throw err
+  }
 
   return createSuccessResponse({
     uploadId,
@@ -303,7 +341,7 @@ async function handleUploadChunk(request: NextRequest, uploadId: string, partNum
   // valid API key can't write into another tenant's session.
   const fileRecord = await prisma.storageFile.findFirst({
     where: { projectId, metadata: { path: ['uploadId'], equals: uploadId } },
-    include: { bucket: { select: { name: true, uploadPolicy: true } } },
+    include: { bucket: { select: { name: true, uploadPolicy: true, overwriteStrategy: true } } },
   }).catch(() => null)
   if (!fileRecord) {
     return createErrorResponse(ErrorCodes.NOT_FOUND, 'Upload session not found', 404)
@@ -369,7 +407,7 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
 
   const fileRecord = await prisma.storageFile.findFirst({
     where: { projectId, metadata: { path: ['uploadId'], equals: uploadId } },
-    include: { bucket: { select: { name: true, uploadPolicy: true } } },
+    include: { bucket: { select: { name: true, uploadPolicy: true, overwriteStrategy: true } } },
   }).catch(() => null)
 
   if (!fileRecord) {
@@ -403,7 +441,17 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
       UploadId: meta.s3UploadId,
       MultipartUpload: { Parts: etags.map(p => ({ PartNumber: p.partNumber, ETag: p.etag })) },
     })
-    await s3.send(completeCmd)
+    const completed = await s3.send(completeCmd)
+
+    // A name that must not be written over is still this upload's, or the
+    // upload is refused and its object removed: its claim ran out and another
+    // upload took the name meanwhile (lib/storage/object-claims.ts).
+    if (mustNotOverwrite(fileRecord.bucket, meta.exact === true) && !(await stillHoldsName(fileRecord.bucketId, fileRecord.name, fileRecord.id))) {
+      const { DeleteObjectCommand } = await import('@aws-sdk/client-s3')
+      await s3.send(new DeleteObjectCommand({ Bucket: s3Bucket, Key: meta.s3Key })).catch(() => null)
+      await prisma.storageFile.update({ where: { id: fileRecord.id }, data: { deletedAt: new Date(), metadata: { ...meta, status: 'conflict' } } })
+      return createErrorResponse(ErrorCodes.CONFLICT, fileExistsError((await withFileName(projectId, fileRecord)).name).message, 409)
+    }
 
     // Real, resolvable URL — `path` equals the S3 key so getFileUrl presigns
     // (or returns the public CDN URL for) the exact assembled object. The old
@@ -418,7 +466,21 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
     }
     await prisma.storageFile.update({
       where: { id: fileRecord.id },
-      data: { metadata: { ...meta, url, status: 'complete' } },
+      data: { metadata: { ...meta, url, status: 'complete', ...(completed.ETag ? { etag: completed.ETag } : {}) } },
+    })
+    // Its record in the project's own database, for a customer-managed
+    // project, before the upload reports success (lib/storage/object-metadata.ts).
+    await recordStorageObject(projectId, {
+      id: fileRecord.id,
+      bucketId: fileRecord.bucketId,
+      bucketName: fileRecord.bucket.name,
+      path: (await withFileName(projectId, fileRecord)).name,
+      size: fileRecord.size,
+      mimeType: fileRecord.mimeType,
+      etag: completed.ETag ?? null,
+      version: fileRecord.version,
+      uploadedBy: fileRecord.uploadedBy,
+      createdAt: fileRecord.createdAt,
     })
     // Track storage usage (non-blocking)
     if (fileRecord.size) {
@@ -513,7 +575,15 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
 
   let storedFile: { id: string; name: string; path: string; url: string; size: bigint }
   try {
-    const uploadOptions = { isPublic: fileRecord.isPublic, projectId, uploadedBy: fileRecord.uploadedBy ?? undefined, uploader: uploaderOf(fileRecord) ?? undefined }
+    const uploadOptions = {
+      isPublic: fileRecord.isPublic,
+      projectId,
+      uploadedBy: fileRecord.uploadedBy ?? undefined,
+      uploader: uploaderOf(fileRecord) ?? undefined,
+      // The name this upload claimed at initiate, held by its tracking row.
+      exact: meta.exact === true,
+      claimedBy: fileRecord.id,
+    }
     if (storageService.uploadFromChunks) {
       storedFile = await storageService.uploadFromChunks(bucket.id, chunkPaths, { name: targetName, mimeType }, uploadOptions)
     } else {

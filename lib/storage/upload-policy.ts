@@ -23,6 +23,8 @@ export type UploadRejectionCode =
   | 'FILE_TOO_LARGE'
   | 'STORAGE_QUOTA_EXCEEDED'
   | 'FILE_EXISTS'
+  | 'INVALID_OBJECT_NAME'
+  | 'CHECKSUM_MISMATCH'
 
 const STATUS: Record<UploadRejectionCode, 400 | 403 | 404 | 409 | 413> = {
   BUCKET_NOT_FOUND: 404,
@@ -35,6 +37,8 @@ const STATUS: Record<UploadRejectionCode, 400 | 403 | 404 | 409 | 413> = {
   FILE_TOO_LARGE: 413,
   STORAGE_QUOTA_EXCEEDED: 413,
   FILE_EXISTS: 409,
+  INVALID_OBJECT_NAME: 400,
+  CHECKSUM_MISMATCH: 400,
 }
 
 /** A refusal of the upload itself: the caller's to fix, never a server failure. */

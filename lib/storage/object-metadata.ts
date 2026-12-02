@@ -1,0 +1,283 @@
+/**
+ * A STORED FILE'S RECORD IN THE PROJECT'S OWN DATABASE: storage_objects
+ * ====================================================================
+ *
+ * Kept for a project whose security its own migrations manage
+ * (lib/security/security-mode.ts): one row per file in a table of its schema,
+ * so its own SQL can read what it stores, lock a file's row while it publishes
+ * (SELECT ... FOR UPDATE), and recover from it. There it is the authoritative
+ * copy of the file's metadata; the platform's storage_files row is how
+ * Backenly serves the bytes.
+ *
+ *   id               the file's id (storage_files.id)
+ *   bucket_id, bucket_name, path   where it is: its name in the bucket, as the app gave it
+ *   size, mime_type, checksum_sha256, etag, version
+ *   uploaded_by      the end user who sent it, or null for a server key
+ *   created_at, updated_at, deleted_at, metadata
+ *
+ * Written by the storage service when a file is stored, replaced, deleted,
+ * restored or removed for good, before the upload reports success. A write that
+ * fails is logged and left to the reconciliation (reconcileStorageObjects),
+ * which compares the table with storage_files and repairs any drift; the
+ * storage cleanup job runs it for every customer-managed project.
+ *
+ * Row-level security is on with no policies, so no API role reads or writes it
+ * unless the project's own migrations add a policy and a grant. The project's
+ * owner role may read it and lock its rows (an UPDATE grant on `metadata`
+ * alone, which SELECT ... FOR UPDATE needs), for the functions its migrations
+ * write.
+ *
+ * Not kept for a project Backenly manages: a table appearing in its schema
+ * would be a change it did not ask for.
+ */
+
+import { prisma } from '@/lib/db/prisma'
+import { sqlStateOf } from '@/lib/db/existing-rows'
+import { workspaceRawClient, type WorkspaceRawClient } from '@/lib/data-plane/regional'
+import { directAccessRoleNames } from '@/lib/services/direct-access'
+import { withFileNames } from '@/lib/storage/file-names'
+
+export const STORAGE_OBJECTS_TABLE = 'storage_objects'
+
+export interface StorageObjectRecord {
+  id: string
+  bucketId: string
+  bucketName: string
+  /** The file's name in its bucket, as the app gave it (never a regional stand-in). */
+  path: string
+  size: bigint | number
+  mimeType: string | null
+  checksumSha256?: string | null
+  etag?: string | null
+  version?: number
+  uploadedBy?: string | null
+  createdAt?: Date
+  metadata?: Record<string, unknown> | null
+}
+
+const modeCache = new Map<string, { keeps: boolean; at: number }>()
+const MODE_CACHE_MS = 10_000
+
+/**
+ * Whether the project keeps storage_objects: customer-managed. A read that
+ * fails is no, so a passing fault never adds a table to a project that did not
+ * ask for one; the reconciliation fills in anything missed.
+ */
+export async function keepsStorageObjects(projectId: string): Promise<boolean> {
+  const hit = modeCache.get(projectId)
+  if (hit && Date.now() - hit.at < MODE_CACHE_MS) return hit.keeps
+  let keeps = false
+  try {
+    const row = await prisma.project.findUnique({ where: { id: projectId }, select: { securityMode: true } })
+    keeps = row?.securityMode === 'customer'
+  } catch {
+    keeps = false
+  }
+  modeCache.set(projectId, { keeps, at: Date.now() })
+  return keeps
+}
+
+/** Forget the cached answers and the tables seen: for tests and tools. */
+export function clearStorageObjectsCache(): void {
+  modeCache.clear()
+  ensured.clear()
+}
+
+const ensured = new Set<string>()
+const quote = (name: string) => `"${name.replace(/"/g, '""')}"`
+
+/** The table, its index, row-level security on, and the owner role's read-and-lock grant, where missing. */
+export async function ensureStorageObjectsTable(db: WorkspaceRawClient, projectId: string, schema: string): Promise<void> {
+  if (ensured.has(schema)) return
+  const table = `${quote(schema)}.${quote(STORAGE_OBJECTS_TABLE)}`
+  try {
+    await db.$executeRawUnsafe(`
+      CREATE TABLE IF NOT EXISTS ${table} (
+        id              uuid        PRIMARY KEY,
+        bucket_id       text        NOT NULL,
+        bucket_name     text        NOT NULL,
+        path            text        NOT NULL,
+        size            bigint      NOT NULL,
+        mime_type       text,
+        checksum_sha256 text,
+        etag            text,
+        version         integer     NOT NULL DEFAULT 1,
+        uploaded_by     text,
+        created_at      timestamptz NOT NULL DEFAULT now(),
+        updated_at      timestamptz NOT NULL DEFAULT now(),
+        deleted_at      timestamptz,
+        metadata        jsonb       NOT NULL DEFAULT '{}'::jsonb
+      )`)
+  } catch (e) {
+    // Made at the same moment by another upload: it is there.
+    if (!['42P07', '23505'].includes(sqlStateOf(e) ?? '')) throw e
+  }
+  await db.$executeRawUnsafe(
+    `CREATE INDEX IF NOT EXISTS "storage_objects_by_path" ON ${table} (bucket_id, path) WHERE deleted_at IS NULL`,
+  )
+  await db.$executeRawUnsafe(`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`)
+  await db.$executeRawUnsafe(`REVOKE ALL ON ${table} FROM PUBLIC`)
+  // The project's own functions read it and lock its rows as the owner role.
+  const owner = directAccessRoleNames(projectId).owner
+  await db
+    .$executeRawUnsafe(
+      `DO $$ BEGIN
+         IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${owner}') THEN
+           EXECUTE format('GRANT SELECT, UPDATE (metadata) ON %s TO %I', '${table.replace(/'/g, "''")}', '${owner}');
+         END IF;
+       END $$`,
+    )
+    .catch((e: any) => console.warn(`[StorageObjects] ${projectId}: the owner role's grant was not made:`, e?.message ?? e))
+  ensured.add(schema)
+}
+
+async function run(projectId: string, what: string, work: (db: WorkspaceRawClient, schema: string) => Promise<unknown>): Promise<void> {
+  try {
+    if (!(await keepsStorageObjects(projectId))) return
+    const db = await workspaceRawClient(projectId)
+    const schema = `workspace_${projectId}`
+    try {
+      await ensureStorageObjectsTable(db, projectId, schema)
+      await work(db, schema)
+    } catch (e) {
+      // The table went away since this process last saw it: made again, once.
+      if (sqlStateOf(e) !== '42P01') throw e
+      ensured.delete(schema)
+      await ensureStorageObjectsTable(db, projectId, schema)
+      await work(db, schema)
+    }
+  } catch (e: any) {
+    console.error(`[StorageObjects] ${projectId}: ${what} was not recorded; the reconciliation will repair it:`, e?.message ?? e)
+  }
+}
+
+const table = (schema: string) => `${quote(schema)}.${quote(STORAGE_OBJECTS_TABLE)}`
+
+/** A file stored, or stored again (restored, replaced in place): its row as it is now. */
+export async function recordStorageObject(projectId: string, rec: StorageObjectRecord): Promise<void> {
+  await run(projectId, `file ${rec.id}`, (db, schema) =>
+    db.$executeRawUnsafe(
+      `INSERT INTO ${table(schema)}
+         (id, bucket_id, bucket_name, path, size, mime_type, checksum_sha256, etag, version, uploaded_by, created_at, metadata)
+       VALUES ($1::uuid, $2, $3, $4, $5::bigint, $6, $7, $8, $9, $10, $11, $12::jsonb)
+       ON CONFLICT (id) DO UPDATE SET
+         bucket_id = EXCLUDED.bucket_id, bucket_name = EXCLUDED.bucket_name, path = EXCLUDED.path,
+         size = EXCLUDED.size, mime_type = EXCLUDED.mime_type,
+         checksum_sha256 = COALESCE(EXCLUDED.checksum_sha256, ${table(schema)}.checksum_sha256),
+         etag = COALESCE(EXCLUDED.etag, ${table(schema)}.etag),
+         version = EXCLUDED.version, uploaded_by = EXCLUDED.uploaded_by,
+         updated_at = now(), deleted_at = NULL`,
+      rec.id,
+      rec.bucketId,
+      rec.bucketName,
+      rec.path,
+      String(rec.size),
+      rec.mimeType,
+      rec.checksumSha256 ?? null,
+      rec.etag ?? null,
+      rec.version ?? 1,
+      rec.uploadedBy ?? null,
+      rec.createdAt ?? new Date(),
+      JSON.stringify(rec.metadata ?? {}),
+    ),
+  )
+}
+
+/** A file deleted (it can still be restored): its row says when. */
+export async function markStorageObjectDeleted(projectId: string, fileId: string, at: Date = new Date()): Promise<void> {
+  await run(projectId, `the deletion of file ${fileId}`, (db, schema) =>
+    db.$executeRawUnsafe(`UPDATE ${table(schema)} SET deleted_at = $2, updated_at = now() WHERE id = $1::uuid`, fileId, at),
+  )
+}
+
+/** A deleted file restored. */
+export async function markStorageObjectRestored(projectId: string, fileId: string): Promise<void> {
+  await run(projectId, `the restore of file ${fileId}`, (db, schema) =>
+    db.$executeRawUnsafe(`UPDATE ${table(schema)} SET deleted_at = NULL, updated_at = now() WHERE id = $1::uuid`, fileId),
+  )
+}
+
+/** A file removed for good: its row goes too. */
+export async function removeStorageObject(projectId: string, fileId: string): Promise<void> {
+  await run(projectId, `the removal of file ${fileId}`, (db, schema) =>
+    db.$executeRawUnsafe(`DELETE FROM ${table(schema)} WHERE id = $1::uuid`, fileId),
+  )
+}
+
+/** Statuses of a row that is not a stored file yet, or never became one. */
+const IN_FLIGHT = new Set(['pending', 'uploading', 'aborted', 'failed', 'conflict'])
+
+export interface StorageObjectsReconciliation {
+  inserted: number
+  updated: number
+  removed: number
+}
+
+/**
+ * Bring storage_objects to what storage_files says: a row for every stored
+ * file (deleted ones with their deleted_at), none for a file removed for good.
+ * Null for a project that does not keep the table.
+ */
+export async function reconcileStorageObjects(projectId: string): Promise<StorageObjectsReconciliation | null> {
+  if (!(await keepsStorageObjects(projectId))) return null
+  const db = await workspaceRawClient(projectId)
+  const schema = `workspace_${projectId}`
+  await ensureStorageObjectsTable(db, projectId, schema)
+
+  const files = await prisma.storageFile.findMany({
+    where: { projectId },
+    select: {
+      id: true, bucketId: true, name: true, size: true, mimeType: true, version: true, uploadedBy: true,
+      createdAt: true, deletedAt: true, metadata: true, bucket: { select: { name: true } },
+    },
+  })
+  const stored = files.filter((f) => !IN_FLIGHT.has(String((f.metadata as { status?: unknown } | null)?.status ?? '')))
+  const named = await withFileNames(projectId, stored.map((f) => ({ ...f, originalName: '' })))
+  const rows = await db.$queryRawUnsafe<Array<{ id: string; path: string; size: string; deleted_at: Date | null }>>(
+    `SELECT id::text AS id, path, size::text AS size, deleted_at FROM ${table(schema)}`,
+  )
+  const byId = new Map(rows.map((r) => [r.id, r]))
+  const result: StorageObjectsReconciliation = { inserted: 0, updated: 0, removed: 0 }
+
+  for (const f of named) {
+    const have = byId.get(f.id)
+    byId.delete(f.id)
+    const deletedAt = f.deletedAt ?? null
+    const same =
+      have &&
+      have.path === f.name &&
+      have.size === String(f.size) &&
+      (have.deleted_at?.getTime() ?? null) === (deletedAt?.getTime() ?? null)
+    if (same) continue
+    const meta = (f.metadata ?? {}) as { checksumSha256?: unknown; etag?: unknown }
+    await db.$executeRawUnsafe(
+      `INSERT INTO ${table(schema)}
+         (id, bucket_id, bucket_name, path, size, mime_type, checksum_sha256, etag, version, uploaded_by, created_at, deleted_at)
+       VALUES ($1::uuid, $2, $3, $4, $5::bigint, $6, $7, $8, $9, $10, $11, $12)
+       ON CONFLICT (id) DO UPDATE SET
+         bucket_id = EXCLUDED.bucket_id, bucket_name = EXCLUDED.bucket_name, path = EXCLUDED.path, size = EXCLUDED.size,
+         mime_type = EXCLUDED.mime_type, version = EXCLUDED.version, uploaded_by = EXCLUDED.uploaded_by,
+         deleted_at = EXCLUDED.deleted_at, updated_at = now()`,
+      f.id,
+      f.bucketId,
+      f.bucket.name,
+      f.name,
+      String(f.size),
+      f.mimeType,
+      typeof meta.checksumSha256 === 'string' ? meta.checksumSha256 : null,
+      typeof meta.etag === 'string' ? meta.etag : null,
+      f.version,
+      f.uploadedBy,
+      f.createdAt,
+      deletedAt,
+    )
+    if (have) result.updated++
+    else result.inserted++
+  }
+  // Rows whose file is gone for good.
+  for (const orphan of byId.keys()) {
+    await db.$executeRawUnsafe(`DELETE FROM ${table(schema)} WHERE id = $1::uuid`, orphan)
+    result.removed++
+  }
+  return result
+}

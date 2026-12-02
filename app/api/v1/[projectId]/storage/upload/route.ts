@@ -10,6 +10,7 @@ import { prisma } from '@/lib/db'
 import { processImage, mimeToExtension } from '@/lib/storage/image-processor'
 import { assertQuotaAvailable, QuotaExceededError } from '@/lib/services/storageQuota'
 import { isUploadRejected, MAX_BUFFERED_UPLOAD_BYTES } from '@/lib/storage/upload-policy'
+import { exactObjectName } from '@/lib/storage/object-claims'
 import path from 'path'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
 import { apiUploader } from '@/lib/storage/uploader'
@@ -56,6 +57,12 @@ const BLOCKED_EXTENSIONS = new Set([
  *   bucket    — bucket name (default: 'default')
  *   path      — desired file path/name inside the bucket
  *   isPublic  — 'true' | 'false'; absent, the bucket's access policy decides
+ *   exact     — 'true': stored under exactly `path`, refused (409 FILE_EXISTS)
+ *               if another file holds it, never renamed or replaced
+ *               (lib/storage/object-claims.ts)
+ *
+ * Header x-amz-checksum-sha256 (base64): the bytes' SHA-256, checked before
+ * anything is stored. Every upload records the SHA-256 of what it stored.
  */
 async function handlePOST(request: NextRequest, props: { params: Promise<{ projectId: string }> }) {
   const params = await props.params;
@@ -103,6 +110,18 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     if (!filePath) {
       return createErrorResponse(ErrorCodes.BAD_REQUEST, 'Missing required field: path', 400)
     }
+    // An exact name is checked, never rewritten: an app that names a file by
+    // its content finds it under exactly that name.
+    const exact = formData.get('exact') === 'true'
+    if (exact) {
+      const checked = exactObjectName(filePath)
+      if (typeof checked !== 'string') return createErrorResponse(ErrorCodes.BAD_REQUEST, checked.message, 400)
+      const qs = request.nextUrl.searchParams
+      if (qs.has('width') || qs.has('height') || qs.has('format') || qs.has('quality')) {
+        return createErrorResponse(ErrorCodes.BAD_REQUEST, 'An exact upload is stored as sent: image processing would change its bytes and name.', 400)
+      }
+    }
+    const declaredChecksum = request.headers.get('x-amz-checksum-sha256')
 
     // ── Global hard limits (run BEFORE reading full buffer) ───────────────
     const fileExt = path.extname(filePath).toLowerCase()
@@ -218,7 +237,14 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       // which owner_only treats as operator-only: closed, not broken.
       // The kind of uploader is recorded beside it, so the console can say an
       // upload came from the public key alone (lib/storage/uploader.ts).
-      { isPublic, projectId: context.projectId, uploadedBy: context.endUserId ?? undefined, uploader: apiUploader(context) }
+      {
+        isPublic,
+        projectId: context.projectId,
+        uploadedBy: context.endUserId ?? undefined,
+        uploader: apiUploader(context),
+        exact,
+        checksumSha256: declaredChecksum,
+      }
     )
 
 
