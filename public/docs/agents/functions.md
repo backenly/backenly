@@ -14,15 +14,15 @@ Call as `functions { action: "<action>", … }`.
 
 | Action | What it does | Needs | Read-only key | Approval |
 | --- | --- | --- | --- | --- |
-| `create` | a function from a plain-English spec, fired by sign-up, a table event, HTTP or manually | `name`, `description`, `trigger` | no | no |
-| `deploy_code` | your own source: a route module for trigger http, a ctx sandbox body for every other trigger; replaces the code of a function with the same name; with branchId, checked and staged for that preview branch's merge instead of deployed | `name`, `code`, `trigger` | no | no |
+| `create` | a function from a plain-English spec, fired by sign-up, a table event, HTTP or manually | `name`, `description`, `trigger` | no | waits for a human on a protected production |
+| `deploy_code` | your own source: a route module for trigger http, a ctx sandbox body for every other trigger; replaces the code of a function with the same name; with branchId, checked and staged for that preview branch's merge instead of deployed | `name`, `code`, `trigger` | no | waits for a human on a protected production |
 | `list` | every function with its trigger and on/off state | nothing | yes | no |
 | `get` | one function in full: its code, trigger, endpoint, state and last error | nothing | yes | no |
 | `invoke` | run it once now and get its answer, return value and log lines; a failure is reported, never auto-repaired | nothing | no | no |
 | `logs` | recent runs from every trigger, with errors and ctx.log lines | nothing | yes | no |
 | `set_active` | turn a function on or off | `active` | no | no |
 | `delete` | remove a function | nothing | no | waits for a human |
-| `schedule` | a job on a schedule ("every 15 minutes" or 5-field cron), its code written from your description by Backenly's model | `description`, `schedule` | no | no |
+| `schedule` | a job on a schedule ("every 15 minutes" or 5-field cron), its code written from your description by Backenly's model | `description`, `schedule` | no | waits for a human on a protected production |
 | `list_schedules` | every scheduled job | nothing | yes | no |
 | `delete_schedule` | remove a scheduled job | nothing | no | waits for a human |
 <!-- end generated -->

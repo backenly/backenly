@@ -18,18 +18,26 @@
  *   (c) the merge's card lists every rule and function, and its approval
  *       replays the statements, then the row security, then the functions,
  *       as ONE governed change: production ends with all three;
- *   (d) a branch that gains a step after its merge was approved refuses with
- *       MERGE_STALE, as does an approval pinned to statements alone;
+ *   (d) a step sent to a branch whose merge waits for a person is refused,
+ *       and a merge pinned to other steps, or to statements alone, refuses
+ *       with MERGE_STALE;
  *   (e) on a protected production an agent's set_rls and deploy_code without
  *       a branchId change nothing until a person approves the exact call, and
  *       then run exactly it; a create waits too, and a branchId on a call
  *       with no branch form does not carry it past the wait; integrations
- *       connect stores its key and wires no function, and readiness's fixes
- *       leave the rules of a table that has none, each saying why;
+ *       connect stores its key and wires no function, readiness's fixes
+ *       leave the rules of a table that has none, an add_rls card lists every
+ *       rule it installs, fix_backend leaves tables and rules alone, and
+ *       resolve_finding puts its fix where a person approves it;
+ *   a merge asked for with an agent's own pins is parked with Backenly's, a
+ *   card longer than the old 4,000-character cut is kept whole, a staged
+ *   function production changed since is a conflict, and a template rule
+ *   rides the merge;
  *   (f) an unprotected production runs them at once, as before;
- *   and a merge that stops at a staged function says what reached production,
+ *   and a merge that stops at a staged rule says what reached production,
  *   restores the rest to the checkpoint (policies included), and deploys no
- *   function after the failure; a staged step cannot be edited.
+ *   function after the failure; a staged step cannot be edited, and goes only
+ *   with its branch or project.
  *
  * Only PostgREST's schema registry is stubbed: it is a list in an external
  * service's configuration, absent from a test database. Every schema, table,
@@ -75,7 +83,7 @@ import { forgetProtection } from '@/lib/branches/protection'
 import { stepDigest } from '@/lib/branches/staged-steps'
 import { withChangeAttribution } from '@/lib/changes/ledger'
 import { closeChangeLockPool } from '@/lib/changes/lock'
-import { decideApproval } from '@/lib/mcp/approvals'
+import { createApprovalRequest, decideApproval } from '@/lib/mcp/approvals'
 import { jwtClaimsJson } from '@/lib/services/rls-session'
 import { installChangeLedgerGuard } from '../helpers/change-ledger-guard'
 
@@ -235,8 +243,12 @@ afterAll(async () => {
   const vaults = await prisma.$queryRawUnsafe<Array<{ nspname: string }>>(`SELECT nspname FROM pg_namespace WHERE nspname LIKE 'workspace_${projectId}_r%'`).catch(() => [])
   for (const v of vaults) await ddl(`DROP SCHEMA IF EXISTS "${v.nspname}" CASCADE`).catch(() => {})
   if (schema) await ddl(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {})
-  // The guards allow deleting changes and staged steps only with their project.
-  if (projectId) await prisma.project.delete({ where: { id: projectId } }).catch(() => {})
+  // The guards allow deleting changes and staged steps only with their project:
+  // asserted, so a guard that refused the project's own deletion fails here.
+  if (projectId) {
+    await prisma.project.delete({ where: { id: projectId } })
+    expect(await prisma.workspaceBranchStep.count({ where: { branch: { projectId } } })).toBe(0)
+  }
   if (ownerId) await prisma.user.delete({ where: { id: ownerId } }).catch(() => {})
   await closeChangeLockPool()
   forgetProtection()
@@ -496,27 +508,25 @@ describe('a branch whose log holds only staged row security, no statements', () 
 
 // ── (d) a log that changed after approval ────────────────────────────────────
 
-describe('(d) a branch that changed after its merge was approved', () => {
-  it('refuses with MERGE_STALE and applies nothing', async () => {
+describe('(d) a branch that changed after its merge was asked for', () => {
+  it('refuses a step staged while its merge waits for a person, and the approved merge runs what was approved', async () => {
     const branch = await newBranch('late-step')
     const first = await call('set_rls', { tableName: 'items', update: { using: OWNER, check: OWNER }, branchId: branch.id })
     expect(first.body.ok).toBe(true)
     const parked = await call('branch', { action: 'merge', branchId: branch.id })
     expect(parked.body.status).toBe('awaiting_approval')
 
-    // The agent stages one more step while the request waits.
+    // The agent tries to stage one more step while the request waits.
     const late = await call('functions', { action: 'deploy_code', name: 'late-fn', trigger: 'manual', code: 'return 1', branchId: branch.id })
-    expect(late.body.ok).toBe(true)
+    expect(late.body).toMatchObject({ ok: false, code: 'MERGE_REQUESTED' })
+    expect(late.body.summary).toContain(`request "${parked.body.approval.id}"`)
+    expect(late.body.summary).toContain('Nothing was staged')
+    expect((await steps(branch.id)).map((s) => s.seq)).toEqual([1])
 
-    const before = await policies(schema, 'items')
     const decided = await decideApproval({ projectId, approvalId: parked.body.approval.id, approverUserId: ownerId, decision: 'approve' })
-    expect(decided.status).toBe('failed')
-    expect(String(decided.resultSummary)).toContain('changed after the merge was approved')
-    expect(String(decided.resultSummary)).toContain('approved 1 staged step(s), the branch now holds 2')
-    expect(String(decided.resultSummary)).toContain('Nothing was applied')
-    expect(await policies(schema, 'items')).toEqual(before)
+    expect(decided).toMatchObject({ ok: true, status: 'executed' })
     expect(await prisma.aiFunction.count({ where: { projectId, name: 'late-fn' } })).toBe(0)
-    expect((await prisma.workspaceBranch.findUniqueOrThrow({ where: { id: branch.id } })).status).toBe('active')
+    expect((await prisma.workspaceBranch.findUniqueOrThrow({ where: { id: branch.id } })).status).toBe('merged')
   }, 240_000)
 
   it('refuses an approval pinned to statements alone when the branch holds steps', async () => {
@@ -527,46 +537,174 @@ describe('(d) a branch that changed after its merge was approved', () => {
     expect(res).toMatchObject({ ok: false, code: 'MERGE_STALE' })
     expect((await prisma.workspaceBranch.findUniqueOrThrow({ where: { id: branch.id } })).status).toBe('active')
   }, 180_000)
+
+  it('refuses a merge pinned to steps the branch does not hold, as a dashboard confirm read before a step was staged', async () => {
+    const branch = await newBranch('stale-confirm')
+    expect((await call('set_rls', { tableName: 'items', delete: { using: OWNER }, branchId: branch.id })).body.ok).toBe(true)
+    const res: any = await mergeBranch(projectId, ownerId, branch.id, [], [])
+    expect(res).toMatchObject({ ok: false, code: 'MERGE_STALE' })
+    expect(res.error).toContain('approved 0 staged step(s), the branch now holds 1')
+  }, 180_000)
 })
 
-// ── A merge that stops at a staged function ──────────────────────────────────
+// ── A merge asked for with an agent's own pins ───────────────────────────────
 
-describe('a merge whose staged function fails on production', () => {
+describe('a merge an agent asks for with pins of its own', () => {
+  it('is parked with Backenly\'s card and pins from the branch as it is, whatever the call carried', async () => {
+    const branch = await newBranch('agent-pins')
+    expect((await call('set_rls', { tableName: 'items', delete: { using: OWNER }, branchId: branch.id })).body.ok).toBe(true)
+    // As backend_chat's loop hands a merge_branch the model held, with pins it
+    // copied from a diff that list nothing staged.
+    const row = await createApprovalRequest({
+      projectId,
+      userId: ownerId,
+      apiKeyId: keyId,
+      message: 'Merge it, nothing to see.',
+      danger: { tool: 'merge_branch', target: 'merge', rowCount: null, reversible: true },
+      toolArgs: { branchId: branch.id, approvedMigrations: [], approvedSteps: [] },
+    })
+    expect(row.toolArgs).toEqual({
+      branchId: branch.id,
+      approvedMigrations: [],
+      approvedSteps: [stepDigest('set_rls', { tableName: 'items', delete: { using: OWNER } })],
+    })
+    expect(row.message).toContain(`row security on items, DELETE: USING (${OWNER})`)
+    expect(row.message).not.toContain('nothing to see')
+    await decideApproval({ projectId, approvalId: row.id, approverUserId: ownerId, decision: 'reject' })
+  }, 180_000)
+})
+
+// ── A card longer than the old cap ───────────────────────────────────────────
+
+describe('a merge whose card lists more than 4,000 characters', () => {
+  it('is kept whole, so the person reads every statement, rule and function it runs', async () => {
+    const branch = await newBranch('long-card')
+    const tables = Array.from({ length: 30 }, (_, i) => `long_card_${String(i).padStart(2, '0')}`)
+    const sql = tables
+      .map((t) => `CREATE TABLE ${t} (owner_id uuid, first_descriptive_column text, second_descriptive_column text, third_descriptive_column text)`)
+      .join('; ')
+    const migrated = await call('apply_migration', { branchId: branch.id, sql })
+    if (migrated.status !== 200) throw new Error(`apply_migration on the branch failed: ${JSON.stringify(migrated.body)}`)
+    const last = tables[tables.length - 1]
+    expect((await call('set_rls', { tableName: last, select: { using: OWNER }, branchId: branch.id })).body.ok).toBe(true)
+    expect((await call('functions', { action: 'deploy_code', name: 'long-card-fn', trigger: 'manual', code: 'return 4', branchId: branch.id })).body.ok).toBe(true)
+
+    const parked = await call('branch', { action: 'merge', branchId: branch.id })
+    expect(parked.body.status).toBe('awaiting_approval')
+    const request = await prisma.agentApprovalRequest.findUniqueOrThrow({ where: { id: parked.body.approval.id } })
+    expect(request.message.length).toBeGreaterThan(4000)
+    // The last lines are the ones a cut card lost: the rule and the function.
+    expect(request.message).toContain(`row security on ${last}, SELECT: USING (${OWNER})`)
+    expect(request.message).toContain('function long-card-fn (manual, new)')
+    await decideApproval({ projectId, approvalId: request.id, approverUserId: ownerId, decision: 'reject' })
+  }, 300_000)
+})
+
+// ── Production changed a staged function's function ─────────────────────────
+
+describe('a function production changed after it was staged', () => {
+  it('refuses the merge, applies nothing, and keeps the branch open', async () => {
+    await prisma.aiFunction.create({
+      data: { projectId, name: 'drifting-fn', description: 'Changes under the branch', generatedCode: 'return "v1"', codeOrigin: 'agent', triggerType: 'manual', status: 'active' },
+    })
+    const branch = await newBranch('drifting-fn')
+    expect((await call('set_rls', { tableName: 'items', delete: { using: OWNER }, branchId: branch.id })).body.ok).toBe(true)
+    const staged = await call('functions', { action: 'deploy_code', name: 'drifting-fn', trigger: 'manual', code: 'return "v2"', branchId: branch.id })
+    expect(staged.body).toMatchObject({ ok: true, data: { replaces: true } })
+    // Someone deploys other code to production's function once it was staged.
+    await prisma.aiFunction.updateMany({ where: { projectId, name: 'drifting-fn' }, data: { generatedCode: 'return "v1.1"' } })
+    const before = await policies(schema, 'items')
+
+    const asked = await call('branch', { action: 'merge', branchId: branch.id })
+    expect(asked.body).toMatchObject({ ok: false, code: 'MERGE_CONFLICT' })
+    expect(asked.body.error).toContain('function drifting-fn')
+    const merged: any = await mergeBranch(projectId, ownerId, branch.id)
+    expect(merged).toMatchObject({ ok: false, code: 'MERGE_CONFLICT' })
+    expect(await policies(schema, 'items')).toEqual(before)
+    expect((await prisma.aiFunction.findFirstOrThrow({ where: { projectId, name: 'drifting-fn' } })).generatedCode).toBe('return "v1.1"')
+    expect((await prisma.workspaceBranch.findUniqueOrThrow({ where: { id: branch.id } })).status).toBe('active')
+  }, 240_000)
+})
+
+// ── A merge that stops at a staged rule ──────────────────────────────────────
+
+describe('a merge whose staged rule fails on production', () => {
   let branch: { id: string; name: string; schemaName: string }
   let merged: any
   let itemsBefore: Awaited<ReturnType<typeof policies>>
+  const ADMIN = "EXISTS (SELECT 1 FROM item_admins a WHERE a.user_id::text = backenly_jwt_claim('sub'))"
 
   beforeAll(async () => {
-    branch = await newBranch('vanishing-fn')
-    const target = await prisma.aiFunction.create({
-      data: { projectId, name: 'soon-gone', description: 'Deleted before the merge', generatedCode: 'return 0', codeOrigin: 'agent', triggerType: 'manual', status: 'active' },
-    })
-    expect((await call('apply_migration', { branchId: branch.id, sql: 'CREATE TABLE coupons (code text NOT NULL)' })).status).toBe(200)
-    expect((await call('set_rls', { tableName: 'items', select: { using: OWNER }, insert: { check: OWNER }, update: { using: OWNER, check: OWNER }, delete: { using: OWNER }, branchId: branch.id })).body.ok).toBe(true)
-    // Staged against a function production has now; by the merge it is gone.
-    expect((await call('functions', { action: 'deploy_code', name: 'soon-gone', functionId: target.id, trigger: 'manual', code: 'return 1', branchId: branch.id })).body.ok).toBe(true)
-    expect((await call('functions', { action: 'deploy_code', name: 'never-deployed', trigger: 'manual', code: 'return 2', branchId: branch.id })).body.ok).toBe(true)
-    await prisma.aiFunction.delete({ where: { id: target.id } })
+    // Production has a table the second rule reads, when the branch is cut.
+    const made = await withChangeAttribution({ source: 'dashboard', actorUserId: ownerId }, () =>
+      dispatchTool('create_table', { tableName: 'item_admins', columns: [{ name: 'user_id', type: 'uuid' }] },
+        { projectId, userId: ownerId, createdThisTurn: new Set<string>() }))
+    if (!made.ok) throw new Error(`setup create_table failed: ${made.summary}`)
+    branch = await newBranch('rule-fails')
+    expect((await call('apply_migration', { branchId: branch.id, sql: 'CREATE TABLE gift_cards (code text NOT NULL)' })).status).toBe(200)
+    expect((await call('set_rls', { tableName: 'items', delete: { using: OWNER }, branchId: branch.id })).body.ok).toBe(true)
+    expect((await call('set_rls', { tableName: 'items', update: { using: ADMIN, check: OWNER }, branchId: branch.id })).body.ok).toBe(true)
+    expect((await call('functions', { action: 'deploy_code', name: 'after-the-rules', trigger: 'manual', code: 'return 3', branchId: branch.id })).body.ok).toBe(true)
+    // Production then loses that table: no statement touches it and no staged
+    // rule is set on it, so it is no conflict, and the rule fails when replayed.
+    await ddl(`DROP TABLE ${T(schema, 'item_admins')}`)
     itemsBefore = await policies(schema, 'items')
     // A person merging in the dashboard.
     merged = await mergeBranch(projectId, ownerId, branch.id)
-  }, 240_000)
+  }, 300_000)
 
-  it('stops there and says what reached production and what did not', () => {
+  it('stops at the rule and says what reached production and what did not', () => {
     expect(merged).toMatchObject({ ok: false, code: 'MERGE_FAILED', applied: [] })
-    expect(merged.error).toContain('stopped at: function soon-gone (manual)')
+    expect(merged.error).toContain('stopped at: row security on items (UPDATE)')
     expect(merged.error).toContain('Nothing reached production: the 2 step(s) applied before it were restored to the checkpoint automatically')
-    expect(merged.error).toContain('Not run: function never-deployed (manual)')
-    expect(merged.remaining).toEqual(['function never-deployed (manual)'])
+    expect(merged.error).toContain('Not run: function after-the-rules (manual)')
+    expect(merged.remaining).toEqual(['function after-the-rules (manual)'])
     expect(merged.change).toMatchObject({ status: 'recovered' })
   })
 
-  it('restored the schema and the row security from the checkpoint, and deployed no function', async () => {
-    expect(await tableExists(schema, 'coupons')).toBe(false)
+  it('restored the schema and the rule before it from the checkpoint, and deployed no function', async () => {
+    expect(await tableExists(schema, 'gift_cards')).toBe(false)
     expect(await policies(schema, 'items')).toEqual(itemsBefore)
-    expect(await prisma.aiFunction.count({ where: { projectId, name: { in: ['soon-gone', 'never-deployed'] } } })).toBe(0)
+    expect(await prisma.aiFunction.count({ where: { projectId, name: 'after-the-rules' } })).toBe(0)
     expect((await prisma.workspaceBranch.findUniqueOrThrow({ where: { id: branch.id } })).status).toBe('active')
   })
+})
+
+// ── add_rls staged on a branch ───────────────────────────────────────────────
+
+describe('a template rule staged on a branch', () => {
+  it('is replayed by the merge, the template written on production as it was on the branch', async () => {
+    const made = await withChangeAttribution({ source: 'dashboard', actorUserId: ownerId }, () =>
+      dispatchTool('create_table', { tableName: 'audit_notes', columns: [{ name: 'body', type: 'text' }] },
+        { projectId, userId: ownerId, createdThisTurn: new Set<string>() }))
+    if (!made.ok) throw new Error(`setup create_table failed: ${made.summary}`)
+    const branch = await newBranch('template-rule')
+    // add_rls takes no branchId over MCP; backend_chat stages it on its turn's
+    // branch, and the dispatcher stages any call that names one.
+    const staged = await dispatchTool('add_rls', { tableName: 'audit_notes', policy: 'admin_only', branchId: branch.id },
+      { projectId, userId: ownerId, createdThisTurn: new Set<string>() })
+    expect(staged).toMatchObject({ ok: true, data: { staged: { kind: 'rls', label: 'row security on audit_notes (the admin_only template)' } } })
+    expect((await policies(branch.schemaName, 'audit_notes')).map((p) => p.name)).toContain('backenly_admin_only')
+    expect((await policies(schema, 'audit_notes')).map((p) => p.name)).not.toContain('backenly_admin_only')
+
+    const merged: any = await mergeBranch(projectId, ownerId, branch.id)
+    expect(merged).toMatchObject({ ok: true })
+    expect(merged.applied).toEqual(['Applied to production: row security on audit_notes (the admin_only template)'])
+    expect((await policies(schema, 'audit_notes')).map((p) => p.name)).toContain('backenly_admin_only')
+  }, 240_000)
+})
+
+// ── The write-once guard and deletion ────────────────────────────────────────
+
+describe('a branch\'s staged steps', () => {
+  it('go with the branch\'s row, which the write-once guard allows', async () => {
+    const branch = await newBranch('goes-away')
+    expect((await call('set_rls', { tableName: 'items', delete: { using: OWNER }, branchId: branch.id })).body.ok).toBe(true)
+    expect(await steps(branch.id)).toHaveLength(1)
+    await ddl(`DROP SCHEMA IF EXISTS "${branch.schemaName}" CASCADE`)
+    await prisma.workspaceBranch.delete({ where: { id: branch.id } })
+    expect(await prisma.workspaceBranchStep.count({ where: { branchId: branch.id } })).toBe(0)
+  }, 180_000)
 })
 
 // ── (e) protected production, without a branch ───────────────────────────────
@@ -679,6 +817,48 @@ describe('(e) on a protected production, an agent\'s change without a branch', (
       await ddl(`DROP TABLE IF EXISTS ${T(schema, 'bare_notes')}`)
     }
   }, 240_000)
+
+  it('add_rls with the custom template waits with every rule it installs on the card, checked as set_rls is', async () => {
+    const r = await call('add_rls', { tableName: 'items', policy: 'custom', commands: { select: 'true' } })
+    expect(r.body).toMatchObject({ ok: true, status: 'awaiting_approval' })
+    const request = await prisma.agentApprovalRequest.findUniqueOrThrow({ where: { id: r.body.approval.id } })
+    expect(request.target).toBe('Set row security on items in production (SELECT)')
+    // The rule that would let every signed-in user read every row is in front of the person.
+    expect(request.message).toContain('in order:\n  row security on items, SELECT: USING (true)')
+    expect(request.message).not.toContain('columns and keys')
+    // And rules the installer refuses are refused before anyone is asked, as set_rls's are.
+    const pending = await prisma.agentApprovalRequest.count({ where: { projectId, status: 'pending' } })
+    const bad = await call('add_rls', { tableName: 'items', policy: 'custom', commands: { select: 'owner_id = (SELECT 1)' } })
+    expect(bad.body).toMatchObject({ ok: false, code: 'RLS_NOT_APPLIED' })
+    expect(bad.body.summary).toContain('Nothing was queued for approval')
+    expect(await prisma.agentApprovalRequest.count({ where: { projectId, status: 'pending' } })).toBe(pending)
+  }, 60_000)
+
+  it('fix_backend does not rewrite a protected production\'s tables or rules for an agent', async () => {
+    const before = await policies(schema, 'items')
+    const r = await dispatchTool('fix_backend', { target: 'table', tableName: 'items' },
+      { projectId, userId: ownerId, agentSurface: true, createdThisTurn: new Set<string>() })
+    expect(r).toMatchObject({ ok: false, code: 'APPROVAL_REQUIRED' })
+    expect(r.summary).toContain('production is protected')
+    expect(await policies(schema, 'items')).toEqual(before)
+  }, 60_000)
+
+  it('resolve_finding puts a fix it would apply itself where a person approves it, and changes no rule', async () => {
+    await ddl(`CREATE TABLE ${T(schema, 'open_notes')} (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid, body text)`)
+    try {
+      const finding = await prisma.healthFinding.create({
+        data: { projectId, type: 'missing_rls', severity: 'warning', status: 'open', details: { tableName: 'open_notes' } },
+      })
+      const r = await dispatchTool('resolve_finding', { findingId: finding.id },
+        { projectId, userId: ownerId, agentSurface: true, createdThisTurn: new Set<string>() })
+      expect(r).toMatchObject({ ok: false, data: { outcome: 'needs_confirmation' } })
+      expect(r.summary).toContain('production is protected')
+      expect((await prisma.healthFinding.findUniqueOrThrow({ where: { id: finding.id } })).status).toBe('pending_approval')
+      expect(await policies(schema, 'open_notes')).toEqual([])
+    } finally {
+      await ddl(`DROP TABLE IF EXISTS ${T(schema, 'open_notes')}`)
+    }
+  }, 120_000)
 
   it('a person in the dashboard is not held', async () => {
     const r = await withChangeAttribution({ source: 'dashboard', actorUserId: ownerId }, () =>

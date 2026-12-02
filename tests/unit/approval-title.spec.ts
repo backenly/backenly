@@ -4,7 +4,27 @@
  * its arguments: cards read "Run revoke_api_key on Connect: revoke_api_key
  * (keyId=…)" (production QA, 2026-11-09).
  */
-import { approvalTitle } from '@/lib/mcp/approval-title'
+import { approvalTitle, BACKENLY_CARDS, splitAgentQuote } from '@/lib/mcp/approval-title'
+
+describe('a card Backenly writes from the exact call', () => {
+  it('is known by its tool: a merge and the changes a protected production holds for a person', () => {
+    for (const tool of ['merge_branch', 'set_rls', 'add_rls', 'deploy_function_code', 'generate_function', 'create_cron_job']) {
+      expect(BACKENLY_CARDS.has(tool)).toBe(true)
+    }
+    expect(BACKENLY_CARDS.has('drop_table')).toBe(false)
+  })
+
+  it('keeps its own words as Backenly\'s and only what it quotes as the agent\'s', () => {
+    const card =
+      'Create function greet in production (on_signup). This project\'s production is protected. ' +
+      'The agent wrote: “greet new users”. Code an agent writes itself can be read before it runs.'
+    expect(splitAgentQuote(card)).toEqual({
+      backenly: 'Create function greet in production (on_signup). This project\'s production is protected. Code an agent writes itself can be read before it runs.',
+      agent: 'greet new users',
+    })
+    expect(splitAgentQuote('Nothing quoted here.')).toEqual({ backenly: 'Nothing quoted here.', agent: '' })
+  })
+})
 
 it('starts with the verb of what approving does', () => {
   expect(approvalTitle('revoke_api_key', 'the API key “Storefront” (proj_live_3fa2…, a browser key, last used 2 hours ago): every client using it stops working immediately'))
