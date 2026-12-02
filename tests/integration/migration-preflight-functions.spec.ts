@@ -209,19 +209,23 @@ beforeAll(async () => {
     DECLARE r record;
     BEGIN
       FOR r IN SELECT c.oid::regclass::text AS ident, c.relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-                WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm') AND c.relowner = current_user::regrole
+                WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'f') AND c.relowner = current_user::regrole
                 ORDER BY c.relkind
       LOOP
         IF r.relkind = 'v' THEN EXECUTE format('ALTER VIEW %s OWNER TO ${APP_ROLE}', r.ident);
         ELSIF r.relkind = 'm' THEN EXECUTE format('ALTER MATERIALIZED VIEW %s OWNER TO ${APP_ROLE}', r.ident);
+        ELSIF r.relkind = 'f' THEN EXECUTE format('ALTER FOREIGN TABLE %s OWNER TO ${APP_ROLE}', r.ident);
         ELSE EXECUTE format('ALTER TABLE %s OWNER TO ${APP_ROLE}', r.ident);
         END IF;
       END LOOP;
       FOR r IN SELECT c.oid::regclass::text AS ident FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
                 WHERE n.nspname = 'public' AND c.relkind = 'S' AND c.relowner = current_user::regrole
       LOOP EXECUTE format('ALTER SEQUENCE %s OWNER TO ${APP_ROLE}', r.ident); END LOOP;
+      -- Enums, domains, ranges (their multiranges follow) and standalone composites: the preflight's type classes.
       FOR r IN SELECT t.oid::regtype::text AS ident FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
-                WHERE n.nspname = 'public' AND t.typtype IN ('e', 'd') AND t.typowner = current_user::regrole
+                WHERE n.nspname = 'public' AND t.typowner = current_user::regrole
+                  AND (t.typtype IN ('e', 'd', 'r')
+                       OR (t.typtype = 'c' AND EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = t.typrelid AND c.relkind = 'c')))
       LOOP EXECUTE format('ALTER TYPE %s OWNER TO ${APP_ROLE}', r.ident); END LOOP;
       FOR r IN SELECT p.oid::regprocedure::text AS ident FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
                 WHERE n.nspname = 'public' AND p.proowner = current_user::regrole
@@ -235,12 +239,16 @@ beforeAll(async () => {
 
   su = await connect(superOnTarget)
   expect(await guardOwner()).toBe(APP_ROLE)
+  // Everything the preflight reads, but provisioning's seam, now with the application role.
   const leftWithAdmin = await su.query<{ ident: string }>(
     `SELECT c.relname AS ident FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
       WHERE n.nspname = 'public' AND c.relowner = $1::regrole
      UNION ALL
      SELECT t.typname FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
-      WHERE n.nspname = 'public' AND t.typtype IN ('e', 'd') AND t.typowner = $1::regrole`,
+      WHERE n.nspname = 'public' AND t.typowner = $1::regrole AND t.typtype IN ('e', 'd', 'r', 'm')
+     UNION ALL
+     SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname = 'public' AND p.proowner = $1::regrole AND p.proname NOT LIKE 'backenly\\_%'`,
     [ADMIN_ROLE],
   )
   expect(leftWithAdmin.rows).toEqual([])

@@ -17,17 +17,22 @@
 --
 -- It does not parse migrations. It checks the whole class instead: every
 -- object a migration may alter or replace in `public` (tables, sequences,
--- views, user-defined types, and the functions migrations create) must be
--- alterable by current_user, meaning owned by it or by a role whose privileges
--- it inherits, which is PostgreSQL's own ownership test. Pending migrations can
--- only alter objects that already exist, and every existing one is in this
--- set, so a clean pass covers any pending migration without reading it.
+-- views, user-defined types, and every routine outside the backenly_
+-- provisioning namespace) must be alterable by current_user, meaning owned by
+-- it or by a role whose privileges it inherits, which is PostgreSQL's own
+-- ownership test. Pending migrations can only alter objects that already
+-- exist, and every existing one is in this set, so a clean pass covers any
+-- pending migration without reading it.
 --
--- Functions are in the set because a migration may replace one an earlier
+-- Routines are in the set because a migration may replace one an earlier
 -- migration created: `CREATE OR REPLACE FUNCTION` on an existing function needs
 -- its owner, exactly as `ALTER TYPE` does (42501 "must be owner of function"),
 -- and Prisma writes the same FAILED row when it is refused. The first was
--- 20261203120000_merge_authorship, which replaces backend_changes_guard.
+-- 20261203120000_merge_authorship, which replaces backend_changes_guard. The
+-- check reads every routine in the class (functions, procedures, aggregates,
+-- all reported as "function"), not only those a migration made, so a routine
+-- left with a role the migration role cannot use refuses until its owner is
+-- repaired, as an enum does.
 --
 -- Excluded, each for a stated reason:
 --   extension members           they follow their extension; RDS owns
