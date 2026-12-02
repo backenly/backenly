@@ -20,7 +20,9 @@
  * at signing rather than at the end: a signed upload until its link could no
  * longer be in use, a multipart upload for a day or until it is aborted. A
  * claim past that is free again; the upload that held it is told so if it
- * confirms later (lib/storage/object-claims.ts, confirmClaim).
+ * confirms later (confirmClaim). The check and the write that makes it a
+ * stored file are one transaction under the name's lock, so of two uploads
+ * whose claims both ran out, confirming at once, exactly one is stored.
  */
 
 import { createHash } from 'crypto'
@@ -115,14 +117,28 @@ export async function createClaimedRow<T>(
 }
 
 /**
- * At the end of an upload that claimed its name: whether it still holds it.
- * False when its claim ran out and another upload took the name meanwhile;
- * the caller then removes what it stored and answers FILE_EXISTS.
+ * At the end of an upload that claimed its name: under the name's lock,
+ * whether it still holds it and, if so, its row written as stored (`data`),
+ * in one transaction. False, with nothing written, when its claim ran out and
+ * another upload took the name meanwhile; the caller then removes what it
+ * stored and answers FILE_EXISTS.
+ *
+ * The write is inside the lock because a check alone is not enough: two
+ * uploads whose claims both ran out would each find the other's claim expired
+ * and both be stored under one name. Here the second to take the lock finds
+ * the first already stored.
  */
-export async function stillHoldsName(bucketId: string, storedName: string, rowId: string): Promise<boolean> {
+export async function confirmClaim(
+  bucketId: string,
+  storedName: string,
+  rowId: string,
+  data: Prisma.StorageFileUpdateInput,
+): Promise<boolean> {
   return prisma.$transaction(async (tx) => {
     await lockObjectName(tx, bucketId, storedName)
-    return !(await nameHeld(tx, bucketId, storedName, rowId))
+    if (await nameHeld(tx, bucketId, storedName, rowId)) return false
+    await tx.storageFile.update({ where: { id: rowId }, data })
+    return true
   })
 }
 

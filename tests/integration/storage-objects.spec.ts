@@ -13,9 +13,13 @@
  *     and the multipart upload, including two uploads racing for one name;
  *   - the bytes' SHA-256 is recorded, and a declared one that does not match
  *     is refused;
+ *   - two signed uploads whose claims on one name both ran out, confirming
+ *     at once: exactly one is stored;
  *   - a customer-managed project keeps storage_objects in its own schema,
  *     matching every upload, delete, restore and removal, reconciled when it
  *     drifts, with row-level security on and its rows lockable by a function;
+ *     a storage_objects table the project made itself is never written or
+ *     reconciled, and is captured like any of its tables;
  *   - owner_only refuses other users.
  *
  * Real routes, a real database, the local storage driver.
@@ -33,6 +37,8 @@ import jwt from 'jsonwebtoken'
 import { prisma } from '@/lib/db/prisma'
 import { hashApiKey } from '@/server/lib/end-user-identity'
 import { clearStorageObjectsCache, reconcileStorageObjects } from '@/lib/storage/object-metadata'
+import { SIGNED_UPLOAD_CLAIM_MS } from '@/lib/storage/object-claims'
+import { readCatalog } from '@/lib/changes/catalog'
 import { directAccessRoleNames } from '@/lib/services/direct-access'
 
 jest.setTimeout(120_000)
@@ -44,6 +50,7 @@ process.env.STORAGE_DIR = STORAGE_DIR
 let ownerId = ''
 let projectId = ''
 let customerProjectId = ''
+let foreignProjectId = ''
 let serviceKey = ''
 let publicKey = ''
 let customerServiceKey = ''
@@ -180,7 +187,7 @@ afterEach(() => {
 })
 
 afterAll(async () => {
-  for (const id of [projectId, customerProjectId]) {
+  for (const id of [projectId, customerProjectId, foreignProjectId].filter(Boolean)) {
     await prisma.$executeRawUnsafe(`DROP SCHEMA IF EXISTS "workspace_${id}" CASCADE`).catch(() => {})
     // The owner role the lock test made, once nothing of the schema depends on it.
     if (id) await prisma.$executeRawUnsafe(`DROP ROLE IF EXISTS "${directAccessRoleNames(id).owner}"`).catch(() => {})
@@ -315,6 +322,42 @@ describe('no file is written over a name another holds', () => {
   })
 })
 
+describe('two uploads whose claims on one name both ran out', () => {
+  it('are not both stored when they confirm at once: one is, the other is refused', async () => {
+    const bucket = await prisma.storageBucket.findFirstOrThrow({ where: { projectId, name: 'reviews' } })
+    const name = `expired/${randomBytes(6).toString('hex')}.txt`
+    const longAgo = new Date(Date.now() - SIGNED_UPLOAD_CLAIM_MS - 60_000)
+    const rows = await Promise.all(
+      [0, 1].map(() =>
+        prisma.storageFile.create({
+          data: {
+            bucketId: bucket.id, projectId, name, path: `${bucket.id}/${randomUUID()}`, size: BigInt(5),
+            mimeType: 'text/plain', createdAt: longAgo, metadata: { status: 'pending', exact: true },
+          },
+        }),
+      ),
+    )
+    const { POST: confirm } = await import('@/app/api/v1/[projectId]/storage/confirm-upload/route')
+    const answers = await Promise.all(
+      rows.map(async (r) =>
+        answer(
+          await confirm(
+            req({ method: 'POST', path: `/api/v1/${projectId}/storage/confirm-upload`, key: serviceKey, json: { fileId: r.id } }),
+            params(projectId),
+          ),
+        ),
+      ),
+    )
+    expect(answers.map((a) => a.status).sort()).toEqual([200, 409])
+    expect(codeOf(answers.find((a) => a.status === 409)!.body)).toBe('CONFLICT')
+
+    const after = await prisma.storageFile.findMany({ where: { bucketId: bucket.id, name }, select: { deletedAt: true, metadata: true } })
+    const status = (m: unknown) => (m as { status?: string } | null)?.status
+    expect(after.filter((r) => r.deletedAt === null && status(r.metadata) === 'complete')).toHaveLength(1)
+    expect(after.filter((r) => r.deletedAt !== null && status(r.metadata) === 'conflict')).toHaveLength(1)
+  })
+})
+
 describe('checksums', () => {
   it('records the SHA-256 of what was stored, and refuses bytes that do not match a declared one', async () => {
     const ok = await upload({ path: `sum-${randomBytes(4).toString('hex')}.txt`, bytes: 'checked bytes', checksum: sha256('checked bytes') })
@@ -416,6 +459,39 @@ describe('storage_objects, for a customer-managed project', () => {
       { policyname: 'storage_objects_owner_reads', roles: [owner] },
       { policyname: 'storage_objects_owner_updates', roles: [owner] },
     ])
+  })
+
+  it("leaves a storage_objects table the project made itself alone, and captures it like any of the project's tables", async () => {
+    foreignProjectId = (
+      await prisma.project.create({ data: { name: 'storage-objects-own-table', userId: ownerId, jwtSecret: PROJECT_SECRET, securityMode: 'customer' } })
+    ).id
+    const schema = `workspace_${foreignProjectId}`
+    await prisma.$executeRawUnsafe(`CREATE SCHEMA IF NOT EXISTS "${schema}"`)
+    await prisma.storageBucket.create({ data: { name: 'reviews', projectId: foreignProjectId, isPublic: false, accessPolicy: 'private', uploadPolicy: 'signed_in' } })
+    const key = await makeKey(foreignProjectId, true)
+    await prisma.$executeRawUnsafe(`CREATE TABLE "${schema}".storage_objects (id uuid PRIMARY KEY, note text NOT NULL)`)
+    const mine = randomUUID()
+    await prisma.$executeRawUnsafe(`INSERT INTO "${schema}".storage_objects (id, note) VALUES ($1::uuid, 'the app keeps this')`, mine)
+
+    // An upload still succeeds; nothing is written to the project's table.
+    expect((await upload({ project: foreignProjectId, key, path: `own-${randomBytes(4).toString('hex')}.txt` })).status).toBe(200)
+    const theirs = await prisma.$queryRawUnsafe<Array<{ id: string; note: string }>>(`SELECT id::text AS id, note FROM "${schema}".storage_objects`)
+    expect(theirs).toEqual([{ id: mine, note: 'the app keeps this' }])
+    const [comment] = await prisma.$queryRawUnsafe<Array<{ note: string | null }>>(
+      `SELECT obj_description(to_regclass($1), 'pg_class') AS note`,
+      `"${schema}".storage_objects`,
+    )
+    expect(comment.note).toBeNull()
+
+    // The reconciliation, which deletes rows it does not know, refuses the table.
+    await expect(reconcileStorageObjects(foreignProjectId)).rejects.toMatchObject({ code: 'STORAGE_OBJECTS_TABLE_TAKEN' })
+    expect(await prisma.$queryRawUnsafe(`SELECT id::text AS id FROM "${schema}".storage_objects`)).toEqual([{ id: mine }])
+
+    // The change history sees the project's table, and not Backenly's.
+    const runner = { query: async <T,>(sql: string, values: unknown[] = []) => prisma.$queryRawUnsafe<T[]>(sql, ...values) }
+    expect(Object.keys((await readCatalog(runner, schema)).tables)).toContain('storage_objects')
+    await reconcileStorageObjects(customerProjectId)
+    expect(Object.keys((await readCatalog(runner, `workspace_${customerProjectId}`)).tables)).not.toContain('storage_objects')
   })
 
   it('is not kept for a project Backenly manages', async () => {

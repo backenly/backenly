@@ -16,7 +16,7 @@ import { cacheControlFor, clampIsPublic } from '@/lib/storage/access-policy'
 import { apiUploader, uploaderOf } from '@/lib/storage/uploader'
 import { forgetFileNames, keepFileNames, storedFileName, withFileName } from '@/lib/storage/file-names'
 import { assertFileAllowed, isUploadRejected } from '@/lib/storage/upload-policy'
-import { createClaimedRow, exactObjectName, fileExistsError, mustNotOverwrite, nameHeld, stillHoldsName } from '@/lib/storage/object-claims'
+import { confirmClaim, createClaimedRow, exactObjectName, fileExistsError, mustNotOverwrite, nameHeld } from '@/lib/storage/object-claims'
 import { recordStorageObject } from '@/lib/storage/object-metadata'
 
 const CHUNK_UPLOAD_DIR = process.env.CHUNK_TEMP_DIR || path.join(os.tmpdir(), 'backenly-chunks')
@@ -443,16 +443,6 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
     })
     const completed = await s3.send(completeCmd)
 
-    // A name that must not be written over is still this upload's, or the
-    // upload is refused and its object removed: its claim ran out and another
-    // upload took the name meanwhile (lib/storage/object-claims.ts).
-    if (mustNotOverwrite(fileRecord.bucket, meta.exact === true) && !(await stillHoldsName(fileRecord.bucketId, fileRecord.name, fileRecord.id))) {
-      const { DeleteObjectCommand } = await import('@aws-sdk/client-s3')
-      await s3.send(new DeleteObjectCommand({ Bucket: s3Bucket, Key: meta.s3Key })).catch(() => null)
-      await prisma.storageFile.update({ where: { id: fileRecord.id }, data: { deletedAt: new Date(), metadata: { ...meta, status: 'conflict' } } })
-      return createErrorResponse(ErrorCodes.CONFLICT, fileExistsError((await withFileName(projectId, fileRecord)).name).message, 409)
-    }
-
     // Real, resolvable URL — `path` equals the S3 key so getFileUrl presigns
     // (or returns the public CDN URL for) the exact assembled object. The old
     // hardcoded `{bucket}.s3.amazonaws.com` URL was wrong on Backblaze/R2 and
@@ -464,10 +454,20 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
     } catch (err: any) {
       console.warn('[Multipart] Could not generate file URL:', err?.message)
     }
-    await prisma.storageFile.update({
-      where: { id: fileRecord.id },
-      data: { metadata: { ...meta, url, status: 'complete', ...(completed.ETag ? { etag: completed.ETag } : {}) } },
-    })
+    // Marked complete. A name that must not be written over is checked and
+    // marked under its lock in one transaction: still this upload's, or the
+    // upload is refused and its object removed, since its claim ran out and
+    // another upload took the name meanwhile (lib/storage/object-claims.ts).
+    const stored = { metadata: { ...meta, url, status: 'complete', ...(completed.ETag ? { etag: completed.ETag } : {}) } }
+    const kept = mustNotOverwrite(fileRecord.bucket, meta.exact === true)
+      ? await confirmClaim(fileRecord.bucketId, fileRecord.name, fileRecord.id, stored)
+      : (await prisma.storageFile.update({ where: { id: fileRecord.id }, data: stored }), true)
+    if (!kept) {
+      const { DeleteObjectCommand } = await import('@aws-sdk/client-s3')
+      await s3.send(new DeleteObjectCommand({ Bucket: s3Bucket, Key: meta.s3Key })).catch(() => null)
+      await prisma.storageFile.update({ where: { id: fileRecord.id }, data: { deletedAt: new Date(), metadata: { ...meta, status: 'conflict' } } })
+      return createErrorResponse(ErrorCodes.CONFLICT, fileExistsError((await withFileName(projectId, fileRecord)).name).message, 409)
+    }
     // Its record in the project's own database, for a customer-managed
     // project, before the upload reports success (lib/storage/object-metadata.ts).
     await recordStorageObject(projectId, {

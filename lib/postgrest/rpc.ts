@@ -73,9 +73,10 @@ const allowedCache = new Map<string, { value: boolean; at: number }>()
 const ALLOWED_TTL_MS = 5_000
 
 /**
- * Whether the project takes RPC calls: switched on, or customer-managed. Read
- * for at most five seconds from memory, so a call does not cost a platform
- * read each time; a read that fails is no.
+ * Whether the project takes RPC calls: its switch, which turning on
+ * customer-managed security also turns on (lib/security/security-mode.ts) and
+ * the owner may turn off again. Read for at most five seconds from memory, so
+ * a call does not cost a platform read each time; a read that fails is no.
  */
 export async function rpcAllowed(projectId: string): Promise<boolean> {
   const hit = allowedCache.get(projectId)
@@ -84,9 +85,9 @@ export async function rpcAllowed(projectId: string): Promise<boolean> {
   try {
     const row = await prisma.project.findUnique({
       where: { id: projectId },
-      select: { rpcEnabled: true, securityMode: true },
+      select: { rpcEnabled: true },
     })
-    value = row?.rpcEnabled === true || row?.securityMode === 'customer'
+    value = row?.rpcEnabled === true
   } catch {
     value = false
   }

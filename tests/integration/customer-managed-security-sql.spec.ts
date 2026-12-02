@@ -447,10 +447,13 @@ describe('a snapshot restore', () => {
       `CREATE TABLE "${s}".ledger (id serial PRIMARY KEY, account uuid, title text);
        CREATE VIEW "${s}".ledger_view AS SELECT id FROM "${s}".ledger;
        CREATE FUNCTION "${s}".publish(expected int) RETURNS int LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT expected $$;
-       CREATE FUNCTION "${s}".helper() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;
-       CREATE FUNCTION "${s}".backenly_notify_realtime() RETURNS int LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1 $$`
+       CREATE FUNCTION "${s}".helper() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$`
+    // Backenly's own function, made by the application in both, as Backenly makes it.
+    const backenlys = (s: string) =>
+      `CREATE FUNCTION "${s}".backenly_notify_realtime() RETURNS int LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1 $$`
     await sql(`CREATE SCHEMA "${replaced}" AUTHORIZATION "${owner}"`)
     await sql(`SET ROLE "${owner}"; ${objects(replaced)}; RESET ROLE`)
+    await sql(`SET ROLE "${app}"; ${backenlys(replaced)}; RESET ROLE`)
     await sql(
       `GRANT USAGE ON SCHEMA "${replaced}" TO authenticated;
        GRANT SELECT ON "${replaced}".ledger TO authenticated;
@@ -464,7 +467,7 @@ describe('a snapshot restore', () => {
     // the replaced schema did not have; then the grants sync's hand-over.
     await sql(`CREATE SCHEMA "${restored}" AUTHORIZATION "${owner}"`)
     await sql(
-      `SET ROLE "${app}"; ${objects(restored)};
+      `SET ROLE "${app}"; ${objects(restored)}; ${backenlys(restored)};
        CREATE FUNCTION "${restored}".orphan() RETURNS int LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT 2 $$;
        RESET ROLE;
        ALTER TABLE "${restored}".ledger OWNER TO "${owner}";
@@ -554,6 +557,66 @@ describe('a snapshot restore', () => {
     // The orphan has neither: still the platform's, so nobody may execute it.
     expect(await fn(restored, 'orphan')).toEqual({ owner: app, execute: false, authed: false })
     expect(result.functionsClosed.join('\n')).toContain('could not be given an owner of the project')
+  })
+
+  it("never gives the platform's role a project's function named like Backenly's, an exact name included", async () => {
+    const { app, owner, replaced, restored } = await replacedAndRestored()
+    // A login's definer called backenly_anything, and one squatting a name
+    // Backenly really uses: the replaced schema has them as the project's.
+    const squats = (s: string) =>
+      `CREATE FUNCTION "${s}".backenly_pwn() RETURNS text LANGUAGE sql SECURITY DEFINER AS $$ SELECT current_user::text $$;
+       CREATE FUNCTION "${s}".backenly_notify_presence() RETURNS text LANGUAGE sql SECURITY DEFINER AS $$ SELECT current_user::text $$`
+    await sql(`SET ROLE "${owner}"; ${squats(replaced)}; RESET ROLE`)
+    // The replay makes them as the application, as it makes everything.
+    await sql(`SET ROLE "${app}"; ${squats(restored)}; RESET ROLE`)
+    expect((await fn(restored, 'backenly_pwn')).owner).toBe(app)
+
+    const result = await restore(app, { replaced, restored, ownerRole: owner, customerManaged: true })
+
+    expect(result.problems).toEqual([])
+    expect((await fn(restored, 'backenly_pwn')).owner).toBe(owner)
+    expect((await fn(restored, 'backenly_notify_presence')).owner).toBe(owner)
+    expect((await sql<{ who: string }>(`SELECT "${restored}".backenly_pwn() AS who`))[0].who).toBe(owner)
+    // Backenly's own, unchanged, stays the platform's.
+    expect((await fn(restored, 'backenly_notify_realtime')).owner).toBe(app)
+    expect(result.platformFunctionsReplaced).toEqual([])
+  })
+
+  it("puts back the version of Backenly's function the platform runs now over an older one from the snapshot", async () => {
+    const { app, owner, replaced, restored } = await replacedAndRestored()
+    await sql(`SET ROLE "${app}";
+      CREATE OR REPLACE FUNCTION "${restored}".backenly_notify_realtime() RETURNS int LANGUAGE sql SECURITY DEFINER AS $$ SELECT 3 $$;
+      RESET ROLE`)
+    await sql(`REVOKE EXECUTE ON FUNCTION "${replaced}".backenly_notify_realtime() FROM PUBLIC`)
+
+    const result = await restore(app, { replaced, restored, ownerRole: owner, customerManaged: false })
+
+    expect(result.problems).toEqual([])
+    expect(result.platformFunctionsReplaced).toEqual([`"${restored}"."backenly_notify_realtime"()`])
+    expect((await sql<{ n: number }>(`SELECT "${restored}".backenly_notify_realtime() AS n`))[0].n).toBe(1)
+    // The platform's still, with the grants it had: not PUBLIC's, as the replay left it.
+    expect(await fn(restored, 'backenly_notify_realtime')).toEqual({ owner: app, execute: false, authed: false })
+  })
+
+  it("copies no invoker's grants onto a definer of its name, and no table's onto a view of its name", async () => {
+    const { app, owner, replaced, restored } = await replacedAndRestored()
+    await sql(`SET ROLE "${owner}";
+      CREATE FUNCTION "${replaced}".swapped() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;
+      CREATE TABLE "${replaced}".shape (id int);
+      RESET ROLE;
+      GRANT EXECUTE ON FUNCTION "${replaced}".swapped() TO anon;
+      GRANT SELECT ON "${replaced}".shape TO anon`)
+    await sql(`SET ROLE "${app}";
+      CREATE FUNCTION "${restored}".swapped() RETURNS int LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$ SELECT 1 $$;
+      CREATE VIEW "${restored}".shape AS SELECT 1 AS id;
+      RESET ROLE;
+      ALTER VIEW "${restored}".shape OWNER TO "${owner}"`)
+
+    const result = await restore(app, { replaced, restored, ownerRole: owner, customerManaged: true })
+
+    expect(await fn(restored, 'swapped')).toEqual({ owner, execute: false, authed: false })
+    expect(result.functionsClosed.join('\n')).toMatch(/swapped.*not SECURITY DEFINER/)
+    expect(await apiGrants(restored, 'shape')).toEqual([])
   })
 
   it('closes every SECURITY DEFINER function when the replaced schema could not be read', async () => {

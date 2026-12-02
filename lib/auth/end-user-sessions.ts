@@ -17,9 +17,13 @@
  *   auth_time   when the user signed in, in seconds; a refresh never moves it
  *
  * Every check of a token that carries a session (checkEndUserSession) reads the
- * row: a session that is missing, revoked, past its absolute limit (not_after,
- * 30 days unless the project sets another) or whose current token is a newer
- * one refuses. A refresh keeps the session, its sign-in method and time, and
+ * row: a session that is missing, revoked, past its absolute limit (not_after)
+ * or whose current token is a newer one refuses. The limit is the one the
+ * project sets; one that sets none has none, as before sessions, unless its own
+ * migrations manage its security, where it is 30 days
+ * (projectSessionLifetimeDays). A token a process read as newer than the row
+ * it cached is checked against the row itself before it is refused, so a token
+ * fresh from a refresh on another process is never refused for the cache. A refresh keeps the session, its sign-in method and time, and
  * gives the token a new jti; the previous one keeps working for
  * REFRESH_REUSE_GRACE_SECONDS, so two refreshes racing on one device both end
  * with a working token rather than one of them signed out.
@@ -27,7 +31,10 @@
  * A token without session_id was issued before sessions existed. It keeps
  * working until it expires, as it always did, except on a project whose own
  * migrations manage its security (lib/security/security-mode.ts), which
- * refuses it: such a project's rules may read the session.
+ * refuses it: such a project's rules may read the session. Signing a user out
+ * of every session, or every other one, also ends their tokens from before
+ * sessions: the time it happened is kept per user (`_session_cutoffs`), and
+ * such a token issued before it is refused like a revoked session.
  */
 
 import crypto from 'crypto'
@@ -39,10 +46,13 @@ export type AuthMethod = 'password' | 'otp' | 'oauth' | 'recovery' | 'custom'
 
 export const SESSIONS_TABLE = '_sessions'
 
+/** Per user, when every token of theirs from before sessions stopped working (revokeUserSessions). */
+export const CUTOFFS_TABLE = '_session_cutoffs'
+
 /** How long one token lasts: END_USER_TOKEN_LIFETIME, in seconds. */
 export const ACCESS_TOKEN_LIFETIME_SECONDS = 7 * 24 * 60 * 60
 
-/** A session's absolute limit when its project sets none. */
+/** A session's absolute limit on a customer-managed project that sets none (projectSessionLifetimeDays). */
 export const DEFAULT_SESSION_LIFETIME_DAYS = 30
 export const MIN_SESSION_LIFETIME_DAYS = 1
 export const MAX_SESSION_LIFETIME_DAYS = 365
@@ -71,12 +81,14 @@ export interface SessionInfo {
   authTime: string
   amr: Array<{ method: AuthMethod; timestamp: number }>
   refreshedAt: string | null
-  notAfter: string
+  /** When the session ends however often it is refreshed; null when it has no limit. */
+  notAfter: string | null
   userAgent: string | null
   ip: string | null
 }
 
 const qs = (schemaName: string) => `"${schemaName.replace(/"/g, '""')}"."${SESSIONS_TABLE}"`
+const qc = (schemaName: string) => `"${schemaName.replace(/"/g, '""')}"."${CUTOFFS_TABLE}"`
 
 /** Whether a Postgres error carries one of these SQLSTATEs (pg's code, Prisma's meta.code or message). */
 function hasSqlState(e: any, codes: string[]): boolean {
@@ -84,9 +96,9 @@ function hasSqlState(e: any, codes: string[]): boolean {
   return codes.some((code) => e?.code === code || e?.meta?.code === code || fromText === code)
 }
 
-/** The session lifetime a project chose, clamped; the default when it chose none. */
-export function sessionLifetimeDays(chosen: number | null | undefined): number {
-  if (typeof chosen !== 'number' || !Number.isFinite(chosen)) return DEFAULT_SESSION_LIFETIME_DAYS
+/** The session lifetime a project chose, clamped; null (no limit) when it chose none. */
+export function sessionLifetimeDays(chosen: number | null | undefined): number | null {
+  if (typeof chosen !== 'number' || !Number.isFinite(chosen)) return null
   return Math.min(MAX_SESSION_LIFETIME_DAYS, Math.max(MIN_SESSION_LIFETIME_DAYS, Math.floor(chosen)))
 }
 
@@ -126,7 +138,7 @@ export async function ensureSessionsTable(db: WorkspaceRawClient, schemaName: st
         current_jti    text        NOT NULL,
         previous_jti   text,
         rotated_at     timestamptz,
-        not_after      timestamptz NOT NULL,
+        not_after      timestamptz,
         revoked_at     timestamptz,
         revoked_reason text,
         user_agent     text,
@@ -181,6 +193,7 @@ export async function startEndUserSession(input: {
   user: { id: string | number; email: string | null; role?: string | null }
   method: AuthMethod
   extraClaims?: Record<string, unknown>
+  /** Days until the session ends however often it is refreshed; null or absent for none. */
   lifetimeDays?: number | null
   userAgent?: string | null
   ip?: string | null
@@ -190,10 +203,10 @@ export async function startEndUserSession(input: {
   const jti = crypto.randomUUID()
   const days = sessionLifetimeDays(input.lifetimeDays)
   const insert = () =>
-    db.$queryRawUnsafe<Array<{ id: string; auth_time: string | number; not_after: string | number }>>(
+    db.$queryRawUnsafe<Array<{ id: string; auth_time: string | number; not_after: string | number | null }>>(
       `INSERT INTO ${qs(schemaName)} (user_id, amr, current_jti, not_after, user_agent, ip)
        VALUES ($1, jsonb_build_array(jsonb_build_object('method', $2::text, 'timestamp', floor(extract(epoch FROM now()))::bigint)),
-               $3, now() + make_interval(days => $4::int), $5, $6)
+               $3, CASE WHEN $4::int IS NULL THEN NULL ELSE now() + make_interval(days => $4::int) END, $5, $6)
        RETURNING id::text AS id,
                  floor(extract(epoch FROM auth_time))::bigint AS auth_time,
                  floor(extract(epoch FROM not_after))::bigint AS not_after`,
@@ -230,24 +243,26 @@ export async function startEndUserSession(input: {
     user: input.user,
     jti,
     claims,
-    notAfter: Number(row.not_after),
+    notAfter: row.not_after === null ? null : Number(row.not_after),
     extraClaims: input.extraClaims,
   })
   return { token, sessionId: row.id, claims }
 }
 
-/** One token of a session: the claims it always had, the session's, and a lifetime that ends by not_after. */
+/** One token of a session: the claims it always had, the session's, and a lifetime that ends by not_after, if it has one. */
 export function signSessionToken(input: {
   secret: string
   projectId: string
   user: { id: string | number; email: string | null; role?: string | null }
   jti: string
   claims: SessionClaims
-  notAfter: number
+  /** The session's absolute limit, in seconds; null when it has none. */
+  notAfter: number | null
   extraClaims?: Record<string, unknown>
 }): string {
   const now = Math.floor(Date.now() / 1000)
-  const expiresIn = Math.max(1, Math.min(ACCESS_TOKEN_LIFETIME_SECONDS, input.notAfter - now))
+  const expiresIn =
+    input.notAfter === null ? ACCESS_TOKEN_LIFETIME_SECONDS : Math.max(1, Math.min(ACCESS_TOKEN_LIFETIME_SECONDS, input.notAfter - now))
   return jwt.sign(
     {
       userId: input.user.id,
@@ -279,16 +294,16 @@ function forget(schemaName: string, sessionId: string): void {
   cache.delete(`${schemaName}\u0000${sessionId}`)
 }
 
-async function readSession(db: WorkspaceRawClient, schemaName: string, sessionId: string): Promise<SessionRow | null> {
+async function readSession(db: WorkspaceRawClient, schemaName: string, sessionId: string, fresh = false): Promise<SessionRow | null> {
   const key = `${schemaName}\u0000${sessionId}`
   const hit = cache.get(key)
-  if (hit && Date.now() - hit.at < SESSION_CACHE_MS) return hit.row
+  if (!fresh && hit && Date.now() - hit.at < SESSION_CACHE_MS) return hit.row
   let row: SessionRow | null
   try {
     const rows = await db.$queryRawUnsafe<SessionRow[]>(
       `SELECT user_id, current_jti, previous_jti,
               (rotated_at IS NOT NULL AND rotated_at > now() - make_interval(secs => $2)) AS rotated_recently,
-              (revoked_at IS NULL AND not_after > now()) AS live,
+              (revoked_at IS NULL AND (not_after IS NULL OR not_after > now())) AS live,
               (revoked_at IS NOT NULL) AS revoked
          FROM ${qs(schemaName)} WHERE id = $1::uuid`,
       sessionId,
@@ -341,21 +356,35 @@ export async function checkEndUserSession(
   opts: { requireSession: boolean },
 ): Promise<SessionVerdict> {
   if (payload?.session_id === undefined) {
-    return opts.requireSession ? { ok: false, reason: 'no_session' } : { ok: true, claims: null }
+    if (opts.requireSession) return { ok: false, reason: 'no_session' }
+    // Signed out of every session since it was issued (revokeUserSessions).
+    const user = payload?.userId ?? payload?.sub
+    if (user !== undefined && user !== null && String(user) !== '') {
+      const cutoff = await readCutoff(db, schemaName, String(user))
+      if (cutoff !== null && !(typeof payload.iat === 'number' && payload.iat > cutoff)) return { ok: false, reason: 'revoked' }
+    }
+    return { ok: true, claims: null }
   }
   const claims = sessionClaimsOf(payload)
   if (!claims) return { ok: false, reason: 'unknown_session' }
-  const row = await readSession(db, schemaName, claims.session_id)
-  if (!row) return { ok: false, reason: 'unknown_session' }
-  if (row.user_id !== claims.sub || (payload.userId !== undefined && String(payload.userId) !== row.user_id)) {
-    return { ok: false, reason: 'wrong_user' }
+  const judge = (row: SessionRow | null): SessionVerdict => {
+    if (!row) return { ok: false, reason: 'unknown_session' }
+    if (row.user_id !== claims.sub || (payload.userId !== undefined && String(payload.userId) !== row.user_id)) {
+      return { ok: false, reason: 'wrong_user' }
+    }
+    if (row.revoked) return { ok: false, reason: 'revoked' }
+    if (!row.live) return { ok: false, reason: 'expired' }
+    const jti = typeof payload.jti === 'string' ? payload.jti : ''
+    if (jti && jti === row.current_jti) return { ok: true, claims }
+    if (jti && jti === row.previous_jti && row.rotated_recently) return { ok: true, claims }
+    return { ok: false, reason: 'superseded' }
   }
-  if (row.revoked) return { ok: false, reason: 'revoked' }
-  if (!row.live) return { ok: false, reason: 'expired' }
-  const jti = typeof payload.jti === 'string' ? payload.jti : ''
-  if (jti && jti === row.current_jti) return { ok: true, claims }
-  if (jti && jti === row.previous_jti && row.rotated_recently) return { ok: true, claims }
-  return { ok: false, reason: 'superseded' }
+  const verdict = judge(await readSession(db, schemaName, claims.session_id))
+  // A token newer than the row this process cached: another process may have
+  // refreshed the session since. Asked of the row itself before refusing.
+  // Revoked and ended stay as cached: neither can be undone.
+  if ('reason' in verdict && verdict.reason === 'superseded') return judge(await readSession(db, schemaName, claims.session_id, true))
+  return verdict
 }
 
 /** What a refused session says to whoever presented its token. */
@@ -375,7 +404,7 @@ export function sessionRefusalMessage(reason: Exclude<SessionVerdict, { ok: true
 }
 
 export type RotateOutcome =
-  | { ok: true; jti: string; claims: SessionClaims; notAfter: number }
+  | { ok: true; jti: string; claims: SessionClaims; notAfter: number | null }
   | { ok: false; reason: 'unknown_session' | 'revoked' | 'expired' | 'superseded' | 'wrong_user' }
 
 /**
@@ -392,10 +421,10 @@ export async function rotateSession(db: WorkspaceRawClient, schemaName: string, 
   if (!presented) return { ok: false, reason: 'superseded' }
   const next = crypto.randomUUID()
   try {
-    const rotated = await db.$queryRawUnsafe<Array<{ not_after: string | number }>>(
+    const rotated = await db.$queryRawUnsafe<Array<{ not_after: string | number | null }>>(
       `UPDATE ${qs(schemaName)}
           SET previous_jti = current_jti, current_jti = $3, rotated_at = now(), refreshed_at = now()
-        WHERE id = $1::uuid AND user_id = $2 AND current_jti = $4 AND revoked_at IS NULL AND not_after > now()
+        WHERE id = $1::uuid AND user_id = $2 AND current_jti = $4 AND revoked_at IS NULL AND (not_after IS NULL OR not_after > now())
         RETURNING floor(extract(epoch FROM not_after))::bigint AS not_after`,
       claims.session_id,
       claims.sub,
@@ -403,14 +432,15 @@ export async function rotateSession(db: WorkspaceRawClient, schemaName: string, 
       presented,
     )
     forget(schemaName, claims.session_id)
-    if (rotated.length === 1) return { ok: true, jti: next, claims, notAfter: Number(rotated[0].not_after) }
+    const limit = (value: string | number | null) => (value === null ? null : Number(value))
+    if (rotated.length === 1) return { ok: true, jti: next, claims, notAfter: limit(rotated[0].not_after) }
 
     const [row] = await db.$queryRawUnsafe<
-      Array<SessionRow & { not_after: string | number }>
+      Array<SessionRow & { not_after: string | number | null }>
     >(
       `SELECT user_id, current_jti, previous_jti,
               (rotated_at IS NOT NULL AND rotated_at > now() - make_interval(secs => $2)) AS rotated_recently,
-              (revoked_at IS NULL AND not_after > now()) AS live,
+              (revoked_at IS NULL AND (not_after IS NULL OR not_after > now())) AS live,
               (revoked_at IS NOT NULL) AS revoked,
               floor(extract(epoch FROM not_after))::bigint AS not_after
          FROM ${qs(schemaName)} WHERE id = $1::uuid`,
@@ -422,7 +452,7 @@ export async function rotateSession(db: WorkspaceRawClient, schemaName: string, 
     if (row.revoked) return { ok: false, reason: 'revoked' }
     if (!row.live) return { ok: false, reason: 'expired' }
     if (presented === row.previous_jti && row.rotated_recently) {
-      return { ok: true, jti: row.current_jti, claims, notAfter: Number(row.not_after) }
+      return { ok: true, jti: row.current_jti, claims, notAfter: limit(row.not_after) }
     }
     return { ok: false, reason: 'superseded' }
   } catch (e) {
@@ -455,13 +485,21 @@ export async function revokeSession(
   }
 }
 
-/** Revoke every live session of a user, but the one named in `except`. The number revoked. */
+/**
+ * Revoke every live session of a user, but the one named in `except`, and end
+ * their tokens from before sessions issued up to `tokensBefore` (seconds; now
+ * when absent): those name no session to revoke, so the time is kept per user
+ * and checkEndUserSession refuses them. The number of sessions revoked. Throws
+ * when either could not be recorded, so a caller never says "signed out" of a
+ * token that still works.
+ */
 export async function revokeUserSessions(
   db: WorkspaceRawClient,
   schemaName: string,
   userId: string,
-  opts: { reason: string; except?: string | null },
+  opts: { reason: string; except?: string | null; tokensBefore?: number },
 ): Promise<number> {
+  let revoked = 0
   try {
     const except = opts.except && UUID.test(opts.except) ? opts.except : null
     const rows = await db.$queryRawUnsafe<Array<{ id: string }>>(
@@ -471,22 +509,71 @@ export async function revokeUserSessions(
       ...(except ? [userId, opts.reason, except] : [userId, opts.reason]),
     )
     for (const r of rows) forget(schemaName, r.id)
-    return rows.length
+    revoked = rows.length
   } catch (e) {
-    if (hasSqlState(e, ['42P01'])) return 0
-    throw e
+    if (!hasSqlState(e, ['42P01'])) throw e
   }
+  await writeCutoff(db, schemaName, userId, opts.tokensBefore)
+  return revoked
+}
+
+const cutoffs = new Map<string, { at: number | null; read: number }>()
+
+/** When the user's tokens from before sessions stopped working, in seconds; null when they never did. */
+async function readCutoff(db: WorkspaceRawClient, schemaName: string, userId: string): Promise<number | null> {
+  const key = `${schemaName}\u0000${userId}`
+  const hit = cutoffs.get(key)
+  if (hit && Date.now() - hit.read < SESSION_CACHE_MS) return hit.at
+  let at: number | null
+  try {
+    const rows = await db.$queryRawUnsafe<Array<{ at: string | number }>>(
+      `SELECT floor(extract(epoch FROM not_before))::bigint AS at FROM ${qc(schemaName)} WHERE user_id = $1`,
+      userId,
+    )
+    at = rows[0] ? Number(rows[0].at) : null
+  } catch (e) {
+    // No table: nobody of this schema was ever signed out of every session.
+    if (hasSqlState(e, ['42P01'])) at = null
+    else throw e
+  }
+  if (cutoffs.size >= SESSION_CACHE_MAX) cutoffs.delete(cutoffs.keys().next().value as string)
+  cutoffs.set(key, { at, read: Date.now() })
+  return at
+}
+
+/** Record that the user's tokens from before sessions issued up to `before` (seconds; now when absent) no longer work. */
+async function writeCutoff(db: WorkspaceRawClient, schemaName: string, userId: string, before?: number): Promise<void> {
+  const write = () =>
+    db.$executeRawUnsafe(
+      `INSERT INTO ${qc(schemaName)} (user_id, not_before)
+       VALUES ($1, CASE WHEN $2::bigint IS NULL THEN date_trunc('second', now()) ELSE to_timestamp($2::bigint) END)
+       ON CONFLICT (user_id) DO UPDATE SET not_before = GREATEST(${qc(schemaName)}.not_before, EXCLUDED.not_before)`,
+      userId,
+      typeof before === 'number' && Number.isFinite(before) ? Math.floor(before) : null,
+    )
+  try {
+    await write()
+  } catch (e) {
+    if (!hasSqlState(e, ['42P01'])) throw e
+    await db
+      .$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS ${qc(schemaName)} (user_id text PRIMARY KEY, not_before timestamptz NOT NULL)`)
+      .catch((err: any) => {
+        if (!hasSqlState(err, ['42P07', '23505'])) throw err
+      })
+    await write()
+  }
+  cutoffs.delete(`${schemaName}\u0000${userId}`)
 }
 
 /** A user's live sessions, newest first. */
 export async function listUserSessions(db: WorkspaceRawClient, schemaName: string, userId: string): Promise<SessionInfo[]> {
   try {
     const rows = await db.$queryRawUnsafe<
-      Array<{ id: string; created_at: Date; auth_time: Date; amr: any; refreshed_at: Date | null; not_after: Date; user_agent: string | null; ip: string | null }>
+      Array<{ id: string; created_at: Date; auth_time: Date; amr: any; refreshed_at: Date | null; not_after: Date | null; user_agent: string | null; ip: string | null }>
     >(
       `SELECT id::text AS id, created_at, auth_time, amr, refreshed_at, not_after, user_agent, ip
          FROM ${qs(schemaName)}
-        WHERE user_id = $1 AND revoked_at IS NULL AND not_after > now()
+        WHERE user_id = $1 AND revoked_at IS NULL AND (not_after IS NULL OR not_after > now())
         ORDER BY created_at DESC LIMIT 100`,
       userId,
     )
@@ -496,7 +583,7 @@ export async function listUserSessions(db: WorkspaceRawClient, schemaName: strin
       authTime: new Date(r.auth_time).toISOString(),
       amr: Array.isArray(r.amr) ? r.amr : [],
       refreshedAt: r.refreshed_at ? new Date(r.refreshed_at).toISOString() : null,
-      notAfter: new Date(r.not_after).toISOString(),
+      notAfter: r.not_after ? new Date(r.not_after).toISOString() : null,
       userAgent: r.user_agent,
       ip: r.ip,
     }))
@@ -506,12 +593,23 @@ export async function listUserSessions(db: WorkspaceRawClient, schemaName: strin
   }
 }
 
-/** The session lifetime the project chose (ProjectAuthConfig.sessionLifetimeDays), or the default when it chose none or it cannot be read. */
-export async function projectSessionLifetimeDays(projectId: string): Promise<number> {
+/**
+ * How many days a new session of the project lasts however often it is
+ * refreshed: the lifetime the project chose (ProjectAuthConfig.sessionLifetimeDays);
+ * none, as before sessions, when it chose none, so a project that never asked
+ * signs no one out; and DEFAULT_SESSION_LIFETIME_DAYS on a project whose own
+ * migrations manage its security (lib/security/security-mode.ts), whose rules
+ * expect sessions that end. When the choice or the mode cannot be read, the
+ * default: a limit, never none on a guess.
+ */
+export async function projectSessionLifetimeDays(projectId: string): Promise<number | null> {
   try {
     const { prisma } = await import('@/lib/db/prisma')
     const row = await prisma.projectAuthConfig.findUnique({ where: { projectId }, select: { sessionLifetimeDays: true } })
-    return sessionLifetimeDays(row?.sessionLifetimeDays ?? null)
+    const chosen = sessionLifetimeDays(row?.sessionLifetimeDays ?? null)
+    if (chosen !== null) return chosen
+    const { getSecurityMode } = await import('@/lib/security/security-mode')
+    return (await getSecurityMode(projectId)) === 'customer' ? DEFAULT_SESSION_LIFETIME_DAYS : null
   } catch {
     return DEFAULT_SESSION_LIFETIME_DAYS
   }
@@ -520,5 +618,6 @@ export async function projectSessionLifetimeDays(projectId: string): Promise<num
 /** Forget every cached session read, so the next check reads the table: for tests and tools that change rows directly. */
 export function clearSessionCache(): void {
   cache.clear()
+  cutoffs.clear()
   ensured.clear()
 }

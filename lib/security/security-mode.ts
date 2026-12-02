@@ -72,8 +72,23 @@ export async function getSecurityMode(projectId: string): Promise<SecurityMode> 
 }
 
 /**
+ * The project's mode, or 'unknown' when it cannot be read. For a writer whose
+ * "leave it alone" would leave something open: what it must do then is close,
+ * never open (autoApplyRlsIfNeeded closes a new table it cannot classify).
+ */
+export async function securityModeOrUnknown(projectId: string): Promise<SecurityMode | 'unknown'> {
+  try {
+    return await getSecurityMode(projectId)
+  } catch {
+    return 'unknown'
+  }
+}
+
+/**
  * Whether automation must leave the project's grants, policies and column
- * defaults alone. True when the mode cannot be read (see the header).
+ * defaults alone. True when the mode cannot be read (see the header): right
+ * for a writer whose refusal opens nothing. A writer whose refusal would leave
+ * a table open reads securityModeOrUnknown instead.
  */
 export async function isCustomerManaged(projectId: string): Promise<boolean> {
   try {
@@ -262,7 +277,10 @@ export async function setSecurityMode(
   if (mode === 'customer') {
     await writeMirror(projectId, 'customer')
     try {
-      await prisma.project.update({ where: { id: projectId }, data: { securityMode: 'customer' } })
+      // RPC on with it: on such a project functions and their EXECUTE grants
+      // are the project's own design, as on Supabase (lib/postgrest/rpc.ts).
+      // The owner may turn it off again; going back to managed leaves it as is.
+      await prisma.project.update({ where: { id: projectId }, data: { securityMode: 'customer', rpcEnabled: true } })
     } catch (err) {
       await writeMirror(projectId, 'managed').catch(() => {})
       throw err

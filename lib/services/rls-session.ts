@@ -55,6 +55,29 @@ export interface RlsIdentity {
   exp?: number | null
 }
 
+/**
+ * What a verified end-user token adds to the claims SQL reads, beyond who the
+ * user is and their role: their address, session, and the token's own times.
+ * Taken from the token after the door verified it (lib/api/v1/middleware.ts,
+ * server/lib/end-user-identity.ts), never from the request.
+ */
+export type EndUserSqlClaims = Pick<RlsIdentity, 'email' | 'session' | 'iat' | 'exp'>
+
+/** The SQL claims of a verified token's payload and its checked session (null for a token from before sessions). */
+export function endUserSqlClaims(
+  payload: { email?: unknown; iat?: unknown; exp?: unknown },
+  session: RlsIdentity['session'],
+): EndUserSqlClaims {
+  return {
+    email: typeof payload.email === 'string' ? payload.email : null,
+    session: session
+      ? { session_id: session.session_id, amr: session.amr, aal: session.aal, auth_time: session.auth_time }
+      : null,
+    iat: typeof payload.iat === 'number' ? payload.iat : null,
+    exp: typeof payload.exp === 'number' ? payload.exp : null,
+  }
+}
+
 export function claimRoleFor(identity: RlsIdentity): ClaimRole {
   if (identity.isServiceRole) return 'service_role'
   return identity.userId ? 'authenticated' : 'anon'

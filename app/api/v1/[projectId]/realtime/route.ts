@@ -62,6 +62,7 @@ async function handleGET(request: NextRequest, props: { params: Promise<{ projec
       projectId: params.projectId,
       endUserId: redeemed.claims?.endUserId ?? null,
       endUserRole: redeemed.claims?.endUserRole ?? null,
+      endUserClaims: redeemed.claims?.endUserClaims ?? null,
       serviceRole: !!redeemed.claims?.serviceRole,
     }
   } else {
@@ -74,6 +75,7 @@ async function handleGET(request: NextRequest, props: { params: Promise<{ projec
       projectId: params.projectId,
       endUserId: middleware.context.endUserId ?? null,
       endUserRole: middleware.context.endUserRole ?? null,
+      endUserClaims: middleware.context.endUserClaims ?? null,
       serviceRole: !!middleware.context.apiKey?.serviceRole,
     }
   }
