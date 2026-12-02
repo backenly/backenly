@@ -4239,9 +4239,22 @@ async function runExecutor(
   // test rows (rolled back) and sign a test user up: its read gets the latest
   // run's result. Set here, from the key as the MCP guard decided it, never
   // from an argument.
+  //
+  // On a protected production a coding agent changes neither the access rules
+  // nor the function code without a person (lib/branches/protection.ts), so
+  // readiness's fixes leave the rules of tables that have none, and a
+  // connected integration stores its key but wires no function (their code is
+  // written by Backenly's model), each saying so. Also from the door and the
+  // project, never from an argument.
+  const mayHold =
+    ctx.agentSurface === true &&
+    ((action.action === 'GET_READINESS' && confirmedParams?.autoFix === true) || action.action === 'STORE_INTEGRATION_KEY')
+  const held = mayHold && (await import('@/lib/branches/protection').then((m) => m.isProductionProtected(ctx.projectId)))
   const params = action.action === 'GET_READINESS'
-    ? { ...(audited || {}), recentOnly: ctx.keyReadOnly === true }
-    : audited
+    ? { ...(audited || {}), recentOnly: ctx.keyReadOnly === true, ...(held ? { rulesHeld: true } : {}) }
+    : held
+      ? { ...(audited || {}), wiringHeld: true }
+      : audited
   const result = await executeAction(
     { ...action, params },
     ctx.projectId,

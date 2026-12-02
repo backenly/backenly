@@ -11371,7 +11371,9 @@ async function executeGetReadiness(params: any, projectId: string): Promise<Exec
     const recentOnly = params?.recentOnly === true
     const autoFix = params?.autoFix === true && !recentOnly
     const verification = recentOnly ? 'recent' : autoFix || params?.rerun === true ? 'fresh' : 'reuse'
-    const report = await scoreReadiness(projectId, { autoFix, verification })
+    // An agent's fix on a protected production leaves the rules for a person
+    // (`rulesHeld`, set by runExecutor from the door and the project).
+    const report = await scoreReadiness(projectId, { autoFix, verification, rulesHeld: params?.rulesHeld === true })
     const summary = formatReadinessReport(report)
 
     return {
@@ -13248,8 +13250,17 @@ async function executeStoreIntegrationKey(params: any, projectId: string): Promi
       notWired.push(`\`${fn}\`: ${reason}`)
     }
 
+    // ── A protected production wires nothing for a coding agent ────────────
+    // The functions below are written by Backenly's model, and Stripe's also
+    // adds columns: on a protected production a coding agent changes neither
+    // function code nor the schema there without a person
+    // (lib/branches/protection.ts). The key is stored; the receipt says what
+    // was not wired and how to get it. Set by runExecutor from the door and the
+    // project, never from an argument.
+    const wiringHeld = params.wiringHeld === true
+
     // ── PROMPT 2.1: Stripe auto-wiring ─────────────────────────────────────
-    if (integrationId === 'stripe') {
+    if (!wiringHeld && integrationId === 'stripe') {
       const { prisma } = await import('@/lib/db')
 
       // Detect orders or payments table
@@ -13325,7 +13336,7 @@ async function executeStoreIntegrationKey(params: any, projectId: string): Promi
     }
 
     // ── PROMPT 2.2: Email triggers ──────────────────────────────────────────
-    if (integrationId === 'resend' || integrationId === 'sendgrid') {
+    if (!wiringHeld && (integrationId === 'resend' || integrationId === 'sendgrid')) {
       const graph = await getActiveGraph(projectId)
       const authEnabled = graph?.auth?.providers?.email?.enabled === true
 
@@ -13373,7 +13384,7 @@ async function executeStoreIntegrationKey(params: any, projectId: string): Promi
     }
 
     // ── PROMPT 2.3: AI route generation ────────────────────────────────────
-    if (integrationId === 'openai' || integrationId === 'anthropic') {
+    if (!wiringHeld && (integrationId === 'openai' || integrationId === 'anthropic')) {
       // Sandbox functions: ctx.integrations.<id>.complete/embed only exist in
       // the sandbox runtime (see the Stripe note above).
       const chatResult = await executeCreateAiFunction(
@@ -13479,6 +13490,14 @@ async function executeStoreIntegrationKey(params: any, projectId: string): Promi
     const autoWiredMsg = autoWiredSteps.length > 0
       ? `\n\n**Auto-wired:**\n${autoWiredSteps.join('\n')}`
       : ''
+    // Only providers that wire something have anything to say here.
+    const heldMsg = wiringHeld && ['stripe', 'resend', 'sendgrid', 'openai', 'anthropic'].includes(integrationId)
+      ? `\n\n**Not wired:** this project's production is protected, so the functions this connection wires` +
+        `${integrationId === 'stripe' ? ' (and the columns it adds to an orders table)' : ''} were not created: ` +
+        `Backenly's model writes their code, and a change to a protected production's function code waits for a ` +
+        `person. Ask for each with functions { "action": "create" }, which waits for approval, or write it and ` +
+        `stage it on a preview branch with functions { "action": "deploy_code", …, "branchId" }.`
+      : ''
     const notWiredMsg = notWired.length > 0
       ? `\n\n**Not wired:**\n${notWired.map((line) => `⚠ ${line}`).join('\n')}\n` +
         'Connect again once that is resolved to wire them; what is already wired is kept.'
@@ -13509,7 +13528,7 @@ async function executeStoreIntegrationKey(params: any, projectId: string): Promi
 
     return {
       success: true,
-      message: `${integrationId} connected. Key stored securely (${status.maskedKey}).${storedAsNote}${keyValidationNote}${fromNote}${webhookUrl}${webhookGap}${appIdGap}${senderEmailGap}${autoWiredMsg}${notWiredMsg}\n\n${functionCapabilityNote}`,
+      message: `${integrationId} connected. Key stored securely (${status.maskedKey}).${storedAsNote}${keyValidationNote}${fromNote}${webhookUrl}${webhookGap}${appIdGap}${senderEmailGap}${autoWiredMsg}${heldMsg}${notWiredMsg}\n\n${functionCapabilityNote}`,
       data: {
         integrationId,
         maskedKey: status.maskedKey,
@@ -13521,6 +13540,8 @@ async function executeStoreIntegrationKey(params: any, projectId: string): Promi
         fromEmail: trimmedFromEmail ?? undefined,
         autoWired: autoWiredSteps,
         notWired,
+        // Nothing was wired because production is protected (heldMsg).
+        ...(heldMsg ? { wiringHeld: true } : {}),
       },
     }
   } catch (error: any) {

@@ -23,7 +23,9 @@
  *   (e) on a protected production an agent's set_rls and deploy_code without
  *       a branchId change nothing until a person approves the exact call, and
  *       then run exactly it; a create waits too, and a branchId on a call
- *       with no branch form does not carry it past the wait;
+ *       with no branch form does not carry it past the wait; integrations
+ *       connect stores its key and wires no function, and readiness's fixes
+ *       leave the rules of a table that has none, each saying why;
  *   (f) an unprotected production runs them at once, as before;
  *   and a merge that stops at a staged function says what reached production,
  *   restores the rest to the checkpoint (policies included), and deploys no
@@ -46,6 +48,14 @@ jest.mock('@/lib/postgrest/registration', () => {
     registerSchemaByName: async (schema: string) => ({ registered: true, schema }),
     ensureSchemaRegistered: async (projectId: string) => ({ registered: true, schema: `workspace_${projectId}` }),
     unregisterSchema: async () => {},
+  }
+})
+// The live provider probe of a connected key, which needs the provider itself.
+jest.mock('@/lib/integrations/key-verification', () => {
+  const actual = jest.requireActual('@/lib/integrations/key-verification')
+  return {
+    ...actual,
+    verifyIntegrationKey: jest.fn(async () => ({ status: 'verified', detail: 'Stubbed: the live provider probe is not run here.' })),
   }
 })
 
@@ -644,6 +654,31 @@ describe('(e) on a protected production, an agent\'s change without a branch', (
     expect(request.tool).toBe('generate_function')
     expect(await prisma.aiFunction.count({ where: { projectId, name: { in: ['sneaky-greet', 'sneaky_greet'] } } })).toBe(0)
   }, 60_000)
+
+  it('integrations connect stores the key and wires no function: Backenly\'s model would write their code', async () => {
+    const before = await prisma.aiFunction.count({ where: { projectId } })
+    const r = await call('integrations', { action: 'connect', integrationId: 'openai', apiKey: 'sk-' + crypto.randomBytes(24).toString('hex') })
+    expect(r.status).toBe(200)
+    expect(r.body.ok).toBe(true)
+    expect(r.body.summary).toContain('openai connected. Key stored securely')
+    expect(r.body.data).toMatchObject({ integrationId: 'openai', wiringHeld: true, autoWired: [], notWired: [] })
+    expect(await prisma.aiFunction.count({ where: { projectId } })).toBe(before)
+  }, 60_000)
+
+  it('readiness fixes leave the rules of a table that has none for a person, and say so', async () => {
+    await ddl(`CREATE TABLE ${T(schema, 'bare_notes')} (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id uuid, body text)`)
+    try {
+      const r = await call('get_readiness', { autoFix: true })
+      expect(r.status).toBe(200)
+      const rls = (r.body.data.report.checks as any[]).find((c) => c.id === 'rls_applied')
+      expect(rls).toMatchObject({ status: 'fail', fixApplied: false })
+      expect(rls.message).toContain('Not fixed: this project\'s production is protected, so a rule for them waits for a person')
+      expect(rls.details.join('\n')).toContain('bare_notes')
+      expect(await policies(schema, 'bare_notes')).toEqual([])
+    } finally {
+      await ddl(`DROP TABLE IF EXISTS ${T(schema, 'bare_notes')}`)
+    }
+  }, 240_000)
 
   it('a person in the dashboard is not held', async () => {
     const r = await withChangeAttribution({ source: 'dashboard', actorUserId: ownerId }, () =>

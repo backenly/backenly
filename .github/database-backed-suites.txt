@@ -1924,8 +1924,10 @@ tests/integration/merge-cards-say-what-lands.spec.ts
 # rules, then functions as one governed change, a step staged after approval
 # refuses MERGE_STALE, a merge that stops at a function is recovered, and on a
 # protected production an agent's set_rls / deploy_code / create without a
-# branch waits for a person's approval of the exact call. Real provisioned
-# project, branches, policies, function rows, changes and approvals.
+# branch waits for a person's approval of the exact call, while its
+# integrations connect wires no function and readiness fixes leave the rules.
+# Real provisioned project, branches, policies, function rows, changes and
+# approvals; only the live provider probe of a key is stubbed.
 tests/integration/branch-staged-rls-and-functions.spec.ts
 
 # A merge that would fail on production's rows (NOT NULL over empty values, a

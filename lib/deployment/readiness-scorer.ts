@@ -74,6 +74,13 @@ export interface ReadinessOptions {
    *             as not run, never starting one: a read-only key.
    */
   verification?: VerificationMode
+  /**
+   * A coding agent's fix on a protected production: the rules autoFix would
+   * add to tables that have none wait for a person instead, as every change to
+   * who can read and write a protected production's rows does
+   * (lib/branches/protection.ts), and the check says so. Every other fix runs.
+   */
+  rulesHeld?: boolean
 }
 
 export type VerificationMode = 'fresh' | 'reuse' | 'recent'
@@ -92,7 +99,7 @@ export async function scoreReadiness(
   projectId: string,
   options: ReadinessOptions = {},
 ): Promise<ReadinessReport> {
-  const { autoFix = false, verification = 'fresh' } = options
+  const { autoFix = false, verification = 'fresh', rulesHeld = false } = options
 
   // Load everything we need in one round-trip
   // `apiDefs` was destructured here and never referenced again in this file —
@@ -137,7 +144,7 @@ export async function scoreReadiness(
     checkEnvVars(),
     checkProjectJwt(project, autoFix, projectId),
     checkRouteProtection(projectId),
-    checkRlsApplied(projectId, entities, policies, autoFix),
+    checkRlsApplied(projectId, entities, policies, autoFix && !rulesHeld, autoFix && rulesHeld),
     checkWebhookSecurity(triggers),
     checkApiExposure(projectId),
     checkEndUserAuthTable(projectId, project),           // auth enabled → users table ready (or created on first sign-up)
@@ -398,6 +405,8 @@ async function checkRlsApplied(
   entities: Record<string, any>,
   policies: Array<{ tableName: string; policyName: string }>,
   autoFix: boolean,
+  /** A fix was asked for, and the rules wait for a person: production is protected (ReadinessOptions.rulesHeld). */
+  held = false,
 ): Promise<ReadinessCheck> {
   const base: Omit<ReadinessCheck, 'status' | 'message' | 'details' | 'fixApplied'> = {
     id: 'rls_applied',
@@ -456,7 +465,12 @@ async function checkRlsApplied(
     return {
       ...base,
       status: 'fail',
-      message: `${total} table${total > 1 ? 's are' : ' is'} missing RLS`,
+      message:
+        `${total} table${total > 1 ? 's are' : ' is'} missing RLS` +
+        (held
+          ? '. Not fixed: this project\'s production is protected, so a rule for them waits for a person. set_rls ' +
+            'asks for one; with a branchId it is tested on that preview branch and reaches production with its merge'
+          : ''),
       details: [
         ...needsRls.map((t) => `✗ ${t.tableName} — will apply ${t.plan.template}: ${t.plan.reason}`),
         ...undecidableDetails,
