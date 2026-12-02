@@ -543,7 +543,7 @@ export async function v1ApiMiddleware(
           const verdict = await checkEndUserSession(db, `workspace_${projectId}`, payload, {
             requireSession: payload.session_id === undefined ? await isCustomerManagedForRequest(projectId) : false,
           })
-          if (!verdict.ok) {
+          if ('reason' in verdict) {
             return {
               context: {} as V1ApiContext,
               response: createErrorResponse(ErrorCodes.UNAUTHORIZED, sessionRefusalMessage(verdict.reason), 401),
