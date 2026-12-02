@@ -51,8 +51,9 @@ import { dispatchTool } from '@/lib/ai/brain/tools'
 import { createBranch, mergeBranch, diffBranch, discardBranch } from '@/lib/branches/engine'
 import { branchSchemaName } from '@/lib/branches/diff'
 import { profileForBranchSchema } from '@/lib/postgrest/gateway'
-import { decideApproval } from '@/lib/mcp/approvals'
+import { decideApproval, listApprovals } from '@/lib/mcp/approvals'
 import { forgetProtection } from '@/lib/branches/protection'
+import { MERGE_CARRIES_STEPS } from '@/lib/branches/merge-request'
 import { stepDigest } from '@/lib/branches/staged-steps'
 
 let ownerId: string
@@ -426,16 +427,25 @@ describe('building on a branch', () => {
     expect(r.body.summary).toContain('2 statement(s), then 1 staged row-security step(s) will reach production')
     const approval = await prisma.agentApprovalRequest.findUnique({ where: { id: r.body.approval.id } })
     expect(approval?.tool).toBe('merge_branch')
+    const statements = [
+      'CREATE TABLE invoices (amount integer NOT NULL, user_id uuid)',
+      'ALTER TABLE orders ADD COLUMN note text',
+    ]
     // The exact statements and staged rule the human reads are frozen into the
     // request: the replay refuses MERGE_STALE if either changes after approval.
+    // A staged rule rides this merge, so the statements are marked first, and a
+    // server that replays statements alone refuses it as stale.
     expect(approval?.toolArgs).toEqual({
       branchId,
-      approvedMigrations: [
-        'CREATE TABLE invoices (amount integer NOT NULL, user_id uuid)',
-        'ALTER TABLE orders ADD COLUMN note text',
-      ],
+      approvedMigrations: [MERGE_CARRIES_STEPS, ...statements],
       approvedSteps: [stepDigest('set_rls', { tableName: 'invoices', select: INVOICE_RULE })],
     })
+    // The mark is the replay's own: the agent and the person are shown the
+    // statements and the rule, never the mark as a statement that runs.
+    expect(r.body.data.migrations).toEqual(statements)
+    const shown = (await listApprovals(projectId)).find((a) => a.id === r.body.approval.id)!
+    expect(shown.card!.lines).toEqual([...statements, `row security on invoices, SELECT: USING (${INVOICE_RULE})`])
+    expect(shown.message).not.toContain(MERGE_CARRIES_STEPS)
     expect(approval?.message).toContain('CREATE TABLE invoices')
     expect(approval?.message).toContain(`row security on invoices, SELECT: USING (${INVOICE_RULE})`)
     expect(await tableExists(mainSchema, 'invoices')).toBe(false)
@@ -443,6 +453,16 @@ describe('building on a branch', () => {
     // Approving replays the branch onto production: the statements, then the rule.
     const decided = await decideApproval({ projectId, approvalId: r.body.approval.id, approverUserId: ownerId, decision: 'approve' })
     expect({ status: decided.status, summary: decided.resultSummary }).toEqual({ status: 'executed', summary: expect.any(String) })
+    expect(decided.resultSummary).not.toContain(MERGE_CARRIES_STEPS)
+    // History lists what ran: the statements, then the rule, and no mark.
+    const merged = await prisma.backendChange.findFirstOrThrow({
+      where: { projectId, title: { startsWith: 'Merge branch "add-invoices"' } },
+      orderBy: { seq: 'desc' },
+    })
+    expect((merged.steps as any[]).map((s) => s.statement)).toEqual([
+      ...statements,
+      'row security on invoices (SELECT)',
+    ])
 
     expect(await columns(mainSchema, 'invoices')).toEqual(
       expect.arrayContaining(['id', 'createdAt', 'updatedAt', 'deleted_at', 'amount', 'user_id']),
