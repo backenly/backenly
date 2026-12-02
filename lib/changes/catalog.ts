@@ -471,14 +471,20 @@ const comparableDefault = (d: string | null | undefined) =>
  *     the drift watch and backups) adds them to each table with row-level
  *     security outside any change, so a change that created or protected a
  *     table read as "changed since" once the sync had run.
+ *
+ * `{ dataPlane: true }` keeps the soft-delete policy and the owner default in:
+ * for a project whose own migrations write its policies and defaults
+ * (customer-managed security, lib/security/security-mode.ts), the data plane
+ * adds neither, so one that appears is a change to the project, never noise.
  */
-export function tableSignature(t: TableState): string {
+export function tableSignature(t: TableState, options: { dataPlane?: boolean } = {}): string {
+  const keep = options.dataPlane === true
   return JSON.stringify({
-    columns: [...t.columns].sort(byName).map((c) => [c.name, c.type, c.notNull, comparableDefault(c.default), c.identity, c.generated]),
+    columns: [...t.columns].sort(byName).map((c) => [c.name, c.type, c.notNull, keep ? c.default : comparableDefault(c.default), c.identity, c.generated]),
     constraints: [...t.constraints].sort(byName).map((c) => [c.name, c.type, c.definition]),
     indexes: [...t.indexes].sort(byName).map((i) => [i.name, i.definition]),
     rls: [t.rls.enabled, t.rls.forced],
-    policies: [...t.policies].filter((p) => p.name !== DATA_PLANE_POLICY && !isDirectAccessPolicy(p)).sort(byName)
+    policies: [...t.policies].filter((p) => (keep || p.name !== DATA_PLANE_POLICY) && !isDirectAccessPolicy(p)).sort(byName)
       .map((p) => [p.name, p.cmd, p.permissive, [...p.roles].sort(), p.using, p.check]),
     triggers: [...t.triggers].sort(byName).map((g) => [g.name, g.definition, g.enabled]),
   })

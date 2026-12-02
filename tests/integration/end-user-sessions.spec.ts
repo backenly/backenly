@@ -31,6 +31,8 @@ jest.mock('@/lib/postgrest/registration', () => {
 import '@/tests/helpers/real-web-standard'
 
 import crypto from 'crypto'
+import http from 'http'
+import type { AddressInfo } from 'net'
 import jwt from 'jsonwebtoken'
 import { NextRequest } from 'next/server'
 
@@ -39,7 +41,7 @@ import { createProvisionedProject } from '@/lib/projects/provision'
 import { resolveJwtSecret } from '@/lib/services/jwtSecretManager'
 import { resolveEndUserFromToken } from '@/server/lib/end-user-identity'
 import { issueEndUserSession } from '@/lib/auth/end-user-session'
-import { clearSessionCache, REFRESH_REUSE_GRACE_SECONDS } from '@/lib/auth/end-user-sessions'
+import { ACCESS_TOKEN_LIFETIME_SECONDS, clearSessionCache, REFRESH_REUSE_GRACE_SECONDS } from '@/lib/auth/end-user-sessions'
 import { clearRequestModeCache } from '@/lib/security/security-mode'
 import { executeAction } from '@/lib/ai/minimal-executor'
 import { POST as signupRoute } from '@/app/api/v1/[projectId]/auth/signup/route'
@@ -103,6 +105,23 @@ async function projectSecret(): Promise<string> {
   const p = await prisma.project.findUnique({ where: { id: projectId }, select: { jwtSecret: true } })
   return resolveJwtSecret(p!.jwtSecret!)
 }
+
+/** A token as sign-in issued them before sessions: no session_id, issued at `iat` (seconds; now when absent). */
+async function legacyToken(user: { id: string; email: string }, iat?: number): Promise<string> {
+  return jwt.sign(
+    { userId: user.id, email: user.email, projectId, role: 'user', jti: crypto.randomUUID(), ...(iat !== undefined ? { iat } : {}) },
+    await projectSecret(),
+    { algorithm: 'HS256', expiresIn: 3600 },
+  )
+}
+
+/** `token`'s own claims signed again with `over` on top: the same session, as a token the project signed. */
+async function resigned(token: string, over: Record<string, unknown>): Promise<string> {
+  const { exp: _exp, iat: _iat, ...rest } = claims(token)
+  return jwt.sign({ ...rest, iat: Math.floor(Date.now() / 1000), ...over }, await projectSecret(), { algorithm: 'HS256', noTimestamp: false })
+}
+
+const secondsFromNow = (value: Date | string | null) => (value === null ? null : Math.round((new Date(value).getTime() - Date.now()) / 1000))
 
 beforeAll(async () => {
   process.env.BACKENLY_EDITION = 'cloud'
@@ -203,6 +222,64 @@ describe('a refresh', () => {
   })
 })
 
+describe("a session's absolute limit", () => {
+  const DAY = 24 * 60 * 60
+
+  it('is none on a project that set none, so its users are never signed out for time, as before sessions', async () => {
+    const user = await newUser()
+    expect((await rowOf(claims(user.token).session_id)).not_after).toBeNull()
+    const { exp, iat } = claims(user.token)
+    expect(exp - iat).toBe(ACCESS_TOKEN_LIFETIME_SECONDS)
+    const r = await refresh(user.token)
+    expect(r.status).toBe(200)
+    expect(claims(r.body.data.token).exp - claims(r.body.data.token).iat).toBe(ACCESS_TOKEN_LIFETIME_SECONDS)
+  })
+
+  it("is 30 days on a project whose migrations manage its security, and the project's own once it sets one", async () => {
+    await prisma.project.update({ where: { id: projectId }, data: { securityMode: 'customer' } as any })
+    try {
+      clearRequestModeCache()
+      const user = await newUser()
+      expect(secondsFromNow((await rowOf(claims(user.token).session_id)).not_after)).toBeGreaterThan(30 * DAY - 120)
+      expect(secondsFromNow((await rowOf(claims(user.token).session_id)).not_after)).toBeLessThanOrEqual(30 * DAY)
+
+      const { saveAuthEmailPolicy } = await import('@/lib/services/auth-email-policy')
+      expect(await saveAuthEmailPolicy(projectId, { sessionLifetimeDays: 2 })).toMatchObject({ ok: true, policy: { sessionLifetimeDays: 2 } })
+      const later = await signIn(user.email)
+      const limit = secondsFromNow((await rowOf(claims(later).session_id)).not_after)!
+      expect(limit).toBeGreaterThan(2 * DAY - 120)
+      expect(limit).toBeLessThanOrEqual(2 * DAY)
+      // A token never outlives its session.
+      expect(claims(later).exp - claims(later).iat).toBeLessThanOrEqual(2 * DAY)
+      // The session started before keeps the limit it started with.
+      expect(secondsFromNow((await rowOf(claims(user.token).session_id)).not_after)).toBeGreaterThan(29 * DAY)
+      expect(await saveAuthEmailPolicy(projectId, { sessionLifetimeDays: 0 })).toMatchObject({ ok: false, code: 'INVALID_ARGUMENT' })
+    } finally {
+      await prisma.projectAuthConfig.updateMany({ where: { projectId }, data: { sessionLifetimeDays: null } as any })
+      await prisma.project.update({ where: { id: projectId }, data: { securityMode: 'managed' } as any })
+    }
+  })
+})
+
+describe('a token fresh from a refresh on another process', () => {
+  it('is accepted at once, though this process cached the session as it was before', async () => {
+    const user = await newUser()
+    // This process reads the session, and keeps it for a few seconds.
+    expect(await userOf(user.token)).toBe(user.id)
+    // Another process refreshes it: the row moves on, and this process's cache does not hear of it.
+    const next = crypto.randomUUID()
+    await prisma.$executeRawUnsafe(
+      `UPDATE "${schema}"."_sessions" SET previous_jti = current_jti, current_jti = $2, rotated_at = now() WHERE id = $1::uuid`,
+      claims(user.token).session_id,
+      next,
+    )
+    const fresh = await resigned(user.token, { jti: next, exp: Math.floor(Date.now() / 1000) + 600 })
+    expect(await userOf(fresh)).toBe(user.id)
+    // A token the session never had is still refused.
+    expect(await userOf(await resigned(user.token, { jti: crypto.randomUUID(), exp: Math.floor(Date.now() / 1000) + 600 }))).toBeNull()
+  })
+})
+
 describe('signing out', () => {
   it("one session leaves another device's working", async () => {
     const user = await newUser()
@@ -228,6 +305,64 @@ describe('signing out', () => {
     const laptop = await signIn(user.email)
     expect((await logout(laptop, 'global')).status).toBe(200)
     expect(await userOf(laptop)).toBeNull()
+    expect(await userOf(user.token)).toBeNull()
+  })
+
+  it('of other sessions takes a token that works now: never an expired, signed-out or replaced one', async () => {
+    const user = await newUser()
+    const phone = await signIn(user.email)
+    const expired = await resigned(user.token, { exp: Math.floor(Date.now() / 1000) - 60 })
+    for (const scope of ['others', 'global']) {
+      const r = await logout(expired, scope)
+      expect(r.status).toBe(401)
+      expect(r.body.error?.message ?? r.body.error).toMatch(/expired/i)
+    }
+    expect(await userOf(phone)).toBe(user.id)
+
+    // Replaced by a refresh, past the grace.
+    const r = await refresh(user.token)
+    expect(r.status).toBe(200)
+    await prisma.$executeRawUnsafe(
+      `UPDATE "${schema}"."_sessions" SET rotated_at = now() - make_interval(secs => $2) WHERE id = $1::uuid`,
+      claims(user.token).session_id,
+      REFRESH_REUSE_GRACE_SECONDS + 1,
+    )
+    clearSessionCache()
+    expect((await logout(user.token, 'global')).status).toBe(401)
+    expect(await userOf(phone)).toBe(user.id)
+
+    // Signed out.
+    const tablet = await signIn(user.email)
+    expect((await logout(tablet)).status).toBe(200)
+    expect((await logout(tablet, 'global')).status).toBe(401)
+    expect(await userOf(phone)).toBe(user.id)
+    // An expired token still signs its own session out.
+    expect((await logout(expired)).status).toBe(200)
+  })
+
+  it("everywhere also ends the user's tokens from before sessions, and they are not renewed", async () => {
+    const user = await newUser()
+    const other = await newUser()
+    const legacy = await legacyToken(user, Math.floor(Date.now() / 1000) - 120)
+    const othersLegacy = await legacyToken(other, Math.floor(Date.now() / 1000) - 120)
+    expect(await userOf(legacy)).toBe(user.id)
+
+    expect((await logout(user.token, 'global')).status).toBe(200)
+    expect(await userOf(legacy)).toBeNull()
+    expect((await refresh(legacy)).status).toBe(401)
+    // Another user's are not touched.
+    expect(await userOf(othersLegacy)).toBe(other.id)
+    // A new sign-in works.
+    expect(await userOf(await signIn(user.email))).toBe(user.id)
+  })
+
+  it('of the others from a token from before sessions keeps that one, and ends the older ones', async () => {
+    const user = await newUser()
+    const older = await legacyToken(user, Math.floor(Date.now() / 1000) - 300)
+    const presenting = await legacyToken(user, Math.floor(Date.now() / 1000) - 10)
+    expect((await logout(presenting, 'others')).status).toBe(200)
+    expect(await userOf(presenting)).toBe(user.id)
+    expect(await userOf(older)).toBeNull()
     expect(await userOf(user.token)).toBeNull()
   })
 
@@ -279,6 +414,54 @@ describe('the sessions a user can see', () => {
     expect((await list(alice.token)).body.data.sessions.map((s: any) => s.id)).not.toContain(claims(bob.token).session_id)
     expect((await revoke(alice.token, claims(bob.token).session_id)).status).toBe(404)
     expect(await userOf(bob.token)).toBe(bob.id)
+  })
+})
+
+describe("the runtime's sessions routes", () => {
+  let server: http.Server
+  let base = ''
+  let publicKey = ''
+
+  beforeAll(async () => {
+    const { default: app } = await import('@/server/app')
+    const { hashApiKey } = await import('@/server/lib/end-user-identity')
+    const raw = `proj_live_${crypto.randomBytes(24).toString('hex')}`
+    await prisma.apiKey.create({
+      data: {
+        name: 'sessions-suite', keyPrefix: raw.slice(0, 16), permissions: ['read', 'write'], capabilities: [],
+        userId: ownerId, projectId, keyType: 'public', serviceRole: false, keyHash: hashApiKey(raw),
+      },
+    })
+    publicKey = raw
+    server = http.createServer(app)
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  })
+
+  afterAll(async () => {
+    const { flushRecordedRequests } = await import('@/lib/traffic/request-recorder')
+    await flushRecordedRequests().catch(() => {})
+    await prisma.apiKey.deleteMany({ where: { projectId, name: 'sessions-suite' } }).catch(() => {})
+    server?.closeAllConnections()
+    await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()))
+  })
+
+  it('take the token as X-User-Token, as the SDK sends it, as well as a Bearer token', async () => {
+    const user = await newUser()
+    const phone = await signIn(user.email)
+    const listed = await fetch(`${base}/api/v1/${projectId}/auth/sessions`, { headers: { 'x-api-key': publicKey, 'x-user-token': phone } })
+    expect(listed.status).toBe(200)
+    const body = (await listed.json()) as any
+    expect(body.data.sessions.find((s: any) => s.current).id).toBe(claims(phone).session_id)
+    expect(body.data.sessions.every((s: any) => s.notAfter === null)).toBe(true)
+
+    const revoked = await fetch(`${base}/api/v1/${projectId}/auth/sessions/${claims(user.token).session_id}`, {
+      method: 'DELETE',
+      headers: { 'x-api-key': publicKey, 'x-user-token': phone },
+    })
+    expect(revoked.status).toBe(200)
+    expect(await userOf(user.token)).toBeNull()
+    expect(await userOf(phone)).toBe(user.id)
   })
 })
 

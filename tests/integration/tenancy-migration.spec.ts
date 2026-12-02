@@ -836,6 +836,135 @@ suite('a project moved from its region’s shared database into a database of it
 })
 
 /**
+ * A project whose own migrations write its access rules (customer-managed
+ * security, lib/security/security-mode.ts) keeps exactly those rules in its
+ * own database. The project database learns the mode from a row of its own;
+ * told only after the move, its event triggers took every restored table as a
+ * managed project's (an owner default on an owner column that had none, the
+ * default privileges that grant the API roles every later table), and pg_dump
+ * without privileges dropped the column grants and the schema USAGE the
+ * project had set. Here the source has all four, and the move must carry them.
+ */
+suite('a project whose migrations write its access rules, moved into a database of its own', () => {
+  let ownerId = ''
+  let projectId = ''
+  let schema = ''
+  let database = ''
+
+  beforeAll(async () => {
+    requireRegion()
+    set('BACKENLY_EDITION', 'cloud')
+    ownerId = (await prisma.user.create({ data: { email: `moves-own-rules-${randomUUID()}@example.test`, name: 'tenancy migration own rules' }, select: { id: true } })).id
+    const project = await createProvisionedProject({ name: `moving own rules ${randomUUID()}`, userId: ownerId, region: REGION })
+    expect(project.databaseTenancy).toBe('shared')
+    projectId = project.id
+    schema = project.postgresSchema
+    const { setSecurityMode } = await import('@/lib/security/security-mode')
+    expect(await setSecurityMode(projectId, 'customer', { userId: ownerId })).toMatchObject({ mode: 'customer', changed: true })
+
+    // As its migrations would write them: row security with its own policy, an owner column with no default, one
+    // column given to anon alone, and USAGE on its schema taken from authenticated.
+    await rows(
+      loginUrl('backenly_app'),
+      `CREATE TABLE "${schema}".posts (id integer PRIMARY KEY, user_id uuid, body text NOT NULL, draft text);
+       ALTER TABLE "${schema}".posts ENABLE ROW LEVEL SECURITY;
+       CREATE POLICY posts_public_read ON "${schema}".posts FOR SELECT TO anon USING (true);
+       GRANT SELECT (id, body) ON "${schema}".posts TO anon;
+       REVOKE USAGE ON SCHEMA "${schema}" FROM authenticated;
+       INSERT INTO "${schema}".posts VALUES (1, NULL, 'published', 'not for anon')`,
+    )
+
+    const { backupWorkspace } = await import('@/lib/services/workspace-backup')
+    expect(await backupWorkspace(projectId)).toMatchObject({ success: true })
+  })
+
+  afterAll(async () => {
+    if (projectId && (await prisma.project.findUnique({ where: { id: projectId }, select: { id: true } }))) {
+      const { deleteProjectCompletely } = await import('@/lib/projects/delete')
+      await deleteProjectCompletely(projectId).catch(() => {})
+    }
+    if (projectId) {
+      await prisma.workspaceBackup.deleteMany({ where: { projectId } }).catch(() => {})
+      await prisma.backgroundJob
+        .deleteMany({ where: { OR: [{ projectId }, { payload: { path: ['projectId'], equals: projectId } }] } })
+        .catch(() => {})
+      await prisma.auditLog.deleteMany({ where: { projectId } }).catch(() => {})
+    }
+    if (ownerId) {
+      await prisma.project.deleteMany({ where: { userId: ownerId } }).catch(() => {})
+      await prisma.user.deleteMany({ where: { id: ownerId } }).catch(() => {})
+    }
+  })
+
+  /** What the project's rules decide, read where `connection` reaches. */
+  async function rules(connection: string) {
+    const [access] = await rows<Record<string, boolean>>(
+      connection,
+      `SELECT has_table_privilege('anon', $1, 'SELECT') AS anon_table,
+              has_column_privilege('anon', $1, 'body', 'SELECT') AS anon_body,
+              has_column_privilege('anon', $1, 'draft', 'SELECT') AS anon_draft,
+              has_schema_privilege('authenticated', $2, 'USAGE') AS authenticated_usage,
+              has_schema_privilege('anon', $2, 'USAGE') AS anon_usage`,
+      [`"${schema}".posts`, schema],
+    )
+    const defaults = await rows<{ column: string; expr: string | null }>(
+      connection,
+      `SELECT a.attname::text AS column, pg_get_expr(d.adbin, d.adrelid) AS expr
+         FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+        WHERE a.attrelid = $1::regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum`,
+      [`"${schema}".posts`],
+    )
+    const policies = (
+      await rows<{ name: string }>(connection, `SELECT policyname::text AS name FROM pg_policies WHERE schemaname = $1 ORDER BY 1`, [schema])
+    ).map((r) => r.name)
+    return { access, defaults, policies }
+  }
+
+  it('keeps every grant, policy and default its migrations wrote, and its database knows it writes them', async () => {
+    const before = await rules(superUrl())
+    expect(before).toEqual({
+      access: { anon_table: false, anon_body: true, anon_draft: false, authenticated_usage: false, anon_usage: true },
+      defaults: [
+        { column: 'id', expr: null },
+        { column: 'user_id', expr: null },
+        { column: 'body', expr: null },
+        { column: 'draft', expr: null },
+      ],
+      policies: ['posts_public_read'],
+    })
+
+    const { migrateProjectToOwnDatabase } = await import('@/lib/data-plane/tenancy-migration')
+    const report = await migrateProjectToOwnDatabase(projectId, { waits: FAST })
+
+    expect(report.attention).toEqual([])
+    expect(report.outcome).toBe('moved')
+    expect(Object.fromEntries((report.verification?.checks ?? []).map((c) => [c.id, c.state]))).toMatchObject({
+      catalog: 'ok',
+      api_privileges: 'ok',
+      security_mode: 'ok',
+    })
+    database = report.database as string
+    expect(database).toMatch(/^p_[0-9a-f]{32}$/)
+
+    // The same rules there, the resume's registration of the schema included: it grants nothing on such a project.
+    expect(await rules(superUrl(database))).toEqual(before)
+    expect(await rows(superUrl(database), `SELECT public.backenly_pgrst_is_customer_managed($1) AS customer`, [schema])).toEqual([{ customer: true }])
+
+    // A table the application makes there later is closed to the API roles until the project's migrations open it:
+    // no default privilege grants it, and the event trigger grants nothing.
+    await rows(loginUrl('backenly_app', database), `CREATE TABLE "${schema}".later (id integer PRIMARY KEY, user_id uuid)`)
+    expect(
+      await rows(
+        superUrl(database),
+        `SELECT has_table_privilege('anon', $1, 'SELECT') AS anon, has_table_privilege('authenticated', $1, 'SELECT') AS authenticated,
+                has_table_privilege('service_role', $1, 'SELECT') AS service_role`,
+        [`"${schema}".later`],
+      ),
+    ).toEqual([{ anon: false, authenticated: false, service_role: false }])
+  })
+})
+
+/**
  * The home region's data instance is another instance than its shared database
  * (the platform's own instance), so a project moved there leaves the instance
  * its logins were made on. Here the region's data instance is a second cluster
