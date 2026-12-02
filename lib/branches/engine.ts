@@ -336,7 +336,9 @@ export interface BranchDiff {
   mainChanged: string[]
   /**
    * Of those, the ones the branch's migrations touch or its staged row
-   * security sets: a merge is refused while any remain.
+   * security sets, and "function <name>" for a staged function whose
+   * production function changed since it was staged: a merge is refused while
+   * any remain.
    */
   conflicts: string[]
   /** False for a branch created before migrations were recorded: it merges the old, additive way. */
@@ -383,6 +385,10 @@ export async function diffBranch(projectId: string, branchId: string): Promise<
   // Row security staged for a table main has changed since was tested against
   // a table production no longer has, as a statement touching it would be.
   const touched = new Set([...tablesTouched(migrations), ...stagedTables(staged)])
+  // So is a staged function whose production function changed since it was
+  // staged: its card said what it replaces, and production runs other code now.
+  const { functionConflicts } = await import('./staged-steps')
+  const changedFunctions = await functionConflicts(projectId, staged)
   const { withRenames } = await import('./renames')
   return {
     ok: true,
@@ -391,7 +397,7 @@ export async function diffBranch(projectId: string, branchId: string): Promise<
     migrations,
     staged,
     mainChanged,
-    conflicts: mainChanged.filter((t) => touched.has(t)),
+    conflicts: [...mainChanged.filter((t) => touched.has(t)), ...changedFunctions],
     recorded: true,
   }
 }
@@ -627,23 +633,36 @@ async function replayMerge(projectId: string, userId: string, branchId: string, 
     where: { id: branchId },
     data: { status: 'merged', mergedAt: new Date() },
   })
+  // A step staged while this merge ran (a dashboard merge, which no request
+  // pins; a waiting request refuses new steps) was not replayed. Said, never
+  // dropped silently: the branch is closed, so it is staged again on a new one.
+  const replayed = new Set(d.staged.map((s) => s.id))
+  const late = (await stagedOn(branchId)).filter((s) => !replayed.has(s.id))
   await endBranchKeys(branchId)
   // The branch's work now lives on main; its schema is dropped and its keys,
   // already refused as inactive, can never fall back to anything.
   if (branch) await dropBranchSchema(projectId, branch.schemaName).catch((e: any) =>
     console.warn(`[Branch] could not drop merged branch schema ${branch.schemaName}:`, e?.message))
-  await audit(projectId, userId, 'BRANCH_MERGED', { branch: d.branch, applied: replay.applied.length, staged, replayed: true })
+  await audit(projectId, userId, 'BRANCH_MERGED', {
+    branch: d.branch, applied: replay.applied.length, staged, replayed: true, ...(late.length ? { notReplayed: late.length } : {}),
+  })
   const { tablesCreated } = await import('./migrate')
   const realtime = await newTablesRealtime(projectId, tablesCreated(d.migrations))
   return {
     ok: true as const,
     branch: d.branch,
     applied: replay.applied.map((s) => `Applied to production: ${s}`),
-    review: [] as string[],
+    review: late.map((s) => `Not merged: ${s.label}, staged while the merge ran. Stage it again on a new branch.`),
     fullyMerged: true,
     ...(realtime ? { realtime } : {}),
     ...recorded,
   }
+}
+
+/** The steps staged on a branch now, by id and the label a merge reports them by. */
+async function stagedOn(branchId: string): Promise<Array<{ id: string; label: string }>> {
+  const { branchSteps, stepLabel } = await import('./staged-steps')
+  return (await branchSteps(branchId).catch(() => [])).map((s) => ({ id: s.id, label: stepLabel(s) }))
 }
 
 /**

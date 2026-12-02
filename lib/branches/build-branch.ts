@@ -277,6 +277,21 @@ export function branchNameFor(request: string): string {
   return name.length >= 2 ? name : 'build'
 }
 
+/** Whether production has this table, read in the database holding the project's data. Unreadable is not "no". */
+async function productionHasTable(projectId: string, table: string): Promise<boolean> {
+  try {
+    const { workspaceRawClient } = await import('@/lib/data-plane/regional')
+    const { workspaceSchemaName } = await import('@/lib/security/workspace-schema')
+    const db = await workspaceRawClient(projectId)
+    const rows = await db.$queryRaw<Array<{ n: number }>>`
+      SELECT count(*)::int AS n FROM information_schema.tables
+       WHERE table_schema = ${workspaceSchemaName(projectId)} AND table_name = ${table}`
+    return (rows[0]?.n ?? 0) > 0
+  } catch {
+    return true
+  }
+}
+
 /** Whether a merge of this branch is waiting for, or being run by, a person. */
 export async function mergeAwaited(projectId: string, branchId: string): Promise<{ id: string; status: string } | null> {
   const rows = await prisma.agentApprovalRequest.findMany({
@@ -481,6 +496,17 @@ export class BuildBranch {
    * already has: the branch has a copy of it.
    */
   async stage(tool: string, args: Record<string, unknown>): Promise<{ ok: boolean; summary: string; code?: string; data?: Record<string, unknown> }> {
+    // With no branch open yet, a rule for a table production does not have
+    // would open one, a copy of production, only to be refused on it: said
+    // first, and nothing is opened.
+    const table = typeof args.tableName === 'string' ? args.tableName.trim() : ''
+    if (table && !this.branch && !(await this.earlierBranch()) && !(await productionHasTable(this.projectId, table))) {
+      return {
+        ok: false,
+        code: 'TABLE_NOT_FOUND',
+        summary: `Nothing was changed: there is no table "${table}" in this project for a rule to be set on. Create it first.`,
+      }
+    }
     const branch = await this.open()
     if ('error' in branch) {
       return {

@@ -100,6 +100,13 @@ export interface FunctionShown {
   codeBytes: number
   /** Production had a function of this name when it was staged: the merge replaces its code. */
   replaces: boolean
+  /**
+   * sha256 of the code production's function of this name ran when the step
+   * was staged, null when it had none. A merge is refused while production's
+   * function is not that code any more (functionConflicts): the staged code
+   * was written against it, and the card said what it replaces.
+   */
+  productionSha256?: string | null
 }
 
 export type StepShown = RlsShown | FunctionShown
@@ -228,6 +235,22 @@ export async function stageOnBranch(
         `carry row security or functions. Nothing was staged. Create a new branch with branch { "action": "create" } and stage it there.`,
     }
   }
+  // A branch put to a person is not changed under them: its merge runs what
+  // they approved and no more, so a step staged now would never run, or would
+  // only make the approved merge stale (as backend_chat never builds on such a
+  // branch, ./build-branch.ts).
+  const { mergeAwaited } = await import('./build-branch')
+  const awaited = await mergeAwaited(projectId, branch.id)
+  if (awaited) {
+    return {
+      ok: false,
+      code: 'MERGE_REQUESTED',
+      summary:
+        `Preview branch "${branch.name}" has a merge waiting for a person (request "${awaited.id}"), pinned to what it ` +
+        `held when it was asked for, so nothing more is staged on it. Nothing was staged. Once that request is ` +
+        `decided, stage this on a new branch, or ask for this branch's merge again if it was rejected.`,
+    }
+  }
   const call = exactCall(args)
   const ref = { id: branch.id, name: branch.name, schemaName: branch.schemaName }
   return kind === 'rls' ? stageRls(projectId, ref, tool, call, who) : stageFunction(projectId, ref, call, who)
@@ -328,6 +351,7 @@ async function stageFunction(
     codeSha256: codeDigest(d.code),
     codeBytes: d.bytes,
     replaces: !!d.existing,
+    productionSha256: d.existing ? codeDigest(d.existing.generatedCode ?? '') : null,
   }
   const step = await recordStep(branch.id, { kind: 'function', tool: 'deploy_function_code', call, shown, who })
   return {
@@ -455,6 +479,34 @@ export function stagedTables(steps: Array<{ shown: StepShown }>): string[] {
   return [...new Set(steps.filter((s) => s.shown.kind === 'rls').map((s) => (s.shown as RlsShown).table))]
 }
 
+/**
+ * The staged functions whose production function has changed since they were
+ * staged: it runs other code now, or appeared, or went. The staged code was
+ * written against what production ran, and the card says what it replaces, so
+ * a merge is refused while any remain, as for a table main changed
+ * (lib/branches/engine.ts diffBranch), and asked for again on a new branch.
+ * Read at the request and again when an approved merge runs.
+ */
+export async function functionConflicts(projectId: string, steps: Array<{ shown: StepShown }>): Promise<string[]> {
+  const out = new Set<string>()
+  for (const step of steps) {
+    if (step.shown.kind !== 'function') continue
+    const f = step.shown as FunctionShown
+    if (f.productionSha256 === undefined) continue
+    if ((await productionCodeSha(projectId, f.name)) !== f.productionSha256) out.add(`function ${f.name}`)
+  }
+  return [...out]
+}
+
+/** sha256 of the code production's function of this name runs now: null when it has none, 'ambiguous' when two answer to it. */
+async function productionCodeSha(projectId: string, name: string): Promise<string | null> {
+  const { resolveFunctionByName } = await import('@/lib/services/ai-functions/names')
+  const found = await resolveFunctionByName(projectId, name)
+  if (!found) return null
+  if ('ambiguous' in found) return 'ambiguous'
+  return codeDigest((found as { fn: { generatedCode: string | null } }).fn.generatedCode ?? '')
+}
+
 export function stepView(step: StagedStep): StagedStepView {
   return {
     seq: step.seq,
@@ -543,12 +595,16 @@ export async function replayStepsOntoMain(projectId: string, userId: string, ste
       allowReplan: false,
       createdThisTurn: new Set<string>(),
     }).catch((err: unknown) => ({ ok: false, summary: err instanceof Error ? err.message : String(err) }))
-    if (!result.ok) {
+    // A step that stopped to ask for a further confirmation did not run, as an
+    // approved call that does is not executed (runApprovedCall).
+    const stopped = result.ok && (result as { needsUser?: boolean }).needsUser === true
+    if (!result.ok || stopped) {
+      const said = result.summary.split('\n')[0].slice(0, 500)
       return {
         ok: false,
         applied,
         failedAt: label,
-        detail: result.summary.split('\n')[0].slice(0, 500),
+        detail: stopped ? `it stopped for a further confirmation instead of running: ${said}` : said,
         remaining: ordered.slice(i + 1).map(stepLabel),
       }
     }
