@@ -86,7 +86,10 @@ export const POST = withProjectAccess(async (req: NextRequest, { user, projectId
   const result = await mergeBranch(projectId, user.userId, branchIdFrom(req), approvedMigrations, approvedSteps)
   if (!result.ok) {
     const fail = result as { ok: false; error: string; code?: string; applied?: string[]; remaining?: string[] }
-    const status = fail.code === 'MERGE_CONFLICT' || fail.code === 'MERGE_STALE' ? 409 : fail.code === 'MERGE_FAILED' ? 400 : 404
+    // A branch too old to carry the steps staged on it is there, in a state its merge cannot take: a conflict, not a 404.
+    const status = fail.code === 'MERGE_CONFLICT' || fail.code === 'MERGE_STALE' || fail.code === 'BRANCH_TOO_OLD'
+      ? 409
+      : fail.code === 'MERGE_FAILED' ? 400 : 404
     return NextResponse.json(
       { success: false, error: fail.error, code: fail.code, applied: fail.applied ?? [], remaining: fail.remaining ?? [] },
       { status },

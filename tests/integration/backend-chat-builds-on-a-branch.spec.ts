@@ -329,8 +329,29 @@ describe('row security and functions in a protected build (field report P3)', ()
     expect(body).toMatchObject({ ok: true, status: 'awaiting_approval', approval: { id: request.id } })
     expect(request.toolArgs).toEqual({ name: 'greet', description: 'Send a greeting email to each new end user', trigger: 'on_signup' })
     expect(request.message).toContain('The code is not written yet')
-    expect(request.message).toContain('The agent wrote: “greet new users”')
+    // The turn's message is the agent's, kept apart on the card, never inside Backenly's words.
+    expect(request.message).not.toContain('greet new users')
+    expect(request.card).toMatchObject({
+      agentWrote: 'greet new users',
+      given: [{ text: 'Send a greeting email to each new end user' }],
+    })
     expect(await prisma.aiFunction.count({ where: { projectId: built.projectId } })).toBe(0)
+  }, 120_000)
+
+  it('verifies a plan run on production without repairing anything there (fixes wait for a person)', async () => {
+    // Only a step that runs on production as it is: no schema, so no branch.
+    const plan: Blueprint = {
+      domain: 'seed',
+      title: 'Seed keep_me',
+      summary: 'Seed.',
+      steps: [{ label: 'Seed keep_me', tool: 'seed_rows', args: { tableName: 'keep_me', rows: [{ label: 'first' }] } }],
+    }
+    await savePendingPlan(built.projectId, plan, { domain: 'seed', confidence: 0.9, matchedOn: 'llm-architect' }, 0)
+    const { result } = await built.turn([classified('CONFIRM')], 'go ahead', MCP)
+    expect(result.toolsRun).toEqual(['seed_rows'])
+    // The loop's repairs run through the executor, past the dispatcher's gates:
+    // on a protected production it is asked to verify and apply nothing.
+    expect(fixLoop).toHaveBeenCalledWith(built.projectId, built.ownerId, expect.objectContaining({ applyFixes: false }))
   }, 120_000)
 
   it('continues an older queue after its merge: other saved steps run on production, saved row security rides a new merge', async () => {

@@ -1764,7 +1764,17 @@ export const TOOL_TO_ACTION: Record<string, (args: any) => AIAction> = {
       ...(a.asWritten === true ? { asWritten: true } : {}),
     },
   }),
-  generate_api: (a) => ({ action: 'GENERATE_API', params: { tableName: a.tableName } }),
+  generate_api: (a) => ({
+    action: 'GENERATE_API',
+    params: {
+      tableName: a.tableName,
+      // Backenly's pin on a call it parked for a person on a protected
+      // production (lib/branches/live-change-request.ts): the endpoints, by name
+      // and code sha256, the card listed. Never an agent's: the MCP door refuses
+      // it as an argument generate_api does not take.
+      ...(Array.isArray(a.approvedEndpoints) ? { approvedEndpoints: (a.approvedEndpoints as unknown[]).map(String) } : {}),
+    },
+  }),
   enable_auth: () => ({ action: 'ENABLE_AUTH', params: {} }),
   // add_oauth_provider is NOT here — it has a dedicated dispatch branch in
   // dispatchTool() that handles the "no credentials yet → ask the user" flow.
@@ -1855,6 +1865,12 @@ export const TOOL_TO_ACTION: Record<string, (args: any) => AIAction> = {
       ...(a.commands && typeof a.commands === 'object' && !Array.isArray(a.commands)
         ? { commands: a.commands }
         : {}),
+      // Backenly's pin on a call it parked or staged with a card listing what a
+      // named template installs (lib/branches/live-change-request.ts,
+      // lib/branches/staged-steps.ts): the installer refuses, changing nothing,
+      // when the table resolves to another plan by the time it runs. Never an
+      // agent's: the MCP door refuses it as an argument add_rls does not take.
+      ...(typeof a.approvedPolicyPlan === 'string' ? { expectedPlan: a.approvedPolicyPlan } : {}),
     },
   }),
   sync_column: (a) => ({
@@ -2425,7 +2441,7 @@ async function stageOnBranchInstead(name: string, args: Record<string, unknown>,
     const { isProductionProtected } = await import('@/lib/branches/protection')
     if (!(await isProductionProtected(ctx.projectId))) return null
     const branch = ctx.buildBranch
-    stage = () => branch.stage(name, args)
+    stage = () => branch.stage(name, args, { apiKeyId: ctx.apiKeyId ?? null })
     if (branch.current) where = `preview branch "${branch.current.name}"`
   }
   if (!stage) return null
@@ -2508,21 +2524,25 @@ export async function dispatchTool(
     // Its access rules and function code wait for a person: the exact call is
     // parked, and a person's approval runs it verbatim, without this flag.
     if (await liveChangeWaits(name, args, ctx)) return await parkLiveChangeCall(name, args, ctx, title)
-    // A repair that rewrites a protected production's schema or row security
-    // (fix_backend table recreates a table and its rules, auth the users table,
-    // workflow applies rules) is not an agent's to run there either. What
-    // Backenly found is fixed through resolve_finding, which puts the fix where
-    // a person approves it, or built on a preview branch and merged.
+    // A repair that rewrites a protected production's schema, row security or
+    // function code (fix_backend table recreates a table and its rules, auth the
+    // users table, workflow applies rules, api writes generated endpoints, and
+    // deploy may run api and auth, then publishes through readiness's fixes,
+    // which install rules before the publish asks to confirm) is not an agent's
+    // to run there either (HELD_REPAIRS). What Backenly found is fixed through
+    // resolve_finding, which puts the fix where a person approves it, or built
+    // on a preview branch and merged.
     const { HELD_REPAIRS } = await import('@/lib/branches/protection')
     if (name === 'fix_backend' && HELD_REPAIRS.has(String(args.target ?? '')) && (await isProductionProtected(ctx.projectId))) {
       return {
         ok: false,
         code: 'APPROVAL_REQUIRED',
         summary:
-          `fix_backend { target: "${String(args.target)}" } was not run: it rewrites production's schema or row ` +
-          `security, and this project's production is protected, so a repair a coding agent asks for waits for a ` +
-          `person. resolve_finding puts the fix for a problem Backenly found in the Review Queue on the Autonomy ` +
-          `page, where a person approves it; a schema change is built on a preview branch and merged.`,
+          `fix_backend { target: "${String(args.target)}" } was not run: it rewrites production's schema, row ` +
+          `security or function code, and this project's production is protected, so a repair a coding agent asks ` +
+          `for waits for a person. resolve_finding puts the fix for a problem Backenly found in the Review Queue on ` +
+          `the Autonomy page, where a person approves it; a schema change is built on a preview branch and merged` +
+          `${String(args.target) === 'deploy' ? ', and deploy { action: "deploy" } asks a person to publish' : ''}.`,
       }
     }
     // A step on a table only the turn's branch has cannot run on production

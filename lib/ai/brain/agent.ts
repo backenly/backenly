@@ -1306,9 +1306,15 @@ async function blueprintExecuteTurn(
     ranFixLoop = true
     try {
       const { runAgenticFixLoop } = await import('../agentic-fix-loop')
+      // The loop's repairs run through the executor, past the dispatcher's
+      // gates: on a protected production a coding agent's turn only verifies,
+      // and a repair waits for a person (lib/branches/protection.ts). Unread,
+      // the setting holds repairs back rather than letting them through.
+      const holdRepairs = ctx.agentSurface === true && (await isProductionProtected(input.projectId).catch(() => true))
       const fixResult = await runAgenticFixLoop(input.projectId, input.userId, {
         maxRounds: 2,
         signal: clock.signal,
+        ...(holdRepairs ? { applyFixes: false } : {}),
         emit: (e) => {
           if (e.type === 'fix_loop_verify_start') {
             emit({ type: 'tool_start', tool: 'run_test', title: e.round === 0 ? 'Verifying the live backend' : `Re-verifying (round ${e.round})` })
@@ -1533,8 +1539,9 @@ function renderVerificationBlock(result: FixLoopResult): string {
   return [
     `**Verification** · ${passed.length}/${ran.length} runtime checks passed${repairNote} — ${failedChecks.length} still failing:`,
     ...failedChecks.slice(0, 5).map(c => `• ${c.name}${c.error ? ` — ${c.error.slice(0, 120)}` : ''}`),
-    // Held for an incident, asking for the fixes again would be held again.
-    result.reason === 'held_for_incident'
+    // Held for an incident, or for a person on a protected production, asking
+    // for the fixes again would be held again.
+    result.reason === 'held_for_incident' || result.reason === 'held_for_person'
       ? result.summary
       : `These are tracked as open findings — say "fix the failing checks" or review them on the dashboard.`,
   ].join('\n')

@@ -392,11 +392,37 @@ export async function deployFunctionCode(
     functionId?: unknown
     projectId?: unknown
     columns?: unknown
+    /**
+     * Backenly's pin on a deploy it parked for a person on a protected
+     * production (lib/branches/live-change-request.ts): the sha256 of the code
+     * production's function of that name ran when the card was built, null
+     * when it had none. Never an agent's: the MCP door refuses it as an
+     * argument deploy_code does not take.
+     */
+    replacesSha256?: unknown
   },
 ): Promise<FunctionActionResult> {
   const prepared = await prepareFunctionDeploy(actor, args)
   if (!prepared.ok) return (prepared as { ok: false; refused: FunctionActionResult }).refused
-  return writeFunctionDeploy(actor, args, (prepared as { ok: true; deploy: PreparedDeploy }).deploy)
+  const deploy = (prepared as { ok: true; deploy: PreparedDeploy }).deploy
+  // The card a person approved said what this deploy replaces. When
+  // production's function runs other code now, or appeared, or went, the code
+  // being deployed was approved against something else, so nothing is deployed.
+  if (args.replacesSha256 !== undefined) {
+    const now = deploy.existing ? createHash('sha256').update(deploy.existing.generatedCode ?? '', 'utf8').digest('hex') : null
+    if (now !== args.replacesSha256) {
+      return {
+        ok: false,
+        code: 'PRODUCTION_CHANGED',
+        summary:
+          `Nothing was deployed: production's function ${deploy.deployedName} ` +
+          (now === null ? 'is gone' : args.replacesSha256 === null ? 'exists now' : 'runs other code now') +
+          ', so the request a person approved no longer says what this deploy replaces. Ask for it again so a person ' +
+          'reads it against production as it is.',
+      }
+    }
+  }
+  return writeFunctionDeploy(actor, args, deploy)
 }
 
 /**

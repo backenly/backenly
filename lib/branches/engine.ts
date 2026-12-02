@@ -337,9 +337,10 @@ export interface BranchDiff {
   mainChanged: string[]
   /**
    * Of those, the ones the branch's migrations touch or its staged row
-   * security sets, and "function <name>" for a staged function whose
-   * production function changed since it was staged: a merge is refused while
-   * any remain.
+   * security sets; "row security on <table>" for staged rules whose table's
+   * rules production changed since they were staged; and "function <name>"
+   * for a staged function whose production function changed since it was
+   * staged: a merge is refused while any remain.
    */
   conflicts: string[]
   /** False for a branch created before migrations were recorded: it merges the old, additive way. */
@@ -404,8 +405,11 @@ export async function diffBranch(projectId: string, branchId: string): Promise<
   const touched = new Set([...tablesTouched(migrations), ...stagedTables(staged)])
   // So is a staged function whose production function changed since it was
   // staged: its card said what it replaces, and production runs other code now.
-  const { functionConflicts } = await import('./staged-steps')
+  const { functionConflicts, rlsConflicts } = await import('./staged-steps')
   const changedFunctions = await functionConflicts(projectId, staged)
+  // And staged row security whose table's rules production changed since it
+  // was staged: the merge would replace them, unread.
+  const changedRules = await rlsConflicts(projectId, staged)
   const { withRenames } = await import('./renames')
   return {
     ok: true,
@@ -414,7 +418,7 @@ export async function diffBranch(projectId: string, branchId: string): Promise<
     migrations,
     staged,
     mainChanged,
-    conflicts: [...mainChanged.filter((t) => touched.has(t)), ...changedFunctions],
+    conflicts: [...mainChanged.filter((t) => touched.has(t)), ...changedRules, ...changedFunctions],
     recorded: true,
     authors,
   }
@@ -484,22 +488,54 @@ export async function mergeBranch(
   }
   const d = result as Extract<Awaited<ReturnType<typeof diffBranch>>, { ok: true }>
 
-  if (approvedMigrations) {
+  // An approval of a merge that carries staged steps marks its statements
+  // (./merge-request.ts MERGE_CARRIES_STEPS), so that a server from before
+  // steps could be staged, which replays the statements alone and closes the
+  // branch, refuses it as stale instead of dropping the rules and functions a
+  // person approved. The mark is set aside here, and such an approval must
+  // carry the steps it pins.
+  const { MERGE_CARRIES_STEPS } = await import('./merge-request')
+  const marked = approvedMigrations?.[0] === MERGE_CARRIES_STEPS
+  const approvedStatements = marked ? approvedMigrations!.slice(1) : approvedMigrations
+  if (marked && !approvedSteps) {
+    return {
+      ok: false as const,
+      code: 'MERGE_STALE' as const,
+      error: 'This merge was approved with staged steps, but the approval names none. Nothing was applied. Ask for a new merge.',
+    }
+  }
+
+  if (approvedStatements) {
     const now = d.migrations.join('\n')
-    const approved = approvedMigrations.join('\n')
+    const approved = approvedStatements.join('\n')
     if (now !== approved) {
       return {
         ok: false as const,
         code: 'MERGE_STALE' as const,
         error:
           `The branch's migration log changed after the merge was approved ` +
-          `(approved ${approvedMigrations.length} statement(s), the log now holds ${d.migrations.length}). ` +
+          `(approved ${approvedStatements.length} statement(s), the log now holds ${d.migrations.length}). ` +
           `Nothing was applied. Ask for a new merge so a human reads the statements that would actually run.`,
       }
     }
   }
 
-  const pinnedSteps = approvedSteps ?? (approvedMigrations ? [] : undefined)
+  // A branch cut before Backenly recorded what a branch changes merges the
+  // older additive way, which replays no staged step. Nothing can be staged on
+  // one (./staged-steps.ts refuses it), so steps found on one are refused here,
+  // whoever asks for the merge, rather than dropped while the branch closes.
+  if (!d.recorded && d.staged.length > 0) {
+    return {
+      ok: false as const,
+      code: 'BRANCH_TOO_OLD' as const,
+      error:
+        `Preview branch "${d.branch}" was cut before Backenly recorded what a branch changes, so its merge cannot ` +
+        `carry the ${d.staged.length} row-security or function step(s) staged on it. Nothing was applied. Create a ` +
+        `new branch with branch { "action": "create" }, and apply and stage the change there.`,
+    }
+  }
+
+  const pinnedSteps = approvedSteps ?? (approvedStatements ? [] : undefined)
   if (pinnedSteps) {
     const { pinnedDigests } = await import('./staged-steps')
     // From each step's exact call, as it would run now, never from a stored digest.
@@ -734,14 +770,11 @@ async function legacyAdditiveMerge(projectId: string, userId: string, branchId: 
   const review: string[] = []
   const created: string[] = []
 
-  // Each table it brings is a change of its own, run as whoever is merging,
-  // and says it came from this branch. Who wrote the tables on it was never
-  // recorded: the branch predates the log, and the log is not what this
-  // merge brings, so no author is named (lib/changes/authorship.ts).
-  const { currentAttribution, withChangeAttribution } = await import('@/lib/changes/attribution')
+  // Each table it brings is a change of its own, and says it came from this
+  // branch. Who wrote the tables on it was never recorded: the branch
+  // predates the log, and the log is not what this merge brings, so no author
+  // is named (lib/changes/authorship.ts).
   const merge: MergeAuthorship = { branch: { id: branchId, name: d.branch }, authors: [], unrecorded: true }
-  const fromBranch = <T>(fn: () => Promise<T>): Promise<T> =>
-    withChangeAttribution({ ...(currentAttribution() ?? { source: 'system' as const }), merge }, fn)
 
   // Additive: new tables go to main through the governed kernel.
   for (const t of d.diff.addedTables) {
@@ -760,11 +793,24 @@ async function legacyAdditiveMerge(projectId: string, userId: string, branchId: 
         })
         return { name: c.columnName, type: mapped.type }
       })
-    const result: any = await fromBranch(() => executeAction(
-      { type: 'CREATE_TABLE', params: { tableName: t.tableName, columns } } as any,
-      projectId,
-      undefined,
-    ))
+    // The executor dispatches on `action`. This passed `type`, so the executor
+    // saw no action at all: it created nothing and, allowed to replan, handed
+    // the failure to a model to choose another action. Every new table became
+    // a review item, and the branch never closed. Now the table is created as
+    // the branch has it, through the governed kernel, and never replanned: a
+    // model's substitute is not what the person approved. Recorded as the
+    // merge it is, under the person who merged it, as a replayed merge is,
+    // with its branch, each table's change taking the authorship once.
+    const { withChangeAttribution } = await import('@/lib/changes/ledger')
+    const result: any = await withChangeAttribution({ source: 'branch_merge', actorUserId: userId, merge }, () =>
+      executeAction(
+        { action: 'CREATE_TABLE', params: { tableName: t.tableName, columns } },
+        projectId,
+        undefined,
+        0,
+        undefined,
+        false,
+      ))
     if (result?.success === false) {
       review.push(`Table "${t.tableName}" could not be created: ${result.error ?? 'unknown'} — bring it over via chat`)
     } else {

@@ -27,6 +27,17 @@
  * card lists for it, the digest an approved merge is pinned to, and who staged
  * it: the person on whose authority, and the agent's key when an agent did.
  *
+ * A step also keeps what production had when it was staged: the code
+ * production's function of that name ran, and the rules production's table
+ * had (sha256 of its policies and whether row security was on). A merge is
+ * refused while either has changed since (functionConflicts, rlsConflicts): a
+ * person who tightened production's rules after an agent staged looser ones
+ * would otherwise have them reverted by the merge, unread. A named template
+ * keeps the plan it resolved to on the branch (templatePlanDigest), and the
+ * merge installs it on production only if production's table resolves to the
+ * same plan: what runs is what the card listed, or the merge fails before
+ * installing anything of it.
+ *
  * ── The merge ───────────────────────────────────────────────────────────────
  *
  * replayStepsOntoMain runs inside the merge's one governed change, after the
@@ -86,6 +97,21 @@ export interface RlsShown {
   rules: Array<{ command: string; using: string | null; check: string | null }>
   /** set_rls `anon`: the rule is written for signed-out callers. */
   role?: string
+  /** add_rls: the template turned row security off on the branch's table (all_access). */
+  rlsOff?: boolean
+  /**
+   * add_rls: the digest of the plan the template resolved to on the branch
+   * (lib/services/workspace-rls.ts templatePlanDigest). The merge installs the
+   * template on production pinned to it, so production's table must resolve
+   * to the same plan, or nothing of it is installed.
+   */
+  planSha256?: string
+  /**
+   * sha256 of production's rules on the table when the step was staged: its
+   * policies, and whether row security was on and forced. A merge is refused
+   * while they differ (rlsConflicts).
+   */
+  productionRulesSha256?: string
 }
 
 /** What the merge's card lists for a function step. Never the code itself. */
@@ -180,6 +206,48 @@ export function stepDigest(tool: string, args: Record<string, unknown>): string 
 /** sha256 of a function's code, as the deploy answer reports it (codeSha256). */
 export function codeDigest(code: string): string {
   return createHash('sha256').update(code, 'utf8').digest('hex')
+}
+
+/**
+ * sha256 of a table's rules on production now: its policies (name, command,
+ * whether permissive, roles, USING and WITH CHECK as PostgreSQL holds them)
+ * and whether row security is on and forced; for a table production does not
+ * have, the digest of that. Read in the database holding the project's data.
+ * Throws when the catalog cannot be read: an unreadable catalog is not "no
+ * rules", so it never reads as unchanged.
+ */
+export async function productionRulesSha(projectId: string, table: string): Promise<string> {
+  const { workspaceRawClient } = await import('@/lib/data-plane/regional')
+  const { workspaceSchemaName } = await import('@/lib/security/workspace-schema')
+  const db = await workspaceRawClient(projectId)
+  const schema = workspaceSchemaName(projectId)
+  const rel = await db.$queryRawUnsafe<Array<{ rls_on: boolean; rls_forced: boolean }>>(
+    `SELECT c.relrowsecurity AS rls_on, c.relforcerowsecurity AS rls_forced
+       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p')`,
+    schema,
+    table,
+  )
+  const policies = await db.$queryRawUnsafe<Array<{
+    name: string; cmd: string; permissive: string; roles: string[] | string | null; qual: string | null; with_check: string | null
+  }>>(
+    `SELECT policyname::text AS name, cmd::text AS cmd, permissive::text AS permissive, roles::text[] AS roles, qual, with_check
+       FROM pg_policies WHERE schemaname = $1 AND tablename = $2 ORDER BY policyname`,
+    schema,
+    table,
+  )
+  const state = {
+    table: rel[0] ? { on: rel[0].rls_on, forced: rel[0].rls_forced } : null,
+    policies: policies.map((p) => ({
+      name: p.name,
+      cmd: p.cmd,
+      permissive: p.permissive,
+      roles: Array.isArray(p.roles) ? [...p.roles].sort() : String(p.roles ?? '').replace(/^\{|\}$/g, '').split(',').filter(Boolean).sort(),
+      using: p.qual,
+      check: p.with_check,
+    })),
+  }
+  return createHash('sha256').update(canonical(state)).digest('hex')
 }
 
 /** The branch a call names to stage on, if any. */
@@ -289,11 +357,34 @@ async function stageRls(
     }
   }
 
+  // Production's rules on the table now, which the merge requires unchanged.
+  const productionRulesSha256 = await productionRulesSha(projectId, table)
+
+  // A named template resolves against the table: the plan it resolves to on
+  // the branch is recorded and the branch's install is pinned to it, so what
+  // the card lists is what the template installed, and the merge installs on
+  // production only that plan (replayStepsOntoMain).
+  const { TOOL_TO_ACTION } = await import('@/lib/ai/brain/tools')
+  const { executeBranchSchemaAction, setPermissionConfig } = await import('@/lib/ai/minimal-executor')
+  let planSha256: string | undefined
+  const mapped = TOOL_TO_ACTION[tool](call)
+  if (tool === 'add_rls' && (mapped.params as { template?: string }).template !== 'custom') {
+    const prepared = await setPermissionConfig(mapped.params, projectId, branch.schemaName)
+    if (prepared.ok) {
+      const { resolveTemplatePlan, templatePlanDigest } = await import('@/lib/services/workspace-rls')
+      const config = (prepared as { config: import('@/lib/services/workspace-rls').PolicyConfig }).config
+      const resolved = await resolveTemplatePlan(projectId, config, { schemaName: branch.schemaName })
+      if (resolved.ok) planSha256 = templatePlanDigest((resolved as { plan: import('@/lib/services/workspace-rls').TemplatePlan }).plan)
+    }
+  }
+
   // The executor's validation and installer, into the branch's schema: what a
   // set_rls on production runs, read back from the branch's pg_policies.
-  const { TOOL_TO_ACTION } = await import('@/lib/ai/brain/tools')
-  const { executeBranchSchemaAction } = await import('@/lib/ai/minimal-executor')
-  const result = await executeBranchSchemaAction(TOOL_TO_ACTION[tool](call), projectId, branch.schemaName)
+  const result = await executeBranchSchemaAction(
+    planSha256 ? TOOL_TO_ACTION[tool]({ ...call, approvedPolicyPlan: planSha256 }) : mapped,
+    projectId,
+    branch.schemaName,
+  )
   if (!result.success) {
     return {
       ok: false,
@@ -304,7 +395,12 @@ async function stageRls(
 
   const { readLivePolicies } = await import('@/lib/services/workspace-rls')
   const live = await readLivePolicies(projectId, branch.schemaName, table)
-  const shown = await rlsShown(tool, call, table, live)
+  const shown: RlsShown = {
+    ...(await rlsShown(tool, call, table, live)),
+    ...(tool === 'add_rls' && !(await rowSecurityOn(projectId, branch.schemaName, table)) ? { rlsOff: true } : {}),
+    ...(planSha256 ? { planSha256 } : {}),
+    productionRulesSha256,
+  }
   const step = await recordStep(branch.id, { kind: 'rls', tool, call, shown, who })
   return {
     ok: true,
@@ -374,6 +470,19 @@ async function stageFunction(
       replaces: shown.replaces,
     },
   }
+}
+
+/** Whether row security is on for a table in a schema, read in the database holding the project's data. */
+async function rowSecurityOn(projectId: string, schemaName: string, table: string): Promise<boolean> {
+  const { workspaceRawClient } = await import('@/lib/data-plane/regional')
+  const db = await workspaceRawClient(projectId)
+  const rows = await db.$queryRawUnsafe<Array<{ rls_on: boolean }>>(
+    `SELECT c.relrowsecurity AS rls_on FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = $1 AND c.relname = $2`,
+    schemaName,
+    table,
+  )
+  return rows[0]?.rls_on === true
 }
 
 /** What the card lists for a row-security step. */
@@ -498,8 +607,29 @@ export async function functionConflicts(projectId: string, steps: Array<{ shown:
   return [...out]
 }
 
+/**
+ * The staged row security whose table's rules production changed since it was
+ * staged: other policies, or row security turned on or off. The staged rules
+ * were written against production's, and a merge would replace them unread, so
+ * a merge is refused while any remain, as for a table main changed, and asked
+ * for again on a new branch. A step staged before this was recorded is not
+ * checked. Read at the request and again when an approved merge runs.
+ */
+export async function rlsConflicts(projectId: string, steps: Array<{ shown: StepShown }>): Promise<string[]> {
+  const out = new Set<string>()
+  const now = new Map<string, string>()
+  for (const step of steps) {
+    if (step.shown.kind !== 'rls') continue
+    const r = step.shown as RlsShown
+    if (r.productionRulesSha256 === undefined) continue
+    if (!now.has(r.table)) now.set(r.table, await productionRulesSha(projectId, r.table))
+    if (now.get(r.table) !== r.productionRulesSha256) out.add(`row security on ${r.table}`)
+  }
+  return [...out]
+}
+
 /** sha256 of the code production's function of this name runs now: null when it has none, 'ambiguous' when two answer to it. */
-async function productionCodeSha(projectId: string, name: string): Promise<string | null> {
+export async function productionCodeSha(projectId: string, name: string): Promise<string | null> {
   const { resolveFunctionByName } = await import('@/lib/services/ai-functions/names')
   const found = await resolveFunctionByName(projectId, name)
   if (!found) return null
@@ -558,12 +688,25 @@ export function stepLines(step: { shown: StepShown }): string[] {
   const clauses = (r: { using: string | null; check: string | null }) =>
     [r.using !== null ? `USING (${r.using})` : '', r.check !== null ? `WITH CHECK (${r.check})` : ''].filter(Boolean).join(' ')
   if (s.template !== undefined) {
+    if (s.rlsOff) {
+      return [`row security on ${s.table}: the ${s.template} template turned row security OFF on the branch's table (ALTER TABLE … DISABLE ROW LEVEL SECURITY): every rule on it stops applying`]
+    }
     return [
       `row security on ${s.table}: the ${s.template} template, as it installed on the branch:`,
       ...s.rules.map((r) => `  ${r.command}: ${clauses(r)}`),
     ]
   }
   return s.rules.map((r) => `row security on ${s.table}, ${r.command}${who}: ${clauses(r)}`)
+}
+
+/**
+ * A step's lines as a card's entries (lib/mcp/approval-card.ts): one per rule
+ * or function, and a template's rules together as one entry, under the line
+ * that names the template.
+ */
+export function stepEntries(step: { shown: StepShown }): string[] {
+  const lines = stepLines(step)
+  return step.shown.kind === 'rls' && (step.shown as RlsShown).template !== undefined ? [lines.join('\n')] : lines
 }
 
 // ── The merge ───────────────────────────────────────────────────────────────
@@ -587,7 +730,11 @@ export async function replayStepsOntoMain(projectId: string, userId: string, ste
     const label = stepLabel(step)
     // No agent flag: this runs because a person approved the merge (or merged
     // it in the dashboard), so the protected-production gate does not apply.
-    const result = await dispatchTool(step.tool, { ...step.args }, {
+    // A named template installs on production only the plan it resolved to on
+    // the branch, which the card listed: otherwise it installs nothing and the
+    // merge stops here, its checkpoint restored.
+    const plan = step.shown.kind === 'rls' ? (step.shown as RlsShown).planSha256 : undefined
+    const result = await dispatchTool(step.tool, plan ? { ...step.args, approvedPolicyPlan: plan } : { ...step.args }, {
       projectId,
       userId,
       sessionToken: undefined,

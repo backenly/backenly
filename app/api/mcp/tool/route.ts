@@ -1140,13 +1140,34 @@ async function parkForApproval(
       timing: { ms: Date.now() - startedAt, heavy: false },
     })
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Could not create the approval request.'
-    recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 500, tool: callLabel, error: 'APPROVAL_FAILED' })
+    return notQueued(auth, callLabel, startedAt, err)
+  }
+}
+
+/**
+ * The answer to a call whose approval request was not created. A request
+ * Backenly refused (lib/mcp/approvals.ts RequestRefusedError: a card longer
+ * than a person can be shown, a merge main has moved under, a change that
+ * could not run) carries its own status and code, and sending the same call
+ * again gets the same refusal, so it is not retryable. Anything else is a
+ * request that could not be written: nothing changed, and the call may be
+ * sent again.
+ */
+async function notQueued(auth: McpGuardAuth, callLabel: string, startedAt: number, err: unknown): Promise<NextResponse> {
+  const { RequestRefusedError } = await import('@/lib/mcp/approvals')
+  if (err instanceof RequestRefusedError) {
+    recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: err.status, tool: callLabel, error: err.code })
     return NextResponse.json(
-      { ok: false, error: message, code: 'APPROVAL_FAILED', retryable: true, hint: 'Nothing was changed. Retry the call.' },
-      { status: 500 },
+      { ok: false, code: err.code, error: err.message, retryable: false, hint: 'Nothing was queued and nothing changed.' },
+      { status: err.status },
     )
   }
+  const message = err instanceof Error ? err.message : 'Could not create the approval request.'
+  recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 500, tool: callLabel, error: 'APPROVAL_FAILED' })
+  return NextResponse.json(
+    { ok: false, error: message, code: 'APPROVAL_FAILED', retryable: true, hint: 'Nothing was changed. Retry the call.' },
+    { status: 500 },
+  )
 }
 
 /**
@@ -1179,6 +1200,15 @@ async function parkMigration(auth: McpGuardAuth, sql: string, review: MigrationN
         `These statements will be applied to production, in order:\n${review.statements.map((s) => `  ${s}`).join('\n')}`,
       danger: { tool: 'apply_migration', target, rowCount: null, reversible: true },
       toolArgs: { sql },
+      // The card as data, one entry per statement: stored whole, as every card
+      // Backenly composes is, since approving runs every statement on it. Its
+      // text used to be cut at 4,000 characters with no mark.
+      card: {
+        v: 1,
+        prose: review.reasons.join(' '),
+        linesTitle: 'These statements will be applied to production, in order:',
+        lines: [...review.statements],
+      },
     })
     recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 200, tool: callLabel, mutation: false, summary: `awaiting approval ${row.id}` })
     return NextResponse.json({
@@ -1200,9 +1230,7 @@ async function parkMigration(auth: McpGuardAuth, sql: string, review: MigrationN
       timing: { ms: Date.now() - startedAt, heavy: false },
     })
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Could not create the approval request.'
-    recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 500, tool: callLabel, error: 'APPROVAL_FAILED' })
-    return NextResponse.json({ ok: false, code: 'APPROVAL_FAILED', error: message, retryable: true, hint: 'Nothing was changed. Retry the call.' }, { status: 500 })
+    return notQueued(auth, callLabel, startedAt, err)
   }
 }
 
@@ -1282,9 +1310,7 @@ async function parkTableDrop(
       timing: { ms: Date.now() - startedAt, heavy: false },
     })
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Could not create the approval request.'
-    recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 500, tool: callLabel, error: 'APPROVAL_FAILED' })
-    return NextResponse.json({ ok: false, code: 'APPROVAL_FAILED', error: message, retryable: true, hint: 'Nothing was changed. Retry the call.' }, { status: 500 })
+    return notQueued(auth, callLabel, startedAt, err)
   }
 }
 
@@ -1348,7 +1374,9 @@ async function parkBranchMerge(auth: McpGuardAuth, branchId: string, startedAt: 
       timing: { ms: Date.now() - startedAt, heavy: false },
     })
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Could not create the approval request.'
-    return refuse(500, { code: 'APPROVAL_FAILED', error: message, retryable: true, hint: 'Nothing was changed. Retry the call.' })
+    // A card too long to put in front of a person (REQUEST_TOO_LONG, 413) is
+    // Backenly's refusal of this merge, not a failure to write it: answered as
+    // such, never as a retryable 500.
+    return notQueued(auth, callLabel, startedAt, err)
   }
 }

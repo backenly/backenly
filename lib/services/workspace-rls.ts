@@ -20,6 +20,7 @@
  *   - all_access  → authenticated users can access all rows (default)
  */
 
+import { createHash } from 'crypto'
 import { prisma } from '@/lib/db'
 import { workspaceRawClient } from '@/lib/data-plane/regional'
 import { executeInWorkspaceSchema, queryWorkspaceSchema } from './workspaceDatabase'
@@ -210,6 +211,13 @@ export interface PolicyConfig {
    * Backenly's own choice, so a rule someone chose stays in its place.
    */
   inferred?: boolean
+  /**
+   * The digest of the plan a person approved (templatePlanDigest): set by
+   * Backenly on a call it parked or staged with a card listing what a named
+   * template installs. The installer refuses, changing nothing, when the
+   * table now resolves to another plan.
+   */
+  expectedPlan?: string
 }
 
 /** One command's resolved rule, ready to become a CREATE POLICY statement. */
@@ -539,6 +547,8 @@ export interface RlsTarget {
 export interface PolicyInstallResult {
   success: boolean
   message: string
+  /** Why nothing was installed, when a caller can act on it: RULES_CHANGED_SINCE_APPROVAL. */
+  code?: string
   /**
    * Invitations withdrawn because they were written before the teams rules
    * hashed tokens (installTeamsPolicy). Only on organization_invitations.
@@ -635,13 +645,50 @@ export async function applyPermissionPolicy(
   return result
 }
 
-async function installPermissionPolicy(
+/**
+ * What a named template installs on one table, worked out from the table as it
+ * is now: the template itself once `auto`, a teams table and an own_rows on a
+ * two-party table are resolved, and every column its rules read. The
+ * installer installs exactly this (installPermissionPolicy builds every rule
+ * from it), so a card can say what a template installs, and an approval can be
+ * pinned to it (templatePlanDigest): the approved call refuses when the table
+ * resolves to anything else by the time it runs. `custom` resolves through
+ * resolveCustomCommands instead, and its plan carries nothing else.
+ */
+export interface TemplatePlan {
+  table: string
+  /** The template asked for. */
+  requested: PolicyTemplateRequest
+  /** The template that installs. */
+  template: PolicyTemplate
+  /** The owner column the rules compare to the caller ('user_id' when none was found). */
+  uidColumn: string
+  /** Whether the table has an owner column: public_read installs its no-owner form without one. */
+  ownerFound: boolean
+  /** The column role-aware rules read a user's role from. */
+  roleColumn: string
+  via?: RelatedRowsVia
+  partyColumns?: string[]
+  /** org_members: the column naming a row's organization. */
+  orgColumn?: string
+  /** own_rows was asked for on a table with two or more parties, and party_rows installs instead. */
+  upgradedFromOwnRows: boolean
+  /** On a teams table, the template asked for that the teams rules stand in for. */
+  teamsInsteadOf: PolicyTemplate | null
+}
+
+/**
+ * The plan `config` installs on its table in `target`, or why it would be
+ * refused. Reads the catalog it would install against (foreign keys, owner
+ * and party columns, the teams tables, an organization column), and nothing
+ * else: it changes nothing.
+ */
+export async function resolveTemplatePlan(
   projectId: string,
   config: PolicyConfig,
-  target: RlsTarget,
-): Promise<PolicyInstallResult> {
-  const { tableName, roleColumn, role = 'authenticated' } = config
-  const branchMode = !!target.schemaName
+  target: RlsTarget = {},
+): Promise<{ ok: true; plan: TemplatePlan } | { ok: false; message: string }> {
+  const { tableName, roleColumn } = config
   const schemaName = target.schemaName ?? `workspace_${projectId}`
 
   // ── Resolve `template: 'auto'` against the live schema ────────────────────
@@ -657,7 +704,7 @@ async function installPermissionPolicy(
     if (plan.kind === 'undecidable') {
       // Refuse rather than guess. Enabling RLS with no derivable policy makes
       // the table read empty — an outage in place of an exposure.
-      return { success: false, message: plan.reason }
+      return { ok: false, message: plan.reason }
     }
     template = plan.template
     if (plan.kind === 'own_rows' || plan.kind === 'own_rows_read') userIdColumn = userIdColumn ?? plan.userIdColumn
@@ -689,7 +736,7 @@ async function installPermissionPolicy(
       const chosen = await teamsRuleChosenFor(projectId, schemaName, tableName)
       if (chosen) {
         return {
-          success: false,
+          ok: false,
           message:
             `Left the rules on "${tableName}" as they are: ${chosen}. "${config.template}" was asked for, and on a ` +
             `teams table Backenly puts a rule of its own only in place of one it set itself. To replace that rule, ` +
@@ -703,13 +750,15 @@ async function installPermissionPolicy(
     }
   }
 
-  // ── The custom escape hatch ────────────────────────────────────────────────
+  // ── The custom escape hatch: its rules are the caller's, resolved by the installer ──
   if (template === 'custom') {
-    const plan = resolveCustomCommands(config, await customRuleValidator(projectId, schemaName, tableName))
-    if (plan.kind === 'refused') {
-      return { success: false, message: `No policy was changed on "${tableName}". ${plan.reason}` }
+    return {
+      ok: true,
+      plan: {
+        table: tableName, requested: config.template, template, uidColumn: 'user_id', ownerFound: false,
+        roleColumn: roleColumn || 'role', upgradedFromOwnRows: false, teamsInsteadOf,
+      },
     }
-    return installCustomPolicySet(projectId, tableName, schemaName, plan, role, branchMode)
   }
 
   // ── teams: the three tables enable_teams creates, as one model ─────────────
@@ -721,7 +770,7 @@ async function installPermissionPolicy(
       : [`"${tableName}" is not one of them`]
     if (blockers.length) {
       return {
-        success: false,
+        ok: false,
         message:
           `Cannot apply the "teams" rules to "${tableName}". They are for the tables enable_teams creates ` +
           `(${TEAMS_TABLES.join(', ')}), all three present with the columns the rules read: ${blockers.join('; ')}.`,
@@ -766,7 +815,7 @@ async function installPermissionPolicy(
     const parties = (partyColumns?.length ? partyColumns : ownership.partyColumns).filter(Boolean)
     if (parties.length < 2) {
       return {
-        success: false,
+        ok: false,
         message:
           `Cannot apply "party_rows" RLS to "${tableName}" — it names fewer than two end-user parties ` +
           `(found: ${parties.length ? parties.join(', ') : 'none'}). ` +
@@ -786,7 +835,7 @@ async function installPermissionPolicy(
     const plan = await inferRlsPlan(projectId, tableName, schemaName, { teams: false })
     if (plan.kind !== 'related_rows') {
       return {
-        success: false,
+        ok: false,
         message:
           `Cannot apply "related_rows" RLS to "${tableName}" — no single foreign key leads to a ` +
           `user-owned parent table. ${plan.reason}`,
@@ -810,7 +859,7 @@ async function installPermissionPolicy(
     // express a two-party table or an arbitrary rule, so an agent that hit it had
     // nowhere to go and escalated to a human.
     return {
-      success: false,
+      ok: false,
       message:
         `Cannot apply "${template}" RLS to "${tableName}" — Backenly cannot tell who owns a row.\n` +
         `Checked: foreign keys into "users" (none found), and the ownership column names ` +
@@ -825,6 +874,192 @@ async function installPermissionPolicy(
         `Or add an owner column to "${tableName}" and declare it as a foreign key to users(id).`,
     }
   }
+
+  // org_members reads a row's organization from a column found here, in the
+  // schema the rules go into, rather than when the rules are written.
+  const orgColumn = template === 'org_members' && tableName !== 'organization_members'
+    ? (await detectOrgIdColumn(projectId, tableName, schemaName)) || 'organization_id'
+    : undefined
+
+  return {
+    ok: true,
+    plan: {
+      table: tableName,
+      requested: config.template,
+      template,
+      uidColumn,
+      ownerFound: !!detectedOwner,
+      roleColumn: roleCol,
+      ...(template === 'related_rows' && via ? { via } : {}),
+      ...(template === 'party_rows' && partyColumns ? { partyColumns } : {}),
+      ...(orgColumn ? { orgColumn } : {}),
+      upgradedFromOwnRows,
+      teamsInsteadOf,
+    },
+  }
+}
+
+/**
+ * The parts of a plan that decide what its template installs, and nothing
+ * else: a column a template does not read never makes an approval of it stale.
+ */
+function planEssentials(plan: TemplatePlan): Record<string, unknown> {
+  switch (plan.template) {
+    case 'own_rows':
+    case 'own_rows_read':
+      return { template: plan.template, table: plan.table, uidColumn: plan.uidColumn }
+    case 'party_rows':
+      return { template: plan.template, table: plan.table, partyColumns: plan.partyColumns ?? [] }
+    case 'related_rows':
+      return { template: plan.template, table: plan.table, via: plan.via ?? null }
+    case 'public_read':
+      return { template: plan.template, table: plan.table, owner: plan.ownerFound ? plan.uidColumn : null }
+    case 'admin_read_all':
+    case 'role_based':
+    case 'moderator_access':
+      // Their rules read the caller's role from the user_role claim, not a column.
+      return { template: plan.template, table: plan.table, uidColumn: plan.uidColumn }
+    case 'org_members':
+      return { template: plan.template, table: plan.table, orgColumn: plan.orgColumn ?? null }
+    default:
+      return { template: plan.template, table: plan.table }
+  }
+}
+
+/** JSON with every object's keys in order, so a plan digests the same however it was built. */
+function sortedJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(sortedJson).join(',')}]`
+  if (value !== null && typeof value === 'object') {
+    const fields = value as Record<string, unknown>
+    return `{${Object.keys(fields).filter((k) => fields[k] !== undefined).sort()
+      .map((k) => `${JSON.stringify(k)}:${sortedJson(fields[k])}`).join(',')}}`
+  }
+  return JSON.stringify(value ?? null)
+}
+
+/**
+ * sha256 of what a plan installs (planEssentials): what an approval of a
+ * template's rules is pinned to (PolicyConfig.expectedPlan), and what a staged
+ * template records for its merge (lib/branches/staged-steps.ts).
+ */
+export function templatePlanDigest(plan: TemplatePlan): string {
+  return createHash('sha256').update(sortedJson(planEssentials(plan))).digest('hex')
+}
+
+/**
+ * What a plan installs, as a card says it: one line per command with the rule
+ * it gets, or that row security is turned off. The predicates are the
+ * template's own, with `current_user_id` for the signed-in caller's id; every
+ * rule also lets the service role through.
+ */
+export function describeTemplatePlan(plan: TemplatePlan): { rlsOff: boolean; summary: string; rules: string[] } {
+  const summary = getPolicyDescription(plan.template, plan.uidColumn, plan.via, plan.partyColumns, plan.table)
+  if (plan.template === 'all_access') {
+    return {
+      rlsOff: true,
+      summary:
+        `Row security is turned OFF on "${plan.table}" (ALTER TABLE … DISABLE ROW LEVEL SECURITY): every caller the ` +
+        `table's grants admit reads and writes every row, and any rule on it stops applying.`,
+      rules: [`ALTER TABLE "${plan.table}" DISABLE ROW LEVEL SECURITY`],
+    }
+  }
+  // The rules each installer below writes, command by command. Every one also
+  // lets the service role through, which is left out here.
+  const own = (c: string) => `"${c}"::text = current_user_id`
+  const role = (roles: string[]) => `user_role IN (${roles.map((r) => `'${r}'`).join(', ')})`
+  const service = 'service role only'
+  const four = (select: string, insert: string, update = insert, del = update) => [
+    `SELECT: ${select}`, `INSERT: ${insert}`, `UPDATE: ${update}`, `DELETE: ${del}`,
+  ]
+  let rules: string[]
+  switch (plan.template) {
+    case 'own_rows': rules = four(own(plan.uidColumn), own(plan.uidColumn)); break
+    case 'own_rows_read': rules = four(own(plan.uidColumn), service); break
+    case 'party_rows': {
+      const any = (plan.partyColumns ?? []).map(own).join(' OR ')
+      rules = four(any, any)
+      break
+    }
+    case 'related_rows': {
+      const exists = getUsingExpression(plan.template, plan.uidColumn, plan.via, plan.partyColumns, plan.table)
+      rules = four(exists, exists)
+      break
+    }
+    case 'public_read': rules = four('true', plan.ownerFound ? own(plan.uidColumn) : service); break
+    case 'admin_only': rules = [`ALL: ${service}`]; break
+    case 'admin_read_all': {
+      const adminOrOwner = `${role(['admin'])} OR ${own(plan.uidColumn)}`
+      rules = four(adminOrOwner, own(plan.uidColumn), adminOrOwner)
+      break
+    }
+    case 'role_based': {
+      const rule = `${role(['admin', 'superadmin'])} OR ${own(plan.uidColumn)}`
+      rules = four(rule, rule)
+      break
+    }
+    case 'moderator_access': {
+      const rule = `${role(['admin', 'moderator', 'superadmin'])} OR ${own(plan.uidColumn)}`
+      rules = four(rule, rule)
+      break
+    }
+    case 'org_members':
+      rules = plan.table === 'organization_members'
+        ? four('"user_id"::text = current_user_id', service)
+        : (() => {
+            const member = `"${plan.orgColumn ?? 'organization_id'}" IN (organizations the caller is a member of)`
+            return four(member, member, member, `"${plan.orgColumn ?? 'organization_id'}" IN (organizations the caller is an admin of)`)
+          })()
+      break
+    default:
+      // teams: the rules enable_teams' tables share, as one model.
+      rules = [getUsingExpression(plan.template, plan.uidColumn, plan.via, plan.partyColumns, plan.table)]
+  }
+  return { rlsOff: false, summary, rules }
+}
+
+async function installPermissionPolicy(
+  projectId: string,
+  config: PolicyConfig,
+  target: RlsTarget,
+): Promise<PolicyInstallResult> {
+  const { tableName, role = 'authenticated' } = config
+  const branchMode = !!target.schemaName
+  const schemaName = target.schemaName ?? `workspace_${projectId}`
+
+  const resolved = await resolveTemplatePlan(projectId, config, target)
+  if (!resolved.ok) return { success: false, message: (resolved as { message: string }).message }
+  const plan = (resolved as { plan: TemplatePlan }).plan
+
+  // ── The custom escape hatch ────────────────────────────────────────────────
+  if (plan.template === 'custom') {
+    const custom = resolveCustomCommands(config, await customRuleValidator(projectId, schemaName, tableName))
+    if (custom.kind === 'refused') {
+      return { success: false, message: `No policy was changed on "${tableName}". ${custom.reason}` }
+    }
+    return installCustomPolicySet(projectId, tableName, schemaName, custom, role, branchMode)
+  }
+
+  // ── What a person approved ─────────────────────────────────────────────────
+  // A call a person approved from a card that listed what this template
+  // installs carries the digest of that plan (lib/branches/live-change-request.ts,
+  // and a merge's staged template, lib/branches/staged-steps.ts). When the
+  // table now resolves to anything else (an owner column, a foreign key, a
+  // role column or the teams tables changed since), the rules this would
+  // install are not the ones the person read, so nothing is installed.
+  if (config.expectedPlan !== undefined && templatePlanDigest(plan) !== config.expectedPlan) {
+    return {
+      success: false,
+      code: 'RULES_CHANGED_SINCE_APPROVAL',
+      message:
+        `No policy was changed on "${tableName}": the "${plan.requested}" template now installs ` +
+        `${describeTemplatePlan(plan).summary.replace(/\.$/, '')}, which is not what was approved, because the ` +
+        `table changed since. Ask for it again so a person reads what it would install now.`,
+    }
+  }
+
+  // Every rule below is built from the plan, and from nothing read since.
+  const { template, partyColumns, uidColumn, roleColumn: roleCol, via, upgradedFromOwnRows, teamsInsteadOf } = plan
+  const detectedOwner = plan.ownerFound
 
   // Snapshot the pre-state so we can restore on partial failure.
   // Without this, a failed CREATE POLICY after a successful ENABLE/FORCE RLS
@@ -902,7 +1137,7 @@ async function installPermissionPolicy(
         break
 
       case 'org_members':
-        await installOrgMembersPolicy(projectId, tableName, schemaName)
+        await installOrgMembersPolicy(projectId, tableName, schemaName, plan.orgColumn)
         break
 
       case 'teams':
@@ -1942,7 +2177,9 @@ async function installPublicReadNoOwnerPolicy(
 async function installOrgMembersPolicy(
   projectId: string,
   tableName: string,
-  schemaName: string
+  schemaName: string,
+  /** The column naming a row's organization, as the plan found it (resolveTemplatePlan). */
+  planned?: string,
 ) {
   // ── Recursion guard for the junction table itself ────────────────────────
   // The org_members policy authorises a row by checking the current user's
@@ -1986,7 +2223,7 @@ async function installOrgMembersPolicy(
   }
 
   // Detect org column name
-  const orgColumn = await detectOrgIdColumn(projectId, tableName) || 'organization_id'
+  const orgColumn = planned ?? ((await detectOrgIdColumn(projectId, tableName, schemaName)) || 'organization_id')
 
   await execStatements(projectId, `
     CREATE POLICY backenly_org_members_select ON "${schemaName}"."${tableName}"
@@ -2552,9 +2789,9 @@ async function installModeratorAccessPolicy(
  */
 async function detectOrgIdColumn(
   projectId: string,
-  tableName: string
+  tableName: string,
+  schemaName = `workspace_${projectId}`,
 ): Promise<string | null> {
-  const schemaName = `workspace_${projectId}`
   const candidates = ['organization_id', 'organizationId', 'org_id', 'orgId', 'team_id', 'teamId', 'workspace_id', 'workspaceId']
   // The catalog of the database holding the project's data, in its region.
   // Outside the try: an unreachable region is not "no organization column".
