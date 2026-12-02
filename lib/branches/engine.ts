@@ -662,7 +662,8 @@ async function replayMerge(projectId: string, userId: string, branchId: string, 
 /** The steps staged on a branch now, by id and the label a merge reports them by. */
 async function stagedOn(branchId: string): Promise<Array<{ id: string; label: string }>> {
   const { branchSteps, stepLabel } = await import('./staged-steps')
-  return (await branchSteps(branchId).catch(() => [])).map((s) => ({ id: s.id, label: stepLabel(s) }))
+  const steps: StagedStep[] = await branchSteps(branchId).catch(() => [] as StagedStep[])
+  return steps.map((s) => ({ id: s.id, label: stepLabel(s) }))
 }
 
 /**
