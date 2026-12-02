@@ -59,7 +59,16 @@ export function midSessionCommands(projectId: string, key: string = KEY_PLACEHOL
   }
 }
 
-export type Transport = 'local' | 'remote'
+/**
+ * How the agent reaches Backenly. `browser` is the remote endpoint with no key
+ * at all: the host signs in through the browser (OAuth, lib/mcp/oauth.ts) and
+ * the person approves it on the consent screen, read-only to start. The key
+ * forms put a live key in the command, and a host saves the command in plain
+ * text (Claude Code in ~/.claude.json): a field report (2026-12-01) asked the
+ * Connect page to lead with the sign-in, as client-setup.md and the /agents
+ * pages already do.
+ */
+export type Transport = 'browser' | 'local' | 'remote'
 
 /**
  * One install form for one (agent, transport) pair. Every agent's local and
@@ -81,8 +90,21 @@ export interface Variant {
 export interface Agent {
   id: string
   name: string
+  /** The browser sign-in, for a host whose own docs say it signs in to a remote MCP server. Builds no key into anything. */
+  browser?: Variant
   local: Variant
   remote: Variant
+}
+
+/** The forms an agent offers, the one to lead with first. */
+export function transportsOf(agent: Agent): Transport[] {
+  return agent.browser ? ['browser', 'local', 'remote'] : ['local', 'remote']
+}
+
+/** One agent's install for a transport, its first form when the agent has none for it. */
+export function variantOf(agent: Agent, transport: Transport): Variant {
+  if (transport === 'browser') return agent.browser ?? agent.local
+  return agent[transport]
 }
 
 export const NPX_ARGS = (p: string, k: string) => {
@@ -151,6 +173,18 @@ const ANTIGRAVITY_NEXT = (
 export const AGENTS: Agent[] = [
   {
     id: 'claude-code', name: 'Claude Code',
+    // app/mcp/data.ts claude-code-oauth, and client-setup.md.
+    browser: {
+      kind: 'cli',
+      next: (
+        <>
+          Run it in a terminal, start a new Claude Code session, run <code>/mcp</code>, pick <code>backenly</code> and choose
+          Authenticate. You approve it on Backenly and pick this project there; Read-only access starts checked, so clear it
+          to let Claude Code make changes. No key goes in the command or in Claude Code&apos;s config.
+        </>
+      ),
+      build: () => `claude mcp add --transport http backenly ${remoteUrl()}`,
+    },
     local: { kind: 'cli', next: RUN_THEN_NEW_SESSION, build: (p, k) => `claude mcp add backenly -- npx -y @backenly/mcp-server --project ${p} --key ${k}` },
     remote: { kind: 'cli', next: RUN_THEN_NEW_SESSION, build: (_p, k) => `claude mcp add --transport http backenly ${remoteUrl()} --header "x-api-key: ${k}"` },
   },

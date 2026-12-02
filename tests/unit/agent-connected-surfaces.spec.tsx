@@ -140,11 +140,33 @@ describe('Overview of an empty project', () => {
     await settle()
     expect(screen.getByRole('heading', { name: 'shop' })).toBeInTheDocument()
     expect(screen.getByRole('heading', { name: 'Connect your coding agent' })).toBeInTheDocument()
+    // The browser sign-in leads (field report, 2026-12-01): no key in the command or the host's config.
+    expect(screen.getByRole('radio', { name: 'Sign in' })).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByLabelText('Claude Code command').textContent).toMatch(/^claude mcp add --transport http backenly \S+\/api\/mcp$/)
+    expect(screen.queryByRole('button', { name: 'Generate key' })).toBeNull()
+    // A key form is one click away.
+    fireEvent.click(screen.getByRole('radio', { name: 'Local' }))
     expect(screen.getByRole('button', { name: 'Generate key' })).toBeInTheDocument()
     expect(screen.getByRole('heading', { name: 'Then ask it to build' })).toBeInTheDocument()
     expect(screen.getByText(/Build the backend for a task tracker/)).toBeInTheDocument()
     expect(screen.queryByRole('link', { name: /Connect agent/ })).toBeNull()
     expect(screen.queryByText(/Step 2/)).toBeNull()
+  })
+
+  it('watches for the agent once the sign-in command is copied', async () => {
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: jest.fn(async () => {}) } })
+    try {
+      render(<MainWorkspace projectId="p1" />)
+      await settle()
+      expect(screen.queryByText('Waiting for the sign-in and the first call')).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: 'Copy' }))
+      await settle()
+      expect(screen.getByText('Waiting for the sign-in and the first call')).toBeInTheDocument()
+    } finally {
+      if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard)
+      else delete (navigator as { clipboard?: unknown }).clipboard
+    }
   })
 
   it('tells a connected user so, and hands over the first ask instead', async () => {
@@ -163,6 +185,7 @@ describe('Overview of an empty project', () => {
   it('keeps the command on screen after Test connection, whose key is not shown again', async () => {
     render(<MainWorkspace projectId="p1" />)
     await settle()
+    fireEvent.click(screen.getByRole('radio', { name: 'Local' }))
     fireEvent.click(screen.getByRole('button', { name: 'Generate key' }))
     await settle()
     // The test authenticates with the key, which the server then counts as connected.
