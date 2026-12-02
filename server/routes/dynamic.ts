@@ -247,7 +247,17 @@ export async function getProjectIdFromAuth(req: Request): Promise<AuthResolution
       const branch = key.branch
         ? { id: key.branch.id, name: key.branch.name, schemaName: key.branch.schemaName }
         : null
-      const endUser = await resolveEndUserFromToken(key.projectId, userToken, branch, { carriesProbeToken: carriesInternalToken({ headers: { get: (name: string) => headerValue(req.headers[name.toLowerCase()]) } }) })
+      const sessionRefusal: { message: string | null } = { message: null }
+      const endUser = await resolveEndUserFromToken(key.projectId, userToken, branch, {
+        carriesProbeToken: carriesInternalToken({ headers: { get: (name: string) => headerValue(req.headers[name.toLowerCase()]) } }),
+        onSessionRefused: (message) => { sessionRefusal.message = message },
+      })
+      // The project's own token for a session that was signed out, ended or
+      // replaced by a newer token: 401, so the app signs in or refreshes,
+      // rather than reading as a stranger (lib/auth/end-user-sessions.ts).
+      if (sessionRefusal.message) {
+        return { success: false, error: sessionRefusal.message, code: 'SESSION_NOT_VALID' }
+      }
       if (endUser === 'blocked') {
         // The promised behavior of block_end_user: a 403 on the next
         // request, not a silent downgrade to the anonymous identity.

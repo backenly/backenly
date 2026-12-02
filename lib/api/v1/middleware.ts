@@ -28,6 +28,8 @@ import { MCP_KEY_HINT, MCP_KEY_IN_APP, isMcpCredential, mcpKeyRefusalMessage } f
 import { ADMIN_KEY_IN_BROWSER, adminKeyInBrowser, isRlsBoundAdminKey } from '@/lib/security/admin-key-placement'
 import { clientWindowOf, describeClientWindow, isSharedKey } from '@/lib/security/shared-key-rate'
 import { endUserBearerToken } from '@/lib/security/end-user-bearer'
+import { checkEndUserSession, sessionRefusalMessage } from '@/lib/auth/end-user-sessions'
+import { isCustomerManagedForRequest } from '@/lib/security/security-mode'
 
 import { INTERNAL_DOMAINS, isInternalOrigin } from '@/lib/security/internal-origin'
 import { answersFromCopy, authorizingProject } from '@/lib/auth-projection/read'
@@ -529,6 +531,23 @@ export async function v1ApiMiddleware(
             blacklisted = rows.length > 0
           } catch {
             // Table doesn't exist yet — treat as not blacklisted
+          }
+        }
+
+        // The session the token names, by the one check every door makes
+        // (lib/auth/end-user-sessions.ts): signed out, ended, or moved on to a
+        // newer token answers 401. A failed read throws and fails the request.
+        // A token from before sessions passes, except on a project whose own
+        // rules may read the session it does not have.
+        if (!blacklisted) {
+          const verdict = await checkEndUserSession(db, `workspace_${projectId}`, payload, {
+            requireSession: payload.session_id === undefined ? await isCustomerManagedForRequest(projectId) : false,
+          })
+          if (!verdict.ok) {
+            return {
+              context: {} as V1ApiContext,
+              response: createErrorResponse(ErrorCodes.UNAUTHORIZED, sessionRefusalMessage(verdict.reason), 401),
+            }
           }
         }
 

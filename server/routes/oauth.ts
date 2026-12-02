@@ -1,6 +1,5 @@
 import { Router, Request, Response } from 'express'
 import crypto from 'crypto'
-import jwt from 'jsonwebtoken'
 import { prisma } from '@/lib/db'
 import { projectApiOrigin, workspaceRawClient } from '@/lib/data-plane/regional'
 import { resolveJwtSecret } from '@/lib/services/jwtSecretManager'
@@ -20,6 +19,9 @@ import { sanitizeDiagnostic } from '@/lib/errors/diagnostic-sanitize'
 import { asyncRoute } from '../lib/async-route'
 import { v1NotFoundBody } from '@/lib/api/v1/route-not-found'
 import { touchProjectActivity } from '@/lib/projects/activity'
+import { startSessionFor } from '@/lib/auth/end-user-session'
+import { mainAuthEnvironment } from '@/lib/branches/auth-environment'
+import { clientIpFromNodeRequest } from '@/lib/security/client-ip'
 
 /**
  * END-USER OAUTH RUNTIME (Express)
@@ -570,12 +572,18 @@ async function handleOAuthCallback(req: Request, res: Response) {
     // A completed end-user sign-in is the backend being used.
     void touchProjectActivity(projectId)
 
-    // 6. Project-scoped JWT.
-    const token = jwt.sign(
-      { userId, email: userEmail, name: userName, provider, projectId, role: 'user', jti: crypto.randomUUID() },
-      resolveJwtSecret(project.jwtSecret),
-      { expiresIn: '7d' },
-    )
+    // 6. A session of its own (lib/auth/end-user-sessions.ts), whose sign-in
+    // method is the provider's. The name and provider ride along as they did.
+    const { token } = await startSessionFor({
+      projectId,
+      env: mainAuthEnvironment(projectId),
+      projectSecret: resolveJwtSecret(project.jwtSecret),
+      user: { id: userId, email: userEmail, role: 'user' },
+      method: 'oauth',
+      extraClaims: { name: userName, provider },
+      userAgent: req.get('user-agent') ?? null,
+      ip: clientIpFromNodeRequest(req) ?? null,
+    })
 
     // Re-checked at redirect time even though initiate already checked it. The
     // allowlist can change between the two, and this is the moment a credential

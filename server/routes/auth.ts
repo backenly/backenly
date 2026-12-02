@@ -13,6 +13,9 @@ import { sendError, sendSuccess, ErrorCodes } from '../lib/response'
 import {
   refreshEndUserToken,
   logoutEndUser,
+  parseLogoutScope,
+  listEndUserSessions,
+  revokeEndUserSession,
   currentEndUser,
   forgotEndUserPassword,
   resetEndUserPassword,
@@ -23,10 +26,10 @@ import {
   verifyMagicLink,
 } from '@/lib/services/end-user-auth-flows'
 import { getAuthEmailContext } from '@/lib/services/end-user-auth-email'
+import { startSessionFor } from '@/lib/auth/end-user-session'
 import { z } from 'zod'
 import { signInSchema, signUpSchema } from '@/lib/api/v1/schemas'
 import { describeIssues, plainErrorMap } from '@/lib/validation/plain-issues'
-import jwt from 'jsonwebtoken'
 import { JWTSecretManager, resolveJwtSecret } from '@/lib/services/jwtSecretManager'
 import { asyncRoute } from '../lib/async-route'
 import { touchProjectActivity } from '@/lib/projects/activity'
@@ -34,8 +37,6 @@ import { emitEndUserCreated } from '@/lib/services/end-user-auth-events'
 import { canAcceptNewEndUser, trackEndUserActive } from '@/lib/quota/kernel'
 import {
   resolveAuthEnvironment,
-  endUserTokenSecret,
-  endUserTokenClaims,
   SKIPPED_ON_BRANCH_SIGNUP,
   type AuthEnvironment,
 } from '@/lib/branches/auth-environment'
@@ -270,16 +271,18 @@ async function handleSignUp(req: Request, res: Response) {
     const created = await executeWithUserContext<any>(projectId, '', true, plan.sql, plan.values)
     const user = created[0]
 
+    // A session of its own, as every sign-in starts one (lib/auth/end-user-sessions.ts).
     // A branch session is signed with the branch's own secret, so it cannot be
     // presented to production (lib/branches/auth-environment.ts).
-    const token = jwt.sign(
-      {
-        userId: user.id, email: user.email, projectId, role: user.role ?? 'user', jti: crypto.randomUUID(),
-        ...endUserTokenClaims(env.branch),
-      },
-      endUserTokenSecret(signingSecret, env.branch),
-      { expiresIn: '7d', algorithm: 'HS256' }
-    )
+    const { token } = await startSessionFor({
+      projectId,
+      env,
+      projectSecret: signingSecret,
+      user: { id: user.id, email: user.email, role: user.role },
+      method: 'password',
+      userAgent: req.get('user-agent') ?? null,
+      ip: ipFrom(req),
+    })
 
     // Production side effects. None of them runs for a preview branch, whose
     // response lists what it skipped: functions and webhooks are production
@@ -470,14 +473,17 @@ async function handleSignIn(req: Request, res: Response) {
       sendError(res, ErrorCodes.NOT_FOUND, 'Authentication is not configured for this project.', 503)
       return
     }
-    const token = jwt.sign(
-      {
-        userId: user.id, email: user.email, projectId, role: user.role ?? 'user', jti: crypto.randomUUID(),
-        ...endUserTokenClaims(env.branch),
-      },
-      endUserTokenSecret(resolveJwtSecret(project.jwtSecret), env.branch),
-      { expiresIn: '7d', algorithm: 'HS256' }
-    )
+    // A new session every time: its sign-in time is what "signed in within the
+    // last N minutes" rules read, so a sign-in never reuses one.
+    const { token } = await startSessionFor({
+      projectId,
+      env,
+      projectSecret: resolveJwtSecret(project.jwtSecret),
+      user: { id: user.id, email: user.email, role: user.role },
+      method: 'password',
+      userAgent: req.get('user-agent') ?? null,
+      ip: ipFrom(req),
+    })
     // Only a SUCCESSFUL sign-in counts: failed attempts are not use, and
     // counting them would let a credential-stuffing bot keep a project awake.
     void touchProjectActivity(projectId)
@@ -527,9 +533,35 @@ async function handleRefreshToken(req: Request, res: Response) {
 async function handleLogout(req: Request, res: Response) {
   const env = await authEnvironment(req, res)
   if (!env) return
-  const result = await logoutEndUser(req.params.projectId, tokenFrom(req), env, {
-    carriesProbeToken: carriesInternalToken({ headers: { get: (name: string) => req.get(name) ?? null } }),
-  })
+  // Supabase's scopes: local (this session, the default), others, global.
+  const scope = parseLogoutScope(req.body?.scope ?? req.query?.scope)
+  if (!scope) {
+    sendError(res, ErrorCodes.VALIDATION_ERROR, 'scope must be "local", "others" or "global".', 400)
+    return
+  }
+  const result = await logoutEndUser(
+    req.params.projectId,
+    tokenFrom(req),
+    env,
+    { carriesProbeToken: carriesInternalToken({ headers: { get: (name: string) => req.get(name) ?? null } }) },
+    scope,
+  )
+  res.status(result.status).json(result.body)
+}
+
+/** GET /auth/sessions: the signed-in user's live sessions, this one marked. */
+async function handleListSessions(req: Request, res: Response) {
+  const env = await authEnvironment(req, res)
+  if (!env) return
+  const result = await listEndUserSessions(req.params.projectId, tokenFrom(req, []), env)
+  res.status(result.status).json(result.body)
+}
+
+/** DELETE /auth/sessions/:sessionId: sign out one of the signed-in user's own sessions. */
+async function handleRevokeSession(req: Request, res: Response) {
+  const env = await authEnvironment(req, res)
+  if (!env) return
+  const result = await revokeEndUserSession(req.params.projectId, tokenFrom(req, []), req.params.sessionId, env)
   res.status(result.status).json(result.body)
 }
 
@@ -745,6 +777,8 @@ router.post('/:projectId/auth/signup', asyncRoute(handleSignUp))
 router.post('/:projectId/auth/signin', asyncRoute(handleSignIn))
 router.post('/:projectId/auth/refresh-token', asyncRoute(handleRefreshToken))
 router.post('/:projectId/auth/logout', asyncRoute(handleLogout))
+router.get('/:projectId/auth/sessions', asyncRoute(meReadsFromAnAddress), asyncRoute(handleListSessions))
+router.delete('/:projectId/auth/sessions/:sessionId', asyncRoute(meReadsFromAnAddress), asyncRoute(handleRevokeSession))
 router.get('/:projectId/auth/me', asyncRoute(meReadsFromAnAddress), asyncRoute(handleMe))
 router.post('/:projectId/auth/verify-email', asyncRoute(handleVerifyEmail))
 router.get('/:projectId/auth/verify-email', asyncRoute(handleVerifyEmailPage))

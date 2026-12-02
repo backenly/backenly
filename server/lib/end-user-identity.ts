@@ -17,10 +17,18 @@ import { resolveJwtSecret } from '@/lib/services/jwtSecretManager'
 import { noteEndUserActivity } from '@/lib/quota/kernel'
 import { crossEnvironmentToken, endUserTokenSecret } from '@/lib/branches/auth-environment'
 import { readEndUserBlocked } from '@/lib/services/end-user-blocked'
+import { checkEndUserSession, sessionRefusalMessage, type SessionClaims } from '@/lib/auth/end-user-sessions'
+import { isCustomerManagedForRequest } from '@/lib/security/security-mode'
 
 export interface EndUserIdentity {
   userId: string
   role: string
+  /** The session the token belongs to, and how and when its user signed in; null for a token from before sessions. */
+  session?: SessionClaims | null
+  email?: string | null
+  /** The token's own issued-at and expiry, in seconds. */
+  iat?: number | null
+  exp?: number | null
 }
 
 /** The preview branch a request's key is bound to, for end-user tokens. */
@@ -53,7 +61,16 @@ export async function resolveEndUserFromToken(
    * this month, for a token that is not the caller's own (a function's
    * verifyToken reads every session a request carries, lib/services/ai-functions/route-module-runner.ts).
    */
-  caller: { carriesProbeToken?: boolean; countActivity?: boolean } = {},
+  caller: {
+    carriesProbeToken?: boolean
+    countActivity?: boolean
+    /**
+     * Told when the token is the project's own but its session is refused
+     * (signed out, ended, replaced by a newer token), so a door that would
+     * otherwise serve the request anonymously can answer 401 instead.
+     */
+    onSessionRefused?: (message: string) => void
+  } = {},
 ): Promise<EndUserIdentity | 'blocked' | null> {
   if (!rawTokenInput) return null
   const rawToken = bareToken(rawTokenInput)
@@ -112,6 +129,20 @@ export async function resolveEndUserFromToken(
       }
     }
   }
+  // The session the token names (lib/auth/end-user-sessions.ts): one signed
+  // out, ended or moved on to a newer token is no user. Unlike the checks
+  // around it this one fails closed: a read that fails throws and fails the
+  // request, rather than honouring a session nobody could see. A token from
+  // before sessions passes as it always did, except on a project whose own
+  // rules may read the session it does not have.
+  const sessionSchema = branch?.schemaName ?? `workspace_${projectId}`
+  const verdict = await checkEndUserSession(db, sessionSchema, payload, {
+    requireSession: payload.session_id === undefined ? await isCustomerManagedForRequest(projectId) : false,
+  })
+  if (!verdict.ok) {
+    caller.onSessionRefused?.(sessionRefusalMessage(verdict.reason))
+    return null
+  }
   // Blocking promises "existing JWT tokens stop working immediately"
   // (block_end_user's description and its success message) — which is only
   // true if request-time resolution checks it. Before this check, is_blocked
@@ -146,7 +177,14 @@ export async function resolveEndUserFromToken(
       platformProbe: caller.carriesProbeToken === true && isCheckAccountAddress(email),
     })
   }
-  return { userId: String(payload.userId), role: payload.role ?? 'user' }
+  return {
+    userId: String(payload.userId),
+    role: payload.role ?? 'user',
+    session: verdict.claims,
+    email: typeof payload.email === 'string' ? payload.email : null,
+    iat: typeof payload.iat === 'number' ? payload.iat : null,
+    exp: typeof payload.exp === 'number' ? payload.exp : null,
+  }
 }
 
 /**

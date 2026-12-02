@@ -27,6 +27,8 @@ interface RlsIdentity {
   role: string
   /** The token belonged to a user the owner blocked — the request must 403. */
   blocked?: boolean
+  /** The token's session was signed out, ended or replaced — the request must 401, saying this. */
+  sessionRefused?: string
 }
 
 /**
@@ -38,12 +40,20 @@ interface RlsIdentity {
  */
 async function resolveRlsIdentity(req: Request, projectId: string, serviceRole: boolean): Promise<RlsIdentity> {
   if (serviceRole) return { userId: '', isServiceRole: true, role: 'user' }
+  const sessionRefusal: { message: string | null } = { message: null }
   const endUser = await resolveEndUserFromToken(
     projectId,
     req.headers['x-user-token'] as string | undefined,
     null,
-    { carriesProbeToken: carriesInternalToken({ headers: { get: (name: string) => headerValue(req.headers[name.toLowerCase()]) } }) },
+    {
+      carriesProbeToken: carriesInternalToken({ headers: { get: (name: string) => headerValue(req.headers[name.toLowerCase()]) } }),
+      onSessionRefused: (message) => { sessionRefusal.message = message },
+    },
   )
+  // The project's own token for a session that was signed out, ended or
+  // replaced: 401, never a silent downgrade to the anonymous identity
+  // (lib/auth/end-user-sessions.ts).
+  if (sessionRefusal.message) return { userId: '', isServiceRole: false, role: 'user', sessionRefused: sessionRefusal.message }
   // A blocked user gets the promised 403, never a silent downgrade to the
   // anonymous identity — public-readable tables would still serve them.
   if (endUser === 'blocked') return { userId: '', isServiceRole: false, role: 'user', blocked: true }
@@ -53,6 +63,10 @@ async function resolveRlsIdentity(req: Request, projectId: string, serviceRole: 
 
 /** Answer the promised 403 for a blocked end-user; true when the request is done. */
 function refuseIfBlocked(res: Response, rls: RlsIdentity): boolean {
+  if (rls.sessionRefused) {
+    sendError(res, ErrorCodes.UNAUTHORIZED, rls.sessionRefused, 401)
+    return true
+  }
   if (!rls.blocked) return false
   sendError(res, ErrorCodes.FORBIDDEN, 'This account has been blocked by the project owner.', 403)
   return true

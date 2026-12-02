@@ -2713,3 +2713,13 @@ tests/integration/customer-managed-security-sql.spec.ts
 # policies, defaults and a second database are the property, so it needs a
 # real Postgres.
 tests/integration/customer-managed-security-app.spec.ts
+# An end user's sessions: every sign-in starts one, and its signed token
+# carries sub, session_id, amr, aal and auth_time; a refresh keeps the session
+# and its sign-in time while the replaced token stops after a short grace, and
+# two racing refreshes both end with a working token; logout signs out this
+# session, the others, or all; a user lists and signs out their own sessions;
+# blocking ends them all; a session past its limit, a forged session claim and,
+# on a customer-managed project, a token from before sessions are refused. The
+# rows and the checks every data door makes are the property, so it needs a
+# real Postgres.
+tests/integration/end-user-sessions.spec.ts

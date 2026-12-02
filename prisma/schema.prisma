@@ -3924,6 +3924,9 @@ model ProjectAuthConfig {
   appUrl                   String? // Base URL auth links point back to (the developer's app)
   requireEmailVerification Boolean  @default(false)
   magicLinksEnabled        Boolean  @default(true)
+  // How many days an end user's session lasts before they must sign in again,
+  // however often it is refreshed (lib/auth/end-user-sessions.ts). Null: 30.
+  sessionLifetimeDays      Int?
   createdAt                DateTime @default(now())
   updatedAt                DateTime @updatedAt
   project                  Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)

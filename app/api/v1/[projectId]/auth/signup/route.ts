@@ -15,16 +15,14 @@ import { ensureAuthUsersTable, buildUserInsert, AuthNotProvisionedError } from '
 import { isCheckAccountAddress } from '@/lib/services/check-accounts'
 import { canAcceptNewEndUser, trackEndUserActive } from '@/lib/quota/kernel'
 import { sanitizeDiagnostic } from '@/lib/errors/diagnostic-sanitize'
-import jwt from 'jsonwebtoken'
 import crypto from 'crypto'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
 import { emitEndUserCreated } from '@/lib/services/end-user-auth-events'
 import { getAuthEmailContext } from '@/lib/services/end-user-auth-email'
 import { ensureEmailVerifiedColumn, requestEmailVerification } from '@/lib/services/end-user-auth-flows'
 import { resolveJwtSecret } from '@/lib/services/jwtSecretManager'
+import { startSessionFor } from '@/lib/auth/end-user-session'
 import {
-  endUserTokenSecret,
-  endUserTokenClaims,
   SKIPPED_ON_BRANCH_SIGNUP,
   type AuthEnvironment,
 } from '@/lib/branches/auth-environment'
@@ -199,14 +197,15 @@ async function signUp(request: NextRequest, projectId: string, env: AuthEnvironm
     // refused it, until the user signed in again. A branch session is signed
     // with the branch's own secret, derived from that one, so it cannot be
     // presented to production (lib/branches/auth-environment.ts).
-    const token = jwt.sign(
-      {
-        userId: user.id, email: user.email, projectId, role: user.role ?? 'user', jti: crypto.randomUUID(),
-        ...endUserTokenClaims(env.branch),
-      },
-      endUserTokenSecret(resolveJwtSecret(jwtSecret), env.branch),
-      { expiresIn: '7d' },
-    )
+    const { token } = await startSessionFor({
+      projectId,
+      env,
+      projectSecret: resolveJwtSecret(jwtSecret),
+      user: { id: user.id, email: user.email, role: user.role },
+      method: 'password',
+      userAgent: request.headers.get('user-agent'),
+      ip,
+    })
 
     // Production side effects. None of them runs for a preview branch, whose
     // response lists what it skipped: functions and webhooks are production

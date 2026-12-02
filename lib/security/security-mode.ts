@@ -83,6 +83,28 @@ export async function isCustomerManaged(projectId: string): Promise<boolean> {
   }
 }
 
+const requestModeCache = new Map<string, { customer: boolean; at: number }>()
+const REQUEST_MODE_CACHE_MS = 10_000
+
+/**
+ * isCustomerManaged for a check made on every request (an end user's token
+ * from before sessions, lib/auth/end-user-sessions.ts): the answer is reused
+ * for ten seconds, so a switch takes that long to reach every request, and a
+ * failed read is never kept. True when the mode cannot be read.
+ */
+export async function isCustomerManagedForRequest(projectId: string): Promise<boolean> {
+  const hit = requestModeCache.get(projectId)
+  if (hit && Date.now() - hit.at < REQUEST_MODE_CACHE_MS) return hit.customer
+  try {
+    const customer = (await getSecurityMode(projectId)) === 'customer'
+    if (requestModeCache.size > 5_000) requestModeCache.clear()
+    requestModeCache.set(projectId, { customer, at: Date.now() })
+    return customer
+  } catch {
+    return true
+  }
+}
+
 /**
  * Backenly's own tables: `users` holds the project's end users and their
  * password hashes, and the `_`-prefixed tables are its bookkeeping. Their rules
@@ -271,4 +293,9 @@ export async function setSecurityMode(
     })
 
   return { mode, changed: true }
+}
+
+/** Forget the request-path answers, so the next request reads the row: for tests and tools that change the mode directly. */
+export function clearRequestModeCache(): void {
+  requestModeCache.clear()
 }

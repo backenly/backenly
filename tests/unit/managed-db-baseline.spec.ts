@@ -133,6 +133,7 @@ const FORWARD_MIGRATIONS = [
   '20261117160000_bucket_upload_policy',
   '20261121120000_project_database_tenancy',
   '20261204120000_project_security_mode',
+  '20261204130000_auth_session_lifetime',
 ]
 
 describe('the assembled migration workspace', () => {

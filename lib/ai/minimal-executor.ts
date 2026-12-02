@@ -8615,6 +8615,18 @@ async function executeBlockUser(params: any, projectId: string): Promise<Executi
       return { success: false, message: `User "${email || userId}" not found in this project` }
     }
 
+    // Every session of theirs ends too (lib/auth/end-user-sessions.ts), so
+    // unblocking them later does not bring an old session back. The block
+    // holds without it: every door reads is_blocked.
+    try {
+      const { revokeUserSessions } = await import('@/lib/auth/end-user-sessions')
+      const { workspaceRawClient } = await import('@/lib/data-plane/regional')
+      const sessionsDb = await workspaceRawClient(projectId)
+      for (const row of updated) await revokeUserSessions(sessionsDb, schemaName, String(row.id), { reason: 'blocked' })
+    } catch (revokeErr: any) {
+      console.warn(`[BlockUser] ${projectId}: blocked, but their sessions were not all revoked: ${revokeErr?.message ?? revokeErr}`)
+    }
+
     return {
       success: true,
       message: `✅ User **${email || userId}** has been blocked.\n\nThey will receive a 403 on their next request and cannot sign in again until unblocked.`,
