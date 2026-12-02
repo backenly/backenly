@@ -490,8 +490,9 @@ function triggerWords(s: FunctionShown): string {
 
 /**
  * The lines a merge's approval card lists for a step: every rule's USING and
- * WITH CHECK exactly as they will be installed, or a function's name, trigger,
- * code digest and size.
+ * WITH CHECK as the agent sent them (the installer adds only the service-role
+ * exception every rule carries, and qualifies backenly_jwt_claim to the
+ * schema), or a function's name, trigger, code digest and size.
  */
 export function stepLines(step: { shown: StepShown }): string[] {
   const s = step.shown

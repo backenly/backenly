@@ -50,7 +50,7 @@ export const GET = withProjectAccess(async (req: NextRequest, { projectId }) => 
     diff: ok.diff,
     migrations: ok.migrations,
     // The row security and functions a merge applies after the statements, in
-    // that order: each rule as it will be installed, each function's code by
+    // that order: each rule as the agent sent it, each function's code by
     // its digest and size (never the code itself).
     staged: ok.staged.map(stepView),
     conflicts: ok.conflicts,

@@ -13,7 +13,7 @@
  *
  * The row security and functions staged on the branch (./staged-steps.ts) are
  * listed after the statements, in the order the merge replays them: every
- * rule with its USING and WITH CHECK as it will be installed, and every
+ * rule with its USING and WITH CHECK as the agent sent it, and every
  * function with its trigger, the sha256 of its code and its size. They are
  * pinned the same way (`approvedSteps`, each step's digest), so what executes
  * is exactly what the person read.
@@ -117,8 +117,8 @@ export async function mergeRequest(projectId: string, branchId: string, requeste
     target,
     message:
       `${requestedBy}: ${target}.${what ? `\n${what}\n` : ' '}` +
-      `As one change, production receives ${parts.join(', then ')}. Each rule is installed exactly as listed, and each ` +
-      `function's code is the code with that sha256 and size, staged on the branch. ` +
+      `As one change, production receives ${parts.join(', then ')}. Each rule is listed with its predicates as the ` +
+      `agent sent them, and each function's code is the code with that sha256 and size, staged on the branch. ` +
       `These will be applied to production, in order:\n${lines}`,
     migrations: d.migrations,
     staged,

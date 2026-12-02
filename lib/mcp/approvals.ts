@@ -34,7 +34,7 @@
  *     its card lists (lib/branches/merge-request.ts), and an agent's change to
  *     a protected production's access rules or function code is parked with
  *     Backenly's card for the exact call (lib/branches/live-change-request.ts):
- *     every rule as it will be installed, or the code's digest and size.
+ *     every rule as the agent sent it, or the code's digest and size.
  *   • Requests expire (default 24h). Expired requests cannot be approved.
  *   • A request executes at most once (atomic pending → approved claim).
  *   • Execution happens server-side at decision time, by the approver's
