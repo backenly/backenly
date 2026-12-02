@@ -477,9 +477,14 @@ async function saveAutonomousActionNotification(
         body: bodyParts.join('. '),
         metadata: {
           projectId,
+          projectName,
           appliedCount: appliedFixes.length,
           pendingCount: pendingReview.length,
-          actionUrl: `${appUrl}/app/projects/${projectId}/database`,
+          // What the email lists: the first few of each, as written above.
+          applied: appliedFixes.slice(0, 5),
+          pending: pendingReview.slice(0, 5).map(f => f.title),
+          // Applied fixes and held changes are both on the Autonomy page.
+          actionUrl: `${appUrl}/app/projects/${projectId}/autonomy`,
         },
       })
     }
