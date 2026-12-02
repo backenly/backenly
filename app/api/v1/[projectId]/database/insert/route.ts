@@ -101,7 +101,8 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
         context.apiKey.serviceRole,
         sql,
         bound.values,
-        context.endUserRole ?? 'user'
+        context.endUserRole ?? 'user',
+        context.endUserClaims ?? null,
       )
       if (result[0]) inserted.push(result[0])
     }

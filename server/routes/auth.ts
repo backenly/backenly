@@ -574,11 +574,23 @@ async function handleLogout(req: Request, res: Response) {
   res.status(result.status).json(result.body)
 }
 
+/**
+ * The signed-in user's token on the sessions routes: `Authorization: Bearer`,
+ * or `X-User-Token` as the SDK sends it on every request after sign-in, and as
+ * the Next.js routes of the same paths read it.
+ */
+function userTokenFrom(req: Request): string | null {
+  const bearer = tokenFrom(req, [])
+  if (bearer) return bearer
+  const header = req.get('x-user-token')
+  return header && header.trim() ? header.trim() : null
+}
+
 /** GET /auth/sessions: the signed-in user's live sessions, this one marked. */
 async function handleListSessions(req: Request, res: Response) {
   const env = await authEnvironment(req, res)
   if (!env) return
-  const result = await listEndUserSessions(req.params.projectId, tokenFrom(req, []), env)
+  const result = await listEndUserSessions(req.params.projectId, userTokenFrom(req), env)
   res.status(result.status).json(result.body)
 }
 
@@ -586,7 +598,7 @@ async function handleListSessions(req: Request, res: Response) {
 async function handleRevokeSession(req: Request, res: Response) {
   const env = await authEnvironment(req, res)
   if (!env) return
-  const result = await revokeEndUserSession(req.params.projectId, tokenFrom(req, []), req.params.sessionId, env)
+  const result = await revokeEndUserSession(req.params.projectId, userTokenFrom(req), req.params.sessionId, env)
   res.status(result.status).json(result.body)
 }
 

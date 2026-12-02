@@ -72,8 +72,23 @@ export async function getSecurityMode(projectId: string): Promise<SecurityMode> 
 }
 
 /**
+ * The project's mode, or 'unknown' when it cannot be read. For a writer whose
+ * "leave it alone" would leave something open: what it must do then is close,
+ * never open (autoApplyRlsIfNeeded closes a new table it cannot classify).
+ */
+export async function securityModeOrUnknown(projectId: string): Promise<SecurityMode | 'unknown'> {
+  try {
+    return await getSecurityMode(projectId)
+  } catch {
+    return 'unknown'
+  }
+}
+
+/**
  * Whether automation must leave the project's grants, policies and column
- * defaults alone. True when the mode cannot be read (see the header).
+ * defaults alone. True when the mode cannot be read (see the header): right
+ * for a writer whose refusal opens nothing. A writer whose refusal would leave
+ * a table open reads securityModeOrUnknown instead.
  */
 export async function isCustomerManaged(projectId: string): Promise<boolean> {
   try {

@@ -23,7 +23,7 @@
 import { prisma } from '@/lib/db'
 import { workspaceRawClient } from '@/lib/data-plane/regional'
 import { executeInWorkspaceSchema, queryWorkspaceSchema } from './workspaceDatabase'
-import { rlsSessionSql, rlsSessionParams } from './rls-session'
+import { rlsSessionSql, rlsSessionParams, type EndUserSqlClaims } from './rls-session'
 import {
   jwtClaimFunctionSql,
   claimExpr,
@@ -50,6 +50,7 @@ import {
   CustomerManagedSecurityError,
   customerManagedRefusal,
   isCustomerManaged,
+  securityModeOrUnknown,
   isPlatformOwnedTable,
 } from '@/lib/security/security-mode'
 import type { TableChange } from '@/lib/changes/types'
@@ -3170,6 +3171,11 @@ export async function removePermissionPolicy(
  * @param isServiceRole true for service-role API keys that bypass RLS entirely.
  * @param sql           The SQL query to execute.
  * @param values        Positional parameters for the SQL query.
+ * @param userRole      The end user's application role, from their verified token.
+ * @param endUser       The rest of what their verified token tells SQL: address,
+ *                      session and token times (lib/services/rls-session.ts), so a
+ *                      policy reads backenly_jwt() and backenly_session_is_live()
+ *                      alike here and through the REST API.
  */
 export async function executeWithUserContext<T = any>(
   projectId: string,
@@ -3177,7 +3183,8 @@ export async function executeWithUserContext<T = any>(
   isServiceRole: boolean,
   sql: string,
   values: unknown[] = [],
-  userRole: string = 'user'
+  userRole: string = 'user',
+  endUser: EndUserSqlClaims | null = null,
 ): Promise<T[]> {
   // The temporary DIAG_PROFILES_CALLER stack logger that lived here is removed:
   // it did its job. It identified the caller of the bare-placeholder `profiles`
@@ -3195,7 +3202,7 @@ export async function executeWithUserContext<T = any>(
   return db.$transaction(async (tx) => {
     await tx.$executeRawUnsafe(
       rlsSessionSql(),
-      ...rlsSessionParams({ userId, isServiceRole, userRole }),
+      ...rlsSessionParams({ userId, isServiceRole, userRole, ...(endUser ?? {}) }),
     )
     return tx.$queryRawUnsafe<T[]>(sql, ...values)
   })
@@ -3256,7 +3263,31 @@ export async function autoApplyRlsIfNeeded(
   // A project whose migrations write its policies gets none from Backenly, and
   // none of its grants either (the event trigger skips them), so a table made
   // here is closed to the API until its migrations open it.
-  if (!isPlatformOwnedTable(tableName) && (await isCustomerManaged(projectId))) {
+  const mode = isPlatformOwnedTable(tableName) ? 'managed' : await securityModeOrUnknown(projectId)
+  if (mode === 'unknown') {
+    // Who manages its security could not be read. Leaving the table alone, as
+    // for a customer-managed project, would leave it open on a managed one,
+    // whose database grants the API roles every new table; adding Backenly's
+    // policy would write into a customer-managed one. Row-level security on
+    // with no policy closes it either way and writes no rule: service-role
+    // keys only, until a person or the project's migrations decide.
+    const schema = target.schemaName ?? `workspace_${projectId}`
+    try {
+      await executeInWorkspaceSchema(projectId, `ALTER TABLE "${schema}"."${tableName.replace(/"/g, '""')}" ENABLE ROW LEVEL SECURITY;`)
+    } catch (err) {
+      console.warn(`[AutoRLS] ⚠️ Could not close "${tableName}" while its security mode was unreadable: ${(err as Error)?.message ?? err}`)
+      return { template: null, applied: false, closedByDefault: false, notice: rlsNotSetNotice(tableName, 'the project\'s security mode could not be read, and the table could not be closed') }
+    }
+    return {
+      template: null,
+      applied: true,
+      closedByDefault: true,
+      notice:
+        `"${tableName}" is closed (row-level security on, no policy): only service-role keys can reach it, because ` +
+        `who manages this project's security could not be read just now. Give it rules once that clears.`,
+    }
+  }
+  if (mode === 'customer') {
     return {
       template: null,
       applied: false,

@@ -201,6 +201,8 @@ router.all('/:projectId/*', asyncRoute(async (req: Request, res: Response) => {
     internalClaimsFor({
       projectId,
       endUserId: auth.endUserId,
+      // What the runtime verified about the end user (address, role, session), as v1 sends it.
+      endUser: auth.endUser ?? null,
       serviceRole: auth.isServiceRole,
       // Only for a database of its own; absent, the claims are as they always were.
       database,

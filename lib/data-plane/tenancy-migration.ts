@@ -46,8 +46,11 @@
  *                     resolveProjectSchemas lists, by name, never a pattern.
  *   6  replay         psql into the new database as the application, in one
  *                     transaction, stopping at the first error: every entry
- *                     but the policies, then the policies the template's
- *                     event triggers made as tables were restored dropped,
+ *                     but the policies (for a project whose migrations write
+ *                     its access rules, its database told so as soon as its
+ *                     schemas exist: customerManagedSql), then the policies
+ *                     the template's event triggers made as tables were
+ *                     restored dropped,
  *                     then the source's policies exactly as they were
  *                     (tenancy-migration-rules.ts splitRestoreList); then the
  *                     branches PostgREST served are registered there (the
@@ -61,7 +64,8 @@
  *                     workspace's owner, sequences equal, row security as it
  *                     was, owners as a restore leaves them, the registry, the
  *                     extensions, the channels, the backup role's read, every
- *                     login on the data instance and still stopped, and the
+ *                     login on the data instance and still stopped, who writes
+ *                     its access rules and its database knowing it, and the
  *                     project's own PostgREST answering. Any failure stops the
  *                     move: the new database is dropped, the project serves
  *                     from the shared one again, nothing is lost.
@@ -169,6 +173,7 @@ import { bringFunctionsCurrent, installRealtimePlatform, realtimeDatabasePool } 
 import { isAllowedExtension } from '@/lib/services/extension-allowlist'
 import { forgetFunctionDbClient, functionRoleName, functionRolePassword } from '@/lib/services/ai-functions/function-db-role'
 import { directAccessRoleNames, type CarriedLogin } from '@/lib/services/direct-access'
+import { getSecurityMode } from '@/lib/security/security-mode'
 import { backupWorkspace, buildConnection, sanitizeError } from '@/lib/services/workspace-backup'
 import { REGIONAL_STATUS, TENANCY_MIGRATION_JOB_TYPE, enqueueRegionalJob } from '@/lib/queue'
 import {
@@ -181,6 +186,7 @@ import {
 } from '@/lib/security/workspace-schema'
 import {
   catalogDifferences,
+  customerManagedSql,
   defaultWaits,
   CARRIED_GRANTEES,
   dropPoliciesSql,
@@ -190,6 +196,7 @@ import {
   privilegeDifferences,
   privilegeStatements,
   splitRestoreList,
+  splitSchemaEntries,
   type ObjectPrivileges,
   withPolicyRoles,
   type MigrationCheck,
@@ -301,6 +308,13 @@ interface MoveContext {
   sameInstance: boolean
   /** The application's role in the shared database, which a policy made TO CURRENT_USER names (mapPolicyRoles). */
   sourceApp: string
+  /**
+   * Whether the project's own migrations write its access rules
+   * (customer-managed security, lib/security/security-mode.ts). Its database
+   * is told during the replay (customerManagedSql), and the verification
+   * compares what the data plane adds on a managed project too.
+   */
+  customerManaged: boolean
 }
 
 interface Run {
@@ -647,11 +661,21 @@ async function preconditions(run: Run): Promise<Prepared> {
     }
   }
 
+  // Who writes its access rules: its database must be told before it grants
+  // anything (customerManagedSql), so a mode that cannot be read stops the move.
+  let customerManaged: boolean
+  try {
+    customerManaged = (await getSecurityMode(projectId)) === 'customer'
+  } catch (err) {
+    throw new Refusal('security_mode', `who manages the project's security could not be read: ${message(err)}`)
+  }
+
   const served = await servedAmong(shared, schemas)
   log(
     run,
     'preconditions',
     `ok: ${schemas.length} schema(s), ${served.length} served, ${extensions.length} extension(s), ${logins.length} login(s), epoch ${row.tenancyEpoch}, ` +
+      `${customerManaged ? 'its migrations write its access rules, ' : ''}` +
       `${sameInstance(region) ? 'its data instance is the same instance' : 'its data instance is another instance'}`,
   )
   return {
@@ -669,6 +693,7 @@ async function preconditions(run: Run): Promise<Prepared> {
       epoch: row.tenancyEpoch,
       sameInstance: sameInstance(region),
       sourceApp,
+      customerManaged,
     },
   }
 }
@@ -824,27 +849,44 @@ async function replayScript(
   file: string,
   schemas: string[],
   app: { from: string; to: string },
+  /** The canonical schema of a customer-managed project, whose database is told as soon as its schemas exist; else null. */
+  customerCanonical: string | null,
 ): Promise<{ script: string; made: string[]; mapped: number }> {
   const base = file.replace(/\.dump$/, '')
+  const schemaList = `${base}.schemas.list`
   const restList = `${base}.rest.list`
   const policyList = `${base}.policies.list`
+  const schemaSql = `${base}.schemas.sql`
   const restSql = `${base}.rest.sql`
   const policySql = `${base}.policies.sql`
   const script = `${base}.replay.sql`
-  const made = [restList, policyList, restSql, policySql, script]
+  const made = [schemaList, restList, policyList, schemaSql, restSql, policySql, script]
   try {
     const { stdout } = await execFileAsync('pg_restore', ['--list', file], { timeout: DUMP_TIMEOUT_MS, maxBuffer: TOOL_OUTPUT_MAX })
     const { rest, policies } = splitRestoreList(stdout)
-    await fs.promises.writeFile(restList, rest, { mode: 0o600 })
-    await fs.promises.writeFile(policyList, policies, { mode: 0o600 })
     const restore = (list: string, out: string) =>
       execFileAsync('pg_restore', ['--no-owner', '--no-privileges', '--use-list', list, '--file', out, file], {
         timeout: DUMP_TIMEOUT_MS,
         maxBuffer: TOOL_OUTPUT_MAX,
       })
-    await restore(restList, restSql)
+    if (customerCanonical) {
+      // The schemas, then the statement that tells the project database who
+      // writes their access rules, then everything made in them.
+      const split = splitSchemaEntries(rest)
+      await fs.promises.writeFile(schemaList, split.schemas, { mode: 0o600 })
+      await fs.promises.writeFile(restList, split.rest, { mode: 0o600 })
+      await restore(schemaList, schemaSql)
+      await restore(restList, restSql)
+      await fs.promises.rename(schemaSql, script)
+      await fs.promises.appendFile(script, customerManagedSql(customerCanonical))
+      await fs.promises.appendFile(script, await fs.promises.readFile(restSql, 'utf8'))
+    } else {
+      await fs.promises.writeFile(restList, rest, { mode: 0o600 })
+      await restore(restList, restSql)
+      await fs.promises.rename(restSql, script)
+    }
+    await fs.promises.writeFile(policyList, policies, { mode: 0o600 })
     await restore(policyList, policySql)
-    await fs.promises.rename(restSql, script)
     await fs.promises.appendFile(script, dropPoliciesSql(schemas))
     const restored = mapPolicyRoles(await fs.promises.readFile(policySql, 'utf8'), app.from, app.to)
     await fs.promises.appendFile(script, restored.sql)
@@ -881,7 +923,7 @@ async function replay(run: Run, ctx: MoveContext, file: string): Promise<void> {
   // made TO CURRENT_USER names in this database from now on.
   const px = databaseClient(ctx.region, database, projectId)
   const [{ app }] = await px.$queryRawUnsafe<Array<{ app: string }>>(`SELECT current_user::text AS app`)
-  const { script, made, mapped } = await replayScript(file, ctx.schemas, { from: ctx.sourceApp, to: app })
+  const { script, made, mapped } = await replayScript(file, ctx.schemas, { from: ctx.sourceApp, to: app }, ctx.customerManaged ? ctx.canonical : null)
   if (mapped > 0) log(run, 'replay', `${mapped} policy(ies) for the application name its role here, ${app}, not ${ctx.sourceApp}`)
   try {
     await execFileAsync('psql', [...write.args, '-X', '-q', '--single-transaction', '-v', 'ON_ERROR_STOP=1', '--file', script], {
@@ -898,6 +940,9 @@ async function replay(run: Run, ctx: MoveContext, file: string): Promise<void> {
   ).map((r) => r.name)
   const missing = ctx.schemas.filter((schema) => !present.includes(schema))
   if (missing.length > 0) throw new StepFailure('replay', `the replay left out ${missing.join(', ')}`)
+  if (ctx.customerManaged && !(await customerManagedThere(px, ctx.canonical))) {
+    throw new StepFailure('replay', "its database was not told that the project's migrations write its access rules")
+  }
 
   // Served there as here: the canonical schema registered itself as the replay
   // created it (the registry's event trigger); each branch PostgREST served
@@ -947,17 +992,23 @@ async function replay(run: Run, ctx: MoveContext, file: string): Promise<void> {
   // replay made each table, the registration of each branch, the realtime
   // functions): PUBLIC's and the API roles' privileges exactly as the source's
   // (tenancy-migration-rules.ts privilegeDifferences has why), in one transaction.
+  // Columns after their tables, read again: a table's REVOKE takes its columns' grants too.
   const source = await carriedPrivileges(regionRawClient(ctx.region, projectId), ctx.schemas)
-  const target = await carriedPrivileges(px, ctx.schemas)
-  const statements: string[] = []
-  for (const [key, held] of source) {
-    const there = target.get(key)
-    if (there && privilegeDifferences(new Map([[key, held]]), new Map([[key, there]])).length > 0) statements.push(...privilegeStatements(held))
+  let reconciled = 0
+  for (const columns of [false, true]) {
+    const target = await carriedPrivileges(px, ctx.schemas)
+    const statements: string[] = []
+    for (const [key, held] of source) {
+      if ((held.kind === 'column') !== columns) continue
+      const there = target.get(key)
+      if (there && privilegeDifferences(new Map([[key, held]]), new Map([[key, there]])).length > 0) statements.push(...privilegeStatements(held))
+    }
+    if (statements.length > 0) {
+      await px.$transaction(statements.map((sql) => px.$executeRawUnsafe(sql)))
+    }
+    reconciled += statements.length
   }
-  if (statements.length > 0) {
-    await px.$transaction(statements.map((sql) => px.$executeRawUnsafe(sql)))
-  }
-  log(run, 'replay', `privileges: ${statements.length === 0 ? 'already as the source held them' : `${statements.length} statement(s) made them the source's`}`)
+  log(run, 'replay', `privileges: ${reconciled === 0 ? 'already as the source held them' : `${reconciled} statement(s) made them the source's`}`)
 
   log(
     run,
@@ -989,12 +1040,13 @@ interface RelationRow {
 }
 
 /**
- * PUBLIC's and the API roles' privileges on every relation and routine in
- * `schemas`, where `db` reaches, keyed `<kind> <identity>` (tenancy-migration-rules.ts
- * privilegeDifferences has why). A NULL ACL is the object's default, as PostgreSQL applies it.
+ * PUBLIC's and the API roles' privileges on every schema, relation, column and
+ * routine in `schemas`, where `db` reaches, keyed `<kind> <identity>[.<column>]`
+ * (tenancy-migration-rules.ts privilegeDifferences has why). A NULL ACL is the
+ * object's default, as PostgreSQL applies it; a column's is none of its own.
  */
 async function carriedPrivileges(db: WorkspaceRawClient, schemas: string[]): Promise<Map<string, ObjectPrivileges>> {
-  type Row = { kind: 'table' | 'sequence' | 'routine'; identity: string; grantee: string | null; privilege: string | null }
+  type Row = { kind: ObjectPrivileges['kind']; identity: string; col: string | null; grantee: string | null; privilege: string | null }
   // With only pg_catalog on the search path, a routine's signature names every schema it uses, so the same routine
   // reads the same in both databases whatever path each connection was given.
   const rows = await db.$transaction(async (tx) => {
@@ -1002,16 +1054,25 @@ async function carriedPrivileges(db: WorkspaceRawClient, schemas: string[]): Pro
     return tx.$queryRaw<Row[]>`
     WITH objects AS (
       SELECT CASE WHEN c.relkind = 'S' THEN 'sequence' ELSE 'table' END AS kind,
-             format('%I.%I', n.nspname, c.relname) AS identity,
+             format('%I.%I', n.nspname, c.relname) AS identity, NULL::text AS col,
              coalesce(c.relacl, CASE WHEN c.relkind = 'S' THEN acldefault('s', c.relowner) ELSE acldefault('r', c.relowner) END) AS acl
         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
        WHERE n.nspname = ANY(${schemas}::text[]) AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
       UNION ALL
-      SELECT 'routine', p.oid::regprocedure::text, coalesce(p.proacl, acldefault('f', p.proowner))
+      SELECT 'routine', p.oid::regprocedure::text, NULL, coalesce(p.proacl, acldefault('f', p.proowner))
         FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
        WHERE n.nspname = ANY(${schemas}::text[])
+      UNION ALL
+      SELECT 'schema', format('%I', n.nspname), NULL, coalesce(n.nspacl, acldefault('n', n.nspowner))
+        FROM pg_namespace n
+       WHERE n.nspname = ANY(${schemas}::text[])
+      UNION ALL
+      SELECT 'column', format('%I.%I', n.nspname, c.relname), format('%I', a.attname), a.attacl
+        FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = ANY(${schemas}::text[]) AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+         AND a.attnum > 0 AND NOT a.attisdropped
     )
-    SELECT o.kind, o.identity,
+    SELECT o.kind, o.identity, o.col,
            CASE WHEN g.grantee = 0 THEN 'PUBLIC' ELSE r.rolname::text END AS grantee,
            g.privilege_type::text AS privilege
       FROM objects o
@@ -1021,13 +1082,28 @@ async function carriedPrivileges(db: WorkspaceRawClient, schemas: string[]): Pro
   const out = new Map<string, ObjectPrivileges>()
   const carried = new Set<string>(CARRIED_GRANTEES)
   for (const row of rows) {
-    const key = `${row.kind} ${row.identity}`
-    const entry = out.get(key) ?? { kind: row.kind, identity: row.identity, grants: [] }
+    const key = `${row.kind} ${row.identity}${row.col ? `.${row.col}` : ''}`
+    const entry = out.get(key) ?? { kind: row.kind, identity: row.identity, ...(row.col ? { column: row.col } : {}), grants: [] }
     if (row.grantee && row.privilege && carried.has(row.grantee)) entry.grants.push(`${row.grantee} ${row.privilege}`)
     out.set(key, entry)
   }
   for (const entry of out.values()) entry.grants = [...new Set(entry.grants)].sort()
   return out
+}
+
+/**
+ * Whether the database `db` reaches takes `canonical` for customer-managed
+ * (backenly_pgrst_is_customer_managed). False where the helper is missing: such
+ * a database cannot have been told, and the replay's own call would have failed.
+ */
+async function customerManagedThere(db: WorkspaceRawClient, canonical: string): Promise<boolean> {
+  // Two statements: a call to a function that does not exist fails as the query is parsed, whatever guards it.
+  const [helper] = await db.$queryRaw<Array<{ present: boolean }>>`
+    SELECT to_regprocedure('public.backenly_pgrst_is_customer_managed(text)') IS NOT NULL AS present`
+  if (!helper?.present) return false
+  const [row] = await db.$queryRaw<Array<{ customer: boolean | null }>>`
+    SELECT public.backenly_pgrst_is_customer_managed(${canonical}) AS customer`
+  return row?.customer === true
 }
 
 /** The tables of `schema` the service role may read, where `db` reaches. */
@@ -1159,7 +1235,7 @@ async function verify(run: Run, ctx: MoveContext, sharedLock: PoolClient, pxLock
   for (const schema of ctx.schemas.filter((s) => there.includes(s))) {
     const before = withPolicyRoles(await readCatalogOn(sharedLock, schema), ctx.sourceApp, app)
     const after = await readCatalogOn(pxLock, schema)
-    catalogProblems.push(...catalogDifferences(before, after).map((d) => `${schema}: ${d}`))
+    catalogProblems.push(...catalogDifferences(before, after, { dataPlane: ctx.customerManaged }).map((d) => `${schema}: ${d}`))
 
     const sourceRelations = await relations(shared, schema)
     const targetRelations = await relations(px, schema)
@@ -1269,6 +1345,38 @@ async function verify(run: Run, ctx: MoveContext, sharedLock: PoolClient, pxLock
     if (!refused?.refused) loginProblems.push(`${rw.roleName} could change the schema there`)
   }
   check('logins', loginProblems, `${expected.length} login(s) on the data instance, stopped until the resume, schema changes refused`)
+
+  // Who writes its access rules, as when the move began, and its database told
+  // so: the project's mode is read again (a change during the move stops it),
+  // and for a customer-managed project no default privilege there hands the API
+  // roles a table the application makes later.
+  const modeProblems: string[] = []
+  let modeNow: boolean | null = null
+  try {
+    modeNow = (await getSecurityMode(projectId)) === 'customer'
+  } catch (err) {
+    modeProblems.push(`the project's security mode could not be read again: ${message(err)}`)
+  }
+  if (modeNow !== null && modeNow !== ctx.customerManaged) modeProblems.push("the project's security mode changed during the move")
+  const toldThere = await customerManagedThere(px, ctx.canonical)
+  if (toldThere !== ctx.customerManaged) {
+    modeProblems.push(ctx.customerManaged ? 'its database does not know its migrations write its access rules' : 'its database takes it for customer-managed')
+  }
+  if (ctx.customerManaged) {
+    const granting = await px.$queryRaw<Array<{ schema: string; grantee: string }>>`
+      SELECT DISTINCT n.nspname::text AS schema, r.rolname::text AS grantee
+        FROM pg_default_acl d
+        JOIN pg_namespace n ON n.oid = d.defaclnamespace
+        CROSS JOIN LATERAL aclexplode(d.defaclacl) g
+        JOIN pg_roles r ON r.oid = g.grantee
+       WHERE n.nspname = ANY(${ctx.schemas}::text[]) AND r.rolname IN ('anon', 'authenticated', 'service_role')`
+    for (const g of granting) modeProblems.push(`${g.schema}: a default privilege there grants ${g.grantee} every new table`)
+  }
+  check(
+    'security_mode',
+    modeProblems,
+    ctx.customerManaged ? "its migrations write its access rules, and its database knows it: nothing granted by default" : 'managed by Backenly, as before',
+  )
 
   // PUBLIC's and the API roles' privileges, exactly as they were.
   const privilegesThen = await carriedPrivileges(shared, ctx.schemas)

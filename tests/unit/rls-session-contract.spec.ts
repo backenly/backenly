@@ -11,6 +11,7 @@
  */
 
 import {
+  endUserSqlClaims,
   jwtClaimsJson,
   claimRoleFor,
   rlsSessionSql,
@@ -96,5 +97,27 @@ describe('session SQL — BOTH dialects, or a migrated project breaks silently',
     expect(rlsSessionSql(5)).toMatch(/\$5\b/)
     expect(rlsSessionSql(5)).toMatch(/\$8\b/)
     expect(rlsSessionSql(5)).not.toMatch(/\$1\b/)
+  })
+})
+
+describe("a verified token's claims for SQL", () => {
+  const session = { session_id: '7b0c6a7e-6f43-4a53-9a43-1f3e0b9d2c11', amr: [{ method: 'password' as const, timestamp: 1_700_000_000 }], aal: 'aal1' as const, auth_time: 1_700_000_000 }
+
+  it("take the address, the checked session and the token's times, and nothing else of the token", () => {
+    const payload = { userId: 'u1', email: 'u@example.test', iat: 10, exp: 20, role: 'admin', session_id: 'from the token', extra: 'x' }
+    expect(endUserSqlClaims(payload, { ...session, sub: 'u1' } as any)).toEqual({ email: 'u@example.test', session, iat: 10, exp: 20 })
+  })
+
+  it('are empty for a token from before sessions, and ignore values of the wrong type', () => {
+    expect(endUserSqlClaims({ email: 42, iat: '10', exp: null } as any, null)).toEqual({ email: null, session: null, iat: null, exp: null })
+  })
+
+  it('reach the claims a query runs with, for a signed-in user only', () => {
+    const extra = endUserSqlClaims({ email: 'u@example.test', iat: 10, exp: 20 }, session)
+    expect(JSON.parse(rlsSessionParams({ userId: 'u1', userRole: 'user', ...extra })[3])).toEqual({
+      role: 'authenticated', sub: 'u1', user_role: 'user', email: 'u@example.test', ...session, iat: 10, exp: 20,
+    })
+    expect(JSON.parse(rlsSessionParams({ isServiceRole: true, ...extra })[3])).toEqual({ role: 'service_role' })
+    expect(JSON.parse(rlsSessionParams({ userId: '', ...extra })[3])).toEqual({ role: 'anon' })
   })
 })

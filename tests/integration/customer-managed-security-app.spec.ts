@@ -280,6 +280,34 @@ describe('a mode the application does not know', () => {
   })
 })
 
+describe('a mode that cannot be read', () => {
+  // Read as customer-managed, the auto-RLS path used to leave a new table
+  // alone, while a managed project's database had granted the API roles on it:
+  // a table the publishable key could read. It is closed instead.
+  it('closes a new table with row-level security and no policy, opening nothing and writing no rule', async () => {
+    const blip = await project('unreadable-mode', 'managed')
+    try {
+      await ddl(`CREATE TABLE "${blip.schema}".notes (id serial PRIMARY KEY, body text)`)
+      // The one read that fails is the mode's (a platform-database blip); the table and its schema are real.
+      jest.spyOn(prisma.project, 'findUnique').mockRejectedValueOnce(new Error('connection terminated unexpectedly'))
+      const outcome = await autoApplyRlsIfNeeded(blip.id, 'notes', [], {}, { closeWhenUndecidable: true })
+      expect(outcome).toMatchObject({ applied: true, closedByDefault: true, template: null })
+      expect(outcome.notice).toMatch(/could not be read/)
+      const [rls] = await prisma.$queryRawUnsafe<Array<{ enabled: boolean }>>(
+        `SELECT relrowsecurity AS enabled FROM pg_class WHERE oid = to_regclass($1)`,
+        `"${blip.schema}".notes`,
+      )
+      expect(rls.enabled).toBe(true)
+      expect(await policiesOn(blip.schema, 'notes')).toEqual([])
+    } finally {
+      jest.restoreAllMocks()
+      await ddl(`DROP SCHEMA IF EXISTS "${blip.schema}" CASCADE`).catch(() => {})
+      await prisma.workspace.deleteMany({ where: { projectId: blip.id } }).catch(() => {})
+      await prisma.project.deleteMany({ where: { id: blip.id } }).catch(() => {})
+    }
+  })
+})
+
 // ── The setting itself, on a project with a database of its own ─────────────
 
 describe('choosing who manages a project\'s security', () => {

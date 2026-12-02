@@ -1111,7 +1111,12 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
       requireEmailVerification: { type: 'boolean', description: 'Refuse sign-in until the address is verified.' },
       magicLinksEnabled: { type: 'boolean', description: 'Offer passwordless sign-in by emailed link. Off until turned on, and turning it on needs appUrl: the link signs the user in by sending them to the app there.' },
       allowSignUps: { type: 'boolean', description: 'Whether anyone may create an account. Off, sign-up is refused and only the app\'s server creates accounts, with a service-role key on /auth/admin/users. On by default.' },
-      sessionLifetimeDays: { type: 'integer', description: 'Days a session lives from its sign-in before the user must sign in again, 1 to 365. Default 30.' },
+      // The range is in the words and checked by the save, not in the schema: an
+      // MCP tool copies the schema, and every byte of it is in each tools/list.
+      sessionLifetimeDays: {
+        type: 'integer',
+        description: 'Days a session lasts however often it is refreshed, 1 to 365; 0 takes the limit away. Applies to sessions started from then on. With none set a session has no limit, or 30 days on a project whose migrations manage its security.',
+      },
     },
     []),
   fn('fix_backend',

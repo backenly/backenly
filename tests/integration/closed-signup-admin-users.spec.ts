@@ -202,7 +202,7 @@ afterAll(async () => {
 
 describe('a project that never chose', () => {
   it('is open: sign-up works on both runtimes, as it always did', async () => {
-    expect(await getAuthEmailPolicy(projectId)).toMatchObject({ allowSignUps: true, sessionLifetimeDays: 30 })
+    expect(await getAuthEmailPolicy(projectId)).toMatchObject({ allowSignUps: true, sessionLifetimeDays: null })
     expect((await runtimeSignUp(address('open-runtime'))).status).toBe(201)
     expect((await nextSignUp(address('open-next'))).status).toBe(201)
   }, 60_000)
@@ -518,6 +518,6 @@ describe('the session lifetime setting', () => {
       session_id,
     )
     expect(Number(row.days)).toBeCloseTo(7, 1)
-    expect(await saveAuthEmailPolicy(projectId, { sessionLifetimeDays: 30 })).toMatchObject({ ok: true })
+    expect(await saveAuthEmailPolicy(projectId, { sessionLifetimeDays: null })).toMatchObject({ ok: true, policy: { sessionLifetimeDays: null } })
   }, 60_000)
 })

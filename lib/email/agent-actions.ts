@@ -85,7 +85,9 @@ function policyLine(policy: AuthEmailPolicyView): string {
     (policy.allowSignUps
       ? 'anyone may sign up; '
       : 'sign-up is closed, so only the app\'s server creates accounts (service-role key, /auth/admin/users); ') +
-    `a session lasts ${policy.sessionLifetimeDays} day${policy.sessionLifetimeDays === 1 ? '' : 's'} from its sign-in.`
+    (policy.sessionLifetimeDays !== null
+      ? `a session lasts ${policy.sessionLifetimeDays} day(s) however often it is refreshed.`
+      : "no session lifetime is set (none, or 30 days when the project's migrations manage its security).")
   )
 }
 
@@ -122,7 +124,9 @@ export async function setEmailPolicy(
   const denied = await refused(actor, 'write')
   if (denied) return denied
   const fields = ['appName', 'appUrl', 'requireEmailVerification', 'magicLinksEnabled', 'allowSignUps', 'sessionLifetimeDays'] as const
-  const input = Object.fromEntries(fields.filter((k) => args[k] !== undefined).map((k) => [k, args[k]]))
+  const input: Record<string, unknown> = Object.fromEntries(fields.filter((k) => args[k] !== undefined).map((k) => [k, args[k]]))
+  // 0 takes the limit away: a tool argument cannot be null in every client.
+  if (input.sessionLifetimeDays === 0) input.sessionLifetimeDays = null
   if (Object.keys(input).length === 0) {
     return {
       ok: false,
