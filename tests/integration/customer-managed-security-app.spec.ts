@@ -170,7 +170,9 @@ describe('row-level security on a customer-managed project', () => {
   })
 
   it('is refused through remove_permission, which says so instead of failing', async () => {
-    const r = await run(customer, 'REMOVE_PERMISSION', { tableName: 'posts' })
+    // Confirmed, as a person's approval sends it: the refusal is about the
+    // project, not a missing confirmation.
+    const r = await run(customer, 'REMOVE_PERMISSION', { tableName: 'posts', confirmed: true })
     expect(r.success).toBe(false)
     expect((r as any).code).toBe('CUSTOMER_MANAGED_SECURITY')
     expect(r.message).toMatch(REFUSED)
@@ -319,7 +321,12 @@ describe('choosing who manages a project\'s security', () => {
       ...(body ? { body: JSON.stringify(body) } : {}),
     })
 
+  // A project's own database is opened on the region's data instance, which
+  // here is the test server (as tests/integration/project-database-resolution.spec.ts sets it).
+  const originalDataUrl = process.env.DATA_DATABASE_URL
+
   beforeAll(async () => {
+    process.env.DATA_DATABASE_URL = withDb('postgres')
     for (const db of [withHelpers, withoutHelpers]) await on('postgres', `CREATE DATABASE ${db}`)
     await on('postgres', `ALTER DATABASE ${withHelpers} SET backenly.app_role = '${decodeURIComponent(new URL(ADMIN_URL).username)}'`)
     for (const file of ['postgrest-schema-registry.sql', 'postgrest-ddl-sync.sql']) {
@@ -341,6 +348,8 @@ describe('choosing who manages a project\'s security', () => {
     await on(withHelpers, `DROP OWNED BY ${authenticator} CASCADE`).catch(() => {})
     for (const db of [withHelpers, withoutHelpers]) await on('postgres', `DROP DATABASE IF EXISTS ${db} WITH (FORCE)`).catch(() => {})
     await on('postgres', `DROP ROLE IF EXISTS ${authenticator}`).catch(() => {})
+    if (originalDataUrl === undefined) delete process.env.DATA_DATABASE_URL
+    else process.env.DATA_DATABASE_URL = originalDataUrl
   }, 120_000)
 
   it('writes the project row and its database, and records who changed it', async () => {
