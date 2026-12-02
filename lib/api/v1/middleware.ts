@@ -505,8 +505,10 @@ export async function v1ApiMiddleware(
           // Token invalid or signed with wrong key — payload stays null
         }
       }
-      // Accept only project-scoped tokens issued for THIS project
-      if (payload?.projectId === projectId && payload.userId) {
+      // Accept only project-scoped sessions issued for THIS project: never a
+      // realtime ticket or other typed token, which only the door it was
+      // minted for redeems (lib/realtime/sse-ticket.ts).
+      if (payload?.projectId === projectId && payload.userId && payload.typ === undefined) {
         // The blacklist and the users table are in the project's database, in
         // its region. Resolved before the fail-open checks below, which accept
         // a token whose status cannot be read: for a region this process cannot

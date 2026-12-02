@@ -63,7 +63,7 @@ import { approvalIcon, ARCHITECTURE_ICON, FIX_ICON, REMOVES } from '@/components
 // ── Shapes ────────────────────────────────────────────────────────────────────
 
 /** The parts of a /health answer this page reads. */
-interface HealthData {
+export interface HealthData {
   /** The self-healing loop's last pass (per minute). Null: it has not run here. */
   lastReconciledAt: string | null
   /** Uncapped: open + held findings. */
@@ -356,6 +356,129 @@ function NeedsLookSection({ projectId, blocked }: { projectId: string; blocked: 
 
 // ── Self-healing ──────────────────────────────────────────────────────────────
 
+/**
+ * What the loop shows for a /health and /autonomy answer: the mode, the facts
+ * beside it, the four stages with the number each owning page shows, and the
+ * ring's state. Overview's Self-healing section draws it, and so does the
+ * first build's loop once something is live (WorkspaceSetup.tsx), so the two
+ * never disagree. `firstCheck` is the words for a loop that has not passed yet.
+ */
+export interface LoopView {
+  mode: string
+  facts: ReactNode[]
+  stages: LoopStage[]
+  markState: LoopMarkState
+  last: string | null
+  /** Draw the minute's trace: not off, not stale, and it has run. */
+  animate: boolean
+}
+
+export function loopView(
+  health: HealthData,
+  autonomy: ReturnType<typeof useAutonomyStatus>['status'],
+  now: number | null,
+  firstCheck: ReactNode = <span key="first" className="text-zinc-300">First check running</span>,
+): LoopView {
+  const level = autonomy?.level ?? null
+  const execution = autonomy?.executionMode ?? null
+  const off = level === 'OFF'
+  // The dial says what the owner chose; executionMode says whether this deployment applies anything at all.
+  const watchingOnly = !off && execution !== null && !execution.repairsAreApplied
+  const mode = off ? 'Off' : watchingOnly ? 'Watching only' : level ? levelLabel(level) : 'Self-healing'
+  const last = health.lastReconciledAt
+  const lastMs = last ? Date.parse(last) : NaN
+  const stale = now !== null && Number.isFinite(lastMs) && now - lastMs >= LOOP_STALE_MS
+  const sensors = health.sensors ?? null
+  const blind = sensors?.errored.length ?? 0
+  const found = Math.max(0, health.actionableTotal ?? 0)
+  const fixes = autonomy ? autonomy.autonomousFixes : null
+  const rechecked = autonomy && autonomy.verifiedRate !== null && fixes !== null ? Math.round(autonomy.verifiedRate * fixes) : null
+
+  const facts: ReactNode[] = []
+  if (off) facts.push('Records issues, changes nothing')
+  else if (watchingOnly) facts.push('This deployment doesn’t apply repairs')
+  if (!last) {
+    facts.push(firstCheck)
+  } else if (stale) {
+    facts.push(
+      <span key="stale" className="font-medium text-zinc-50">
+        <Time iso={last} prefix="Last check" />
+      </span>,
+    )
+  } else {
+    facts.push(<Time key="checked" iso={last} prefix="Checked" />)
+  }
+  if (blind > 0) {
+    facts.push(
+      <span key="blind" className="font-medium text-zinc-50">
+        {blind} {blind === 1 ? 'check' : 'checks'} could not run
+      </span>,
+    )
+  }
+  if (!off && autonomy?.lastFixAt) facts.push(<Time key="fix" iso={autonomy.lastFixAt} prefix="Last fix" />)
+
+  // The loop's four stages, each with the number its owning page shows.
+  const stages: LoopStage[] = [
+    {
+      key: 'check',
+      label: 'Check',
+      value: !last ? 'Starting' : sensors ? (blind > 0 ? `${sensors.ran - blind} of ${sensors.ran} ran` : `${sensors.ran} checks`) : 'Every minute',
+      attention: blind > 0,
+    },
+    { key: 'find', label: 'Find', value: last ? `${found} open` : '—', attention: found > 0 },
+    {
+      key: 'fix',
+      label: 'Fix',
+      value: off ? 'Off' : watchingOnly ? 'Not applied here' : fixes === null ? '—' : `${fixes} in 30 days`,
+      dim: off || watchingOnly,
+    },
+    {
+      key: 'recheck',
+      label: 'Re-check',
+      value: off || watchingOnly ? '—' : fixes === null ? '—' : fixes === 0 ? 'None yet' : `${rechecked ?? 0} of ${fixes}`,
+      dim: off || watchingOnly,
+    },
+  ]
+  const markState: LoopMarkState = off ? 'off' : !last || stale ? 'still' : 'running'
+  return { mode, facts, stages, markState, last, animate: !off && !stale && !!last }
+}
+
+/**
+ * The loop panel's head: the ring, the mode and its facts (Overview's anatomy,
+ * also the first build's). `factsClassName` groups the facts in a box of their
+ * own, e.g. on a line of their own in a narrow column, so the head keeps its
+ * height when the words change; without it the head is Overview's, unchanged.
+ */
+export function LoopHead({
+  mark,
+  lastPassAt,
+  mode,
+  facts,
+  factsClassName,
+}: {
+  mark: LoopMarkState
+  lastPassAt: string | null
+  mode: ReactNode
+  facts: ReactNode[]
+  factsClassName?: string
+}) {
+  const list = facts.map((f, i) => (
+    <span key={i} className="text-[12.5px] leading-[18px] tabular-nums text-faint">
+      {f}
+    </span>
+  ))
+  return (
+    <div className="flex flex-wrap items-center gap-x-[16px] gap-y-[4px] px-[20px] pt-[14px]">
+      <span className="inline-flex items-center gap-[8px] text-[13.5px] font-medium leading-[21px] text-white">
+        {/* Violet marks what Backenly itself does: the loop's ring, filling toward its next pass. */}
+        <LoopMark lastPassAt={lastPassAt} state={mark} />
+        {mode}
+      </span>
+      {factsClassName ? <span className={`flex min-w-0 flex-wrap items-center gap-x-[16px] gap-y-[4px] ${factsClassName}`}>{list}</span> : list}
+    </div>
+  )
+}
+
 function SelfHealingSection({
   projectId,
   health,
@@ -379,83 +502,13 @@ function SelfHealingSection({
   } else if (!health || (autonomyLoading && !autonomy)) {
     body = <RowSkeleton rows={2} lead="none" />
   } else {
-    const level = autonomy?.level ?? null
-    const execution = autonomy?.executionMode ?? null
-    const off = level === 'OFF'
-    // The dial says what the owner chose; executionMode says whether this deployment applies anything at all.
-    const watchingOnly = !off && execution !== null && !execution.repairsAreApplied
-    const mode = off ? 'Off' : watchingOnly ? 'Watching only' : level ? levelLabel(level) : 'Self-healing'
-    const last = health.lastReconciledAt
-    const lastMs = last ? Date.parse(last) : NaN
-    const stale = now !== null && Number.isFinite(lastMs) && now - lastMs >= LOOP_STALE_MS
-    const sensors = health.sensors ?? null
-    const blind = sensors?.errored.length ?? 0
-    const found = Math.max(0, health.actionableTotal ?? 0)
-    const fixes = autonomy ? autonomy.autonomousFixes : null
-    const rechecked = autonomy && autonomy.verifiedRate !== null && fixes !== null ? Math.round(autonomy.verifiedRate * fixes) : null
-
-    const facts: ReactNode[] = []
-    if (off) facts.push('Records issues, changes nothing')
-    else if (watchingOnly) facts.push('This deployment doesn’t apply repairs')
-    if (!last) {
-      facts.push(<span key="first" className="text-zinc-300">First check running</span>)
-    } else if (stale) {
-      facts.push(
-        <span key="stale" className="font-medium text-zinc-50">
-          <Time iso={last} prefix="Last check" />
-        </span>,
-      )
-    } else {
-      facts.push(<Time key="checked" iso={last} prefix="Checked" />)
-    }
-    if (blind > 0) {
-      facts.push(
-        <span key="blind" className="font-medium text-zinc-50">
-          {blind} {blind === 1 ? 'check' : 'checks'} could not run
-        </span>,
-      )
-    }
-    if (!off && autonomy?.lastFixAt) facts.push(<Time key="fix" iso={autonomy.lastFixAt} prefix="Last fix" />)
-
-    // The loop's four stages, each with the number its owning page shows.
-    const stages: LoopStage[] = [
-      {
-        key: 'check',
-        label: 'Check',
-        value: !last ? 'Starting' : sensors ? (blind > 0 ? `${sensors.ran - blind} of ${sensors.ran} ran` : `${sensors.ran} checks`) : 'Every minute',
-        attention: blind > 0,
-      },
-      { key: 'find', label: 'Find', value: last ? `${found} open` : '—', attention: found > 0 },
-      {
-        key: 'fix',
-        label: 'Fix',
-        value: off ? 'Off' : watchingOnly ? 'Not applied here' : fixes === null ? '—' : `${fixes} in 30 days`,
-        dim: off || watchingOnly,
-      },
-      {
-        key: 'recheck',
-        label: 'Re-check',
-        value: off || watchingOnly ? '—' : fixes === null ? '—' : fixes === 0 ? 'None yet' : `${rechecked ?? 0} of ${fixes}`,
-        dim: off || watchingOnly,
-      },
-    ]
-    const markState: LoopMarkState = off ? 'off' : !last || stale ? 'still' : 'running'
+    const v = loopView(health, autonomy, now)
     body = (
       <div>
-        <div className="flex flex-wrap items-center gap-x-[16px] gap-y-[4px] px-[20px] pt-[14px]">
-          <span className="inline-flex items-center gap-[8px] text-[13.5px] font-medium leading-[21px] text-white">
-            {/* Violet marks what Backenly itself does: the loop's ring, filling toward its next pass. */}
-            <LoopMark lastPassAt={last} state={markState} />
-            {mode}
-          </span>
-          {facts.map((f, i) => (
-            <span key={i} className="text-[12.5px] leading-[18px] tabular-nums text-faint">
-              {f}
-            </span>
-          ))}
-        </div>
+        <LoopHead mark={v.markState} lastPassAt={v.last} mode={v.mode} facts={v.facts} />
         <div className="px-[20px] pb-[16px] pt-[22px]">
-          <SelfHealingLoop stages={stages} lastPassAt={last} animate={!off && !stale && !!last} />
+          {/* passKey: a pass the first build already drew on this page is not drawn again here. */}
+          <SelfHealingLoop stages={v.stages} lastPassAt={v.last} animate={v.animate} passKey={projectId} />
         </div>
       </div>
     )
@@ -472,9 +525,34 @@ function SelfHealingSection({
 /** While a finding is open the loop is about to act: re-read this often, then stop. */
 const OPEN_FINDING_POLL_MS = 10_000
 
-export function WorkspaceHome({ projectId, blocked = [] }: { projectId: string; blocked?: BlockedItem[] }) {
+export function WorkspaceHome({
+  projectId,
+  blocked = [],
+  selfHealing = true,
+  handoff = null,
+}: {
+  projectId: string
+  blocked?: BlockedItem[]
+  /**
+   * Draw the Self-healing section. Off while the first build is still on the
+   * page: its own loop is this one, shown once (onboarding R9, 2026-12-02).
+   */
+  selfHealing?: boolean
+  /**
+   * The first build's last /health answer, handed over at Done, so the loop
+   * this section takes over from shows the same values (never an older read).
+   */
+  handoff?: HealthData | null
+}) {
   const { status: autonomy, loading: autonomyLoading, error: autonomyError, refresh: refreshAutonomy } = useAutonomyStatus(projectId)
   const [health, setHealth] = useState<HealthData | null>(null)
+  const [taken, setTaken] = useState<HealthData | null>(null)
+  if (handoff && handoff !== taken) {
+    setTaken(handoff)
+    const mine = health?.lastReconciledAt ? Date.parse(health.lastReconciledAt) : NaN
+    const theirs = handoff.lastReconciledAt ? Date.parse(handoff.lastReconciledAt) : NaN
+    if (!health || (Number.isFinite(theirs) && !(mine >= theirs))) setHealth(handoff)
+  }
   const [healthError, setHealthError] = useState(false)
   const [refreshSignal, setRefreshSignal] = useState(0)
 
@@ -524,17 +602,19 @@ export function WorkspaceHome({ projectId, blocked = [] }: { projectId: string; 
     <div className="space-y-[36px]">
       <WaitingSection projectId={projectId} pending={autonomy?.pendingApprovals ?? (autonomyLoading ? null : [])} autonomyError={autonomyError} />
       <NeedsLookSection projectId={projectId} blocked={blocked} />
-      <SelfHealingSection
-        projectId={projectId}
-        health={health}
-        healthError={healthError}
-        autonomy={autonomy}
-        autonomyLoading={autonomyLoading}
-        onRetry={() => {
-          void loadHealth(true)
-          void refreshAutonomy()
-        }}
-      />
+      {selfHealing && (
+        <SelfHealingSection
+          projectId={projectId}
+          health={health}
+          healthError={healthError}
+          autonomy={autonomy}
+          autonomyLoading={autonomyLoading}
+          onRetry={() => {
+            void loadHealth(true)
+            void refreshAutonomy()
+          }}
+        />
+      )}
       <Section id="overview-traffic" title="Last 24 hours" aside={<SideLink href={`/app/projects/${projectId}/monitoring`}>Monitoring</SideLink>}>
         <ObservabilityStrip projectId={projectId} refreshSignal={refreshSignal} />
       </Section>

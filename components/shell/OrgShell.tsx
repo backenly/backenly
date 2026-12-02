@@ -12,7 +12,7 @@
 
 import { type ReactNode } from 'react'
 import { usePathname } from 'next/navigation'
-import { BookOpen, FolderKanban, Gauge, Users, CreditCard, LifeBuoy, Settings } from 'lucide-react'
+import { BookOpen, Compass, FolderKanban, Gauge, Users, CreditCard, LifeBuoy, Settings } from 'lucide-react'
 import { CLOUD_CONTROL_PLANE } from '@cloud/control-plane'
 import { useOrgHrefs } from '@cloud/org-routing'
 import {
@@ -72,6 +72,9 @@ const NAV = [
  * Cases belong to the person, not an organization, so its href is static.
  * The docs are public on Backenly Cloud; a self-hosted build serves no /docs
  * (middleware sends marketing paths to /app), so it links to backenly.com's.
+ * Introduction (onboarding, 2026-12-02) opens the introduction again on this
+ * organization's Projects page (`?intro=welcome`); it is Cloud's, since what it
+ * says (regions, the Free plan) is Cloud's.
  */
 const HELP = [
   ...(CLOUD_CONTROL_PLANE
@@ -142,6 +145,9 @@ export function OrgShell({ children }: { children: ReactNode }) {
             external={item.external}
           />
         ))}
+        {CLOUD_CONTROL_PLANE && (
+          <NavItem href={`${orgHrefs.projects}?intro=welcome`} icon={Compass} label="Introduction" active={false} />
+        )}
       </NavGroup>
     </SidebarNav>
   )

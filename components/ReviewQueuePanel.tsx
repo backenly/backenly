@@ -88,8 +88,11 @@ interface TrustReportShape {
 /**
  * A destructive operation an MCP-connected coding agent asked for. Parked
  * here for the human's call; the agent polls check_approval for the outcome.
+ * Exported with its card (AgentRequestRow) and its decision
+ * (postAgentDecision) for Overview's first build, which shows the agent's
+ * merge request as this same card.
  */
-interface AgentApproval {
+export interface AgentApproval {
   id: string
   status: string
   tool: string
@@ -125,7 +128,7 @@ interface AgentApproval {
 }
 
 /** Per-row state while a decision is made. */
-type RowState =
+export type RowState =
   | { phase: 'idle' }
   | { phase: 'applying' }
   | { phase: 'dismissing' }
@@ -136,7 +139,7 @@ type RowState =
  * its buttons and the server's own words under the title, until the page is
  * left: the result is read where the question was asked.
  */
-interface Settled {
+export interface Settled {
   /** "Ran", "Restored", "Rejected", "Fixed". */
   word: string
   /** The server's account of what happened, when it gave one. */
@@ -210,13 +213,89 @@ function diagnosisOf(p: PendingApproval): FindingDiagnosis | null {
 }
 
 /** A server result written for agents ("✅ Column `x` dropped…"), without the emoji; backticks stay for TextWithCode. */
-function resultWords(s: string | null | undefined): string | undefined {
+export function resultWords(s: string | null | undefined): string | undefined {
   if (!s) return undefined
   const t = s
     .replace(/[☀-➿⬀-⯿️]|\uD83C[\uDC00-\uDFFF]|\uD83D[\uDC00-\uDFFF]|\uD83E[\uDC00-\uDEFF]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
   return t || undefined
+}
+
+/** What deciding an agent's request came to: the settled words, or why it did not go through. */
+export interface AgentDecision {
+  ok: boolean
+  /** When it went through: what the card says where its buttons were. */
+  settled?: Settled
+  /** When it did not: the server's words, shown as they are. */
+  message?: string
+  /** The HTTP status, or null when the server did not answer. */
+  httpStatus: number | null
+  /** The request's status after the call, when the server said ('failed' for a call that ran and failed). */
+  outcome: string | null
+}
+
+/**
+ * Approve or reject one parked agent request (POST /agent-approvals). The one
+ * decision both the Review Queue and Overview's first build make, so a merge
+ * approved from either reads and runs the same way.
+ */
+export async function postAgentDecision(
+  projectId: string,
+  approvalId: string,
+  decision: 'approve' | 'reject',
+  opts: { shownDigest?: string | null; request?: Pick<AgentApproval, 'tool' | 'requestedBy'> } = {},
+): Promise<AgentDecision> {
+  try {
+    const res = await fetch(`/api/projects/${projectId}/agent-approvals`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      // An approval names the request as this card showed it, so the server
+      // runs only what the human read.
+      body: JSON.stringify({
+        approvalId,
+        decision,
+        ...(decision === 'approve' && opts.shownDigest ? { shownDigest: opts.shownDigest } : {}),
+      }),
+    })
+    const j = await res.json().catch(() => ({} as any))
+
+    if (res.ok && j?.success) {
+      const restore = opts.request?.tool === 'revert_schema_change' || opts.request?.tool === 'rollback_deploy'
+      const fromBackenly = opts.request?.requestedBy === 'backenly'
+      return {
+        ok: true,
+        httpStatus: res.status,
+        outcome: typeof j?.status === 'string' ? j.status : null,
+        settled: decision === 'approve'
+          ? {
+              glyph: 'done',
+              word: restore ? 'Restored' : 'Ran',
+              text: resultWords(j?.resultSummary) ?? 'Your agent sees the result on its next check.',
+            }
+          : {
+              glyph: 'idle',
+              word: restore ? 'Declined' : 'Rejected',
+              text: fromBackenly ? 'The change stays as it is.' : 'Your agent is told not to retry.',
+            },
+      }
+    }
+
+    // A call that ran and failed answers with what happened (resultSummary):
+    // a restore refused because the data moved since, or one applied and not
+    // yet confirmed. Shown as it is; "try again" is not true of either.
+    return {
+      ok: false,
+      httpStatus: res.status,
+      outcome: typeof j?.status === 'string' ? j.status : null,
+      message: j?.error || j?.resultSummary || (decision === 'approve'
+        ? 'The operation could not be executed. Try again in a moment.'
+        : 'Could not reject. Try again.'),
+    }
+  } catch {
+    return { ok: false, httpStatus: null, outcome: null, message: 'Network error. Check your connection and try again.' }
+  }
 }
 
 export function ReviewQueuePanel({
@@ -414,58 +493,19 @@ export function ReviewQueuePanel({
     opts: { quiet?: boolean } = {},
   ): Promise<{ ok: boolean }> => {
     setRow(approvalId, { phase: decision === 'approve' ? 'applying' : 'dismissing' })
-    try {
-      const res = await fetch(`/api/projects/${projectId}/agent-approvals`, {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        // An approval names the request as this card showed it, so the server
-        // runs only what the human read.
-        body: JSON.stringify({
-          approvalId,
-          decision,
-          ...(decision === 'approve' && shownDigest ? { shownDigest } : {}),
-        }),
-      })
-      const j = await res.json().catch(() => ({} as any))
-
-      if (res.ok && j?.success) {
-        const request = agentApprovals.find(a => a.id === approvalId)
-        const restore = request?.tool === 'revert_schema_change' || request?.tool === 'rollback_deploy'
-        const fromBackenly = request?.requestedBy === 'backenly'
-        if (request) setSettledAgents(prev => ({ ...prev, [approvalId]: request }))
-        setRow(approvalId, { phase: 'idle' })
-        settle(approvalId, decision === 'approve'
-          ? {
-              glyph: 'done',
-              word: restore ? 'Restored' : 'Ran',
-              text: resultWords(j?.resultSummary) ?? 'Your agent sees the result on its next check.',
-            }
-          : {
-              glyph: 'idle',
-              word: restore ? 'Declined' : 'Rejected',
-              text: fromBackenly ? 'The change stays as it is.' : 'Your agent is told not to retry.',
-            })
-        if (!opts.quiet) afterDecision()
-        return { ok: true }
-      }
-
-      // A call that ran and failed answers with what happened (resultSummary):
-      // a restore refused because the data moved since, or one applied and not
-      // yet confirmed. Shown as it is; "try again" is not true of either.
-      setRow(approvalId, {
-        phase: 'error',
-        message: j?.error || j?.resultSummary || (decision === 'approve'
-          ? 'The operation could not be executed. Try again in a moment.'
-          : 'Could not reject. Try again.'),
-      })
-      // The request changed under this card, or was decided elsewhere: show it as it is now.
-      if (res.status === 409 && !opts.quiet) void fetchReport()
-      return { ok: false }
-    } catch {
-      setRow(approvalId, { phase: 'error', message: 'Network error. Check your connection and try again.' })
-      return { ok: false }
+    const request = agentApprovals.find(a => a.id === approvalId)
+    const result = await postAgentDecision(projectId, approvalId, decision, { shownDigest, request })
+    if (result.ok && result.settled) {
+      if (request) setSettledAgents(prev => ({ ...prev, [approvalId]: request }))
+      setRow(approvalId, { phase: 'idle' })
+      settle(approvalId, result.settled)
+      if (!opts.quiet) afterDecision()
+      return { ok: true }
     }
+    setRow(approvalId, { phase: 'error', message: result.message ?? 'The operation could not be executed. Try again in a moment.' })
+    // The request changed under this card, or was decided elsewhere: show it as it is now.
+    if (result.httpStatus === 409 && !opts.quiet) void fetchReport()
+    return { ok: false }
   }
 
   // ── Approving several agent requests at once ──────────────────────────────
@@ -786,8 +826,9 @@ const DEVELOPERS_DECIDE = 'Only developers and admins can approve fixes.'
  * A destructive op requested by the user's own coding agent over MCP.
  * Deliberately louder about WHAT gets destroyed than the finding rows —
  * the requester is a machine, so the human is the only judgment in the loop.
+ * Overview's first build shows the agent's merge request as this card.
  */
-function AgentRequestRow({
+export function AgentRequestRow({
   projectId,
   request: a,
   state,
@@ -796,6 +837,7 @@ function AgentRequestRow({
   onApprove,
   onReject,
   onResetError,
+  refusal = ADMINS_DECIDE,
 }: {
   projectId: string
   request: AgentApproval
@@ -805,6 +847,8 @@ function AgentRequestRow({
   onApprove: () => void
   onReject: () => void
   onResetError: () => void
+  /** What someone who may not decide reads where the buttons were; null when the page says it already. */
+  refusal?: string | null
 }) {
   const busy = state.phase === 'applying' || state.phase === 'dismissing'
   // Restoring a change reads as what it does, whoever asked for it: Backenly
@@ -947,7 +991,7 @@ function AgentRequestRow({
           The exact call is kept in the project’s region and could not be read just now. Refresh to try again.
         </p>
       )}
-      {!settled && !canDecide && <p className="mt-2.5 text-[12.5px] leading-[18px] text-faint">{ADMINS_DECIDE}</p>}
+      {!settled && !canDecide && refusal && <p className="mt-2.5 text-[12.5px] leading-[18px] text-faint">{refusal}</p>}
       {state.phase === 'error' && <RefusedLine className="mt-2.5">{state.message}</RefusedLine>}
     </Row>
   )

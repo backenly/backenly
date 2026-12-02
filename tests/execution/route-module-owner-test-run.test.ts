@@ -118,7 +118,9 @@ describe("an owner's test run", () => {
   })
 
   it('keeps a token the owner put in the test event as that user', async () => {
-    const token = jwt.sign({ userId: 'shopper', projectId: PROJECT_ID }, SECRET, { algorithm: 'HS256' })
+    // No project claim, so it reads by its signature without the project's database; an end user's
+    // session must also be live (function-verify-token-honours-sign-out.spec.ts).
+    const token = jwt.sign({ userId: 'shopper' }, SECRET, { algorithm: 'HS256' })
     const { returnValue } = await ownerTest(
       `
       import { NextResponse } from 'next/server'
