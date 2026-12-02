@@ -77,7 +77,7 @@ export const DOMAIN_TOOLS: DomainTool[] = [
       unblock_user: { tool: 'unblock_end_user', gloss: 'let a blocked user sign in again' },
       enable_teams: { tool: 'enable_teams', gloss: 'organizations with members and roles' },
       email_settings: { tool: 'get_auth_email_settings', gloss: 'how verification and password-reset emails are sent, whether the last test worked, the templates, and the sign-in email policy' },
-      set_email_policy: { tool: 'set_auth_email_policy', gloss: 'the app name and URL auth emails link to, whether sign-in requires a verified email (needs a working sender first), whether magic links are on (off until turned on; needs the app URL), and how many days a session lasts however often it is refreshed' },
+      set_email_policy: { tool: 'set_auth_email_policy', gloss: 'the app name and URL auth emails link to, whether sign-in requires a verified email (needs a working sender first), whether magic links are on (off until turned on; needs the app URL), and how many days a session lasts' },
       set_smtp: { tool: 'set_auth_smtp', gloss: 'the SMTP server auth emails are sent through (the password is stored encrypted and never returned)' },
       test_smtp: { tool: 'test_auth_smtp', gloss: 'send one real test email and record whether it arrived at the server' },
       remove_smtp: { tool: 'remove_auth_smtp', gloss: 'remove the SMTP settings' },
@@ -87,6 +87,7 @@ export const DOMAIN_TOOLS: DomainTool[] = [
     argText: {
       provider: 'The sign-in provider.', kind: 'Which email.',
       clientId: '', clientSecret: '', requireEmailVerification: '', magicLinksEnabled: '',
+      sessionLifetimeDays: '',
       host: '', port: '', password: '', fromName: '', enabled: '', to: '',
       appName: '', appUrl: 'Where reset links land.', fromAddress: 'A verified sender.',
     },
