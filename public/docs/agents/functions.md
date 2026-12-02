@@ -53,6 +53,10 @@ Its SQL logs in as the project's own database role: it reads and writes this pro
 - Work the caller may not do themselves, such as a checkout that creates the order and takes stock the shopper cannot update, runs in `await asService(async (db) => { … })`: one transaction, as the service role, so row-level security does not apply to its SQL. It still reaches only this project's tables. Check who is calling before you use it; the run's logs record each use.
 - A function that proves who a user is its own way, such as a code sent by SMS or a sign-in from another identity provider, signs them in with `const { token, user } = await createSession(userId)`. Backenly signs the session, the same token password sign-in issues, valid for seven days, for a user who exists in this project's `users` table and is not suspended; the function never holds the signing secret. Whoever reaches that line is signed in as that user, so call it only after the proof succeeds. The run's logs record each session it creates.
 
+`verifyToken` returns the claims Backenly signs into an end user's session: `{ userId, email, projectId, role, jti, iat, exp }`. The caller's id is `payload.userId`; there is no `sub` claim.
+
+To typecheck and test a route module before you deploy it, install `@backenly/functions` from npm as a dev dependency. A deployed function never loads that package: the runtime hands it its own module, as above. The package gives the same exports with their types, and `@backenly/functions/local` runs them against your own PostgreSQL in a test, setting the claims Backenly sets for each statement. Its README (https://github.com/backenly/backenly/tree/main/packages/functions) shows both.
+
 **Every other trigger: a sandbox body**, the inside of an async function that receives `event` and `ctx` and may return a value:
 
 ```js

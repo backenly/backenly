@@ -351,6 +351,46 @@ jobs:
             console.log('install flags OK');
           "
 
+  # ── @backenly/functions package ─────────────────────────────────────────────
+  # packages/functions: the types a route module typechecks against and the
+  # local runner its tests use. A deployed function never loads it (the runtime
+  # hands it its own module); this proves the BUILT package states and runs the
+  # runtime's contract. Its db tests log in as a role that owns nothing, as the
+  # function login does, so row-level security applies, against a real
+  # PostgreSQL: they fail, never skip, without TEST_DATABASE_URL.
+  functions-package:
+    name: functions package build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: backenly_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/backenly_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install + build
+        working-directory: packages/functions
+        run: |
+          npm ci
+          npm run build
+      - name: Types, tokens, the unconfigured error and db against PostgreSQL
+        working-directory: packages/functions
+        run: npm test
+
   # ── PostgREST host image ────────────────────────────────────────────────────
   # services/pgrst-host runs one PostgREST process per project database. Its
   # behaviour is tested in the static and integration jobs; this builds the
