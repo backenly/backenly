@@ -2508,6 +2508,23 @@ export async function dispatchTool(
     // Its access rules and function code wait for a person: the exact call is
     // parked, and a person's approval runs it verbatim, without this flag.
     if (await liveChangeWaits(name, args, ctx)) return await parkLiveChangeCall(name, args, ctx, title)
+    // A repair that rewrites a protected production's schema or row security
+    // (fix_backend table recreates a table and its rules, auth the users table,
+    // workflow applies rules) is not an agent's to run there either. What
+    // Backenly found is fixed through resolve_finding, which puts the fix where
+    // a person approves it, or built on a preview branch and merged.
+    const { HELD_REPAIRS } = await import('@/lib/branches/protection')
+    if (name === 'fix_backend' && HELD_REPAIRS.has(String(args.target ?? '')) && (await isProductionProtected(ctx.projectId))) {
+      return {
+        ok: false,
+        code: 'APPROVAL_REQUIRED',
+        summary:
+          `fix_backend { target: "${String(args.target)}" } was not run: it rewrites production's schema or row ` +
+          `security, and this project's production is protected, so a repair a coding agent asks for waits for a ` +
+          `person. resolve_finding puts the fix for a problem Backenly found in the Review Queue on the Autonomy ` +
+          `page, where a person approves it; a schema change is built on a preview branch and merged.`,
+      }
+    }
     // A step on a table only the turn's branch has cannot run on production
     // before the merge brings the table there: it is saved to run after it.
     // Row security is not among them (AFTER_MERGE_TOOLS): it was staged on the
@@ -3730,9 +3747,15 @@ export async function dispatchTool(
         }
         fid = match
       }
+      // A coding agent on a protected production changes neither its rules nor
+      // its schema without a person: a fix it would apply itself goes where a
+      // person approves it instead (lib/branches/protection.ts).
+      const forPerson = ctx.agentSurface === true &&
+        (await import('@/lib/branches/protection').then((m) => m.isProductionProtected(ctx.projectId)))
       const res = await resolveFindingFromChat(fid, ctx.projectId, {
         confirmed: ctx.destructiveConfirmed,
         userId: ctx.userId,
+        ...(forPerson ? { forPerson: true } : {}),
       })
       // 'fixed' is success. needs_confirmation / notify / failed are surfaced as
       // ok:false so the model relays the message (where a person approves the

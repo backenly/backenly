@@ -74,6 +74,15 @@ export const GATED_LIVE_TOOLS: ReadonlySet<string> = new Set([
 /** The row-security tools among them, which backend_chat stages on its turn's branch. */
 const RLS_TOOLS: ReadonlySet<string> = new Set(['set_rls', 'add_rls'])
 
+/**
+ * fix_backend targets that rewrite production's schema or row security: table
+ * (recreates a table and applies its rules), auth (recreates the users table)
+ * and workflow (applies rules). On a protected production an agent's repair of
+ * one of them is refused, and resolve_finding puts a found problem's fix where
+ * a person approves it. The other targets change neither.
+ */
+export const HELD_REPAIRS: ReadonlySet<string> = new Set(['table', 'auth', 'workflow'])
+
 const CACHE_TTL_MS = 15_000
 const cache = new Map<string, { protectedProduction: boolean; at: number }>()
 

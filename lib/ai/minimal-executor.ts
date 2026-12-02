@@ -13490,13 +13490,42 @@ async function executeStoreIntegrationKey(params: any, projectId: string): Promi
     const autoWiredMsg = autoWiredSteps.length > 0
       ? `\n\n**Auto-wired:**\n${autoWiredSteps.join('\n')}`
       : ''
-    // Only providers that wire something have anything to say here.
-    const heldMsg = wiringHeld && ['stripe', 'resend', 'sendgrid', 'openai', 'anthropic'].includes(integrationId)
-      ? `\n\n**Not wired:** this project's production is protected, so the functions this connection wires` +
-        `${integrationId === 'stripe' ? ' (and the columns it adds to an orders table)' : ''} were not created: ` +
-        `Backenly's model writes their code, and a change to a protected production's function code waits for a ` +
-        `person. Ask for each with functions { "action": "create" }, which waits for approval, or write it and ` +
-        `stage it on a preview branch with functions { "action": "deploy_code", …, "branchId" }.`
+    // What a held connect would have wired, each function with the trigger it
+    // would have run on, under the same conditions the wiring above applies,
+    // and the way each can still be made. The Functions page's New function
+    // takes every one of these triggers, Stripe's deliveries included; an
+    // agent's functions create takes the manual, sign-up and row ones but not
+    // Stripe's, and Stripe's columns are a schema change, made on a branch.
+    const heldWiring: string[] = []
+    if (wiringHeld) {
+      const { prisma: db } = await import('@/lib/db')
+      if (integrationId === 'stripe') {
+        const ordersTable = await db.table.findFirst({ where: { projectId, name: { in: ['orders', 'order', 'payments', 'payment'] } } })
+        if (ordersTable) heldWiring.push(`columns "stripeSessionId" and "status" on ${ordersTable.name}`)
+        heldWiring.push('`stripe-checkout-session` (run on request)', '`stripe-webhook` (on each verified Stripe delivery)')
+      } else if (integrationId === 'resend' || integrationId === 'sendgrid') {
+        const graph = await getActiveGraph(projectId)
+        if (graph?.auth?.providers?.email?.enabled === true) {
+          heldWiring.push(`\`${integrationId}-welcome-email\` (on each sign-up)`)
+          const resetTable = await db.table.findFirst({
+            where: { projectId, name: { in: ['password_reset', 'password_resets', 'reset_tokens'] } },
+          })
+          if (resetTable) heldWiring.push(`\`${integrationId}-password-reset-email\` (on each row inserted into ${resetTable.name})`)
+        }
+      } else if (integrationId === 'openai' || integrationId === 'anthropic') {
+        heldWiring.push(`\`${integrationId}-chat\` (run on request)`)
+        if (integrationId === 'openai') heldWiring.push('`openai-embed` (run on request)')
+      }
+    }
+    const heldMsg = heldWiring.length > 0
+      ? `\n\n**Not wired:** this project's production is protected, so what this connection wires was not made: ` +
+        `${heldWiring.join('; ')}. Backenly's model writes their code, and a change to a protected production's ` +
+        `function code waits for a person. A person makes each function on the Functions page (New function, with ` +
+        `the trigger named here)` +
+        (integrationId === 'stripe'
+          ? '; the Stripe delivery trigger is only there. Stripe\'s columns are a schema change: ' +
+            'apply_migration with a branchId, then the branch\'s merge.'
+          : '. An agent can ask for each with functions { "action": "create" }, which waits for approval.')
       : ''
     const notWiredMsg = notWired.length > 0
       ? `\n\n**Not wired:**\n${notWired.map((line) => `⚠ ${line}`).join('\n')}\n` +
@@ -13540,8 +13569,9 @@ async function executeStoreIntegrationKey(params: any, projectId: string): Promi
         fromEmail: trimmedFromEmail ?? undefined,
         autoWired: autoWiredSteps,
         notWired,
-        // Nothing was wired because production is protected (heldMsg).
-        ...(heldMsg ? { wiringHeld: true } : {}),
+        // Nothing was wired because production is protected: what would have
+        // been, each with the trigger it would have run on (heldMsg).
+        ...(heldMsg ? { wiringHeld: true, heldWiring } : {}),
       },
     }
   } catch (error: any) {

@@ -66,6 +66,7 @@ jest.mock('@/lib/branches/protection', () => ({
   branchRequired: jest.fn(),
   // Unprotected here, so no access rule or function code waits for a person.
   liveChangeWaits: async () => false,
+  HELD_REPAIRS: new Set<string>(),
 }))
 
 const { dispatchTool } = require('@/lib/ai/brain/tools') as typeof import('@/lib/ai/brain/tools')
