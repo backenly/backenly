@@ -5,12 +5,18 @@
  * project) and on Connect (no agent yet), and the same parts in Connect's
  * "Add agent" dialog.
  *
- *   ✳ Claude Code   ◩ Cursor   ◎ Codex   ⋀ Antigravity   Other        [Local|Remote]
+ *   ✳ Claude Code   ◩ Cursor   ◎ Codex   ⋀ Antigravity   Other  [Sign in|Local|Remote]
  *   claude mcp add backenly -- npx -y @backenly/mcp-server --project p_todo
  *     --key mcp_live_af6a4f6…                                         [◉] [Copy]
  *   Run it in a terminal, then start a new Claude Code session.        [Generate key]
  *   ◐ Waiting for the first call                                  [Test connection]
  *   Destructive changes wait for your approval.  Setup guide
+ *
+ * An agent whose host signs in to a remote MCP server through the browser
+ * (Claude Code) leads with that: the command carries no key, Copy starts the
+ * watch for its first call, and the person approves it on the consent screen.
+ * A host saves a key form's command in plain text, so the key forms come
+ * second (field report, 2026-12-01).
  *
  * The commands are the verified ones in AgentInstallGuide.tsx, one per agent
  * and transport. "Generate key" mints a real scoped key (POST /mcp/keys),
@@ -36,7 +42,8 @@ import { EDGE, FOCUS, FOCUS_INSET, PLATE, RULE, R_CONTROL, R_PANEL, WELL } from 
 import { RefusedLine, docsHref } from '@/components/console/states'
 import { Time } from '@/components/console/Time'
 import { refreshAgentConnection, useAgentConnection } from '@/lib/hooks/useAgentConnection'
-import { AGENTS, KEY_PLACEHOLDER, midSessionCommands, type Agent, type Transport } from './AgentInstallGuide'
+import { AGENTS, KEY_PLACEHOLDER, claudeSignInNext, midSessionCommands, transportsOf, variantOf, type Agent, type Transport } from './AgentInstallGuide'
+import { getProject } from '@/lib/api/projects'
 import { AGENT_ICON, GenericAgentIcon } from './AgentBrandIcons'
 import { CliText, JsonText } from './CodeSurface'
 import { track } from '@/lib/product-analytics/client'
@@ -99,7 +106,8 @@ export async function testAgentKey(rawKey: string): Promise<TestResult> {
     const res = await fetch('/api/mcp/health', { headers: { 'x-api-key': rawKey } })
     const data = await readBody(res)
     if (!res.ok || !data) return { ok: false, message: data?.error || `The key was refused (HTTP ${res.status}).` }
-    return { ok: true, message: `Connected. ${data.toolCount} tools on ${data.project?.name ?? data.projectId}.` }
+    // The key works; the agent itself has not called yet (the test is not its call).
+    return { ok: true, message: `The key works: ${data.toolCount} tools on ${data.project?.name ?? data.projectId}.` }
   } catch {
     return { ok: false, message: 'Could not reach Backenly. Check your connection and try again.' }
   }
@@ -149,7 +157,8 @@ function AgentPicker({ value, onChange }: { value: string; onChange: (id: string
   return (
     <>
       <div className="flex min-w-0 flex-1 items-center gap-[8px] pl-[14px] sm:hidden">
-        <AgentMark id={value} size={15} />
+        {/* Under 360px the name needs the mark's room ("Claude Cod"). */}
+        <AgentMark id={value} size={15} className="max-[359px]:hidden" />
         <KitSelect variant="quiet" aria-label="Coding agent" value={value} onChange={(e) => onChange(e.target.value)} wrapperClassName="min-w-0">
           {AGENTS.map((a) => (
             <option key={a.id} value={a.id}>
@@ -188,19 +197,31 @@ function AgentPicker({ value, onChange }: { value: string; onChange: (id: string
   )
 }
 
-function TransportSwitch({ value, onChange }: { value: Transport; onChange: (t: Transport) => void }) {
+const TRANSPORT_OPTIONS: Record<Transport, { value: Transport; label: string; title: string }> = {
+  browser: { value: 'browser', label: 'Sign in', title: 'Your agent signs in through the browser. No key in the command or its config.' },
+  local: { value: 'local', label: 'Local', title: 'Runs the npm package on your machine, with a key. Works in every host.' },
+  remote: { value: 'remote', label: 'Remote', title: 'Your agent connects straight to Backenly with a key. Nothing to install.' },
+}
+
+function TransportSwitch({ value, onChange, choices }: { value: Transport; onChange: (t: Transport) => void; choices: Transport[] }) {
   return (
     <Segmented<Transport>
       size="sm"
       label="How the agent reaches Backenly"
       value={value}
       onChange={onChange}
-      options={[
-        { value: 'local', label: 'Local', title: 'Runs the npm package on your machine. Works in every host.' },
-        { value: 'remote', label: 'Remote', title: 'Your agent connects straight to Backenly. Nothing to install.' },
-      ]}
+      options={choices.map((t) => TRANSPORT_OPTIONS[t])}
     />
   )
+}
+
+/** The forms that carry a key. */
+const KEY_TRANSPORTS: Transport[] = ['local', 'remote']
+
+/** The transport chosen, or the agent's first when it has no form for that one. */
+function effectiveTransport(agent: Agent, chosen: Transport): Transport {
+  const choices = transportsOf(agent)
+  return choices.includes(chosen) ? chosen : choices[0]
 }
 
 /**
@@ -222,7 +243,9 @@ export function AgentCommand({
   onCopied?: () => void
 }) {
   const [revealed, setRevealed] = useState(false)
-  const variant = agent[transport]
+  const variant = variantOf(agent, transport)
+  // The browser sign-in carries no key: the command is complete as shown.
+  const keyless = transport === 'browser' && !!agent.browser
   // The same prefix the agents list shows, so the command and its row match.
   const masked = rawKey ? `${rawKey.slice(0, 16)}…` : KEY_PLACEHOLDER
   const command = variant.build(projectId, rawKey ?? KEY_PLACEHOLDER)
@@ -247,7 +270,12 @@ export function AgentCommand({
       >
         {variant.kind === 'json' ? <JsonText text={shown} /> : <CliText text={shown} />}
       </pre>
-      {rawKey && (
+      {keyless && (
+        <span className="flex flex-shrink-0 items-center gap-[2px]">
+          <CopyButton value={command} label="Copy" showLabel onCopied={onCopied} />
+        </span>
+      )}
+      {rawKey && !keyless && (
         <span className="flex flex-shrink-0 items-center gap-[2px]">
           <button
             type="button"
@@ -280,8 +308,20 @@ function NextLine({ children }: { children: ReactNode }) {
  * common first report, and its answer was only in a doc that session could
  * not fetch.
  */
-function MidSessionLine({ projectId }: { projectId: string }) {
+function MidSessionLine({ projectId, signIn = false }: { projectId: string; signIn?: boolean }) {
   const { link, call, doc } = midSessionCommands(projectId)
+  // The CLI takes a key and the sign-in makes none: say so, instead of a command that cannot run.
+  if (signIn) {
+    return (
+      <div className={`border-t ${RULE} px-[16px] py-[10px]`}>
+        <NextLine>
+          Already in a session? Its tools appear in the next one, after Authenticate. Calling them from this
+          session&apos;s terminal instead takes a key: choose Local or Remote to make one. Agents can read how at{' '}
+          <code className="[overflow-wrap:anywhere]">{doc}</code>.
+        </NextLine>
+      </div>
+    )
+  }
   return (
     <div className={`border-t ${RULE} px-[16px] py-[10px]`}>
       <NextLine>
@@ -302,9 +342,10 @@ function KeyStatus({
   test,
   onTest,
   followAgent = true,
+  waitLine,
 }: {
   projectId: string
-  rawKey: string
+  rawKey: string | null
   test: TestState
   onTest: () => void
   /**
@@ -312,9 +353,16 @@ function KeyStatus({
    * already connected (Add agent), that would describe the old key, not this one.
    */
   followAgent?: boolean
+  /**
+   * The wait in the page's own words (Overview's first build: whose call it
+   * waits for, when it last checked, Check again). It replaces "Waiting for
+   * the first call" and "Connected", and stays under a passed test: a test is
+   * not the agent's call.
+   */
+  waitLine?: ReactNode
 }) {
   const agent = useAgentConnection(projectId)
-  let line: ReactNode
+  let line: ReactNode = null
   if (test.phase === 'done' && !test.ok) {
     line = (
       <>
@@ -329,6 +377,8 @@ function KeyStatus({
         <span className="min-w-0 text-zinc-200">{test.message}</span>
       </>
     )
+  } else if (waitLine) {
+    line = null
   } else if (!followAgent) {
     line = (
       <>
@@ -359,16 +409,56 @@ function KeyStatus({
       </>
     )
   }
+  const canTest = rawKey !== null && !(test.phase === 'done' && test.ok)
   return (
     <div className={`flex flex-wrap items-center justify-between gap-x-[16px] gap-y-[8px] border-t ${RULE} px-[16px] py-[10px]`}>
-      <p role="status" aria-live="polite" className="flex min-w-0 flex-1 items-center gap-[8px] text-[13px] leading-[20px]">
-        {line}
-      </p>
-      {!(test.phase === 'done' && test.ok) && (
+      <div className="min-w-0 flex-1 space-y-[6px]">
+        {/* Rendered empty first, so a test's result is announced when it lands. */}
+        <p role="status" aria-live="polite" className={`flex min-w-0 items-center gap-[8px] text-[13px] leading-[20px] ${line ? '' : 'sr-only'}`}>
+          {line}
+        </p>
+        {waitLine}
+      </div>
+      {canTest && rawKey && (
         <KitButton size="sm" onClick={onTest} loading={test.phase === 'testing'} aria-label={`Test connection with ${rawKey.slice(0, 16)}…`}>
           Test connection
         </KitButton>
       )}
+    </div>
+  )
+}
+
+/**
+ * After a sign-in command is copied: waiting for the person to approve it, then
+ * that the agent connected. There is no key to test; approving makes the
+ * agent's own sign-in row (lib/mcp/oauth.ts), which counts as connected once
+ * the agent calls.
+ */
+function SignInStatus({ projectId }: { projectId: string }) {
+  const agent = useAgentConnection(projectId)
+  return (
+    <div className={`flex flex-wrap items-center gap-x-[16px] gap-y-[8px] border-t ${RULE} px-[16px] py-[10px]`}>
+      <p role="status" aria-live="polite" className="flex min-w-0 flex-1 items-center gap-[8px] text-[13px] leading-[20px]">
+        {agent.connected ? (
+          <>
+            <StatusGlyph state="live" label="Connected" />
+            <span className="min-w-0 text-zinc-200">
+              Connected{agent.client ? ` through ${agent.client}` : ''}.
+              {agent.lastSeenAt && (
+                <>
+                  {' '}
+                  <Time iso={agent.lastSeenAt} prefix="Last call" />.
+                </>
+              )}
+            </span>
+          </>
+        ) : (
+          <>
+            <StatusGlyph state="busy" label="Waiting" />
+            <span className="min-w-0 text-zinc-300">Waiting for the sign-in and the first call</span>
+          </>
+        )}
+      </p>
     </div>
   )
 }
@@ -401,6 +491,10 @@ export function AgentSetup({
   projectId,
   onKeyCreated,
   onTested,
+  onConnected,
+  onSignInCopied,
+  waitLine,
+  earlierKey = null,
   className = '',
 }: {
   projectId: string
@@ -412,16 +506,58 @@ export function AgentSetup({
    * up: the key is in the command and is not shown again.
    */
   onTested?: () => void
+  /** When the agent first connects while the panel is open: a sign-in made its own row, which a keys list fetches. */
+  onConnected?: () => void
+  /**
+   * When a sign-in command is copied, with the agent's name: there is no key,
+   * so a page that watches for the first call itself (Overview's first build)
+   * starts its watch here, as it does on a new key.
+   */
+  onSignInCopied?: (agentName: string) => void
+  /**
+   * The page watches for the agent's first call itself and says so in its own
+   * words (Overview's first build). The panel then neither asks the server on
+   * its own timer nor says "Waiting for the first call" or "Connected", for a
+   * key or a sign-in.
+   */
+  waitLine?: ReactNode
+  /**
+   * A key made for this project on an earlier visit and never used. It was
+   * shown once, so the panel says when it was made and offers a new one.
+   */
+  earlierKey?: { label: string; createdAt: string } | null
   className?: string
 }) {
   const agentConnection = useAgentConnection(projectId)
   const [agentId, setAgentId] = useState<string>(AGENTS[0].id)
-  const [transport, setTransport] = useState<Transport>('local')
+  // The browser sign-in first where the agent has one (AGENTS[0], Claude Code, does) and it can finish here.
+  const [chosen, setTransport] = useState<Transport>(transportsOf(AGENTS[0])[0])
   const [key, setKey] = useState<MintedKey | null>(null)
   const [minting, setMinting] = useState(false)
   const [mintError, setMintError] = useState<string | null>(null)
   const [test, setTest] = useState<TestState>({ phase: 'idle' })
+  // A sign-in command copied: its status line shows from then on.
+  const [signInCopied, setSignInCopied] = useState(false)
+  // When the watch for the agent's first call last (re)started: a new key or a copy of the sign-in.
+  const [watchFrom, setWatchFrom] = useState<number | null>(null)
+  // The project the consent screen should be set to, by the name it lists.
+  const [projectName, setProjectName] = useState<string | null>(null)
   const agent = agentById(agentId)
+  const transport = effectiveTransport(agent, chosen)
+  const signIn = transport === 'browser'
+
+  useEffect(() => {
+    let live = true
+    getProject(projectId).then(
+      (p) => {
+        if (live) setProjectName(typeof p?.name === 'string' && p.name ? p.name : null)
+      },
+      () => {},
+    )
+    return () => {
+      live = false
+    }
+  }, [projectId])
 
   // Analytics (lib/product-analytics): the setup was shown, and the moment the
   // console sees the agent connect while it is open. A no-op without consent.
@@ -433,27 +569,31 @@ export function AgentSetup({
   useEffect(() => {
     if (agentConnection.connected && !wasConnected.current) {
       track('Agent Connected', { placement, project_id: projectId })
+      onConnected?.()
     }
     wasConnected.current = agentConnection.connected
-  }, [agentConnection.connected, projectId])
+  }, [agentConnection.connected, projectId, onConnected])
   const chooseAgent = (id: string) => {
+    // A key made for one agent's Local stays in view on the next agent's; with no key, each agent leads with its own first form.
+    if (key) setTransport(transport)
     setAgentId(id)
     track('Agent Client Selected', { client: id, placement, project_id: projectId })
   }
 
-  // The live switch: once a key exists, watch for the agent's first call.
+  // The live switch: once a key exists, or a sign-in command was copied, watch for the agent's first call,
+  // for WATCH_FOR_MS from the latest of them (unless the page watches itself, on its own schedule).
+  const pageWatches = waitLine !== undefined
   useEffect(() => {
-    if (!key || agentConnection.connected) return
-    const started = Date.now()
+    if (pageWatches || watchFrom === null || agentConnection.connected) return
     const timer = setInterval(() => {
-      if (Date.now() - started > WATCH_FOR_MS) {
+      if (Date.now() - watchFrom > WATCH_FOR_MS) {
         clearInterval(timer)
         return
       }
       if (!document.hidden) void refreshAgentConnection(projectId)
     }, WATCH_EVERY_MS)
     return () => clearInterval(timer)
-  }, [key, agentConnection.connected, projectId])
+  }, [pageWatches, watchFrom, agentConnection.connected, projectId])
 
   async function generate() {
     setMinting(true)
@@ -463,6 +603,7 @@ export function AgentSetup({
       track('Agent Key Created', { client: agent.id, placement, project_id: projectId })
       setKey(minted)
       setTest({ phase: 'idle' })
+      setWatchFrom(Date.now())
       onKeyCreated?.(minted)
     } catch (err) {
       track('Agent Key Failed', { placement, ...failureOf(err) })
@@ -497,7 +638,7 @@ export function AgentSetup({
         <div className={`flex min-h-[44px] items-stretch justify-between gap-[8px] border-b ${RULE} pr-[10px]`}>
           <AgentPicker value={agent.id} onChange={chooseAgent} />
           <span className="flex flex-shrink-0 items-center">
-            <TransportSwitch value={transport} onChange={setTransport} />
+            <TransportSwitch value={transport} onChange={setTransport} choices={transportsOf(agent)} />
           </span>
         </div>
         <AgentCommand
@@ -505,34 +646,63 @@ export function AgentSetup({
           agent={agent}
           transport={transport}
           rawKey={key?.rawKey ?? null}
-          onCopied={() =>
+          onCopied={() => {
+            if (signIn) {
+              setSignInCopied(true)
+              setWatchFrom(Date.now())
+              onSignInCopied?.(keyLabelFor(agent))
+            }
             track('Agent Setup Copied', {
-              what: agent[transport].kind === 'json' ? 'config' : 'command',
+              what: variantOf(agent, transport).kind === 'json' ? 'config' : 'command',
               placement,
               client: agent.id,
               transport,
               project_id: projectId,
             })
-          }
+          }}
         />
+        {key && !signIn && (
+          // The key is in the command above, once: say so where it is shown.
+          <div className={`animate-fade-in border-t ${RULE} px-[16px] py-[10px] [animation-delay:80ms] [animation-fill-mode:both]`}>
+            <p className="text-[13px] font-medium leading-[20px] text-zinc-100">Copy it now. It won’t be shown again.</p>
+            <NextLine>
+              Using <code>npx @backenly/mcp-server init</code>? Paste this key when it asks.
+            </NextLine>
+          </div>
+        )}
         <div className={`flex flex-col gap-[10px] border-t ${RULE} px-[16px] py-[12px] sm:flex-row sm:items-center sm:justify-between sm:gap-[16px]`}>
-          <NextLine>{agent[transport].next}</NextLine>
-          <KitButton
-            variant={key ? 'secondary' : 'primary'}
-            loading={minting}
-            onClick={generate}
-            className="self-start sm:self-auto"
-          >
-            {key ? 'New key' : 'Generate key'}
-          </KitButton>
+          <NextLine>{signIn && agent.id === 'claude-code' ? claudeSignInNext(projectName) : variantOf(agent, transport).next}</NextLine>
+          {!signIn && (
+            <KitButton
+              variant={key || earlierKey ? 'secondary' : 'primary'}
+              loading={minting}
+              onClick={generate}
+              className="self-start sm:self-auto"
+            >
+              {key || earlierKey ? 'New key' : 'Generate key'}
+            </KitButton>
+          )}
         </div>
-        <MidSessionLine projectId={projectId} />
-        {mintError && (
+        <MidSessionLine projectId={projectId} signIn={signIn} />
+        {mintError && !signIn && (
           <div className={`border-t ${RULE} px-[16px] py-[10px]`}>
             <RefusedLine>{mintError}</RefusedLine>
           </div>
         )}
-        {key && <KeyStatus projectId={projectId} rawKey={key.rawKey} test={test} onTest={runTest} />}
+        {signIn ? (
+          // A sign-in has no key to test. Where the page watches (Overview's first build) its own line says what it waits for.
+          signInCopied &&
+          (pageWatches ? <div className={`border-t ${RULE} px-[16px] py-[10px]`}>{waitLine}</div> : <SignInStatus projectId={projectId} />)
+        ) : key ? (
+          <KeyStatus projectId={projectId} rawKey={key.rawKey} test={test} onTest={runTest} waitLine={waitLine} />
+        ) : earlierKey ? (
+          <div className={`space-y-[6px] border-t ${RULE} px-[16px] py-[10px]`}>
+            <p className="text-[13px] leading-[20px] text-zinc-300">
+              A key for {earlierKey.label} was made <Time iso={earlierKey.createdAt} />. It was shown once. If you didn’t copy it, make a new one.
+            </p>
+            {waitLine}
+          </div>
+        ) : null}
       </div>
       <SetupFootnote className="mt-[10px]" />
     </div>
@@ -661,7 +831,8 @@ export function AddAgentDialog({
               <AgentMark id={agent.id} size={14} />
               <span className="truncate">{agent.name}</span>
             </span>
-            <TransportSwitch value={transport} onChange={setTransport} />
+            {/* This dialog makes a named key, so it offers the forms that carry one. */}
+            <TransportSwitch value={transport} onChange={setTransport} choices={KEY_TRANSPORTS} />
           </div>
           <AgentCommand
             projectId={projectId}
@@ -670,7 +841,7 @@ export function AddAgentDialog({
             rawKey={key.rawKey}
             onCopied={() =>
               track('Agent Setup Copied', {
-                what: agent[transport].kind === 'json' ? 'config' : 'command',
+                what: variantOf(agent, transport).kind === 'json' ? 'config' : 'command',
                 placement,
                 client: agent.id,
                 transport,
@@ -679,7 +850,7 @@ export function AddAgentDialog({
             }
           />
           <div className={`border-t ${RULE} px-[16px] py-[10px]`}>
-            <NextLine>{agent[transport].next}</NextLine>
+            <NextLine>{variantOf(agent, transport).next}</NextLine>
           </div>
           <MidSessionLine projectId={projectId} />
           <KeyStatus projectId={projectId} rawKey={key.rawKey} test={test} onTest={runTest} followAgent={false} />

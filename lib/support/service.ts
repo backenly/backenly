@@ -348,7 +348,8 @@ export async function setTicketStatus(ticketId: string, status: TicketStatus) {
       ticket.userId,
       refOf(ticket),
       'Your support case was resolved',
-      `Case #${ticket.caseNumber} (“${ticket.subject}”) was marked resolved by the team. Reply on the case if the problem is not gone.`
+      `Case #${ticket.caseNumber} (“${ticket.subject}”) was marked resolved by the team. Reply on the case if the problem is not gone.`,
+      'resolved',
     )
   }
   return updated

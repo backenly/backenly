@@ -103,8 +103,11 @@ describe('verifyToken from @/lib/auth/jwt', () => {
   `
   const userOf = async (token: string) => (await run(code, { 'x-user-token': `Bearer ${token}` })).returnValue.body.userId
 
+  // A token with no project claim, read by its signature. An end user's session (one that names the
+  // project) must also be live, which takes the project's database: the integration suite
+  // function-verify-token-honours-sign-out.spec.ts checks that half.
   it('accepts a token this project signed', async () => {
-    expect(await userOf(jwt.sign({ userId: 'shopper', projectId: PROJECT_ID }, SECRET, { algorithm: 'HS256' }))).toBe('shopper')
+    expect(await userOf(jwt.sign({ userId: 'shopper' }, SECRET, { algorithm: 'HS256' }))).toBe('shopper')
   })
 
   it('refuses a Backenly session token, which the platform signs for people using the console', async () => {
@@ -130,7 +133,8 @@ describe('jsonwebtoken with process.env.JWT_SECRET', () => {
   })
 
   it('verifies a caller’s token with it, against the project’s secret the function never holds', async () => {
-    const token = jwt.sign({ userId: 'shopper', projectId: PROJECT_ID }, SECRET, { algorithm: 'HS256' })
+    // No project claim: database-free here (see above).
+    const token = jwt.sign({ userId: 'shopper' }, SECRET, { algorithm: 'HS256' })
     const { returnValue } = await run(
       `
       import { NextResponse } from 'next/server'

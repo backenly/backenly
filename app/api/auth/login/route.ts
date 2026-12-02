@@ -144,8 +144,9 @@ export async function POST(request: NextRequest) {
       const shouldLock = newCount >= MAX_ACCOUNT_ATTEMPTS
 
       const updateData: Record<string, unknown> = { failedLoginAttempts: newCount }
+      const lockedUntil = new Date(Date.now() + ACCOUNT_LOCK_DURATION_MS)
       if (shouldLock) {
-        updateData.lockedUntil = new Date(Date.now() + ACCOUNT_LOCK_DURATION_MS)
+        updateData.lockedUntil = lockedUntil
         // Reset count after locking so the next lock window starts fresh
         updateData.failedLoginAttempts = 0
       }
@@ -153,8 +154,10 @@ export async function POST(request: NextRequest) {
       await prisma.user.update({ where: { id: user.id }, data: updateData })
 
       if (shouldLock) {
-        // Send unlock email (fire and forget — don't fail the response if email fails)
-        sendAccountLockedEmail(user.email, user.lockedUntil ?? new Date(Date.now() + ACCOUNT_LOCK_DURATION_MS)).catch(() => {})
+        // Tell the owner when the lock they are under ends (fire and forget: a
+        // failed send must not change the response). The row's previous
+        // lockedUntil is an expired lock's, which named a time already past.
+        sendAccountLockedEmail(user.email, lockedUntil).catch(() => {})
         recordSecurityEvent({
           kind: 'auth_anomaly',
           severity: 'high',
