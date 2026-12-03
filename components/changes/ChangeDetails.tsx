@@ -24,7 +24,7 @@ import type { ChangeDetail, ChangeSummary } from '@/lib/changes/history'
 import type { PreservedEntry } from '@/lib/changes/types'
 import type { VerificationCheck } from '@/lib/changes/verify'
 import { ChangeOutcome } from './ChangeRow'
-import { EVENT } from './present'
+import { EVENT, creditOf } from './present'
 
 /** "Nov 16, 2:09:41 AM": a lifecycle step, to the second. */
 function stamp(iso: string): string {
@@ -201,7 +201,8 @@ export function ChangeDrawer({
               <ChangeOutcome c={head} />
               {head.outcome.state === 'healthy' && <span className="ml-1.5">Verified</span>}
             </Fact>
-            <Fact>{head.actor.label}</Fact>
+            {/* A merge: who merged it, and who wrote it on its branch. */}
+            <Fact><span className="[overflow-wrap:anywhere]">{creditOf(head)}</span></Fact>
             <Fact><Time iso={head.createdAt} mode="dateTime" /></Fact>
             <Fact><span className="tabular-nums">#{head.seq}</span></Fact>
           </Facts>
