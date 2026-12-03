@@ -99,17 +99,17 @@ async function readColumns(db: WorkspaceRawClient, schemaName: string, tableName
 }
 
 /**
- * Install (or replace) a derived column.
- *
- * Every identifier is checked against the LIVE catalog before any DDL runs, so a
- * typo is a clean refusal naming the real columns rather than a trigger that
- * errors on every future insert — a failure mode that would break writes to the
- * child table for a feature nobody asked to be load-bearing.
+ * Whether a derived column could be installed as asked: every identifier
+ * valid and in the live catalog, a compute Backenly has, a sourceColumn
+ * exactly when the compute takes one, and a target column the sync can keep.
+ * applyDerivedColumn checks it before any DDL, and a protected production
+ * checks it before an agent's sync_column is put to a person, so a card never
+ * shows a sync that approving would refuse (lib/branches/live-change-request.ts).
  */
-export async function applyDerivedColumn(
+export async function checkDerivedColumn(
   projectId: string,
   spec: DerivedColumnSpec,
-): Promise<DerivedColumnResult> {
+): Promise<{ ok: true } | { ok: false; message: string }> {
   const schemaName = `workspace_${projectId}`
   const { sourceTable, targetTable, targetColumn, via, compute } = spec
   const sourceColumn = spec.sourceColumn
@@ -122,13 +122,13 @@ export async function applyDerivedColumn(
     ...(sourceColumn ? ([['sourceColumn', sourceColumn]] as const) : []),
   ] as Array<[string, string]>) {
     if (!ident || !SAFE_IDENT.test(ident)) {
-      return { success: false, message: `${label} "${ident}" is not a valid PostgreSQL identifier.` }
+      return { ok: false, message: `${label} "${ident}" is not a valid PostgreSQL identifier.` }
     }
   }
 
   if (!DERIVED_COMPUTES.includes(compute)) {
     return {
-      success: false,
+      ok: false,
       message:
         `Unknown compute "${compute}". Available: ${DERIVED_COMPUTES.join(', ')}. ` +
         `"latest" copies the newest child value; "count" counts child rows; ` +
@@ -139,7 +139,7 @@ export async function applyDerivedColumn(
   if (compute === 'count') {
     if (sourceColumn) {
       return {
-        success: false,
+        ok: false,
         message:
           `compute "count" counts child ROWS, so it takes no sourceColumn (got "${sourceColumn}"). ` +
           `Drop sourceColumn, or use "sum" if you meant to total a value.`,
@@ -147,7 +147,7 @@ export async function applyDerivedColumn(
     }
   } else if (!sourceColumn) {
     return {
-      success: false,
+      ok: false,
       message:
         `compute "${compute}" needs a sourceColumn — the column on "${sourceTable}" to aggregate. ` +
         `For example { compute: "latest", sourceColumn: "created_at" }.`,
@@ -165,10 +165,10 @@ export async function applyDerivedColumn(
   ])
 
   if (sourceCols.length === 0) {
-    return { success: false, message: `Table "${sourceTable}" does not exist in this project.` }
+    return { ok: false, message: `Table "${sourceTable}" does not exist in this project.` }
   }
   if (targetCols.length === 0) {
-    return { success: false, message: `Table "${targetTable}" does not exist in this project.` }
+    return { ok: false, message: `Table "${targetTable}" does not exist in this project.` }
   }
 
   const findIn = (cols: ColumnFact[], name: string) =>
@@ -177,7 +177,7 @@ export async function applyDerivedColumn(
   const viaCol = findIn(sourceCols, via)
   if (!viaCol) {
     return {
-      success: false,
+      ok: false,
       message:
         `"${sourceTable}" has no column "${via}" to link it to "${targetTable}". ` +
         `Columns on ${sourceTable}: ${sourceCols.map((c) => c.name).join(', ')}.`,
@@ -186,7 +186,7 @@ export async function applyDerivedColumn(
   const derived = findIn(targetCols, targetColumn)
   if (!derived) {
     return {
-      success: false,
+      ok: false,
       message:
         `"${targetTable}" has no column "${targetColumn}" to keep in sync. Add it first ` +
         `(apply_migration: ALTER TABLE ${targetTable} ADD COLUMN ${targetColumn} ` +
@@ -196,7 +196,7 @@ export async function applyDerivedColumn(
   }
   if (sourceColumn && !findIn(sourceCols, sourceColumn)) {
     return {
-      success: false,
+      ok: false,
       message:
         `"${sourceTable}" has no column "${sourceColumn}" to aggregate. ` +
         `Columns on ${sourceTable}: ${sourceCols.map((c) => c.name).join(', ')}.`,
@@ -207,7 +207,7 @@ export async function applyDerivedColumn(
   // over zero child rows is NULL (or 0 for count), and the UPDATE would fail.
   if (compute !== 'count' && !derived.isNullable) {
     return {
-      success: false,
+      ok: false,
       message:
         `"${targetTable}"."${targetColumn}" is NOT NULL, but a "${compute}" over zero child rows is NULL — ` +
         `the sync would fail for every parent that has no ${sourceTable} yet. Make the column nullable ` +
@@ -215,6 +215,29 @@ export async function applyDerivedColumn(
         `compute "count", which is 0 rather than NULL when there are no rows.`,
     }
   }
+
+  return { ok: true }
+}
+
+/**
+ * Install (or replace) a derived column.
+ *
+ * Every identifier is checked against the LIVE catalog before any DDL runs, so a
+ * typo is a clean refusal naming the real columns rather than a trigger that
+ * errors on every future insert — a failure mode that would break writes to the
+ * child table for a feature nobody asked to be load-bearing.
+ */
+export async function applyDerivedColumn(
+  projectId: string,
+  spec: DerivedColumnSpec,
+): Promise<DerivedColumnResult> {
+  const schemaName = `workspace_${projectId}`
+  const { sourceTable, targetTable, targetColumn, via, compute } = spec
+  const sourceColumn = spec.sourceColumn
+
+  const checked = await checkDerivedColumn(projectId, spec)
+  if (!checked.ok) return { success: false, message: (checked as { message: string }).message }
+  const db = await workspaceRawClient(projectId)
 
   const objName = derivedObjectName(targetTable, targetColumn)
   const fq = (t: string) => `"${schemaName}"."${t}"`

@@ -12,12 +12,26 @@
  * same captured event — so "fires for every writer" has one implementation.
  * This suite writes rows with PLAIN SQL (the one writer the old inline calls
  * could never see) and drives the real capture, drain, and sandbox executor.
- * No mocks.
+ * The database is real; only the code generator is canned so this suite needs
+ * no model provider or network call.
  */
+
+const mockGenerateFunctionCode = jest.fn(async () => ({
+  name: 'agent-created-row-function',
+  code: `ctx.log('agent row', event.data.id); return { seen: event.data.id }`,
+}))
+const mockGenerateFixedFunctionCode = jest.fn(async () => null as string | null)
+
+jest.mock('@/lib/services/ai-functions/generator', () => ({
+  ...jest.requireActual('@/lib/services/ai-functions/generator'),
+  generateFunctionCode: (...args: unknown[]) => (mockGenerateFunctionCode as any)(...args),
+  generateFixedFunctionCode: (...args: unknown[]) => (mockGenerateFixedFunctionCode as any)(...args),
+}))
 
 import { randomUUID } from 'crypto'
 
 import { prisma } from '@/lib/db/prisma'
+import { executeAction } from '@/lib/ai/minimal-executor'
 import { executeInWorkspaceSchema, queryWorkspaceSchema } from '@/lib/services/workspaceDatabase'
 import { workspaceSchemaName } from '@/lib/security/workspace-schema'
 import { deployFunctionCode } from '@/lib/services/ai-functions/agent-actions'
@@ -61,6 +75,37 @@ async function pollLogs(functionId: string, atLeast: number, ms = 10_000) {
   }
 }
 
+async function pollActiveAndCaptured(
+  functionId: string,
+  table: string,
+  ms = 10_000,
+): Promise<void> {
+  const start = Date.now()
+  for (;;) {
+    const [fn, captured] = await Promise.all([
+      prisma.aiFunction.findUnique({ where: { id: functionId }, select: { status: true } }),
+      listCapturedTables(projectId),
+    ])
+    if (fn?.status === 'active' && captured.includes(table)) return
+    if (Date.now() - start > ms) {
+      throw new Error(
+        `Timed out waiting for function ${functionId} to activate and capture ${table}`,
+      )
+    }
+    await new Promise((r) => setTimeout(r, 200))
+  }
+}
+
+afterEach(() => {
+  mockGenerateFunctionCode.mockReset()
+  mockGenerateFunctionCode.mockImplementation(async () => ({
+    name: 'agent-created-row-function',
+    code: `ctx.log('agent row', event.data.id); return { seen: event.data.id }`,
+  }))
+  mockGenerateFixedFunctionCode.mockReset()
+  mockGenerateFixedFunctionCode.mockImplementation(async () => null)
+})
+
 beforeAll(async () => {
   assertSafeTestDatabase()
   ownerId = (
@@ -79,6 +124,12 @@ beforeAll(async () => {
   await prisma.$executeRawUnsafe(`CREATE SCHEMA "${schema}"`)
   await prisma.$executeRawUnsafe(
     `CREATE TABLE "${schema}"."orders" (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), total integer NOT NULL)`,
+  )
+  await prisma.$executeRawUnsafe(
+    `CREATE TABLE "${schema}"."agent_orders" (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), total integer NOT NULL)`,
+  )
+  await prisma.$executeRawUnsafe(
+    `CREATE TABLE "${schema}"."background_repair_orders" (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), total integer NOT NULL)`,
   )
 }, 120_000)
 
@@ -122,6 +173,96 @@ describe('deploying a row-event function installs the capture', () => {
 })
 
 describe('a write the route handlers never see fires the function', () => {
+  it('CREATE_AI_FUNCTION captures a previously uncaptured table and fires for plain SQL', async () => {
+    expect(await listCapturedTables(projectId)).not.toContain('agent_orders')
+
+    const created = await executeAction(
+      {
+        action: 'CREATE_AI_FUNCTION',
+        params: {
+          name: 'agent-created-row-function',
+          description: 'log each newly inserted agent order',
+          triggerType: 'on_db_insert',
+          triggerTable: 'agent_orders',
+        },
+      },
+      projectId,
+      undefined,
+      0,
+      undefined,
+      false,
+    )
+    expect(created.success).toBe(true)
+    const functionId = (created.data as any).functionId
+    expect(await listCapturedTables(projectId)).toContain('agent_orders')
+
+    await executeInWorkspaceSchema(projectId, `INSERT INTO "${schema}"."agent_orders" (total) VALUES (21)`)
+    expect(await outboxCount()).toBeGreaterThanOrEqual(1)
+
+    await drainWebhookOutbox()
+
+    const logs = await pollLogs(functionId, 1)
+    expect(logs).toHaveLength(1)
+    expect(logs[0].success).toBe(true)
+    expect(logs[0].logs.join(' ')).toContain('agent row')
+  }, 120_000)
+
+  it('a background syntax repair activates capture before plain SQL writes', async () => {
+    const table = 'background_repair_orders'
+    const brokenCode = `ctx.log('broken' return { seen: event.data.id }`
+    const repairedCode = `ctx.log('background repaired row', event.data.id); return { seen: event.data.id }`
+
+    expect(await listCapturedTables(projectId)).not.toContain(table)
+    mockGenerateFunctionCode.mockImplementationOnce(async () => ({
+      name: 'background-repaired-row-function',
+      code: brokenCode,
+    }))
+    // The creation-time repair declines the code; the fire-and-forget repair
+    // then returns valid code and must install capture when it activates.
+    // The background repair is held until the broken save has been checked.
+    let releaseRepair: (code: string) => void = () => {}
+    const repair = new Promise<string>((resolve) => { releaseRepair = resolve })
+    mockGenerateFixedFunctionCode
+      .mockImplementationOnce(async () => null)
+      .mockImplementationOnce(async () => repair)
+
+    const created = await executeAction(
+      {
+        action: 'CREATE_AI_FUNCTION',
+        params: {
+          name: 'background-repaired-row-function',
+          description: 'log each newly inserted background repair order',
+          triggerType: 'on_db_insert',
+          triggerTable: table,
+        },
+      },
+      projectId,
+      undefined,
+      0,
+      undefined,
+      false,
+    )
+    expect(created.success).toBe(false)
+    expect((created.data as any).syntaxValid).toBe(false)
+    const functionId = (created.data as any).functionId
+    // Not yet repaired: code that does not parse gets no trigger.
+    expect(await listCapturedTables(projectId)).not.toContain(table)
+    releaseRepair(repairedCode)
+
+    await pollActiveAndCaptured(functionId, table)
+    expect(mockGenerateFixedFunctionCode).toHaveBeenCalledTimes(2)
+
+    await executeInWorkspaceSchema(projectId, `INSERT INTO "${schema}"."${table}" (total) VALUES (34)`)
+    expect(await outboxCount()).toBeGreaterThanOrEqual(1)
+
+    await drainWebhookOutbox()
+
+    const logs = await pollLogs(functionId, 1)
+    expect(logs).toHaveLength(1)
+    expect(logs[0].success).toBe(true)
+    expect(logs[0].logs.join(' ')).toContain('background repaired row')
+  }, 120_000)
+
   it('a plain SQL INSERT lands in the outbox and the drain runs the function exactly once', async () => {
     await executeInWorkspaceSchema(projectId, `INSERT INTO "${schema}"."orders" (total) VALUES (42)`)
     expect(await outboxCount()).toBeGreaterThanOrEqual(1)
