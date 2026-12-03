@@ -9,6 +9,11 @@
  *   (B)  Changed ratings: row-level security off     Recovered automatically  9:14 PM  ⋯
  *        Claude Code   Database   #45
  *        Production healthy. View details
+ *   (A)  Created table item_blackout_dates                           ✓  4:40 PM  ⋯
+ *        Ada, merging branch owner-availability-blocks, written by MCP Key (Lin's agent)   Database   #52
+ *
+ * A branch merge leads with the person who merged it, and says who wrote what
+ * it brought (ChangeSummary.merge): the two are often not the same.
  *
  * A change that applied and verified, which is most of them, is the ✓ glyph
  * alone (screen readers hear "Verified"): the word was printed fourteen times
@@ -27,7 +32,7 @@ import { Time } from '@/components/console/Time'
 import { formatTime } from '@/components/console/format'
 import { FOCUS_INSET } from '@/components/console/tokens'
 import type { ChangeSummary } from '@/lib/changes/history'
-import { awaitsDecision, outcomeOf, resourceLabels } from './present'
+import { awaitsDecision, creditOf, outcomeOf, resourceLabels } from './present'
 
 export type ChangeMenuItem = { label: string; onClick: () => void; danger?: boolean }
 
@@ -151,7 +156,7 @@ export function ChangeRow({
           {/* Wraps rather than truncates: a name cut to "Y…" says nothing. */}
           <span className="mt-1 flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-[12.5px] leading-[18px] text-faint">
             <span className="min-w-0 [overflow-wrap:anywhere]">
-              <ActorWords label={c.actor.label} />
+              <ActorWords label={creditOf(c)} />
             </span>
             {showParts && <span>{resourceLabels(c.resources)}</span>}
             <span className="tabular-nums">#{c.seq}</span>

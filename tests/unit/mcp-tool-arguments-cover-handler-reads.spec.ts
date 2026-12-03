@@ -38,6 +38,11 @@ const ROOT = process.cwd()
 const INTERNAL: Record<string, Record<string, string>> = {
   merge_branch: {
     approvedMigrations: 'the statements a person approved, frozen when the merge was parked (lib/branches/merge-request.ts)',
+    approvedSteps: 'the digests of the staged row security and functions a person approved, frozen with the statements (lib/branches/merge-request.ts)',
+    approvedEndpoints: 'the endpoints Backenly generates for the tables the merge creates, by table, name and code sha256, on the card a person approved (lib/branches/merge-request.ts)',
+  },
+  create_table: {
+    approvedEndpoints: 'the endpoints a merge a person approved listed for this table, set by Backenly when it replays the merge (lib/branches/engine.ts); the executor registers those or none',
   },
   revert_schema_change: {
     acknowledged: 'what a person approved, measured by Backenly when the restore was parked; the parked call carries nothing the agent sent',
@@ -51,6 +56,13 @@ const INTERNAL: Record<string, Record<string, string>> = {
   },
   deploy_function_code: {
     projectId: 'read only to refuse another project. Over MCP the route answers it first: the connection’s own id is dropped and any other refused (refuseOtherProject)',
+    replacesSha256: 'the code production’s function ran when Backenly parked the deploy for a person, set by Backenly on the parked call (lib/branches/live-change-request.ts)',
+  },
+  add_rls: {
+    approvedPolicyPlan: 'the plan a named template resolved to on the card a person approved, set by Backenly on the parked or staged call (lib/branches/live-change-request.ts, lib/branches/staged-steps.ts)',
+  },
+  generate_api: {
+    approvedEndpoints: 'the endpoints, by name and code sha256, on the card a person approved, set by Backenly on the parked call (lib/branches/live-change-request.ts)',
   },
   send_push: {
     '(whole)': 'handed whole to the SEND_PUSH executor, which reads title, message, externalUserIds, playerIds, broadcast and data, all declared',

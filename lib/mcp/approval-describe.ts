@@ -174,11 +174,31 @@ export async function describeApproval(
       }
     }
     case 'delete_ai_function':
-      // Recorded whole by the change, code and switch included; its restore puts it back.
-      return { tool, target: `the function \`${namedThing ?? 'unknown'}\``, rowCount: null, reversible: kept, confirmPhrase: 'Confirm — delete the function' }
-    case 'delete_cron_job':
-      // A schedule is a function with a cron trigger, recorded and restored the same way.
-      return { tool, target: `the scheduled job \`${namedThing ?? 'unknown'}\``, rowCount: null, reversible: kept, confirmPhrase: 'Confirm — delete the scheduled job' }
+    case 'delete_cron_job': {
+      // The function or job the executor deletes, found as it finds it: by its
+      // id first, then its name (lib/branches/live-change-request.ts
+      // functionToDelete). The card used to name it by `name` alone, so a call
+      // naming one function by id and another by name showed the second and
+      // deleted the first. Recorded whole by the change, code and switch
+      // included; its restore puts it back. A schedule is a function with a
+      // cron trigger, recorded and restored the same way.
+      const job = tool === 'delete_cron_job'
+      const { functionDeleteTarget, functionToDelete } = await import('@/lib/branches/live-change-request')
+      const found = await functionToDelete(projectId, tool, args).catch(() => null)
+      const named = str(job ? 'jobId' : 'functionId') ?? str('name')
+      const target = found?.ok
+        ? functionDeleteTarget(tool, found as Extract<typeof found, { ok: true }>)
+        : named
+          ? `the ${job ? 'scheduled job' : 'function'} \`${named}\` (${found ? (found as { summary: string }).summary.replace(/\.$/, '') : 'not looked up'})`
+          : `no ${job ? 'scheduled job' : 'function'} (the call names none)`
+      return {
+        tool,
+        target,
+        rowCount: null,
+        reversible: kept,
+        confirmPhrase: job ? 'Confirm — delete the scheduled job' : 'Confirm — delete the function',
+      }
+    }
     case 'remove_integration_key':
       return { tool, target: `the ${namedThing ?? ''} integration (functions calling it will fail)`.trim(), rowCount: null, reversible: false, confirmPhrase: 'Confirm — disconnect the integration' }
     case 'delete_webhook': {
@@ -230,6 +250,19 @@ export async function describeApproval(
         confirmPhrase: 'Confirm — remove the SMTP settings',
       }
     }
+    // An agent's change to a protected production's access rules or function
+    // code (lib/branches/protection.ts). The request's card is built from the
+    // exact call when it is parked (lib/branches/live-change-request.ts); this
+    // names it for the brain's own account of what it stopped.
+    case 'set_rls':
+    case 'add_rls':
+      return { tool, target: `row security on \`${tableName ?? 'unknown'}\` in production`, rowCount: null, reversible: kept, confirmPhrase: 'Confirm — set the row security' }
+    case 'deploy_function_code':
+      return { tool, target: `new code for the function \`${namedThing ?? 'unknown'}\` in production`, rowCount: null, reversible: kept, confirmPhrase: 'Confirm — deploy the function' }
+    case 'generate_function':
+      return { tool, target: `a new function \`${namedThing ?? 'unknown'}\` in production, its code written by Backenly's model`, rowCount: null, reversible: kept, confirmPhrase: 'Confirm — create the function' }
+    case 'create_cron_job':
+      return { tool, target: `a job scheduled ${str('schedule') ?? 'on a schedule'} in production, its code written by Backenly's model`, rowCount: null, reversible: kept, confirmPhrase: 'Confirm — schedule the job' }
     case 'merge_branch':
     case 'discard_branch': {
       // The approval card is the only thing the human reads before a branch
@@ -239,6 +272,7 @@ export async function describeApproval(
       const branchId = str('branchId') ?? str('branch')
       let branchName: string | null = null
       let statementCount: number | null = null
+      let stagedCount = 0
       if (branchId) {
         try {
           const { diffBranch } = await import('@/lib/branches/engine')
@@ -246,12 +280,14 @@ export async function describeApproval(
           if (diff.ok) {
             branchName = diff.branch
             statementCount = diff.migrations.length
+            stagedCount = (diff as { staged?: unknown[] }).staged?.length ?? 0
           }
         } catch { /* keep the id-based target */ }
       }
       const label = branchName ? `\`${branchName}\`` : `\`${branchId ?? 'unknown'}\``
       if (tool === 'merge_branch') {
-        const count = statementCount === null ? '' : ` (${statementCount} statement${statementCount === 1 ? '' : 's'} reach production)`
+        const staged = stagedCount ? ` and ${stagedCount} staged row-security or function step${stagedCount === 1 ? '' : 's'}` : ''
+        const count = statementCount === null ? '' : ` (${statementCount} statement${statementCount === 1 ? '' : 's'}${staged} reach production)`
         return { tool, target: `merge of preview branch ${label} into production${count}`, rowCount: null, reversible: false, confirmPhrase: `Confirm — merge ${branchName ?? branchId ?? 'the branch'} into production`.trim() }
       }
       return { tool, target: `the preview branch ${label} and every unmerged change on it`, rowCount: null, reversible: false, confirmPhrase: `Confirm — discard ${branchName ?? branchId ?? 'the branch'}`.trim() }
