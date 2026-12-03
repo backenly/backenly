@@ -1,8 +1,7 @@
 /**
  * WHERE THE TABLES A CALL NAMES ARE: PRODUCTION, AN OPEN BRANCH, OR NOWHERE
  * =========================================================================
- * A security rule is set on production's tables (set_rls and add_rls take no
- * branch), and a merge replays a branch's migrations, never its rules
+ * A security rule sent without a branchId is set on production's tables
  * (apply_migration refuses CREATE POLICY). An agent building on a branch set
  * its rules before the merge, on tables only its branch had, and was told
  *
@@ -13,9 +12,11 @@
  * merge, and the agent recovered only by guessing (production QA, 2026-11-30).
  *
  * This says where each name is, so a refusal can name the branch a table is on
- * and say what to do: merge it, then send the same call again. Production and
- * its branches are schemas of the same database, the one holding the
- * project's data in its region, so one catalog read answers for all of them.
+ * and say what to do: send set_rls again with that branch's id, which stages
+ * the rule on the branch for its merge (lib/branches/staged-steps.ts), or,
+ * when no one branch has every table, merge first. Production and its
+ * branches are schemas of the same database, the one holding the project's
+ * data in its region, so one catalog read answers for all of them.
  *
  * Null when the catalog could not be read: a failed read is not evidence that
  * a table is missing, and the caller then decides as it would have without it.
@@ -123,7 +124,11 @@ export function rulePredicates(args: Record<string, unknown>): string[] {
 
 /**
  * The refusal for a rule naming tables production does not have yet: which
- * branch holds each, and the calls that get the rule on, in order.
+ * branch holds each, and the calls that get the rule on, in order. A set_rls
+ * whose tables are all on one branch is staged there by sending it again with
+ * that branch's id, and the merge brings the rule with the tables; otherwise
+ * (add_rls, which has no branch form, or tables on several branches) the
+ * branches are merged first.
  */
 export function mergeFirstRefusal(tool: string, table: string, onBranch: Map<string, BranchHolding>): string {
   const byBranch = new Map<string, { name: string; tables: string[] }>()
@@ -138,6 +143,15 @@ export function mergeFirstRefusal(tool: string, table: string, onBranch: Map<str
     .join(', and ')
   const merges = [...byBranch.keys()].map((id) => `branch { action: "merge", branchId: "${id}" }`).join(' and ')
   const one = byBranch.size === 1
+  if (one && tool === 'set_rls') {
+    const [id] = [...byBranch.keys()]
+    return (
+      `No policy was applied to "${table}". ${where}, not on production yet, and a rule without a branchId is set on ` +
+      `production's tables. Send this set_rls call again with "branchId": "${id}": the rule is staged on that branch, ` +
+      `where its preview endpoint enforces it, and the branch's merge brings it to production with the ` +
+      `${onBranch.size === 1 ? 'table' : 'tables'}. Or merge the branch first, then send this call again unchanged.`
+    )
+  }
   return (
     `No policy was applied to "${table}". ${where}, not on production yet, and a rule is set on production's tables. ` +
     `Merge ${one ? 'the branch' : 'those branches'} first: if ${one ? 'its merge is' : 'their merges are'} not requested yet, ` +

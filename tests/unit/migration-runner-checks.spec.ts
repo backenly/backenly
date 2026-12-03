@@ -20,7 +20,7 @@
  * The database-backed half is tests/integration/migration-ownership-recovery.spec.ts.
  */
 
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 
 import {
@@ -108,6 +108,20 @@ describe('the runner image carries the checks the entrypoint runs', () => {
       expect(executable).not.toMatch(/\b(ALTER|CREATE|DROP|GRANT|REVOKE|INSERT|UPDATE|DELETE|TRUNCATE|EXECUTE)\b/i)
       expect(executable.replace(/DO\s+\$\$[\s\S]*?\$\$\s*;/gi, '').trim()).toBe('')
     }
+  })
+
+  // The ownership preflight leaves backenly_ routines out as provisioning's own (several are SECURITY DEFINER under
+  // the elevated role on purpose). That is sound only while no migration creates or replaces one, so a migration
+  // that does fails here instead of passing the preflight unchecked.
+  it('no canonical migration creates or replaces a backenly_ routine', () => {
+    const canonical = join(ROOT, 'prisma', 'migrations-canonical')
+    const ids = readdirSync(canonical, { withFileTypes: true }).filter(d => d.isDirectory()).map(d => d.name)
+    expect(ids.length).toBeGreaterThan(40)
+    const offenders = ids.filter(id =>
+      /CREATE\s+(OR\s+REPLACE\s+)?(FUNCTION|PROCEDURE|AGGREGATE)\s+("?public"?\s*\.\s*)?"?backenly_/i
+        .test(readFileSync(join(canonical, id, 'migration.sql'), 'utf8')))
+    expect(offenders).toEqual([])
+    expect(read(RUNNER, 'checks', 'ownership-preflight.sql')).toContain("p.proname NOT LIKE 'backenly\\_%'")
   })
 })
 

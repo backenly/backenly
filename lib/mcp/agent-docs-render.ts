@@ -11,6 +11,7 @@
 
 import { DOMAIN_TOOLS, actionRequires, needsApproval, readOnlyView, type DomainTool } from './domains'
 import { AGENT_DOCS_URL, AGENT_DOC_TOPICS } from './agent-docs'
+import { GATED_LIVE_TOOLS } from '@/lib/branches/protection'
 
 export const GENERATED_BEGIN = (name: string) =>
   `<!-- generated:${name} by scripts/generate-agent-docs.ts from lib/mcp/domains.ts; do not edit -->`
@@ -38,8 +39,14 @@ export function renderDomainActionsTable(domain: DomainTool): string {
   const reads = new Set(Object.keys(readOnlyView(domain)?.actions ?? {}))
   const rows = Object.entries(domain.actions).map(([action, { tool, gloss }]) => {
     const needs = actionRequires(tool)
+    // An action that changes a protected production's rules or function code
+    // waits for a person there (lib/branches/protection.ts), and runs at once
+    // on any other project.
+    const approval = needsApproval(tool)
+      ? 'waits for a human'
+      : GATED_LIVE_TOOLS.has(tool) ? 'waits for a human on a protected production' : 'no'
     return `| ${code(action)} | ${cell(gloss)} | ${needs.length ? needs.map(code).join(', ') : 'nothing'} | ` +
-      `${reads.has(action) ? 'yes' : 'no'} | ${needsApproval(tool) ? 'waits for a human' : 'no'} |`
+      `${reads.has(action) ? 'yes' : 'no'} | ${approval} |`
   })
   return [
     `Call as \`${domain.name} { action: "<action>", … }\`.`,

@@ -38,11 +38,16 @@ import { createHmac, timingSafeEqual } from 'crypto'
 import { regionalBodiesFor, type RegionalBodies } from '@/lib/data-plane/regional-bodies'
 import { argumentShape } from '@/lib/data-plane/residency'
 
-/** What a request records: what the approver reads, and the call approval runs. */
+/**
+ * What a request records: what the approver reads, and the call approval runs.
+ * `card` is Backenly's card for it as data (lib/mcp/approval-card.ts), null
+ * when the request has none.
+ */
 export interface ApprovalRequestBody {
   message: string
   target: string
   toolArgs: Record<string, unknown>
+  card?: unknown
 }
 
 /** A request as its approver is shown it and as an approval runs it: from its row, or from its region. */
@@ -50,6 +55,7 @@ export interface ShownRequest {
   message: string
   target: string
   toolArgs: unknown
+  card?: unknown
 }
 
 /**
@@ -94,15 +100,24 @@ function canonicalJson(value: unknown): string {
 
 /**
  * The digest of a request as its approver is shown it: its tool, its words, its
- * target and its exact call, bound to its id. The Review Queue sends it back
- * with an approval, which runs only a request that still digests to it, so what
- * runs is what was on screen. Keyed, so the digest a member is given says
- * nothing about a value the call carries.
+ * target, its card and its exact call, bound to its id. The Review Queue sends
+ * it back with an approval, which runs only a request that still digests to
+ * it, so what runs is what was on screen. Keyed, so the digest a member is
+ * given says nothing about a value the call carries. A request with no card
+ * digests as it did before cards existed; one with a card digests differently
+ * on a server that does not know cards, so a card one server showed is never
+ * approved through another that could not show it.
  */
 export function shownDigest(requestId: string, tool: string, request: ShownRequest): string {
   return createHmac('sha256', keyFor('approval request digests'))
     .update(`backenly:approval-request-shown:v1:${requestId}:`)
-    .update(canonicalJson({ tool, message: request.message, target: request.target, toolArgs: request.toolArgs }))
+    .update(canonicalJson({
+      tool,
+      message: request.message,
+      target: request.target,
+      toolArgs: request.toolArgs,
+      card: request.card === null ? undefined : request.card,
+    }))
     .digest('hex')
 }
 
@@ -158,10 +173,12 @@ export async function keepApprovalRequest(
   // one did not. Its row keeps the request, as every home project's does.
   if (!bodies.region) return request
 
+  // The card names tables, rules and functions, so it stays in the region too.
   const stored: ApprovalRequestBody = {
     message: messageKeptInRegion(tool),
     target: `${tool} target ${approvalTargetStandIn(projectId, request.target)}`,
     toolArgs: { keptInRegion: true, shape: argumentShape(request.toolArgs) },
+    card: null,
   }
   try {
     await bodies.set('approval_request', requestId, { payload: request })
@@ -197,10 +214,10 @@ export async function forgetApprovalRequests(rows: Array<{ id: string; projectId
 /** A request's record as the region keeps it, or null when what is there is not one. */
 function bodyOf(payload: unknown): ApprovalRequestBody | null {
   if (!payload || typeof payload !== 'object') return null
-  const { message, target, toolArgs } = payload as Partial<ApprovalRequestBody>
+  const { message, target, toolArgs, card } = payload as Partial<ApprovalRequestBody>
   if (typeof message !== 'string' || typeof target !== 'string') return null
   if (!toolArgs || typeof toolArgs !== 'object' || Array.isArray(toolArgs)) return null
-  return { message, target, toolArgs }
+  return { message, target, toolArgs, card: card ?? null }
 }
 
 /** A regional row with what its region keeps: the row a home project's would be. */
@@ -210,6 +227,7 @@ function withBody<T extends object>(row: T, body: ApprovalRequestBody): T {
     ...('message' in row ? { message: body.message } : {}),
     ...('target' in row ? { target: body.target } : {}),
     ...('toolArgs' in row ? { toolArgs: body.toolArgs } : {}),
+    ...('card' in row ? { card: body.card ?? null } : {}),
   }
 }
 
@@ -256,9 +274,12 @@ export type CallUnreadable = 'unreachable' | 'missing'
  */
 export async function requestAsKept(
   projectId: string,
-  row: { id: string; message: string; target: string; toolArgs: unknown },
+  row: { id: string; message: string; target: string; toolArgs: unknown; card?: unknown },
 ): Promise<{ request: ShownRequest; keptInRegion: boolean } | { unreadable: CallUnreadable }> {
-  const asStored = { request: { message: row.message, target: row.target, toolArgs: row.toolArgs }, keptInRegion: false }
+  const asStored = {
+    request: { message: row.message, target: row.target, toolArgs: row.toolArgs, card: row.card ?? null },
+    keptInRegion: false,
+  }
   if (!callKeptInRegion(row.toolArgs)) return asStored
   let payload: unknown = null
   try {
