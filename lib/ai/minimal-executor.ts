@@ -6704,7 +6704,7 @@ async function executeDropColumn(params: any, projectId: string, target: SchemaT
   if (RESERVED.has(columnName)) {
     return {
       success: false,
-      message: `Refusing to drop reserved column \`${columnName}\` — it is required by every table. To drop the whole table, send apply_migration a lone DROP TABLE statement, which waits for a person to approve it.`,
+      message: `Refusing to drop reserved column \`${columnName}\` — it is required by every table. To drop the whole table, use drop_table (a coding agent sends apply_migration a lone DROP TABLE statement); either waits for a person to approve it.`,
       error: 'RESERVED_COLUMN',
     }
   }
@@ -10175,7 +10175,7 @@ async function executeCreateIndex(params: any, projectId: string, target: Schema
           message:
             `An index named "${idxName}" exists on ${tableName} but PostgreSQL marks it invalid: queries ignore it, ` +
             `and every write still maintains it. A CREATE INDEX CONCURRENTLY that failed, or one still running, leaves one. ` +
-            `Drop it with apply_migration { sql: "DROP INDEX \"${idxName}\"" }, then create the index again.`,
+            `Drop it with apply_migration (DROP INDEX "${idxName}"), then create the index again.`,
           error: 'Invalid index',
           code: 'INDEX_INVALID',
           data: { indexName: idxName, existingDefinition: def },

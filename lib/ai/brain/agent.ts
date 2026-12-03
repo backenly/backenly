@@ -712,7 +712,10 @@ async function runTurn(
     // A coding agent over MCP: the protected-production gate applies.
     agentSurface: isAgentDoor(input.door),
     // This loop's model reads the answers, and its tools are the brain's own,
-    // so a refusal names them as it calls them (tools.ts toolFor).
+    // so a refusal names them as it calls them (tools.ts toolFor). A few of
+    // them also reach the agent verbatim in the turn's summary (a blueprint
+    // step that failed, a refused call); the model's own answer is the door
+    // that translates the rest.
     vocabulary: 'brain',
     // A failed action is reported to the agent as it failed. The loop does not
     // hand the error to a model to pick a different action; the agent that

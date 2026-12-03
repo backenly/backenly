@@ -2190,13 +2190,17 @@ function toolFor(ctx: Pick<ToolDispatchContext, 'vocabulary'>, brain: string, ag
   return ctx.vocabulary === 'brain' ? brain : agent
 }
 
-/** How the reader of a refusal creates a table that does not exist yet. */
-function createTableFirst(ctx: Pick<ToolDispatchContext, 'vocabulary'>): string {
+/**
+ * How the reader of a refusal creates a table that does not exist yet.
+ * `takesBranch`: the refused call takes a branchId (set_rls), so it can follow
+ * the table onto the branch it was made on.
+ */
+function createTableFirst(ctx: Pick<ToolDispatchContext, 'vocabulary'>, takesBranch = false): string {
   return toolFor(
     ctx,
     ' If it is a new table, create it first with create_table.',
     ' If it is a new table, create it first with apply_migration { sql: "CREATE TABLE …" } (with a branchId where ' +
-      'production is protected), then send this call again, with that branchId if you used one.',
+      `production is protected), then send this call again${takesBranch ? ', with that branchId if you used one' : ''}.`,
   )
 }
 
@@ -2287,7 +2291,7 @@ async function ruleTablesPreflight(
       summary:
         `There is no table ${table} in this project, so ${name} cannot run. Nothing was changed.` +
         (suggestion ? ` Did you mean ${suggestion}?` : '') +
-        createTableFirst(ctx),
+        createTableFirst(ctx, true),
     }
   }
   return null
