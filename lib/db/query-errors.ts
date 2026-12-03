@@ -110,7 +110,7 @@ const SQLSTATE_HINT: Record<string, string> = {
   '23502': 'Supply a value for this column, or make it nullable.',
   '23514': 'Call get_table_schema to see the exact allowed values for this column.',
   '42703': 'Call get_table_schema for the real column list.',
-  '42P01': 'Call list_tables to see which tables exist in this project.',
+  '42P01': 'Call read_backend_state { "section": "tables" } to see which tables exist in this project.',
 }
 
 // ── parsing helpers ───────────────────────────────────────────────────────────

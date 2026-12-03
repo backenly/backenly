@@ -142,7 +142,7 @@ export async function POST(request: NextRequest) {
         // stay open. Only the natural-language door is gated.
         remedy:
           'Natural-language building is out of credits for this month. The typed tools ' +
-          '(create_table, add_column, set_rls, generate_types, …) still work and are never ' +
+          '(apply_migration, set_rls, branch, generate_types, …) still work and are never ' +
           'metered — drive those directly. Credits reset on the 1st, or upgrade the plan.',
         retryable: false,
       },

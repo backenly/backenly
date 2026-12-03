@@ -285,7 +285,7 @@ describe('what a scan records over a proposal the fixed template left open', () 
 
     const rows = await proposals()
     expect(rows.map((r) => [r.id, r.type, r.status])).toEqual([[row.id, type, 'open']])
-    expect(rows[0].details.description).toBe('No row-level security rule covers "orders". Ask your coding agent to add the rules with add_rls or set_rls.')
+    expect(rows[0].details.description).toBe('No row-level security rule covers "orders". Ask your coding agent to add the rules with set_rls.')
     expect(rows[0].details.sqlFix).toBeNull()
   })
 })

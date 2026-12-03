@@ -477,13 +477,17 @@ describe('D. on a protected production, an agent\'s publish and readiness fixes'
     expect(r.status).toBe(200)
     expect(await placeholder()).toBe('active')
     expect(await policies(schema, 'bare_ledger')).toEqual([])
-    // And says what it left and the exact call that asks for each, never what it "will apply".
+    // And says what it left and the call that asks for each, never what it "will apply".
+    // The call is one an agent has: set_rls, never add_rls, which no agent is
+    // offered (production QA, 2026-12-02).
     const checks = r.body.data.report.checks as any[]
     const rls = checks.find((c) => c.id === 'rls_applied')
-    expect(rls.message).toContain('add_rls { "policy": "<template>" }')
+    expect(rls.message).toContain('set_rls asks for rules written out')
+    expect(rls.message).not.toContain('add_rls')
     const ledger = (rls.details as string[]).find((d) => d.startsWith('✗ bare_ledger'))!
     expect(ledger).toMatch(/^✗ bare_ledger — no rule yet; [a-z_]+ fits: /)
-    expect(ledger).toContain('add_rls { "tableName": "bare_ledger", "policy": "auto" } asks for it')
+    expect(ledger).toContain('set_rls with those rules written out asks for them')
+    expect(ledger).not.toContain('add_rls')
     expect((rls.details as string[]).join('\n')).not.toContain('will apply')
     const fns = checks.find((c) => c.id === 'function_triggers')
     expect((fns.details as string[]).join('\n')).toContain('functions { "action": "set_active", "name": "my_function", "active": false }')

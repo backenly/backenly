@@ -81,8 +81,11 @@ describe('no cadence throttle survives anywhere', () => {
       Math.max(0, src.indexOf('runContractSweep') - 1500),
       src.indexOf('runContractSweep') + 200,
     )
-    expect(sweepBlock).toContain("cron.schedule('* * * * *'")
-    expect(sweepBlock).not.toMatch(/cron\.schedule\('\*\/\d+ \* \* \* \*'/)
+    // Every minute, at a second of its own (`40 * * * * *`): its burst of
+    // probes keeps away from the passes spread over the first half of the
+    // minute (lib/scheduler/paced.ts, production QA 2026-12-02).
+    expect(sweepBlock).toMatch(/cron\.schedule\('(\d{1,2} )?\* \* \* \* \*'/)
+    expect(sweepBlock).not.toMatch(/cron\.schedule\('(\d{1,2} )?\*\/\d+ \* \* \* \*'/)
   })
 
   it('the infra scan fires every minute — it is the only writer that can withdraw an infra finding', () => {

@@ -648,7 +648,9 @@ async function handleCall(request: NextRequest, auth: McpGuardAuth, startedAt: n
         ok: false,
         code: 'BRANCH_SECTION_UNSUPPORTED',
         error: 'With branchId, read_backend_state answers section "schema" only.',
-        hint: 'Use { "section": "schema", "branchId": "…" }, branch { "action": "diff" } for what changed, or db_query { branchId } for rows.',
+        hint:
+          'Use { "section": "schema", "branchId": "…" }, branch { "action": "diff" } for what changed, or for rows the ' +
+          'branch\'s preview endpoint: /api/v2 with a key from branch { "action": "connect", "branchId": "…" }.',
       }, { status: 400 }))
     }
     const branch = await prisma.workspaceBranch.findFirst({

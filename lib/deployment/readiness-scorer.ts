@@ -480,8 +480,8 @@ async function checkRlsApplied(
           ? ': security is managed by your migrations, so Backenly applied nothing'
           : held
             ? '. Not fixed: this project\'s production is protected, so a rule for them waits for a person. set_rls ' +
-              'asks for rules written out, or add_rls { "policy": "<template>" } for a named one; set_rls with a ' +
-              'branchId tests them on that preview branch, and they reach production with its merge'
+              'asks for rules written out; with a branchId it tests them on that preview branch, and they reach ' +
+              'production with its merge'
             : ''),
       details: [
         // Held or customer-managed, nothing is applied: what would fit is said, not what will happen.
@@ -490,7 +490,7 @@ async function checkRlsApplied(
             ? `✗ ${t.tableName}: no row-level security policy`
             : held
               ? `✗ ${t.tableName} — no rule yet; ${t.plan.template} fits: ${t.plan.reason.replace(/\.$/, '')}. ` +
-                `add_rls { "tableName": "${t.tableName}", "policy": "auto" } asks for it, and its card lists each rule`
+                `set_rls with those rules written out asks for them, and its card lists each rule`
               : `✗ ${t.tableName} — will apply ${t.plan.template}: ${t.plan.reason}`),
         ...undecidableDetails,
       ],
