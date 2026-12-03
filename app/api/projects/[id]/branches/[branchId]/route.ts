@@ -5,9 +5,12 @@ export const dynamic = 'force-dynamic'
  *
  * GET    /api/projects/[id]/branches/[branchId]        → what changed, the
  *                                                        migrations a merge
- *                                                        replays, conflicts
+ *                                                        replays, the row
+ *                                                        security and functions
+ *                                                        staged, conflicts
  * POST   /api/projects/[id]/branches/[branchId]        → merge (replays the
- *                                                        migrations onto main)
+ *                                                        migrations, then the
+ *                                                        staged steps, onto main)
  * DELETE /api/projects/[id]/branches/[branchId]        → discard (drops the clone)
  *
  * Explicit Extract<> casts throughout — this tsconfig doesn't narrow boolean
@@ -40,11 +43,43 @@ export const GET = withProjectAccess(async (req: NextRequest, { projectId }) => 
     return NextResponse.json({ success: false, error: fail.error }, { status: 404 })
   }
   const ok = result as Extract<typeof result, { ok: true }>
+  const { stepView } = await import('@/lib/branches/staged-steps')
+  // The endpoints Backenly generates for the tables the merge creates, which
+  // creating them on production registers as functions (the branch never had
+  // them): listed with their code, and, on a protected production, pinned with
+  // the rest of the merge (lib/branches/merge-request.ts mergePlan).
+  const { endpointLine } = await import('@/lib/services/domain-endpoints')
+  const { legacyLeftUndone, legacyLines, mergePlan } = await import('@/lib/branches/merge-request')
+  const { endpoints, pin } = await mergePlan(projectId, ok)
   return NextResponse.json({
     success: true,
     branch: ok.branch,
     diff: ok.diff,
     migrations: ok.migrations,
+    // The row security and functions a merge applies after the statements, in
+    // that order: each rule as the agent sent it, each function by its digest
+    // and size, and its code, so the person merging can read what deploys.
+    staged: ok.staged.map((s) => ({
+      ...stepView(s),
+      ...(s.kind === 'function' && typeof s.args.code === 'string' ? { code: s.args.code } : {}),
+    })),
+    generated: endpoints
+      .filter((p) => p.effect === 'create' || p.effect === 'refresh')
+      .map((p) => ({
+        table: p.table,
+        name: p.name,
+        line: endpointLine(p, p.table),
+        sha256: p.sha256,
+        code: p.code,
+        ...(p.replaces ? { replaces: p.replaces } : {}),
+      })),
+    // A branch from before Backenly recorded its changes replays no statement:
+    // what its merge creates, and what it leaves for a change of its own.
+    ...(ok.recorded ? {} : { legacy: { lines: await legacyLines(ok.diff, endpoints), leftUndone: legacyLeftUndone(ok.diff) } }),
+    // What the merge confirm sends back, so the merge runs exactly what it
+    // listed. Marked when steps are staged, so a task from before steps could
+    // be staged refuses it rather than replaying the statements alone.
+    pin,
     conflicts: ok.conflicts,
     mainChanged: ok.mainChanged,
     recorded: ok.recorded,
@@ -65,10 +100,24 @@ export const POST = withProjectAccess(async (req: NextRequest, { user, projectId
     )
   }
 
-  const result = await mergeBranch(projectId, user.userId, branchIdFrom(req))
+  // What the confirm listed, when it sends it: the merge then runs exactly that
+  // or refuses with MERGE_STALE, as an approved agent request does. Without a
+  // pin it runs the branch as it is now.
+  const body = (await Promise.resolve().then(() => req.json()).catch(() => null)) as
+    | { approvedMigrations?: unknown; approvedSteps?: unknown; approvedEndpoints?: unknown }
+    | null
+  const strings = (v: unknown) => (Array.isArray(v) && v.every((s) => typeof s === 'string') ? (v as string[]) : undefined)
+  const approvedMigrations = strings(body?.approvedMigrations)
+  const approvedSteps = strings(body?.approvedSteps)
+  const approvedEndpoints = strings(body?.approvedEndpoints)
+  // A person merging themselves (lib/branches/engine.ts MergeOptions).
+  const result = await mergeBranch(projectId, user.userId, branchIdFrom(req), approvedMigrations, approvedSteps, approvedEndpoints, { requestedBy: 'person' })
   if (!result.ok) {
     const fail = result as { ok: false; error: string; code?: string; applied?: string[]; remaining?: string[] }
-    const status = fail.code === 'MERGE_CONFLICT' ? 409 : fail.code === 'MERGE_FAILED' ? 400 : 404
+    // A branch too old to carry the steps staged on it is there, in a state its merge cannot take: a conflict, not a 404.
+    const status = fail.code === 'MERGE_CONFLICT' || fail.code === 'MERGE_STALE' || fail.code === 'BRANCH_TOO_OLD'
+      ? 409
+      : fail.code === 'MERGE_FAILED' ? 400 : 404
     return NextResponse.json(
       { success: false, error: fail.error, code: fail.code, applied: fail.applied ?? [], remaining: fail.remaining ?? [] },
       { status },

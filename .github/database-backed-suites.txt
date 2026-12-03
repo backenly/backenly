@@ -759,6 +759,14 @@ tests/integration/selfhost-failed-migration.spec.ts
 # attempt, and the enum repair converges and is idempotent. Real runner
 # entrypoint, real Prisma CLI, real PostgreSQL. Needs CREATE DATABASE/ROLE.
 tests/integration/migration-ownership-recovery.spec.ts
+#
+# The same preflight for functions: a migration that re-issues a function an
+# earlier migration created (CREATE OR REPLACE FUNCTION, as
+# 20261203120000_merge_authorship does for backend_changes_guard) needs its
+# owner. Proves a guard owned by another role refuses the deploy before Prisma
+# writes history, that without the preflight Prisma leaves the failed row, and
+# that provisioning's backenly_ functions never refuse. Needs CREATE DATABASE/ROLE.
+tests/integration/migration-preflight-functions.spec.ts
 
 # ── Regional database initialisation ────────────────────────────────────────
 #
@@ -1917,12 +1925,63 @@ tests/integration/branch-merge-governed.spec.ts
 # Real provisioned project, branch, migrations and approval rows.
 tests/integration/merge-cards-say-what-lands.spec.ts
 
+# Row security and function code ride a branch's merge (field report P3):
+# set_rls { branchId } installs and enforces the rules on the branch only,
+# deploy_code { branchId } checks and stages the code, the merge's card lists
+# every rule and function and pins them, the merge replays statements, then
+# rules, then functions as one governed change, a step staged after approval
+# refuses MERGE_STALE, a merge that stops at a function is recovered, and on a
+# protected production an agent's set_rls / deploy_code / create without a
+# branch waits for a person's approval of the exact call, while its
+# integrations connect wires no function and readiness fixes leave the rules.
+# Real provisioned project, branches, policies, function rows, changes and
+# approvals; only the live provider probe of a key is stubbed.
+tests/integration/branch-staged-rls-and-functions.spec.ts
+
+# On a protected production a person approves exactly what they see (review of
+# field report P3): a create's whole description is on its card; fix_backend
+# deploy and api are held; an agent's words are kept apart from the card's
+# lines; a named template's card says what it installs and its approval or
+# merge installs only that; an expired merge request no longer holds a branch;
+# set_active, an idle delete, generate_api and sync_column wait for a person;
+# rules a person changed after staging, or a function production changed
+# after a deploy was parked, refuse; a merge carrying steps is marked for older
+# servers; a card too long to show answers 413; and a branch from before
+# merges were recorded creates its tables and refuses its steps. Real
+# provisioned project, branches, policies, functions, changes and approvals.
+tests/integration/protected-production-shows-what-runs.spec.ts
+
+# What a person approves on a protected production is what runs (third review
+# of field report P3): a parked call's argument of another kind than its card
+# and its run read it as is refused on every door; a function's name, trigger,
+# table and method, a schedule and a sync are checked and shown as they run; a
+# branch cut before its changes were recorded says what its merge creates and
+# is refused on a protected production; a merge that creates a table lists,
+# pins and registers exactly the endpoints Backenly generates for it; an
+# agent's publish and readiness fixes change no rule or function; generate_api
+# shows the code it replaces. Real provisioned project, branches, policies,
+# functions, changes and approvals.
+tests/integration/parked-cards-match-what-runs.spec.ts
+
 # A merge that would fail on production's rows (NOT NULL over empty values, a
 # UNIQUE over duplicates, a CHECK some rows break, a foreign key to nothing, a
 # NOT NULL column with no default) is refused before anyone is asked, through
 # MCP and backend_chat, with columns followed through renames. Real provisioned
 # project, branches and production rows.
 tests/integration/merge-preflight.spec.ts
+
+# A merge credits who wrote it apart from who merged it (field report P9): the
+# branch log records each migration's agent key (MCP and backend_chat), the
+# merge's change records the branch and each person and key that wrote on it
+# while its actor stays the person who merged or approved it, History and
+# deploy changes say both, a migration logged before keys were recorded and a
+# merge recorded before authors were are said as not recorded, a key revoked
+# before or since is said as revoked, two keys of one name are told apart by
+# prefix, a recovery or a later change in the same request is not credited as
+# the merge, changes that are not merges read as before, and the guard keeps
+# authorship as written. Real provisioned project, branches, keys, log rows,
+# staged steps, changes and approvals.
+tests/integration/merge-credits-author-and-approver.spec.ts
 
 # A restore point that cannot bring everything back says so: kept data lost
 # outside Backenly makes a restore need a person who approves exactly what comes

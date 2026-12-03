@@ -25,7 +25,11 @@
  * addition in (2026-11-17). Then readiness's rerun argument (a read reports
  * the latest run of the behavioral checks, which write test rows and sign a
  * test user up, unless asked to run them; the deploy docs say the rest): 119
- * bytes on every list, its description cut to one line (2026-12-02).
+ * bytes on every list, its description cut to one line (2026-12-02). Then
+ * preview branches carrying row security and function code (field report P3):
+ * set_rls's and functions deploy_code's branchId, a sentence on set_rls and
+ * two on branch, 477 bytes on a read-write key and nothing on a read-only one,
+ * the texts cut to the shortest that still says what runs where (2026-12-02).
  */
 import { mcpTools } from '@/lib/mcp/protocol/remote-server'
 
@@ -39,16 +43,16 @@ const wire = (readOnly: boolean) => bytes({ tools: tools(readOnly) })
 const model = (readOnly: boolean) =>
   bytes({ tools: tools(readOnly).map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) })
 
-it('fits a read-write key’s tools/list in 30.39 KB', () => {
-  expect(wire(false)).toBeLessThanOrEqual(30_386)
+it('fits a read-write key’s tools/list in 30.86 KB', () => {
+  expect(wire(false)).toBeLessThanOrEqual(30_863)
 })
 
 it('fits a read-only key’s tools/list in 12.62 KB', () => {
   expect(wire(true)).toBeLessThanOrEqual(12_619)
 })
 
-it('hands the model at most 26.79 KB of tool definitions on a read-write key, and 10.22 KB on a read-only one', () => {
-  expect(model(false)).toBeLessThanOrEqual(26_786)
+it('hands the model at most 27.26 KB of tool definitions on a read-write key, and 10.22 KB on a read-only one', () => {
+  expect(model(false)).toBeLessThanOrEqual(27_263)
   expect(model(true)).toBeLessThanOrEqual(10_219)
 })
 
