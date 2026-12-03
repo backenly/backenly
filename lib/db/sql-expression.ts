@@ -401,13 +401,24 @@ const CAST_TYPE =
  */
 export function validateConversionExpression(
   expr: unknown,
-  opts: { column: string; castType: (type: string) => boolean },
+  opts: {
+    column: string
+    castType: (type: string) => boolean
+    /**
+     * How the reader fills a new column from other columns, in its own tools:
+     * run_data_migration for Backenly's model (the default), and for a coding
+     * agent's apply_migration a data migration through backend_chat, since it
+     * has no run_data_migration (production QA, 2026-12-02).
+     */
+    fillWith?: string
+  },
 ): ExpressionCheck {
+  const fill = opts.fillWith ?? 'run_data_migration'
   const refuse = (reason: string, hint: string): ExpressionRejection => ({ kind: 'rejected', ok: false, reason, hint })
   const example = `e.g. USING ${opts.column}::integer, or USING NULLIF(${opts.column}, '')::numeric`
   if (typeof expr !== 'string' || !expr.trim()) return refuse('it is empty.', `Write how the new value is computed from the old one, ${example}.`)
   const written = expr.trim().replace(/;\s*$/, '').trim()
-  if (written.length > 1000) return refuse('it exceeds 1000 characters.', 'Convert in steps: add a column, fill it with run_data_migration, then drop the old one.')
+  if (written.length > 1000) return refuse('it exceeds 1000 characters.', `Convert in steps: add a column, fill it with ${fill}, then drop the old one.`)
 
   // Literals out first, so nothing below can mistake text inside one for code.
   const literals: string[] = []
@@ -490,14 +501,14 @@ export function validateConversionExpression(
       checked.reason,
       `A conversion computes each row's new value from the column's own value, with casts and built-in functions ` +
       `such as nullif, trim, round, lower, to_timestamp, to_date, to_number and string_to_array (${example}). ` +
-      `To use other columns or tables, add a column and fill it with run_data_migration.`,
+      `To use other columns or tables, add a column and fill it with ${fill}.`,
     )
   }
   const other = checked.columns.filter((c) => c !== opts.column)
   if (other.length > 0) {
     return refuse(
       `it reads ${other.map((c) => `"${c}"`).join(', ')}, and a conversion reads only the column it converts ("${opts.column}").`,
-      'To compute a value from other columns, add a new column and fill it with run_data_migration.',
+      `To compute a value from other columns, add a new column and fill it with ${fill}.`,
     )
   }
   return { kind: 'ok', ok: true, expression: written, columns: checked.columns }

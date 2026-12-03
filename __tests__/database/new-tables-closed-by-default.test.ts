@@ -103,7 +103,9 @@ describe('a new table nobody can be shown to own', () => {
 
   it('tells whoever created it that it is closed, and how to open it', () => {
     expect(message).toContain('"notes" is closed: only service-role keys can read or write it')
-    expect(message).toContain('add_rls')
+    // set_rls, the call both a coding agent and Backenly's model have.
+    expect(message).toContain('set_rls naming all four commands')
+    expect(message).not.toContain('add_rls')
   })
 
   it('opens itself once a foreign key shows who owns a row', async () => {

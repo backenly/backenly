@@ -6704,7 +6704,7 @@ async function executeDropColumn(params: any, projectId: string, target: SchemaT
   if (RESERVED.has(columnName)) {
     return {
       success: false,
-      message: `Refusing to drop reserved column \`${columnName}\` — it is required by every table. To drop the whole table, use drop_table.`,
+      message: `Refusing to drop reserved column \`${columnName}\` — it is required by every table. To drop the whole table, use drop_table (a coding agent sends apply_migration a lone DROP TABLE statement); either waits for a person to approve it.`,
       error: 'RESERVED_COLUMN',
     }
   }
@@ -7749,7 +7749,7 @@ async function executeCreateKey(params: any, projectId: string): Promise<Executi
         'Refused: a service-role key bypasses row-level security entirely, so a person creates it in ' +
         'Settings → API keys → New key → Admin, where it is shown to them once. It belongs in a server\'s ' +
         'environment, never in an agent conversation or a browser. To create a publishable key, call ' +
-        'create_api_key without serviceRole.',
+        'connect { "action": "create_api_key" } without serviceRole.',
       error: 'SERVICE_KEY_REQUIRES_HUMAN',
       code: 'SERVICE_KEY_REQUIRES_HUMAN',
     }
@@ -8298,7 +8298,7 @@ async function executeDisableRealtime(params: Record<string, any>, projectId: st
       success: true,
       message:
         `🔇 **Realtime disabled for ${scope}.**\n\nActive SSE subscribers stopped receiving events immediately. ` +
-        `Re-enable any time with \`enable_realtime\`.${stillNote}`,
+        `Re-enable any time with realtime { "action": "enable", "tableName": "<table>" }.${stillNote}`,
       data: { disabled: removed, stillLive },
       diff: { added: [], modified: [], removed: removed.map(t => `realtime/${t}`) },
       verifiedAt: new Date().toISOString(),
@@ -8343,7 +8343,7 @@ async function executeGetRealtimeStatus(projectId: string): Promise<ExecutionRes
       lines.push(
         `⚪ **Realtime is off.** None of the ${total} table${plural(total)} stream live events yet.`,
         '',
-        'Enable it with `enable_realtime` — subscribed clients then receive INSERT/UPDATE/DELETE events over SSE.',
+        'Enable a table with realtime { "action": "enable", "tableName": "<table>" } — subscribed clients then receive INSERT/UPDATE/DELETE events over SSE.',
       )
     } else {
       lines.push(
@@ -8353,7 +8353,7 @@ async function executeGetRealtimeStatus(projectId: string): Promise<ExecutionRes
       )
       if (status.idleTables.length > 0) {
         lines.push(
-          `**Not streaming:** ${status.idleTables.map(t => `\`${t}\``).join(', ')} — run \`enable_realtime\` to add them.`,
+          `**Not streaming:** ${status.idleTables.map(t => `\`${t}\``).join(', ')} — add one with realtime { "action": "enable", "tableName": "<table>" }.`,
         )
       }
     }
@@ -10175,7 +10175,7 @@ async function executeCreateIndex(params: any, projectId: string, target: Schema
           message:
             `An index named "${idxName}" exists on ${tableName} but PostgreSQL marks it invalid: queries ignore it, ` +
             `and every write still maintains it. A CREATE INDEX CONCURRENTLY that failed, or one still running, leaves one. ` +
-            `Drop it with drop_index, then create the index again.`,
+            `Drop it with apply_migration (DROP INDEX "${idxName}"), then create the index again.`,
           error: 'Invalid index',
           code: 'INDEX_INVALID',
           data: { indexName: idxName, existingDefinition: def },
