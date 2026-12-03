@@ -134,6 +134,7 @@ const FORWARD_MIGRATIONS = [
   '20261121120000_project_database_tenancy',
   '20261202120000_branch_staged_steps',
   '20261202130000_approval_request_card',
+  '20261203120000_merge_authorship',
 ]
 
 describe('the assembled migration workspace', () => {
