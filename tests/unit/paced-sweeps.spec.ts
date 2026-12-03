@@ -6,8 +6,10 @@
  * minute the data API answered in 359 ms median and up to 2.4 s, against 84 ms
  * in the rest of the minute, while the reconciler, the infrastructure scan and
  * the contract sweep each started every project at :00 in the web process.
+ * The contract sweep keeps its probes together (it compares projects probed
+ * at the same moment) and runs at second 40 instead.
  */
-import { FLEET_PASS_WINDOW_MS, allSettledPaced, pacedOrder } from '@/lib/scheduler/paced'
+import { FLEET_PASS_WINDOW_MS, allSettledPaced, pacedOrder, skippedKeys } from '@/lib/scheduler/paced'
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 1))
 const id = (s: string) => s
@@ -124,6 +126,53 @@ describe('allSettledPaced', () => {
     expect(ran).toHaveLength(2)
     expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(2)
     expect(results.filter((r) => r.status === 'skipped')).toHaveLength(fleet.length - 2)
+  })
+
+  it('skips a whole minute that finds the last one still starting its projects, so passes never pile up', async () => {
+    let wake!: () => void
+    const ran: string[] = []
+    // The first minute is still waiting for its second project's moment.
+    const first = allSettledPaced(['a', 'b'], async (k) => { ran.push(k); return k }, {
+      pass: 'behind',
+      key: id,
+      windowMs: 30_000,
+      now: () => 0,
+      sleep: () => new Promise<void>((resolve) => { wake = resolve }),
+    })
+    await tick()
+    const second = await allSettledPaced(['a', 'b'], async (k) => { ran.push(`late-${k}`); return k }, { pass: 'behind', key: id, windowMs: 0 })
+    expect(second).toEqual([{ status: 'skipped' }, { status: 'skipped' }])
+    wake()
+    expect((await first).every((r) => r.status === 'fulfilled')).toBe(true)
+    expect(ran.sort()).toEqual(['a', 'b'])
+    // Once the first has started everything, the next minute runs.
+    expect(await allSettledPaced(['a'], async (k) => k, { pass: 'behind', key: id, windowMs: 0 })).toEqual([
+      { status: 'fulfilled', value: 'a' },
+    ])
+  })
+
+  it('counts a slow run left from the minute before against the pass\'s limit', async () => {
+    let release!: () => void
+    const slow = new Promise<void>((resolve) => { release = resolve })
+    const order: string[] = []
+    const earlier = allSettledPaced(['x'], async (k) => { order.push(`start-${k}`); await slow; order.push(`end-${k}`); return k }, {
+      pass: 'limit',
+      key: id,
+      windowMs: 0,
+      concurrency: 1,
+    })
+    await tick()
+    const next = allSettledPaced(['y'], async (k) => { order.push(`start-${k}`); return k }, { pass: 'limit', key: id, windowMs: 0, concurrency: 1 })
+    await tick()
+    expect(order).toEqual(['start-x'])
+    release()
+    await earlier
+    expect(await next).toEqual([{ status: 'fulfilled', value: 'y' }])
+    expect(order).toEqual(['start-x', 'end-x', 'start-y'])
+  })
+
+  it('names the projects it skipped, for the pass\'s log line', () => {
+    expect(skippedKeys(['a', 'b', 'c'], [{ status: 'fulfilled', value: 1 }, { status: 'skipped' }, { status: 'skipped' }], id)).toEqual(['b', 'c'])
   })
 
   it('answers an empty list with an empty list', async () => {

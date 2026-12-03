@@ -376,16 +376,20 @@ export async function register() {
       // matter it degrades to "as often as it can finish" instead of piling
       // overlapping sweeps onto the same projects. A guard, not a quota.
       //
-      // Its probes start across the first half of the minute, as the
-      // reconciler's and the infrastructure scan's do (lib/scheduler/paced.ts),
-      // not all at :00 in this process that also answers requests.
-      cron.schedule('* * * * *', async () => {
+      // At second 40, not :00. Its probes stay together: it tells a platform
+      // fault from a tenant's by comparing projects probed at the same moment,
+      // which spreading them out would break. The reconciler and the
+      // infrastructure scan spread their projects over the first half of the
+      // minute instead (lib/scheduler/paced.ts), and the platform's own share
+      // runs at :30, so this burst meets neither in the process that also
+      // answers every request.
+      cron.schedule('40 * * * * *', async () => {
         const g = globalThis as any
         if (g.__contractSweepRunning) return
         g.__contractSweepRunning = true
         try {
           const { runContractSweep } = await import('./lib/services/workspace-observer')
-          await runContractSweep({ pace: { isLeader: isSchedulerLeader } })
+          await runContractSweep()
         } catch (err: any) {
           console.error('[ContractSweep] Cron error:', err?.message)
         } finally {
@@ -440,33 +444,39 @@ export async function register() {
       // over statistics views, cheaper per project than the reconciler pass that
       // already runs every minute beside it.
       //
-      // Same self-limiting guard as the contract sweep: if a pass is still
-      // running when the next minute fires, skip. Degrades to "as often as it
-      // can finish" under load rather than stacking overlapping sweeps.
+      // Self-limiting, per project rather than per pass: each project starts at
+      // its own moment in the first half of the minute, five at most at once
+      // (lib/scheduler/paced.ts). A project whose scan from the last minute is
+      // still running is skipped, so one slow database no longer costs every
+      // other project its minute, and a minute that finds the last one still
+      // starting its projects is skipped whole: under load the pass degrades to
+      // "as often as it can finish" rather than stacking overlapping sweeps.
       cron.schedule('* * * * *', async () => {
-        const g = globalThis as any
-        if (g.__infraScanRunning) return
-        g.__infraScanRunning = true
         try {
           const { runAndStoreInfraIntelligence } = await import('./lib/ai/infra-intelligence')
 
           const { getFleetScheduler } = await import('./lib/edition')
           const loadedProjects = await getFleetScheduler().activeTargets()
 
-          // Each project at its own moment in the first half of the minute,
-          // five at most at once (lib/scheduler/paced.ts).
-          const { allSettledPaced } = await import('./lib/scheduler/paced')
-          await allSettledPaced(
+          const { allSettledPaced, skippedKeys } = await import('./lib/scheduler/paced')
+          const key = (p: { id: string }) => p.id
+          const results = await allSettledPaced(
             loadedProjects,
             (p) => runAndStoreInfraIntelligence(p.id, p.userId ?? '').catch((err: any) =>
               console.error(`[InfraIntelligence] project=${p.id} error:`, err?.message)
             ),
-            { pass: 'infra-intelligence', key: (p) => p.id, isLeader: isSchedulerLeader },
+            { pass: 'infra-intelligence', key, isLeader: isSchedulerLeader },
           )
+          const skipped = skippedKeys(loadedProjects, results, key)
+          if (skipped.length) {
+            console.warn(
+              `[InfraIntelligence] ${skipped.length} of ${loadedProjects.length} projects skipped this minute ` +
+              `(still running, the pass behind, or no longer leading): ${skipped.slice(0, 10).join(', ')}` +
+              (skipped.length > 10 ? ', …' : ''),
+            )
+          }
         } catch (err: any) {
           console.error('[InfraIntelligence] Cron error:', err?.message)
-        } finally {
-          g.__infraScanRunning = false
         }
       })
 
@@ -581,28 +591,32 @@ export async function register() {
         // the infrastructure scan and the contract sweep, the :00 start held up
         // every request this process answered for the first ~15 s of each
         // minute. A project whose pass from the last minute is still running is
-        // skipped, not run twice at once.
-        const { allSettledPaced } = await import('./lib/scheduler/paced')
+        // skipped, not run twice at once, and five run at most at once across
+        // minutes; a minute that finds the last one still starting its projects
+        // is skipped whole, so passes never pile up behind each other.
+        const { allSettledPaced, skippedKeys } = await import('./lib/scheduler/paced')
+        const key = (p: { id: string }) => p.id
         const results = await allSettledPaced(activeProjects, (p) => runReconciler(p.id), {
           pass: 'autonomy-reconciler',
-          key: (p) => p.id,
+          key,
           isLeader: isSchedulerLeader,
         })
         let applied = 0
         let frozen = 0
-        let skipped = 0
         for (const r of results) {
           if (r.status === 'fulfilled' && r.value && 'applied' in r.value) {
             applied += r.value.applied
             if (r.value.frozen) frozen++
-          } else if (r.status === 'skipped') {
-            skipped++
           }
         }
+        const skipped = skippedKeys(activeProjects, results, key)
         console.log(
           `[AutonomyReconciler] Cron run complete — ${activeProjects.length} projects, ` +
           `${applied} fixes applied, ${frozen} frozen (mid-incident)` +
-          (skipped ? `, ${skipped} skipped (still running from the last minute, or no longer leading).` : '.')
+          (skipped.length
+            ? `, ${skipped.length} skipped (still running, the pass behind, or no longer leading): ` +
+              `${skipped.slice(0, 10).join(', ')}${skipped.length > 10 ? ', …' : ''}.`
+            : '.')
         )
       })
 

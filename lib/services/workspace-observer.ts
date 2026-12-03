@@ -66,7 +66,6 @@ import { runBuiltInVerification, type VerificationExecutionResult } from '@/lib/
 import { FLAGS } from '@/lib/config/flags'
 import { watchableProjectsWhere, isWatchableProject } from '@/lib/projects/backend-presence'
 import { canReach, skipUnreachable } from '@/lib/autonomy/region-skip'
-import { allSettledPaced } from '@/lib/scheduler/paced'
 import { projectRegion } from '@/lib/data-plane/regional'
 import { partitionServed } from '@/lib/data-plane/serving'
 import { findingDetailsKeptHere } from '@/lib/data-plane/residency'
@@ -191,14 +190,6 @@ export async function runContractSweep(options: {
    * then compares within this set only.
    */
   projectIds?: string[]
-  /**
-   * The scheduler's pass: start each project's probes at its own moment in
-   * the first half of the minute (lib/scheduler/paced.ts) instead of all at
-   * once, and start nothing more once this process stops leading. Without it
-   * (an operator's or a test's run) every project is probed straight away,
-   * five at a time.
-   */
-  pace?: { isLeader: () => boolean }
 } = {}): Promise<{
   processed: number
   broken: number
@@ -243,34 +234,14 @@ export async function runContractSweep(options: {
 
   const CONCURRENCY = 5
   const outcomes: ProjectProbeOutcome[] = []
-  const probe = async (p: { id: string }): Promise<ProjectProbeOutcome> => ({
-    projectId: p.id,
-    results: await runContractVerification(p.id),
-  })
-  if (options.pace) {
-    // Spread over half a minute, the probes no longer meet every request this
-    // process answers at :00. Fleet attribution below still compares the whole
-    // pass; a surface that failed for a moment on a few projects is not filed
-    // for a person unless it fails on the next pass too (settle loop below).
-    // A project not probed this pass gets no heartbeat: stale, never green.
-    const settled = await allSettledPaced(projects, probe, {
-      pass: 'contract-sweep',
-      key: (p) => p.id,
-      concurrency: CONCURRENCY,
-      isLeader: options.pace.isLeader,
-    })
+  for (let i = 0; i < projects.length; i += CONCURRENCY) {
+    const batch = projects.slice(i, i + CONCURRENCY)
+    const settled = await Promise.allSettled(
+      batch.map(async (p) => ({ projectId: p.id, results: await runContractVerification(p.id) })),
+    )
     for (const outcome of settled) {
       if (outcome.status === 'fulfilled') outcomes.push(outcome.value)
-      else if (outcome.status === 'rejected') errors.push(String(outcome.reason?.message ?? outcome.reason))
-    }
-  } else {
-    for (let i = 0; i < projects.length; i += CONCURRENCY) {
-      const batch = projects.slice(i, i + CONCURRENCY)
-      const settled = await Promise.allSettled(batch.map(probe))
-      for (const outcome of settled) {
-        if (outcome.status === 'fulfilled') outcomes.push(outcome.value)
-        else errors.push(String(outcome.reason?.message ?? outcome.reason))
-      }
+      else errors.push(String(outcome.reason?.message ?? outcome.reason))
     }
   }
 
