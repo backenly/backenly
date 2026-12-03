@@ -1069,7 +1069,7 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     {},
     []),
   fn('list_schema_changes',
-    'The change history: every governed change to the production backend, newest first, with its changeId and number, who made it (a coding agent, a person, Backenly autonomy), what it did, and how its lifecycle ended: applied and verified; recovered automatically after it stopped part-way or failed verification, with the reason; restored by a person; waiting for a person to approve its recovery; or needing attention. Also whether restoring the state before it is available. Every apply_migration, typed schema tool, approved drop and branch merge is recorded here, with the checkpoint taken before it. Side-effect free.',
+    'The change history: every governed change to the production backend, newest first, with its changeId and number, who made it (a coding agent, a person, Backenly autonomy; for a branch merge, the person who merged it, and in `merge` the branch and who wrote what it brought), what it did, and how its lifecycle ended: applied and verified; recovered automatically after it stopped part-way or failed verification, with the reason; restored by a person; waiting for a person to approve its recovery; or needing attention. Also whether restoring the state before it is available. Every apply_migration, typed schema tool, approved drop and branch merge is recorded here, with the checkpoint taken before it. Side-effect free.',
     { limit: { type: 'integer', minimum: 1, maximum: 50, description: 'How many changes, newest first (default 15).' } },
     []),
   fn('revert_schema_change',
@@ -2464,7 +2464,8 @@ function preflightValidate(
 async function buildOnBranch(name: string, args: Record<string, unknown>, ctx: ToolDispatchContext, title: string): Promise<ToolResult> {
   const branch = ctx.buildBranch!
   ctx.onToolEvent?.({ phase: 'start', tool: name as ToolName, title: `${title} on a preview branch` })
-  const r = await branch.apply(name, args)
+  // Logged with this call's agent key, as a staged rule is (stageOnBranchInstead).
+  const r = await branch.apply(name, args, { apiKeyId: ctx.apiKeyId ?? null })
   const where = branch.current ? ` on preview branch "${branch.current.name}"` : ''
   ctx.onToolEvent?.({ phase: r.ok ? 'done' : 'fail', tool: name as ToolName, title: `${title}${where}`, detail: r.summary })
   if (r.ok && name === 'create_table' && typeof args.tableName === 'string') ctx.createdThisTurn?.add(args.tableName)
@@ -4213,7 +4214,8 @@ export async function dispatchTool(
       }
       const lines = changes.map((c) => {
         const restore = c.action?.available ? `${c.action.kind} available` : c.action?.reason ?? 'no restore available'
-        return `• #${c.seq} (${c.id}) ${c.summary} · ${OUTCOME[c.outcome.state] ?? c.outcome.state} · ${c.actor.label} · ${c.createdAt}` +
+        // A branch merge names who merged it and who wrote it; any other change, who made it.
+        return `• #${c.seq} (${c.id}) ${c.summary} · ${OUTCOME[c.outcome.state] ?? c.outcome.state} · ${c.merge?.credit ?? c.actor.label} · ${c.createdAt}` +
           `${c.outcome.note ? `\n  ${c.outcome.note}` : ''}\n  ${restore}`
       })
       return finalize({
@@ -4225,6 +4227,18 @@ export async function dispatchTool(
           changes: changes.map((c) => ({
             changeId: c.id, seq: c.seq, summary: c.summary, outcome: c.outcome.state, note: c.outcome.note,
             actor: c.actor.label, createdAt: c.createdAt, touched: c.touched,
+            // A branch merge: its branch and who wrote it, apart from `actor`, who
+            // merged it. authorsRecorded false: who wrote it was not recorded.
+            ...(c.merge
+              ? {
+                  merge: {
+                    branch: c.merge.branch,
+                    writtenBy: c.merge.authors.map((a) => a.label),
+                    authorsRecorded: c.merge.authorsRecorded,
+                    credit: c.merge.credit,
+                  },
+                }
+              : {}),
             canRestore: !!c.action?.available && c.action.kind === 'restore',
             ...(c.action && !c.action.available ? { whyNot: c.action.reason } : {}),
           })),

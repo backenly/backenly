@@ -1970,6 +1970,19 @@ tests/integration/parked-cards-match-what-runs.spec.ts
 # project, branches and production rows.
 tests/integration/merge-preflight.spec.ts
 
+# A merge credits who wrote it apart from who merged it (field report P9): the
+# branch log records each migration's agent key (MCP and backend_chat), the
+# merge's change records the branch and each person and key that wrote on it
+# while its actor stays the person who merged or approved it, History and
+# deploy changes say both, a migration logged before keys were recorded and a
+# merge recorded before authors were are said as not recorded, a key revoked
+# before or since is said as revoked, two keys of one name are told apart by
+# prefix, a recovery or a later change in the same request is not credited as
+# the merge, changes that are not merges read as before, and the guard keeps
+# authorship as written. Real provisioned project, branches, keys, log rows,
+# staged steps, changes and approvals.
+tests/integration/merge-credits-author-and-approver.spec.ts
+
 # A restore point that cannot bring everything back says so: kept data lost
 # outside Backenly makes a restore need a person who approves exactly what comes
 # back empty, never a lossless one; retention purges a vault only past the
