@@ -16,8 +16,10 @@
  * test of who-can-read-what would pass against an unprotected table that
  * production then protects.
  *
- * Every statement that fully applied is logged (WorkspaceBranchMigration).
- * That log is what a merge replays.
+ * Every statement that fully applied is logged (WorkspaceBranchMigration),
+ * with who applied it: the person on whose authority, and the agent's key when
+ * an agent did. That log is what a merge replays, and who the merge's change
+ * names as its authors (lib/changes/authorship.ts).
  *
  * ── Replaying onto main ─────────────────────────────────────────────────────
  *
@@ -60,12 +62,21 @@ async function activeBranch(projectId: string, branchId: string): Promise<Branch
   })
 }
 
-/** apply_migration { sql, branchId }: the migration on the branch only. */
+/**
+ * apply_migration { sql, branchId }: the migration on the branch only.
+ *
+ * `userId` is the person on whose authority it runs, an agent key's owner, and
+ * `apiKeyId` the agent's key: both are logged with what it applied, and the
+ * merge names them as its authors. Without `apiKeyId`, the key the request was
+ * authenticated with is logged (lib/changes/attribution.ts); null logs that no
+ * agent applied it.
+ */
 export async function applyBranchMigration(
   projectId: string,
   branchId: string,
   sql: string,
   userId: string,
+  apiKeyId?: string | null,
 ): Promise<MigrationOutcome & { branch?: string; recorded?: string[] }> {
   const branch = await activeBranch(projectId, branchId)
   if (!branch) {
@@ -131,7 +142,11 @@ export async function applyBranchMigration(
   // Log what fully applied, success or not: a partial run still changed the
   // branch, and the merge must replay exactly what the branch holds.
   const recorded = fullyAppliedStatements(ok.planned, outcome.applied)
-  if (recorded.length > 0) await recordMigration(branch.id, recorded, userId)
+  if (recorded.length > 0) {
+    const { currentAttribution } = await import('@/lib/changes/attribution')
+    const key = apiKeyId === undefined ? currentAttribution()?.apiKeyId ?? null : apiKeyId
+    await recordMigration(branch.id, recorded, { userId, apiKeyId: key })
+  }
 
   if (!outcome.ok) return { ...outcome, branch: branch.name, recorded }
   const success = outcome as MigrationSuccess
@@ -151,7 +166,11 @@ export async function applyBranchMigration(
   }
 }
 
-async function recordMigration(branchId: string, statements: string[], userId: string): Promise<void> {
+async function recordMigration(
+  branchId: string,
+  statements: string[],
+  who: { userId: string; apiKeyId: string | null },
+): Promise<void> {
   // seq is assigned under the unique (branchId, seq) index; a concurrent call
   // that loses the race retries once with the next number.
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -162,7 +181,16 @@ async function recordMigration(branchId: string, statements: string[], userId: s
     })
     try {
       await prisma.workspaceBranchMigration.create({
-        data: { branchId, seq: (last?.seq ?? 0) + 1, statements, appliedBy: userId },
+        data: {
+          branchId,
+          seq: (last?.seq ?? 0) + 1,
+          statements,
+          appliedBy: who.userId,
+          apiKeyId: who.apiKeyId,
+          // So a null key says no agent applied it. A row from before keys were
+          // recorded says nothing either way, and is read as such.
+          keyRecorded: true,
+        },
       })
       return
     } catch (err: any) {
@@ -172,14 +200,37 @@ async function recordMigration(branchId: string, statements: string[], userId: s
   throw new Error('Could not record the branch migration after three attempts.')
 }
 
-/** Every statement logged on a branch, in the order it was applied. */
-export async function branchStatements(branchId: string): Promise<string[]> {
+/** One logged migration: its statements, and who applied them. */
+export interface BranchLogEntry {
+  statements: string[]
+  /** The person on whose authority it was applied. */
+  appliedBy: string
+  /** The agent's key it was applied with; null when the person applied it, or when keyRecorded is false. */
+  apiKeyId: string | null
+  /** False for a row logged before Backenly recorded keys: whether an agent applied it is not known. */
+  keyRecorded: boolean
+  appliedAt: Date
+}
+
+/** A branch's migration log, in the order it was applied. */
+export async function branchLog(branchId: string): Promise<BranchLogEntry[]> {
   const rows = await prisma.workspaceBranchMigration.findMany({
     where: { branchId },
     orderBy: { seq: 'asc' },
-    select: { statements: true },
+    select: { statements: true, appliedBy: true, apiKeyId: true, keyRecorded: true, appliedAt: true },
   })
-  return rows.flatMap((r) => (Array.isArray(r.statements) ? (r.statements as unknown[]).map(String) : []))
+  return rows.map((r) => ({
+    statements: Array.isArray(r.statements) ? (r.statements as unknown[]).map(String) : [],
+    appliedBy: r.appliedBy,
+    apiKeyId: r.apiKeyId ?? null,
+    keyRecorded: r.keyRecorded === true,
+    appliedAt: r.appliedAt,
+  }))
+}
+
+/** Every statement logged on a branch, in the order it was applied. */
+export async function branchStatements(branchId: string): Promise<string[]> {
+  return (await branchLog(branchId)).flatMap((r) => r.statements)
 }
 
 /** The tables a list of statements touches, from the parser itself. */
@@ -222,13 +273,23 @@ export async function replayOntoMain(
   projectId: string,
   userId: string,
   statements: string[],
+  /**
+   * The endpoints a person approved for each table the statements create, by
+   * table (lib/services/domain-endpoints.ts endpointPinsByTable): each
+   * CREATE TABLE registers exactly those, or fails and the merge stops.
+   */
+  opts: { approvedEndpoints?: Record<string, string[]> } = {},
 ): Promise<{ ok: true; applied: string[] } | { ok: false; applied: string[]; failedAt: string; detail: string; remaining: string[] }> {
   const { workspaceSchemaName } = await import('@/lib/security/workspace-schema')
   const workspaceSchema = workspaceSchemaName(projectId)
   const applied: string[] = []
   for (let i = 0; i < statements.length; i++) {
     const stmt = statements[i]
-    const outcome = await applyMigrationToMain(projectId, userId, stmt, { agentSurface: false, workspaceSchema })
+    const outcome = await applyMigrationToMain(projectId, userId, stmt, {
+      agentSurface: false,
+      workspaceSchema,
+      ...(opts.approvedEndpoints ? { approvedEndpoints: opts.approvedEndpoints } : {}),
+    })
     if (!outcome.ok) {
       // This tsconfig does not narrow on a boolean discriminant, so the failure
       // arms are named explicitly.

@@ -96,6 +96,12 @@ const TRANSFORMS: Record<string, Record<string, string>> = {
     kind: 'selects the actionType and the field mappings',
     tableName: 'becomes sourceTable and part of the generated name',
   },
+  set_rls: {
+    // Not an executor parameter: dispatchTool reads it before the mapper runs,
+    // and a call that carries one is staged on that preview branch
+    // (lib/branches/staged-steps.ts), never mapped to this executor action.
+    branchId: 'read by dispatchTool, which stages the call on that preview branch instead',
+  },
   generate_function: {
     trigger: 'selects the function shape (http vs event-driven)',
     // The two branches take disjoint fields, and that is correct: `method` is
@@ -146,6 +152,18 @@ describe('declared tool arguments reach the executor', () => {
  * addition is the bug re-entering.
  */
 const UNDECLARED_READS: Record<string, Record<string, string>> = {
+  // Backenly's pins on a call it parked or staged for a person on a protected
+  // production (lib/branches/live-change-request.ts): never offered to a
+  // caller, and refused over MCP as arguments these tools do not take.
+  add_rls: {
+    approvedPolicyPlan: 'the plan a named template resolved to on the card a person approved; the installer refuses another',
+  },
+  generate_api: {
+    approvedEndpoints: 'the endpoints, by name and code sha256, on the card a person approved; the executor refuses others',
+  },
+  create_table: {
+    approvedEndpoints: 'the endpoints a merge a person approved listed for this table, set when the merge replays it; the executor registers those or none',
+  },
   add_column: {
     // The executor's own flat shape. Callers that know the executor still send
     // it through this door (tests/integration/db-doors-agree.spec.ts does), and

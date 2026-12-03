@@ -8,10 +8,12 @@
  *   Tables available: .
  *
  * The table was on the branch waiting to merge, and production had no tables
- * yet. A rule is set on production's tables and a merge carries no rules, so
- * the refusal now names the branch and says what to do, in order. The catalog
- * side is pinned against a real branch in tests/integration/branch-migrations.spec.ts;
- * this pins the parts that need no database.
+ * yet. A rule without a branchId is set on production's tables, so the refusal
+ * now names the branch and says what to do: send set_rls again with that
+ * branch's id, which stages it there for the merge (field report P3), or merge
+ * first where no one branch can carry it. The catalog side is pinned against a
+ * real branch in tests/integration/branch-migrations.spec.ts; this pins the
+ * parts that need no database.
  */
 
 import { mergeFirstRefusal, rulePredicates, tablesReadByExists } from '@/lib/branches/unmerged-tables'
@@ -54,17 +56,29 @@ describe('the tables a rule reads through EXISTS', () => {
 })
 
 describe('the refusal', () => {
-  it('names the branch and its id, then the merge, then the same call again', () => {
+  it('names the branch and its id, and the same set_rls with that branchId, which stages the rule there', () => {
     const text = mergeFirstRefusal('set_rls', 'reviews', new Map([
       ['reviews', { branchId: 'b-1', branchName: 'add-reviews' }],
       ['admins', { branchId: 'b-1', branchName: 'add-reviews' }],
     ]))
     expect(text).toBe(
       'No policy was applied to "reviews". "reviews" and "admins" are only on branch "add-reviews" (branchId b-1), ' +
-        'not on production yet, and a rule is set on production\'s tables. Merge the branch first: if its merge is not ' +
-        'requested yet, branch { action: "merge", branchId: "b-1" } asks a person to approve it. Once check_approval ' +
-        'says the merge executed, send this set_rls call again unchanged.',
+        'not on production yet, and a rule without a branchId is set on production\'s tables. Send this set_rls call ' +
+        'again with "branchId": "b-1": the rule is staged on that branch, where its preview endpoint enforces it, and ' +
+        'the branch\'s merge brings it to production with the tables. Or merge the branch first, then send this call ' +
+        'again unchanged.',
     )
+  })
+
+  it('tells add_rls, which has no branch form, to merge first', () => {
+    const text = mergeFirstRefusal('add_rls', 'reviews', new Map([['reviews', { branchId: 'b-1', branchName: 'add-reviews' }]]))
+    expect(text).toBe(
+      'No policy was applied to "reviews". "reviews" is only on branch "add-reviews" (branchId b-1), not on ' +
+        'production yet, and a rule is set on production\'s tables. Merge the branch first: if its merge is not ' +
+        'requested yet, branch { action: "merge", branchId: "b-1" } asks a person to approve it. Once check_approval ' +
+        'says the merge executed, send this add_rls call again unchanged.',
+    )
+    expect(text).not.toContain('"branchId": "b-1"')
   })
 
   it('names each branch when the tables are on more than one', () => {

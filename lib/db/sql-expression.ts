@@ -652,7 +652,8 @@ function parseExistsBody(
       (ctx.tables.size > 0
         ? `Tables available: ${known}${ctx.tables.size > 12 ? ', …' : ''}. `
         : 'No table was found in this project to check it against. ') +
-      'A predicate can only read this project\'s own tables, and a table made on a branch is one only once the branch is merged.',
+      'A predicate can only read this project\'s own tables, and a table made on a branch is one only once the branch is merged. ' +
+        'Until then, set_rls with that branch\'s branchId sets the rule on the branch, for its merge.',
     )
   }
 
