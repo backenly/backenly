@@ -94,10 +94,20 @@ describe('a call carrying an argument its tool does not take', () => {
   })
 
   it('refuses a branchId on a write that has no branch form, so production is never changed', async () => {
-    const r = await call('set_rls', { tableName: 'orders', select: { using: 'true' }, branchId: 'b1' })
+    // set_rls used to be this example; it has a branch form now (lib/branches/staged-steps.ts).
+    const r = await call('realtime', { action: 'enable', tableName: 'orders', branchId: 'b1' })
     expect(r.status).toBe(400)
     expect(r.body.code).toBe('UNKNOWN_PARAMS')
+    expect(r.body.unsupported).toEqual(['branchId'])
     expect(mockDispatched).toEqual([])
+  })
+
+  it('takes a branchId on set_rls and deploy_code, which stage on that branch', async () => {
+    const rls = await call('set_rls', { tableName: 'orders', select: { using: 'true' }, branchId: 'b1' })
+    expect(rls.status).toBe(200)
+    const fn = await call('functions', { action: 'deploy_code', name: 'hello', trigger: 'manual', code: 'return 1', branchId: 'b1' })
+    expect(fn.status).toBe(200)
+    expect(mockDispatched.map((d) => [d.name, d.args.branchId])).toEqual([['set_rls', 'b1'], ['deploy_function_code', 'b1']])
   })
 
   it('holds a section tool to the action it runs, not to every action’s arguments', async () => {
