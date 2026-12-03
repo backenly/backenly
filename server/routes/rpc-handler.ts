@@ -116,7 +116,7 @@ export async function handleRpcViaPostgrest(
       headers['content-type'] = 'application/json'
     }
   } catch (err) {
-    console.error(`[rpc] ${ctx.projectId}/${fn} could not be built:`, err instanceof Error ? err.message : err)
+    console.error('[rpc] %s/%s could not be built:', ctx.projectId, fn, err instanceof Error ? err.message : err)
     return send(500, { error: 'Internal server error', code: 'INTERNAL_ERROR' })
   }
 
@@ -137,7 +137,7 @@ export async function handleRpcViaPostgrest(
     ;({ upstream, text } = await call())
   } catch (err) {
     const aborted = err instanceof Error && err.name === 'AbortError'
-    console.error(`[rpc] ${ctx.projectId}/${fn} failed:`, err instanceof Error ? err.message : err)
+    console.error('[rpc] %s/%s failed:', ctx.projectId, fn, err instanceof Error ? err.message : err)
     // Never sent again: the call may have reached the database before its answer was lost.
     return send(aborted ? 504 : 502, {
       error: aborted ? 'The database did not respond in time' : 'Data plane unavailable',
@@ -161,7 +161,7 @@ export async function handleRpcViaPostgrest(
     }
   } catch (err) {
     // A resend that failed is answered as the refusal before it was.
-    console.error(`[rpc] ${ctx.projectId}/${fn} resend failed:`, err instanceof Error ? err.message : err)
+    console.error('[rpc] %s/%s resend failed:', ctx.projectId, fn, err instanceof Error ? err.message : err)
   }
 
   if (!upstream.ok) {
@@ -173,7 +173,7 @@ export async function handleRpcViaPostgrest(
     }
     // PostgreSQL's words can name the schema and other functions: a server
     // fault's full text goes to the log, the caller gets the sanitized form.
-    if (upstream.status >= 500) console.error(`[rpc] upstream ${upstream.status} for ${fn}:`, text.slice(0, 500))
+    if (upstream.status >= 500) console.error('[rpc] upstream %d for %s:', upstream.status, fn, text.slice(0, 500))
     if (isSchemaCacheRefusal({ upstream, text })) res.setHeader('Retry-After', String(SCHEMA_CACHE_RETRY_AFTER_SECONDS))
     const mapped = sanitizeRpcError(upstream.status, parsed, fn)
     return send(mapped.status, mapped.body)

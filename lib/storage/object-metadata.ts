@@ -196,8 +196,8 @@ async function run(projectId: string, what: string, work: (db: WorkspaceRawClien
       await work(db, schema)
     }
   } catch (e: any) {
-    if (e instanceof StorageObjectsTableTaken) console.error(`[StorageObjects] ${projectId}: ${what} was not recorded: ${e.message}`)
-    else console.error(`[StorageObjects] ${projectId}: ${what} was not recorded; the reconciliation will repair it:`, e?.message ?? e)
+    if (e instanceof StorageObjectsTableTaken) console.error('[StorageObjects] %s: %s was not recorded: %s', projectId, what, e.message)
+    else console.error('[StorageObjects] %s: %s was not recorded; the reconciliation will repair it:', projectId, what, e?.message ?? e)
   }
 }
 
