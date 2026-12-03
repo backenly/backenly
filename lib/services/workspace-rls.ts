@@ -3548,7 +3548,7 @@ export async function autoApplyRlsIfNeeded(
       closedByDefault: true,
       notice:
         `"${tableName}" is closed: only service-role keys can read or write it, because no column or foreign key ` +
-        `shows which user owns a row. To open it, give it rules with set_rls, naming all four commands: for rows ` +
+        `shows which user owns a row. To open it, give it rules: set_rls naming all four commands. For rows ` +
         `their owner reads and writes, compare the column naming the owner with backenly_jwt_claim('sub'); for rows ` +
         `everyone may read, a select rule using true. ` +
         `Backenly opens it itself once a foreign key to users, or to a table users own, shows who owns a row.`,

@@ -90,7 +90,9 @@ describe('P0-4 / P1-7: the two dangerous states are stated, not omitted', () => 
     expect(out).toMatch(/FORCED/)
     // The consequence must be named. "0 policies" alone reads as a tidy state.
     expect(out).toMatch(/DEAD to your app, not protected/)
-    expect(out).toMatch(/add_rls/)
+    // The way out names set_rls, which both a coding agent and Backenly's model have.
+    expect(out).toMatch(/apply a policy with set_rls/)
+    expect(out).not.toMatch(/add_rls/)
   })
 
   it('warns about a table with no row-level security at all', () => {

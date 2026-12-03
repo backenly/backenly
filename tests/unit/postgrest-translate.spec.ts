@@ -424,8 +424,10 @@ describe('stripUpstreamError — v2 passthrough', () => {
     expect(out.status).toBe(400)
     expect(out.body.code).toBe('42P10')
     expect(out.body.message).toBe('there is no unique or exclusion constraint matching the ON CONFLICT specification')
-    expect(out.body.hint).toMatch(/where: "true"/)
-    expect(out.body.hint).toMatch(/in SQL, which is created as written/)
+    // The call an agent has (apply_migration), never create_index, which no
+    // agent is offered (production QA, 2026-12-02).
+    expect(out.body.hint).toMatch(/in SQL, sent to apply_migration, which creates it as written/)
+    expect(out.body.hint).not.toMatch(/create_index/)
   })
 
   it('reduces anything unrecognised rather than forwarding it', () => {
