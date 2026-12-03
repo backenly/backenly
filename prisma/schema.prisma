@@ -2156,6 +2156,7 @@ model WorkspaceBranch {
   project      Project                    @relation(fields: [projectId], references: [id], onDelete: Cascade)
   apiKeys      ApiKey[]
   migrations   WorkspaceBranchMigration[]
+  steps        WorkspaceBranchStep[]
 
   @@index([projectId, name])
   @@index([schemaName])
@@ -2167,16 +2168,58 @@ model WorkspaceBranch {
 // these statements onto main through apply_migration's governed path, so
 // production receives exactly what was built and tested on the branch.
 model WorkspaceBranchMigration {
-  id         String          @id @default(uuid())
-  branchId   String
-  seq        Int
-  statements Json // string[]: each statement exactly as applied
-  appliedBy  String
-  appliedAt  DateTime        @default(now())
-  branch     WorkspaceBranch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  id          String          @id @default(uuid())
+  branchId    String
+  seq         Int
+  statements  Json // string[]: each statement exactly as applied
+  // Who applied it: the person on whose authority, and the agent's key when an
+  // agent did (null when the person did). The merge's change names them as
+  // its authors (lib/changes/authorship.ts).
+  appliedBy   String
+  apiKeyId    String?
+  // False on a row logged before the key was recorded: whether an agent
+  // applied it, and with which key, is not known.
+  keyRecorded Boolean         @default(false)
+  appliedAt   DateTime        @default(now())
+  branch      WorkspaceBranch @relation(fields: [branchId], references: [id], onDelete: Cascade)
 
   @@unique([branchId, seq])
   @@map("workspace_branch_migrations")
+}
+
+// A change other than schema, staged on a preview branch for its merge: row
+// security that set_rls or add_rls installed on the branch, or function code
+// that deploy_code checked and kept here (functions do not run on a branch).
+// A merge replays them after the branch's schema statements, row security
+// first and then functions, each in the order staged, inside the merge's one
+// governed change. An approved merge is pinned to every step's digest, so a
+// step staged after a person read the request refuses with MERGE_STALE
+// (lib/branches/staged-steps.ts). Rows are write-once: a trigger the migration
+// installs refuses an UPDATE.
+model WorkspaceBranchStep {
+  id       String          @id @default(uuid())
+  branchId String
+  seq      Int
+  // rls | function
+  kind     String
+  // The brain tool the merge replays: set_rls, add_rls or deploy_function_code.
+  tool     String
+  // The exact arguments the merge replays, branchId left out.
+  args     Json
+  // What the merge's approval card lists for it: the rules, or the function's
+  // name, trigger, code digest and size.
+  shown    Json
+  // sha256 of the tool and its arguments: what an approved merge is pinned to.
+  digest   String
+  // Who staged it: the person on whose authority, and the agent's key or
+  // connection when an agent did.
+  stagedBy String
+  apiKeyId String?
+  stagedAt DateTime        @default(now())
+  branch   WorkspaceBranch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@unique([branchId, seq])
+  @@map("workspace_branch_steps")
 }
 
 // One governed change to a project's production backend: the checkpoint taken
@@ -2219,6 +2262,11 @@ model BackendChange {
   apiKeyId           String?
   // Several changes made for one request, e.g. an autonomy repair's finding.
   groupId            String?
+  // A branch merge: the branch and who wrote what it brought, each person and
+  // agent's key once, apart from actorUserId, who merged it
+  // (lib/changes/authorship.ts). Attribution, so written with the row and
+  // never changed. Null for every other change.
+  authorship         Json?
   // The change before this one in the project's order.
   parentId           String?
   // lib/changes/lifecycle.ts
@@ -2307,6 +2355,13 @@ model AgentApprovalRequest {
   decidedAt     DateTime?
   executedAt    DateTime?
   resultSummary String?
+  // Backenly's card for the request, as data (lib/mcp/approval-card.ts): its
+  // sentences, the lines approving applies, text the call carries that
+  // Backenly acts on, and the agent's own words, each apart, so the Review
+  // Queue never tells them apart by parsing one string. Null for a request
+  // whose words are only an agent's or a door's, and on a regional project's
+  // row, whose region keeps the card with the rest of the request.
+  card          Json?
   createdAt     DateTime  @default(now())
   expiresAt     DateTime
   project       Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)

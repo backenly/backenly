@@ -30,6 +30,19 @@
  *     changes it would undo, and approving runs exactly that list or nothing.
  *   • Deciding a restore of either kind takes admin rights on the project, as
  *     running one from the console does.
+ *   • A merge pins the statements and the staged row security and functions
+ *     its card lists (lib/branches/merge-request.ts), and an agent's change to
+ *     a protected production's access rules or function code is parked with
+ *     Backenly's card for the exact call (lib/branches/live-change-request.ts):
+ *     every rule as the agent sent it, what a template installs, the code's
+ *     digest and size, or a description Backenly's model writes code from,
+ *     whole. Where that card was built against production as it was, the call
+ *     carries Backenly's pin of it, and the approved call refuses when
+ *     production no longer matches.
+ *   • A card Backenly composes is stored as data beside its text
+ *     (lib/mcp/approval-card.ts): its words, the lines approving applies, and
+ *     the agent's own words apart, never told apart by parsing one string. It
+ *     is part of the digest an approval sends back.
  *   • Requests expire (default 24h). Expired requests cannot be approved.
  *   • A request executes at most once (atomic pending → approved claim).
  *   • Execution happens server-side at decision time, by the approver's
@@ -47,6 +60,9 @@ import { NOT_QUOTED, quotesKeptHere } from '@/lib/data-plane/residency'
 import { dispatchTool, type ToolDispatchContext, type ToolResult } from '@/lib/ai/brain/tools'
 import type { RestoreRequest } from '@/lib/changes/recovery'
 import type { VersionRestoreRequest } from '@/lib/changes/range'
+import type { LiveChangeCard } from '@/lib/branches/live-change-request'
+import type { MergeRequest } from '@/lib/branches/merge-request'
+import { cardLength, parseApprovalCard, type ApprovalCard } from '@/lib/mcp/approval-card'
 import { restoreRequestChangeId } from '@/lib/changes/types'
 import {
   forgetApprovalRequests,
@@ -81,6 +97,31 @@ export const APPROVAL_TTL_MS = 24 * 60 * 60 * 1000
  * bounded, so a genuinely stuck run cannot hold the row in `approved` forever.
  */
 const EXECUTE_CAP_MS = 10 * 60 * 1000
+
+/**
+ * The most a card Backenly composed may hold (a merge's statements, rules and
+ * functions; a parked change; a measured restore). Past it the request is
+ * refused, never cut: what a person approves is everything they were shown.
+ */
+const CARD_MAX_CHARS = 100_000
+/** A request's words when they are only what an agent wrote: they run nothing, so they are cut to this. */
+const AGENT_WORDS_MAX_CHARS = 4000
+
+/** An agent's words quoted inside a card Backenly composed: its case for the call, kept short, marked when cut. */
+function agentWords(words: string): string {
+  return words.length > 600 ? `${words.slice(0, 600)}…` : words
+}
+
+/**
+ * An agent's own words about a request, kept apart from a card Backenly
+ * composed (ApprovalCard.agentWrote): they run nothing, so they keep the cap an
+ * agent's request text has, marked when cut. Nothing when there are none.
+ */
+function capped(words: string): string | undefined {
+  const w = words.trim()
+  if (!w) return undefined
+  return w.length > AGENT_WORDS_MAX_CHARS ? `${w.slice(0, AGENT_WORDS_MAX_CHARS)}…` : w
+}
 
 export interface DangerInfo {
   tool: string
@@ -162,6 +203,27 @@ export async function createApprovalRequest(input: {
    * measured here.
    */
   versionRestore?: VersionRestoreRequest
+  /**
+   * For an agent's change to a protected production's access rules or function
+   * code (lib/branches/protection.ts GATED_LIVE_TOOLS): Backenly's card for the
+   * exact call, when the caller has just built one
+   * (lib/branches/live-change-request.ts). Left out, it is built here.
+   */
+  liveChange?: LiveChangeCard
+  /**
+   * For a merge: Backenly's card for it, when the caller has just built one
+   * (lib/branches/merge-request.ts mergeRequest). Built by Backenly's code
+   * only, never from an agent's arguments. Left out, it is built here from the
+   * branch as it is now, and any pins the call carried are discarded.
+   */
+  merge?: MergeRequest
+  /**
+   * Backenly's card, as data, for a request a door composed itself from the
+   * exact call (a migration held for review, app/api/mcp/tool/route.ts):
+   * `message` is then Backenly's text of it, stored whole like every card
+   * Backenly composes. Built by Backenly's code only.
+   */
+  card?: ApprovalCard
 }) {
   // A restore is parked with what Backenly measured it would do, whichever door
   // asked: a brain run's parked call carries the model's own arguments, counts
@@ -170,6 +232,14 @@ export async function createApprovalRequest(input: {
   let danger = input.danger
   let toolArgs = input.toolArgs
   let message = input.message
+  // Whether Backenly wrote this card from its own measurement of the call. Such
+  // a card is stored whole (CARD_MAX_CHARS), because it lists what approving
+  // runs; words an agent wrote are capped where they are quoted.
+  let composed = !!input.card
+  // The card as data: Backenly's words, the lines approving applies, and the
+  // agent's own words, apart (lib/mcp/approval-card.ts). Null for a request
+  // whose text is only what an agent or a door wrote.
+  let card: ApprovalCard | null = input.card ?? null
   if (danger.tool === 'revert_schema_change') {
     const restore = input.restore ?? (await measuredRestore(input.projectId, input.toolArgs))
     danger = { ...danger, target: restore.target, rowCount: restore.rowCount, reversible: true }
@@ -177,7 +247,8 @@ export async function createApprovalRequest(input: {
     // A restore card shows its words as Backenly's, under Backenly's own
     // measurement. Words a model wrote (a brain run's message) are quoted as the
     // agent's, so "verified lossless" from an agent never reads as Backenly's.
-    if (!input.restore) message = `Requested by an agent: ${restore.target}\nThe agent wrote: “${input.message}”`
+    if (!input.restore) message = `Requested by an agent: ${restore.target}\nThe agent wrote: “${agentWords(input.message)}”`
+    composed = true
   }
   // A rollback to a published version, likewise: the card lists the changes
   // Backenly measured it would undo, and approval runs that list or nothing.
@@ -187,37 +258,122 @@ export async function createApprovalRequest(input: {
     toolArgs = { ...restore.toolArgs }
     message = input.versionRestore
       ? message
-      : `Requested by an agent.\n${restore.detail}\nThe agent wrote: “${input.message}”`
+      : `Requested by an agent.\n${restore.detail}\nThe agent wrote: “${agentWords(input.message)}”`
+    composed = true
   }
 
-  // A merge is parked with the statements its card lists, pinned, and what they
-  // do to production's rows (lib/branches/merge-request.ts), whichever door
-  // asked: backend_chat's used to carry the branch id alone, so approval
-  // replayed whatever the branch held by then. One that cannot happen (no such
-  // branch, main moved under it) is refused here, and nothing is queued.
-  if (danger.tool === 'merge_branch' && !Array.isArray(toolArgs.approvedMigrations)) {
-    const { mergeRequest } = await import('@/lib/branches/merge-request')
-    const m = await mergeRequest(input.projectId, String(toolArgs.branchId ?? toolArgs.branch ?? ''), 'Requested by an agent through backend_chat')
-    if (m.kind === 'refused') throw new RequestRefusedError(m.status, m.code, m.error)
-    danger = { ...danger, target: m.target, reversible: true }
-    toolArgs = { ...m.toolArgs }
-    message = m.message
+  // A merge is parked with the statements, rules and functions its card lists,
+  // pinned, and what they do to production's rows (lib/branches/merge-request.ts),
+  // whichever door asked. The card and the pins are always Backenly's own,
+  // from the branch as it is now: a merge_branch a model held carried whatever
+  // it passed, and pins it copied from a diff would have let it choose what the
+  // person was shown. Only a card Backenly's code just built is taken as given.
+  // One that cannot happen (no such branch, main moved under it) is refused
+  // here, and nothing is queued.
+  if (danger.tool === 'merge_branch') {
+    const m = input.merge ?? (await (await import('@/lib/branches/merge-request')).mergeRequest(
+      input.projectId,
+      String(toolArgs.branchId ?? toolArgs.branch ?? ''),
+      'Requested by an agent through backend_chat',
+    ))
+    if (m.kind === 'refused') {
+      const refused = m as Extract<MergeRequest, { kind: 'refused' }>
+      throw new RequestRefusedError(refused.status, refused.code, refused.error)
+    }
+    const merge = m as Extract<MergeRequest, { kind: 'ok' }>
+    danger = { ...danger, target: merge.target, reversible: true }
+    toolArgs = { ...merge.toolArgs }
+    message = merge.message
+    card = merge.card
+    composed = true
   }
 
-  // The request's words, its target and its exact call are what the approver
-  // reads and what approval runs. A project kept in another region keeps them
-  // there, written first under the id the row then takes, and the row keeps the
-  // tool, a stand-in for the target and the call's shape
+  // A function or scheduled job delete names what it deletes as the executor
+  // finds it, by id first: the card named the function its `name` gave while
+  // the executor deleted the one its `functionId` gave. The request carries
+  // that function's id, so approving deletes the function on the card or, if
+  // it is gone by then, nothing. A call whose id and name disagree, or that
+  // names nothing or nothing there, is refused, whichever door asked, and
+  // nothing is queued (lib/branches/live-change-request.ts functionToDelete).
+  if (danger.tool === 'delete_ai_function' || danger.tool === 'delete_cron_job') {
+    const { functionDeleteTarget, functionToDelete } = await import('@/lib/branches/live-change-request')
+    const tool = danger.tool as 'delete_ai_function' | 'delete_cron_job'
+    const found = await functionToDelete(input.projectId, tool, toolArgs)
+    if (!found.ok) {
+      const refused = found as Extract<typeof found, { ok: false }>
+      throw new RequestRefusedError(refused.code === 'NOT_FOUND' ? 404 : 400, refused.code, refused.summary)
+    }
+    const fn = found as Extract<typeof found, { ok: true }>
+    danger = { ...danger, target: functionDeleteTarget(tool, fn) }
+    toolArgs = { ...toolArgs, [fn.idKey]: fn.id }
+  }
+
+  // An agent's change to a protected production's access rules or function
+  // code (lib/branches/protection.ts GATED_LIVE_TOOLS) is parked with
+  // Backenly's card for the exact call, whichever door asked: every rule as
+  // sent, what a template installs, the code's digest and size, or the
+  // description Backenly's model writes code from, whole. Words the door
+  // passed (a backend_chat turn's message) are kept apart as the agent's, never
+  // inside Backenly's text. The pins the card was built against (production's
+  // code, a template's resolution) are Backenly's, set here over any the call
+  // carried, and checked again when the approved call runs. A call that could
+  // not happen (rules the installer refuses, code the runtime refuses) is
+  // refused here as the typed door refuses it, and nothing is queued.
+  const { GATED_LIVE_TOOLS } = await import('@/lib/branches/protection')
+  if (GATED_LIVE_TOOLS.has(danger.tool)) {
+    const { checkLiveChange, liveChangeApprovalCard, liveChangeMessage, liveChangeRequest, withoutPins } =
+      await import('@/lib/branches/live-change-request')
+    toolArgs = withoutPins(toolArgs)
+    let live = input.liveChange
+    if (!live) {
+      const checked = await checkLiveChange(input.projectId, danger.tool, toolArgs, input.userId)
+      if (!checked.ok) {
+        const refused = checked as Extract<typeof checked, { ok: false }>
+        throw new RequestRefusedError(400, refused.code, refused.summary)
+      }
+      const deploy = (checked as Extract<typeof checked, { ok: true }>).deploy
+      live = await liveChangeRequest(input.projectId, danger.tool, toolArgs, { userId: input.userId, deploy })
+    }
+    danger = { ...danger, target: live.target, rowCount: null, reversible: true }
+    toolArgs = { ...toolArgs, ...(live.pins ?? {}) }
+    message = liveChangeMessage(live)
+    card = liveChangeApprovalCard(live, input.liveChange ? undefined : capped(input.message))
+    composed = true
+  }
+
+  // A person must be able to read everything an approval runs. A card Backenly
+  // composed used to be cut at 4,000 characters with no mark, while approving
+  // ran all of it: a merge of six tables with their rules lists more than that,
+  // so the last tables' rules and every function went unread. It is stored
+  // whole; past CARD_MAX_CHARS it is refused, and nothing is queued. An agent's
+  // own words, which run nothing, keep their cap (AGENT_WORDS_MAX_CHARS).
+  const longest = Math.max(composed ? message.length : 0, card ? cardLength(card) : 0)
+  if (longest > CARD_MAX_CHARS) {
+    throw new RequestRefusedError(
+      413,
+      'REQUEST_TOO_LONG',
+      `This request lists ${longest.toLocaleString('en-US')} characters of changes, more than one card can put ` +
+        `in front of a person (${CARD_MAX_CHARS.toLocaleString('en-US')}). Nothing was queued. Split it: a branch ` +
+        `holding part of the change merges on its own.`,
+    )
+  }
+
+  // The request's words, its target, its card and its exact call are what the
+  // approver reads and what approval runs. A project kept in another region
+  // keeps them there, written first under the id the row then takes, and the
+  // row keeps the tool, a stand-in for the target and the call's shape
   // (lib/mcp/approval-request-bodies.ts). When the region cannot be written no
   // row is, and this throws: nothing is queued.
   const id = randomUUID()
   const quote = await quotesKeptHere(input.projectId)
   const request = {
-    message: message.slice(0, 4000),
+    message: composed ? message : message.slice(0, AGENT_WORDS_MAX_CHARS),
     target: danger.target.slice(0, 300),
     toolArgs,
+    ...(card ? { card } : {}),
   }
   const stored = quote ? request : await keepApprovalRequest(input.projectId, id, danger.tool, request)
+  const storedCard = (stored as { card?: unknown }).card
   const row = await prisma.agentApprovalRequest
     .create({
       data: {
@@ -231,6 +387,8 @@ export async function createApprovalRequest(input: {
         rowCount: danger.rowCount,
         reversible: danger.reversible,
         toolArgs: stored.toolArgs as Prisma.InputJsonValue,
+        // None on a regional project's row: its region keeps the card with the rest.
+        ...(storedCard ? { card: storedCard as Prisma.InputJsonValue } : {}),
         expiresAt: new Date(Date.now() + APPROVAL_TTL_MS),
       },
     })
@@ -354,6 +512,40 @@ function effectiveView(row: {
   return { status: row.status, resultSummary: row.resultSummary }
 }
 
+/**
+ * A project's merge requests that can still run, newest first, each with the
+ * branch it names. One counts while it is pending and not past its expiry, or
+ * approved and still within the time its run may take (effectiveView): expiry
+ * is worked out when a row is read, so an expired request stays `pending` in
+ * its row, and counting the raw status kept a branch "waiting for a person"
+ * for good, refusing every step staged on it (lib/branches/staged-steps.ts).
+ *
+ * A project kept in another region keeps the request's call there, its row
+ * only the call's shape: the branch is read back from the region. `branchId`
+ * is undefined for a request whose region could not be read, which may be any
+ * branch's; null for one that names none.
+ */
+export async function openMergeRequests(
+  projectId: string,
+): Promise<Array<{ id: string; status: string; branchId: string | null | undefined }>> {
+  const rows = await prisma.agentApprovalRequest.findMany({
+    where: { projectId, tool: 'merge_branch', status: { in: ['pending', 'approved'] } },
+    select: { id: true, status: true, toolArgs: true, expiresAt: true, decidedAt: true, resultSummary: true },
+    orderBy: { createdAt: 'desc' },
+  })
+  const open = rows.filter((r) => {
+    const status = effectiveView(r).status
+    return status === 'pending' || status === 'approved'
+  })
+  if (open.length === 0) return []
+  const read = await withApprovalRequests(projectId, open)
+  return read.map((r) => {
+    if (!r.readable) return { id: r.id, status: r.status, branchId: undefined }
+    const args = (r.toolArgs ?? {}) as Record<string, unknown>
+    return { id: r.id, status: r.status, branchId: typeof args.branchId === 'string' ? args.branchId : null }
+  })
+}
+
 /** Poll shape returned to the agent — never leaks approver identity. */
 export async function getApprovalForProject(projectId: string, id: string) {
   const found = await prisma.agentApprovalRequest.findFirst({
@@ -427,9 +619,14 @@ export async function listApprovals(projectId: string) {
   // read back for the approver; when the region cannot be read, the rows as
   // stored and `readable: false` (lib/mcp/approval-request-bodies.ts).
   const rows = await withApprovalRequests(projectId, found)
-  return rows.map((r) => {
+  return Promise.all(rows.map(async (r) => {
     const view = effectiveView(r)
+    const pending = view.status === 'pending' && r.readable
+    // Backenly's card as data, when the request has one: the Review Queue
+    // renders its parts apart and parses nothing (lib/mcp/approval-card.ts).
+    const card = r.readable ? parseApprovalCard(r.card) : null
     return {
+      ...(card ? { card } : {}),
       id: r.id,
       status: view.status,
       tool: r.tool,
@@ -452,9 +649,75 @@ export async function listApprovals(projectId: string) {
       /** False when the card can show only stand-ins: its request cannot be approved from it. */
       readable: r.readable,
       /** What an approval of this card sends back (decideApproval's shownDigest). */
-      shownDigest: view.status === 'pending' && r.readable ? digestOf(r) : null,
+      shownDigest: pending ? digestOf(r) : null,
+      /**
+       * The code each function the request deploys runs, as the card names it
+       * by sha256 and size: a person reads the code before approving it, not
+       * its digest alone.
+       */
+      ...(pending ? await functionCodeOf(r).then((code) => (code.length ? { functionCode: code } : {})) : {}),
     }
-  })
+  }))
+}
+
+/**
+ * The code a pending request deploys: a parked deploy_code's own code, the
+ * functions a merge's approval pins (each staged step whose digest it lists),
+ * or the endpoints a parked generate_api registers (generated again, and only
+ * those whose code is the code its card pins). Read from the exact call, never
+ * from the card's words.
+ */
+async function functionCodeOf(r: { projectId: string; tool: string; toolArgs: unknown }): Promise<Array<{ name: string; sha256: string; code: string }>> {
+  if (r.tool !== 'deploy_function_code' && r.tool !== 'merge_branch' && r.tool !== 'generate_api') return []
+  const args = (r.toolArgs ?? {}) as Record<string, unknown>
+  const { endpointPin } = await import('@/lib/services/domain-endpoints')
+  // An endpoint's code, and for a rewrite the code it replaces, which the card names by sha256 too.
+  const endpointCode = (p: import('@/lib/services/domain-endpoints').PlannedEndpoint) => [
+    { name: p.name, sha256: p.sha256, code: p.code },
+    ...(p.effect === 'refresh' && p.replaces ? [{ name: `${p.name}, the code it replaces`, sha256: p.replaces.sha256, code: p.replaces.code }] : []),
+  ]
+  if (r.tool === 'generate_api') {
+    if (typeof args.tableName !== 'string' || !Array.isArray(args.approvedEndpoints)) return []
+    const pinned = new Set((args.approvedEndpoints as unknown[]).map(String))
+    const { planDomainEndpoints } = await import('@/lib/services/domain-endpoints')
+    return (await planDomainEndpoints(r.projectId, args.tableName))
+      .filter((p) => pinned.has(endpointPin(p)))
+      .flatMap(endpointCode)
+  }
+  const { codeDigest, stepDigest } = await import('@/lib/branches/staged-steps')
+  if (r.tool === 'deploy_function_code' && typeof args.code === 'string') {
+    return [{ name: String(args.name ?? ''), sha256: codeDigest(args.code), code: args.code }]
+  }
+  if (r.tool === 'merge_branch' && typeof args.branchId === 'string') {
+    const pinned = new Set(Array.isArray(args.approvedSteps) ? (args.approvedSteps as unknown[]).map(String) : [])
+    const steps = pinned.size
+      ? await prisma.workspaceBranchStep.findMany({ where: { branchId: args.branchId, kind: 'function' }, orderBy: { seq: 'asc' } })
+      : []
+    const staged = steps
+      .filter((s) => pinned.has(stepDigest(s.tool, (s.args ?? {}) as Record<string, unknown>)))
+      .map((s) => {
+        const a = (s.args ?? {}) as Record<string, unknown>
+        const code = typeof a.code === 'string' ? a.code : ''
+        return { name: String((s.shown as { name?: unknown } | null)?.name ?? a.name ?? ''), sha256: codeDigest(code), code }
+      })
+    // The endpoints Backenly generates for the tables the merge creates, as
+    // its approval pins them (lib/branches/merge-request.ts), generated again
+    // from the branch's statements: only those whose code is the code pinned.
+    const endpoints = Array.isArray(args.approvedEndpoints)
+      ? await (async () => {
+          const wanted = new Set((args.approvedEndpoints as unknown[]).map(String))
+          const { diffBranch, tablesTheMergeCreates } = await import('@/lib/branches/engine')
+          const diff = await diffBranch(r.projectId, args.branchId as string)
+          if (!diff.ok) return []
+          const created = await tablesTheMergeCreates(diff as Extract<typeof diff, { ok: true }>)
+          const { planEndpointsForNewTables } = await import('@/lib/services/domain-endpoints')
+          const planned = await planEndpointsForNewTables(r.projectId, created)
+          return planned.filter((p) => wanted.has(`${p.table}/${endpointPin(p)}`)).flatMap(endpointCode)
+        })().catch(() => [])
+      : []
+    return [...staged, ...endpoints]
+  }
+  return []
 }
 
 function versionOf(toolArgs: unknown): number | null {
@@ -463,7 +726,7 @@ function versionOf(toolArgs: unknown): number | null {
 }
 
 /** The digest of a request as a card shows it, or null when none can be made. */
-function digestOf(row: { id: string; tool: string; message: string; target: string; toolArgs: unknown }): string | null {
+function digestOf(row: { id: string; tool: string; message: string; target: string; toolArgs: unknown; card?: unknown }): string | null {
   try {
     return shownDigest(row.id, row.tool, row)
   } catch {
@@ -584,16 +847,29 @@ export async function decideApproval(input: {
   // on the requester's call (lib/changes/attribution.ts), so the change history
   // can say both.
   const { withChangeAttribution } = await import('@/lib/changes/attribution')
+  // A call that writes with Backenly's model (a generate_function parked on a
+  // protected production) holds and is charged the project's AI credits, as
+  // the same call is on the MCP tool route. Any other approved call makes no
+  // model call and is charged nothing.
+  const { createTokenScope, runInTokenScope } = await import('@/lib/ai/token-meter')
+  const tokenScope = createTokenScope({ projectId: input.projectId })
   const outcome = await withChangeAttribution(
     { source: 'approval', actorUserId: input.approverUserId, apiKeyId: row.apiKeyId },
-    () => runApprovedCall(row.tool, exactArgs as Record<string, unknown>, {
+    () => runInTokenScope(tokenScope, () => runApprovedCall(row.tool, exactArgs as Record<string, unknown>, {
       projectId: input.projectId,
       userId: input.approverUserId,
       sessionToken: undefined,
       destructiveConfirmed: true,
       createdThisTurn: new Set<string>(),
-    }),
+    })),
   )
+  if (tokenScope.tokens > 0 || tokenScope.holds.length > 0) {
+    Promise.all([import('@/lib/entitlements/credit-holds'), import('@/lib/usage/account')])
+      .then(async ([{ closeCreditTurn }, { creditAccountOf }]) =>
+        closeCreditTurn(await creditAccountOf(input.projectId), tokenScope, tokenScope.tokens),
+      )
+      .catch(() => {})
+  }
   // The approver gets the full result now. What is stored for later readers is
   // the status alone for a project kept in another region, whose result can
   // quote its rows (lib/data-plane/residency.ts).
