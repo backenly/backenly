@@ -583,7 +583,7 @@ await backend.auth.signIn({ email, password })
       },
       {
         title: 'Your agent changes the branch',
-        body: 'It passes the branch id to `apply_migration` and tests against the branch’s preview endpoint while production keeps serving.',
+        body: 'It passes the branch id to `apply_migration` for the schema, to `set_rls` for row-level security and to `deploy_code` for function code, and tests against the branch’s preview endpoint while production keeps serving. Functions are checked on the branch but do not run there.',
       },
       {
         title: 'Review the difference',
@@ -591,7 +591,7 @@ await backend.auth.signIn({ email, password })
       },
       {
         title: 'Merge or discard',
-        body: 'Merging replays the branch’s schema changes onto production, in order, after your approval. Discarding drops the copy and leaves production untouched.',
+        body: 'Merging replays the branch’s schema changes onto production, in order, then its row-level security, then its functions, as one change after your approval. The approval lists every rule and every function, and anything added to the branch after you approved it stops the merge. Discarding drops the copy and leaves production untouched.',
       },
     ],
     prompts: [

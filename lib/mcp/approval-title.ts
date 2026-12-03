@@ -31,8 +31,30 @@ const VERBS: Record<string, string> = {
   trigger_deploy: 'Publish',
 }
 
-/** Calls whose description is already the whole sentence. */
-const SENTENCES = new Set(['apply_migration', 'revert_schema_change', 'rollback_deploy'])
+/**
+ * Calls whose description is already the whole sentence. An agent's change to
+ * a protected production's access rules or function code is described as one
+ * (lib/branches/live-change-request.ts): "Set row security on orders in
+ * production (UPDATE)", "Deploy function notify to production".
+ */
+const SENTENCES = new Set([
+  'apply_migration', 'revert_schema_change', 'rollback_deploy',
+  'set_rls', 'add_rls', 'deploy_function_code', 'generate_function', 'create_cron_job',
+  'toggle_ai_function', 'sync_column', 'generate_api',
+])
+
+/**
+ * Requests whose card Backenly writes from its own reading of the exact call:
+ * a merge (lib/branches/merge-request.ts) and an agent's change to a protected
+ * production's rules or function code (lib/branches/live-change-request.ts).
+ * Such a card is data (lib/mcp/approval-card.ts): its words are Backenly's,
+ * and what the agent wrote is kept apart, never parsed out of them. Each is
+ * read and approved on its own, never in a batch.
+ */
+export const BACKENLY_CARDS: ReadonlySet<string> = new Set([
+  'merge_branch', 'set_rls', 'add_rls', 'deploy_function_code', 'generate_function', 'create_cron_job',
+  'toggle_ai_function', 'sync_column', 'generate_api',
+])
 
 export function approvalTitle(tool: string, target: string): string {
   const text = target.trim()

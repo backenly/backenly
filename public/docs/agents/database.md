@@ -30,6 +30,8 @@ No rule lets a signed-out caller write. A publishable key writes nothing without
 
 Use `set_rls` whenever you can write the predicate. Describing a policy to a model means it is re-derived rather than applied, and a re-derived predicate can come back more permissive. When you cannot write it, the named templates are reached through `add_rls` via `backend_chat` ("lock messages down so only the conversation's participants can read them"): `auto`, `owner_read_write`, `participants` (two or more user columns), `owned_via_parent`, `public_read`, `org_members`, `admin_only`, `admin_read_all`, `role_based`, `moderator_access`, `all_access` and `custom`. An unrecognised template is refused with the real list.
 
+With `branchId`, `set_rls` installs the rules on that preview branch only, where its preview endpoint enforces them, and stages them for the branch's merge, which installs them on production after the branch's schema ([branches](https://backenly.com/docs/agents/branches.md)). On a project whose production is protected, a `set_rls` without a `branchId` does not change production: it waits for a person with its exact arguments (`status: "awaiting_approval"`; poll `check_approval`), whose approval installs exactly those rules. `backend_chat` there stages its row security on its own branch.
+
 ## Types
 
 `generate_types { format }`: `dts`, `client` or `openapi`, from the live catalog. The result carries `schemaHash`, so you can tell whether a regeneration changed anything. From the shell, `backenly types --client`; `backenly diff` fails in CI when committed types drift.

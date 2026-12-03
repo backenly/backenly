@@ -25,13 +25,17 @@
  * addition in (2026-11-17). Then readiness's rerun argument (a read reports
  * the latest run of the behavioral checks, which write test rows and sign a
  * test user up, unless asked to run them; the deploy docs say the rest): 119
- * bytes on every list, its description cut to one line (2026-12-02). Then the
- * auth email policy's sessionLifetimeDays argument (how many days a session
- * lasts; the auth docs say the rest): 62 bytes on a read-write key's list and
- * 69 handed to the model, nothing on a read-only one (2026-12-02). Then its
- * allowSignUps argument (closed sign-up; the auth docs say the rest): 91 bytes
- * on a read-write key's list and 84 handed to the model, with no text beyond
- * the action that takes it (2026-12-02). Then sign-in by emailed code:
+ * bytes on every list, its description cut to one line (2026-12-02). Then
+ * preview branches carrying row security and function code (field report P3):
+ * set_rls's and functions deploy_code's branchId, a sentence on set_rls and
+ * two on branch, 477 bytes on a read-write key and nothing on a read-only one,
+ * the texts cut to the shortest that still says what runs where (2026-12-02).
+ * Then the auth email policy's sessionLifetimeDays argument (how many days a
+ * session lasts; the auth docs say the rest): 62 bytes on a read-write key's
+ * list and 69 handed to the model, nothing on a read-only one (2026-12-02).
+ * Then its allowSignUps argument (closed sign-up; the auth docs say the rest):
+ * 91 bytes on a read-write key's list and 84 handed to the model, with no text
+ * beyond the action that takes it (2026-12-02). Then sign-in by emailed code:
  * emailCodesEnabled and emailCodeMinutes the same way, the email_code template
  * kind and its {{code}} in the template brief: 194 bytes on a read-write key
  * (2026-12-02).
@@ -48,16 +52,16 @@ const wire = (readOnly: boolean) => bytes({ tools: tools(readOnly) })
 const model = (readOnly: boolean) =>
   bytes({ tools: tools(readOnly).map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) })
 
-it('fits a read-write key’s tools/list in 30.73 KB', () => {
-  expect(wire(false)).toBeLessThanOrEqual(30_733)
+it('fits a read-write key’s tools/list in 31.21 KB', () => {
+  expect(wire(false)).toBeLessThanOrEqual(31_210)
 })
 
 it('fits a read-only key’s tools/list in 12.62 KB', () => {
   expect(wire(true)).toBeLessThanOrEqual(12_619)
 })
 
-it('hands the model at most 27.13 KB of tool definitions on a read-write key, and 10.22 KB on a read-only one', () => {
-  expect(model(false)).toBeLessThanOrEqual(27_133)
+it('hands the model at most 27.61 KB of tool definitions on a read-write key, and 10.22 KB on a read-only one', () => {
+  expect(model(false)).toBeLessThanOrEqual(27_610)
   expect(model(true)).toBeLessThanOrEqual(10_219)
 })
 
