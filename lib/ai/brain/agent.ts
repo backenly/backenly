@@ -479,7 +479,7 @@ async function priceNotHeldTurn(
       ? `Nothing was built: ${needs}, and work still in progress is holding this account's credits. Say "${again}" again when it finishes.`
       : `Nothing was built: ${needs}, and this account has ${refusal.leftCredits.toLocaleString('en-US')} left this month. ` +
         `Upgrade for more and say "${again}" again, or build ${resumed ? 'them' : 'it'} with the typed tools ` +
-        '(create_table, add_column, set_rls and the rest), which use no credits. Credits reset on the 1st.'
+        '(apply_migration, set_rls, branch and the rest), which use no credits. Credits reset on the 1st.'
   }
   emit({ type: 'phase', phase: 'finish' })
   emit({ type: 'final', summary, needsUser: true })
@@ -711,6 +711,9 @@ async function runTurn(
     recentHistory: recent,
     // A coding agent over MCP: the protected-production gate applies.
     agentSurface: isAgentDoor(input.door),
+    // This loop's model reads the answers, and its tools are the brain's own,
+    // so a refusal names them as it calls them (tools.ts toolFor).
+    vocabulary: 'brain',
     // A failed action is reported to the agent as it failed. The loop does not
     // hand the error to a model to pick a different action; the agent that
     // asked decides what to do next, as on every other dispatcher path.

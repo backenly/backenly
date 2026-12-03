@@ -117,7 +117,7 @@ describe('the row-level security proposal', () => {
 
   it('tells a table with no rule the same, in words and with no ALTER TABLE', () => {
     const words = noRlsFix('orders')
-    expect(words).toBe('No row-level security rule covers "orders". Ask your coding agent to add the rules with add_rls or set_rls.')
+    expect(words).toBe('No row-level security rule covers "orders". Ask your coding agent to add the rules with set_rls.')
     expect(words).not.toMatch(/ALTER TABLE|ENABLE ROW LEVEL SECURITY|workspace_/)
   })
 })

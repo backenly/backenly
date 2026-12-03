@@ -309,10 +309,12 @@ describe('toApiError — an upsert with no conflict target', () => {
     expect(out.body.code).toBe('UPSERT_TARGET_NOT_UNIQUE')
     expect(out.body.error).toMatch(/on_conflict columns/)
     expect(out.body.hint).toMatch(/WHERE deleted_at IS NULL/)
-    expect(out.body.hint).toMatch(/where: "true"/)
     // A UNIQUE INDEX declared in SQL is made as written, over every row, so the
-    // statement itself is the answer; no `WHERE true` is needed.
-    expect(out.body.hint).toMatch(/CREATE UNIQUE INDEX … ON <table> \(<columns>\) in SQL, which is created as written/)
+    // statement itself is the answer; no `WHERE true` is needed. It names the
+    // call an agent has (apply_migration), never create_index, which no agent
+    // is offered (production QA, 2026-12-02).
+    expect(out.body.hint).toMatch(/CREATE UNIQUE INDEX … ON <table> \(<columns>\) in SQL, sent to apply_migration, which creates it as written/)
+    expect(out.body.hint).not.toMatch(/create_index/)
     expect(out.body.hint).not.toMatch(/WHERE true/)
   })
 })

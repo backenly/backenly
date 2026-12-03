@@ -397,7 +397,7 @@ export function formatProof(proof: ProofBlock): string {
       lines.push(
         `- ⚠ ${t.table} — RLS is ENABLED${t.forced ? ' (FORCED)' : ''} with ZERO policies. ` +
         `PostgreSQL denies by default, so every end-user read returns no rows and every write is ` +
-        `rejected. This table is DEAD to your app, not protected — apply a policy with add_rls, ` +
+        `rejected. This table is DEAD to your app, not protected — apply a policy with set_rls, ` +
         `or turn RLS off if it is meant to be open.`,
       )
     }

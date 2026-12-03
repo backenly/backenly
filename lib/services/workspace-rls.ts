@@ -3396,7 +3396,7 @@ export async function removePermissionPolicy(
           `Could not disable RLS on "${tableName}"${disableError ? ` (${disableError})` : ''}. ` +
           `Leaving it enabled with no policies would have made the table unreadable by every end-user, ` +
           `so an explicit service-role-only policy was installed instead. End-user API access to ` +
-          `"${tableName}" is currently BLOCKED — apply a real policy with add_rls to restore it.`,
+          `"${tableName}" is currently BLOCKED — apply a real policy with set_rls to restore it.`,
       }
     } catch (err: any) {
       return {
@@ -3406,7 +3406,7 @@ export async function removePermissionPolicy(
           `"${tableName}" is in a locked-down state: RLS is ENABLED with NO policies, which in PostgreSQL ` +
           `denies all end-user access rather than allowing it. Disabling RLS failed` +
           `${disableError ? ` (${disableError})` : ''} and so did installing a fallback policy (${err?.message}). ` +
-          `Apply a policy with add_rls, or disable RLS from the dashboard.`,
+          `Apply a policy with set_rls, or disable RLS from the dashboard.`,
       }
     }
   }
@@ -3548,8 +3548,9 @@ export async function autoApplyRlsIfNeeded(
       closedByDefault: true,
       notice:
         `"${tableName}" is closed: only service-role keys can read or write it, because no column or foreign key ` +
-        `shows which user owns a row. To open it, give it rules: set_rls naming all four commands, or add_rls with ` +
-        `a named rule (owner_read_write on the column naming the owner, public_read for rows everyone may read). ` +
+        `shows which user owns a row. To open it, give it rules with set_rls, naming all four commands: for rows ` +
+        `their owner reads and writes, compare the column naming the owner with backenly_jwt_claim('sub'); for rows ` +
+        `everyone may read, a select rule using true. ` +
         `Backenly opens it itself once a foreign key to users, or to a table users own, shows who owns a row.`,
     }
   }
@@ -3573,7 +3574,7 @@ export async function autoApplyRlsIfNeeded(
   // them from the browser has to be told why it cannot.
   const notice =
     result.success && plan.basis === 'grant_table'
-      ? `"${tableName}": ${plan.reason} To let users write rows under a rule of your own, set it with set_rls (or add_rls custom).`
+      ? `"${tableName}": ${plan.reason} To let users write rows under a rule of your own, set it with set_rls.`
       : null
   return { template: result.success ? plan.template : null, applied: result.success, closedByDefault: false, notice }
 }
@@ -3585,7 +3586,7 @@ export async function autoApplyRlsIfNeeded(
 export function rlsNotSetNotice(tableName: string, reason: string): string {
   return (
     `Backenly could not set row-level security on "${tableName}" (${reason}). Until it has a rule, its rows can be ` +
-    `read with the publishable key and written by any signed-in user: set one with set_rls or add_rls.`
+    `read with the publishable key and written by any signed-in user: set one with set_rls.`
   )
 }
 

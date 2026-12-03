@@ -347,8 +347,18 @@ export interface ToolDispatchContext {
   projectId: string
   /** Owner of the project — required for autonomy + audit-log writes. */
   userId?: string
-  /** The MCP key or OAuth connection making the call. Set by the MCP route only. */
+  /** The MCP key or OAuth connection making the call: the MCP tool route's, and the brain loop's on backend_chat. */
   apiKeyId?: string
+  /**
+   * Whose tool names this call's answer may send its reader to. 'brain' only
+   * for Backenly's own model (the brain loop, lib/ai/brain/agent.ts), whose
+   * tools are the ones in this file. Anyone else (a coding agent's typed call,
+   * apply_migration, a call a person approved and the agent reads back) has
+   * only the public MCP surface (lib/mcp/catalog.ts) and is told its calls:
+   * production QA (2026-12-02) found set_rls telling agents to "create it first
+   * with create_table", a tool no agent is offered.
+   */
+  vocabulary?: 'brain'
   /** Whether that caller is read-only, as the MCP guard decided it. */
   keyReadOnly?: boolean
   sessionToken?: string
@@ -2172,6 +2182,25 @@ const NEEDS_EXISTING_TABLE: ReadonlySet<string> = new Set([
 ])
 
 /**
+ * A tool an answer sends its reader to, as that reader calls it: the brain's
+ * own name for Backenly's model (ctx.vocabulary 'brain'), and otherwise the
+ * call a coding agent makes on the public MCP surface.
+ */
+function toolFor(ctx: Pick<ToolDispatchContext, 'vocabulary'>, brain: string, agent: string): string {
+  return ctx.vocabulary === 'brain' ? brain : agent
+}
+
+/** How the reader of a refusal creates a table that does not exist yet. */
+function createTableFirst(ctx: Pick<ToolDispatchContext, 'vocabulary'>): string {
+  return toolFor(
+    ctx,
+    ' If it is a new table, create it first with create_table.',
+    ' If it is a new table, create it first with apply_migration { sql: "CREATE TABLE …" } (with a branchId where ' +
+      'production is protected), then send this call again, with that branchId if you used one.',
+  )
+}
+
+/**
  * Refuse a create_table of a table that exists, or a NEEDS_EXISTING_TABLE call
  * on one that does not, with the wording apply_migration uses. Reads the
  * catalog through the same helper apply_migration does, on the database in the
@@ -2180,8 +2209,9 @@ const NEEDS_EXISTING_TABLE: ReadonlySet<string> = new Set([
 async function tableExistencePreflight(
   name: string,
   args: Record<string, unknown>,
-  projectId: string,
+  ctx: Pick<ToolDispatchContext, 'projectId' | 'vocabulary'>,
 ): Promise<ToolResult | null> {
+  const { projectId } = ctx
   const raw = String(args.tableName ?? '').trim()
   // No name: the executor's own "table name is required" answers that.
   if (!raw) return null
@@ -2198,7 +2228,8 @@ async function tableExistencePreflight(
       code: 'TABLE_EXISTS',
       summary:
         `Table ${table} already exists, so create_table would change nothing. Nothing was created. ` +
-        `To add columns use add_column; get_table_schema shows what ${table} has now.`,
+        `To add columns use ${toolFor(ctx, 'add_column', 'apply_migration { sql: "ALTER TABLE … ADD COLUMN …" }')}; ` +
+        `get_table_schema shows what ${table} has now.`,
     }
   }
   if (NEEDS_EXISTING_TABLE.has(name) && !exists) {
@@ -2209,7 +2240,7 @@ async function tableExistencePreflight(
       summary:
         `There is no table ${table} in this project, so ${name} cannot run. Nothing was changed.` +
         (suggestion ? ` Did you mean ${suggestion}?` : '') +
-        ' If it is a new table, create it first with create_table.',
+        createTableFirst(ctx),
     }
   }
   return null
@@ -2233,8 +2264,9 @@ const RULE_TOOLS: ReadonlySet<string> = new Set(['set_rls', 'add_rls'])
 async function ruleTablesPreflight(
   name: string,
   args: Record<string, unknown>,
-  projectId: string,
+  ctx: Pick<ToolDispatchContext, 'projectId' | 'vocabulary'>,
 ): Promise<ToolResult | null> {
+  const { projectId } = ctx
   const table = typeof args.tableName === 'string' ? args.tableName.trim() : ''
   // No name: the executor's own "table/tableName is required" answers that.
   if (!table) return null
@@ -2255,7 +2287,7 @@ async function ruleTablesPreflight(
       summary:
         `There is no table ${table} in this project, so ${name} cannot run. Nothing was changed.` +
         (suggestion ? ` Did you mean ${suggestion}?` : '') +
-        ' If it is a new table, create it first with create_table.',
+        createTableFirst(ctx),
     }
   }
   return null
@@ -2346,7 +2378,11 @@ function preflightValidate(
         return {
           ok: false,
           summary:
-            'create_table rejected: `users` is platform-managed — enable_auth creates and owns it. ' +
+            toolFor(
+              ctx,
+              'create_table rejected: `users` is platform-managed — enable_auth creates and owns it. ',
+              'A `users` table cannot be created: it is platform-managed — auth { action: "enable" } creates and owns it. ',
+            ) +
             'Create a `profiles` table for extra identity fields (name, role, avatar_url, …) with a unique user_id uuid column instead, ' +
             'and tell the user their users table maps to auth + profiles.',
         }
@@ -2354,6 +2390,8 @@ function preflightValidate(
       return null
     }
     case 'generate_function': {
+      // An agent reaches this through functions { action: "create" }.
+      const create = toolFor(ctx, 'generate_function', 'functions { action: "create" }')
       const validTriggers = ['on_signup', 'on_insert', 'on_update', 'on_delete', 'http', 'manual'] as const
       const rawTrigger = args.trigger === undefined || args.trigger === null ? '' : String(args.trigger).trim()
       const trigger = (rawTrigger || 'http').toLowerCase()
@@ -2363,9 +2401,11 @@ function preflightValidate(
           ok: false,
           code: 'INVALID_ARGUMENT',
           summary:
-            `generate_function rejected: unknown \`trigger\` "${rawTrigger}". ` +
+            `${create} rejected: unknown \`trigger\` "${rawTrigger}". ` +
             `Valid triggers are: ${validTriggers.join(' | ')}.` +
-            (soundsTimeBased ? ' For recurring or time-based work, use `create_cron_job` instead.' : ''),
+            (soundsTimeBased
+              ? ` For recurring or time-based work, use \`${toolFor(ctx, 'create_cron_job', 'functions { action: "schedule" }')}\` instead.`
+              : ''),
         }
       }
       const dbEvents = new Set(['on_insert', 'on_update', 'on_delete'])
@@ -2373,7 +2413,7 @@ function preflightValidate(
         return {
           ok: false,
           summary:
-            `generate_function(trigger="${trigger}") needs a \`table\` — the table whose row ` +
+            `${create} with trigger "${trigger}" needs a \`table\` — the table whose row ` +
             `${trigger.replace('on_', '')} events fire the function. Pass the table name, or use ` +
             `trigger="http" for a callable endpoint / trigger="on_signup" for a signup hook.`,
         }
@@ -2382,7 +2422,7 @@ function preflightValidate(
       if (desc.length < 12) {
         return {
           ok: false,
-          summary: 'generate_function needs a concrete `description` (≥12 chars) of what the function should do — name the tables and integrations it touches.',
+          summary: `${create} needs a concrete \`description\` (≥12 chars) of what the function should do — name the tables and integrations it touches.`,
         }
       }
       return null
@@ -2404,7 +2444,7 @@ function preflightValidate(
         summary: url
           ? `create_trigger(kind="webhook") needs an https:// \`webhookUrl\`, and "${url.slice(0, 200)}" is not one. Nothing was created.`
           : 'create_trigger(kind="webhook") needs a `webhookUrl` — the https:// endpoint each matching row is posted to. ' +
-            'Nothing was created. Pass it, or use create_webhook for a signed row webhook.',
+            `Nothing was created. Pass it, or use ${toolFor(ctx, 'create_webhook', 'webhooks { action: "create" }')} for a signed row webhook.`,
       }
     }
     default:
@@ -2516,7 +2556,7 @@ export async function dispatchTool(
   // a protected production puts it to a person, naming the branch, and the
   // set_rls with its branchId that stages the rule there for the merge.
   if (RULE_TOOLS.has(name)) {
-    const refusal = await ruleTablesPreflight(name, args, ctx.projectId)
+    const refusal = await ruleTablesPreflight(name, args, ctx)
     if (refusal) return refusal
   }
 
@@ -2581,7 +2621,7 @@ export async function dispatchTool(
   // (NEEDS_EXISTING_TABLE). Internal callers of the executor (auto-wiring)
   // keep their idempotent create.
   if (name === 'create_table' || NEEDS_EXISTING_TABLE.has(name)) {
-    const refusal = await tableExistencePreflight(name, args, ctx.projectId)
+    const refusal = await tableExistencePreflight(name, args, ctx)
     if (refusal) return refusal
   }
 
@@ -2955,6 +2995,8 @@ export async function dispatchTool(
       const apiOrigin = name === 'create_branch' || name === 'connect_branch'
         ? await (await import('@/lib/data-plane/regional')).projectApiOrigin(ctx.projectId, publicOrigin())
         : publicOrigin()
+      // An agent reaches these through branch { action: … }.
+      const branchCall = (action: string, brain: string) => toolFor(ctx, brain, `branch { action: "${action}" }`)
 
       // The preview endpoint, as one block an agent can act on. The key is in
       // the summary because the caller has to use it, exactly as create_api_key
@@ -2970,7 +3012,7 @@ export async function dispatchTool(
           `  • Base URL: ${endpoint.baseUrl} (same as production; the key selects the branch)`,
           minted
             ? `  • ${minted.serviceRole ? 'Service-role key (server-side only, bypasses RLS on the branch)' : 'Client key'}, shown once: ${minted.key}`
-            : '  • No key was issued: call connect_branch for one.',
+            : `  • No key was issued: call ${branchCall('connect', 'connect_branch')} for one.`,
           `  • Every data response carries ${endpoint.environmentHeader.name}: ${endpoint.environmentHeader.value}`,
           `  • Smoke test: ${preview.previewCurl(endpoint, 'your_table', keyText)}`,
           // Mirrors BRANCH_SCOPED_SURFACES (lib/branches/key-scope.ts) — the
@@ -2994,11 +3036,16 @@ export async function dispatchTool(
 
       if (name === 'connect_branch') {
         const branchId = String(args.branchId ?? '').trim()
-        if (!branchId) return finalize({ ok: false, summary: 'connect_branch needs a `branchId` — get it from list_branches.' })
+        if (!branchId) {
+          return finalize({
+            ok: false,
+            summary: `${branchCall('connect', 'connect_branch')} needs a \`branchId\` — get it from ${branchCall('list', 'list_branches')}.`,
+          })
+        }
         const res = await preview.mintPreviewKey(ctx.projectId, branchId, { serviceRole: args.serviceRole === true })
         if (!res.ok) {
           const fail = res as Extract<typeof res, { ok: false }>
-          return finalize({ ok: false, summary: `${fail.error} Call list_branches for valid ids.`, code: fail.code })
+          return finalize({ ok: false, summary: `${fail.error} Call ${branchCall('list', 'list_branches')} for valid ids.`, code: fail.code })
         }
         const ok = res as Extract<typeof res, { ok: true }>
         const d = describePreview(ok.branch, ok.minted)
@@ -3010,7 +3057,9 @@ export async function dispatchTool(
         if (!branches.length) {
           return finalize({
             ok: true,
-            summary: 'No preview branches. Create one with create_branch to test against an isolated copy of the schema; it starts empty and costs nothing to throw away.',
+            summary:
+              `No preview branches. Create one with ${branchCall('create', 'create_branch')} to test against an isolated copy ` +
+              'of the schema; it starts empty and costs nothing to throw away.',
             data: { branches: [] },
           })
         }
@@ -3027,7 +3076,7 @@ export async function dispatchTool(
 
       if (name === 'create_branch') {
         const branchName = String(args.name ?? '').trim()
-        if (!branchName) return finalize({ ok: false, summary: 'create_branch needs a `name`.' })
+        if (!branchName) return finalize({ ok: false, summary: `${branchCall('create', 'create_branch')} needs a \`name\`.` })
         const res = await engine.createBranch(ctx.projectId, ctx.userId ?? '', branchName, {
           includeData: args.includeData === true,
         })
@@ -3050,7 +3099,9 @@ export async function dispatchTool(
               ? 'Production rows WERE copied into it.'
               : 'It is EMPTY — production rows were not copied. Seed what you need.') +
             `\n\n${d.summary}\n\n` +
-            `Diff with diff_branch { branchId: "${res.branch.id}" } and merge when you are happy.`,
+            (ctx.vocabulary === 'brain'
+              ? `Diff with diff_branch { branchId: "${res.branch.id}" } and merge when you are happy.`
+              : `Diff with branch { action: "diff", branchId: "${res.branch.id}" } and merge when you are happy.`),
           data: {
             branch: res.branch,
             tablesCloned: res.tablesCloned,
@@ -3063,7 +3114,13 @@ export async function dispatchTool(
       }
 
       const branchId = String(args.branchId ?? '').trim()
-      if (!branchId) return finalize({ ok: false, summary: `${name} needs a \`branchId\` — get it from list_branches.` })
+      if (!branchId) {
+        const action = name.replace(/_branch$/, '')
+        return finalize({
+          ok: false,
+          summary: `${branchCall(action, name)} needs a \`branchId\` — get it from ${branchCall('list', 'list_branches')}.`,
+        })
+      }
 
       if (name === 'diff_branch') {
         // This tsconfig has strictNullChecks off, so a boolean `ok` does not
@@ -3675,7 +3732,8 @@ export async function dispatchTool(
     if (name === 'replay_webhook_delivery') {
       const { replayDelivery } = await import('@/lib/services/trigger-service')
       const id = String(args.id ?? '')
-      if (!id) return finalize({ ok: false, summary: '`id` is required (from list_webhook_deliveries).' })
+      const deliveries = toolFor(ctx, 'list_webhook_deliveries', 'webhooks { action: "trigger_deliveries" }')
+      if (!id) return finalize({ ok: false, summary: `\`id\` is required (from ${deliveries}).` })
       const result = await replayDelivery(ctx.projectId, id)
       if (!result.success) {
         return finalize({ ok: false, summary: `Replay failed: ${result.error ?? 'unknown error'}` })
@@ -3684,7 +3742,7 @@ export async function dispatchTool(
         ok: true,
         summary:
           `✅ Replayed delivery \`${id}\`. The webhook was re-signed with the current secret and sent again. ` +
-          `Use list_webhook_deliveries to see the new attempt's status.`,
+          `Use ${deliveries} to see the new attempt's status.`,
       })
     }
 

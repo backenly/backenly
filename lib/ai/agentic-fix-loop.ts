@@ -148,8 +148,8 @@ export async function runAgenticFixLoop(
     const failing = countFailures(snapshot.checks)
     const summary =
       `${failing} check${failing === 1 ? '' : 's'} failing. No repair was applied: this project's production is ` +
-      `protected, so a repair a coding agent asks for waits for a person. resolve_finding puts the fix for a ` +
-      `problem Backenly found in the Review Queue on the Autonomy page.`
+      `protected, so a repair a coding agent asks for waits for a person. Ask backend_chat to resolve a problem ` +
+      `Backenly found, and its fix waits in the Review Queue on the Autonomy page for a person to approve.`
     emit({ type: 'fix_loop_complete', success: false, rounds: 0, reason: 'held_for_person', summary })
     return { passed: false, rounds: 0, reason: 'held_for_person' as const, finalCheckSnapshot: snapshot, appliedFixes: 0, summary }
   }
