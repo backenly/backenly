@@ -29,7 +29,10 @@
  *     skipped whole: the pass then runs as often as it can, never piling ticks
  *     up behind each other;
  *   - once this process no longer leads its region's scheduler, nothing more
- *     is started: the rest is the new leader's.
+ *     is started: the rest is the new leader's;
+ *   - a minute stops starting projects by START_DEADLINE_MS, and a run that
+ *     never ends gives its slot back after SLOT_TIMEOUT_MS, so hung runs cost
+ *     their own projects, never the whole pass.
  *
  * Not for the contract sweep: it compares projects probed at the same moment
  * to tell a platform fault from a tenant's, which spreading would break.
@@ -64,9 +67,26 @@ export interface PaceOptions<T> {
   concurrency?: number
   /** Whether this process still leads its region's scheduler. Once false, nothing more starts. */
   isLeader?: () => boolean
+  /**
+   * Stop starting projects this long after the call began: the rest are
+   * skipped, and the next minute starts fresh. Default START_DEADLINE_MS.
+   */
+  startDeadlineMs?: number
+  /**
+   * A run still going after this long stops counting against the pass's limit,
+   * so runs that never finish cannot stop the pass. Its project stays busy
+   * (never run twice at once) until it really ends. Default SLOT_TIMEOUT_MS.
+   */
+  slotTimeoutMs?: number
   now?: () => number
   sleep?: (ms: number) => Promise<void>
 }
+
+/** A minute stops starting projects before the next one is due. */
+export const START_DEADLINE_MS = 55_000
+
+/** How long a run may hold one of the pass's slots. */
+export const SLOT_TIMEOUT_MS = 120_000
 
 /** One pass's state, shared by its ticks. */
 interface PassState {
@@ -98,6 +118,27 @@ const realSleep = (ms: number): Promise<void> =>
   })
 
 /**
+ * Wait until a run frees a slot (true) or `ms` passes (false). A wait that
+ * times out leaves the queue, so a later wake-up is never spent on it.
+ */
+function slotFreed(state: PassState, ms: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const wake = () => {
+      if (timer) clearTimeout(timer)
+      resolve(true)
+    }
+    state.waiting.push(wake)
+    timer = setTimeout(() => {
+      const at = state.waiting.indexOf(wake)
+      if (at >= 0) state.waiting.splice(at, 1)
+      resolve(false)
+    }, Math.max(0, ms))
+    timer.unref?.()
+  })
+}
+
+/**
  * The order a pass starts `items` in, as indexes into `items`: by a hash of the
  * pass's name and each item's key, so it holds from one minute to the next and
  * differs from pass to pass.
@@ -125,6 +166,8 @@ export async function allSettledPaced<T, R>(
   const now = options.now ?? Date.now
   const sleep = options.sleep ?? realSleep
   const isLeader = options.isLeader ?? (() => true)
+  const startDeadlineMs = Math.max(0, options.startDeadlineMs ?? START_DEADLINE_MS)
+  const slotTimeoutMs = Math.max(0, options.slotTimeoutMs ?? SLOT_TIMEOUT_MS)
   const state = stateOf(options.pass)
   const results: PacedResult<R>[] = new Array(items.length)
 
@@ -138,6 +181,12 @@ export async function allSettledPaced<T, R>(
   const spacing = items.length > 0 ? windowMs / items.length : 0
   const start = now()
   const runs: Promise<void>[] = []
+  // Set once this call has answered: a run that ends later leaves the answer alone.
+  let answered = false
+
+  const skipFrom = (n: number) => {
+    for (let m = n; m < order.length; m++) results[order[m]] = { status: 'skipped' }
+  }
 
   state.starting = true
   try {
@@ -147,10 +196,17 @@ export async function allSettledPaced<T, R>(
 
       const wait = start + n * spacing - now()
       if (wait > 0) await sleep(wait)
-      while (state.active >= concurrency) await new Promise<void>((resolve) => state.waiting.push(resolve))
-
-      if (!isLeader()) {
-        for (let m = n; m < order.length; m++) results[order[m]] = { status: 'skipped' }
+      let late = false
+      while (state.active >= concurrency) {
+        const left = start + startDeadlineMs - now()
+        if (left <= 0 || !(await slotFreed(state, left))) {
+          late = true
+          break
+        }
+      }
+      // Too late for this minute, or no longer this process's work.
+      if (late || !isLeader()) {
+        skipFrom(n)
         break
       }
       // No await between this check and the add, so two ticks of one pass can
@@ -162,25 +218,47 @@ export async function allSettledPaced<T, R>(
       }
       state.busy.add(key)
       state.active++
-      runs.push(
-        (async () => {
-          try {
-            results[index] = { status: 'fulfilled', value: await fn(item) }
-          } catch (reason) {
-            results[index] = { status: 'rejected', reason }
-          } finally {
-            state.busy.delete(key)
-            state.active--
-            state.waiting.shift()?.()
-          }
-        })(),
-      )
+      // The slot is given back once: when the run ends, or when it has held
+      // the slot for slotTimeoutMs, whichever is first. This call waits for
+      // the same moment, so a run that never ends cannot hold it either.
+      let freed!: () => void
+      runs.push(new Promise<void>((resolve) => { freed = resolve }))
+      let held = true
+      const giveBack = () => {
+        if (!held) return
+        held = false
+        state.active--
+        state.waiting.shift()?.()
+        freed()
+      }
+      const overtime = setTimeout(giveBack, slotTimeoutMs)
+      overtime.unref?.()
+      void (async () => {
+        let outcome: PromiseSettledResult<R>
+        try {
+          outcome = { status: 'fulfilled', value: await fn(item) }
+        } catch (reason) {
+          outcome = { status: 'rejected', reason }
+        }
+        clearTimeout(overtime)
+        state.busy.delete(key)
+        if (!answered) results[index] = outcome
+        giveBack()
+      })()
     }
   } finally {
     state.starting = false
   }
 
   await Promise.all(runs)
+  answered = true
+  // A run that outlived its slot is reported as still running; when it ends,
+  // its project is free for a later minute.
+  for (let i = 0; i < results.length; i++) {
+    if (!results[i]) {
+      results[i] = { status: 'rejected', reason: new Error(`still running after ${Math.round(slotTimeoutMs / 1000)} s`) }
+    }
+  }
   return results
 }
 

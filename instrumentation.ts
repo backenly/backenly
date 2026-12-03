@@ -459,7 +459,7 @@ export async function register() {
           const loadedProjects = await getFleetScheduler().activeTargets()
 
           const { allSettledPaced, skippedKeys } = await import('./lib/scheduler/paced')
-          const key = (p: { id: string }) => p.id
+          const key = (p: (typeof loadedProjects)[number]) => p.id
           const results = await allSettledPaced(
             loadedProjects,
             (p) => runAndStoreInfraIntelligence(p.id, p.userId ?? '').catch((err: any) =>
@@ -595,7 +595,7 @@ export async function register() {
         // minutes; a minute that finds the last one still starting its projects
         // is skipped whole, so passes never pile up behind each other.
         const { allSettledPaced, skippedKeys } = await import('./lib/scheduler/paced')
-        const key = (p: { id: string }) => p.id
+        const key = (p: (typeof activeProjects)[number]) => p.id
         const results = await allSettledPaced(activeProjects, (p) => runReconciler(p.id), {
           pass: 'autonomy-reconciler',
           key,

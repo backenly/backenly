@@ -175,6 +175,39 @@ describe('allSettledPaced', () => {
     expect(skippedKeys(['a', 'b', 'c'], [{ status: 'fulfilled', value: 1 }, { status: 'skipped' }, { status: 'skipped' }], id)).toEqual(['b', 'c'])
   })
 
+  it('gives back the slot of a run that never ends, and still answers the minute', async () => {
+    const never = new Promise<string>(() => {})
+    const results = await allSettledPaced(['hung', 'next'], async (k) => (k === 'hung' ? never : k), {
+      pass: 'hung',
+      key: id,
+      windowMs: 0,
+      concurrency: 1,
+      slotTimeoutMs: 20,
+    })
+    const byKey = Object.fromEntries(['hung', 'next'].map((k, i) => [k, results[i]]))
+    expect(byKey.next).toEqual({ status: 'fulfilled', value: 'next' })
+    expect(byKey.hung).toMatchObject({ status: 'rejected', reason: expect.objectContaining({ message: 'still running after 0 s' }) })
+    // Still running: never started twice, while other projects are not held back.
+    expect(await allSettledPaced(['hung', 'other'], async (k) => k, { pass: 'hung', key: id, windowMs: 0, concurrency: 1 })).toEqual([
+      { status: 'skipped' },
+      { status: 'fulfilled', value: 'other' },
+    ])
+  })
+
+  it('skips the rest of a minute that gets no slot before its deadline, and lets the next minute try', async () => {
+    const never = new Promise<string>(() => {})
+    void allSettledPaced(['stuck'], async () => never, { pass: 'deadline', key: id, windowMs: 0, concurrency: 1 })
+    await tick()
+    const late = await allSettledPaced(['a', 'b'], async (k) => k, { pass: 'deadline', key: id, windowMs: 0, concurrency: 1, startDeadlineMs: 20 })
+    expect(late).toEqual([{ status: 'skipped' }, { status: 'skipped' }])
+    // Not left "starting": the next minute is not skipped whole for it.
+    const next = await allSettledPaced(['a'], async (k) => k, { pass: 'deadline', key: id, windowMs: 0, concurrency: 1, startDeadlineMs: 20 })
+    expect(next).toEqual([{ status: 'skipped' }])
+    expect(await allSettledPaced(['a'], async (k) => k, { pass: 'deadline', key: id, windowMs: 0, concurrency: 2 })).toEqual([
+      { status: 'fulfilled', value: 'a' },
+    ])
+  })
+
   it('answers an empty list with an empty list', async () => {
     expect(await allSettledPaced([], async () => 1, { pass: 'empty', key: String })).toEqual([])
   })
