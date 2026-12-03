@@ -124,7 +124,7 @@ export const DOMAIN_TOOLS: DomainTool[] = [
       '(draws AI credits); deploy_code stores code you wrote, exactly as written.',
     actions: {
       create: { tool: 'generate_function', gloss: 'a function from a plain-English spec, fired by sign-up, a table event, HTTP or manually' },
-      deploy_code: { tool: 'deploy_function_code', gloss: 'your own source: a route module for trigger http, a ctx sandbox body for every other trigger; replaces the code of a function with the same name', brief: 'replaces a function with the same name' },
+      deploy_code: { tool: 'deploy_function_code', gloss: 'your own source: a route module for trigger http, a ctx sandbox body for every other trigger; replaces the code of a function with the same name; with branchId, checked and staged for that preview branch\'s merge instead of deployed', brief: 'replaces a function with the same name' },
       list: { tool: 'list_ai_functions', gloss: 'every function with its trigger and on/off state' },
       get: { tool: 'get_ai_function', gloss: 'one function in full: its code, trigger, endpoint, state and last error' },
       invoke: { tool: 'invoke_ai_function', gloss: 'run it once now and get its answer, return value and log lines; a failure is reported, never auto-repaired' },
@@ -144,6 +144,7 @@ export const DOMAIN_TOOLS: DomainTool[] = [
       code: 'A route module for trigger "http" (helpers from @backenly/functions, answers with Response.json), a sandbox body for any other.',
       columns: 'on_update: run only when one of these changes.',
       schedule: '"every 15 minutes" or 5-field cron.',
+      branchId: 'A preview branch id: check the code and stage it there, for its merge.',
     },
   },
   {
@@ -318,12 +319,17 @@ export function needsApproval(target: string): boolean {
  * needsApproval for one call, asked by both doors (the MCP tool route and the
  * brain's gate). Deleting a function nothing calls, one switched off or not
  * run in 7 days, runs at once: History keeps its code, and restoring the
- * change brings it back (lib/services/ai-functions/delete-rule.ts). Every
- * other call answers as needsApproval does.
+ * change brings it back (lib/services/ai-functions/delete-rule.ts). On a
+ * protected production it waits for a person all the same: nothing an agent
+ * does alone changes the code production runs there, and a function idle for
+ * a week (a monthly job, a rarely fired row trigger) is still production's
+ * (lib/branches/protection.ts). Every other call answers as needsApproval does.
  */
 export async function approvalNeededFor(target: string, args: Record<string, unknown>, projectId: string): Promise<boolean> {
   if (!needsApproval(target)) return false
   if (target === 'delete_ai_function') {
+    const { isProductionProtected } = await import('@/lib/branches/protection')
+    if (await isProductionProtected(projectId)) return true
     const { deleteWaitsForPerson } = await import('@/lib/services/ai-functions/delete-rule')
     return deleteWaitsForPerson(projectId, args)
   }

@@ -377,7 +377,8 @@ describe('on a protected production', () => {
     const merge = await call(projects.guarded.key, 'branch', { action: 'merge', branchId })
     expect(merge.body.status).toBe('awaiting_approval')
     const approval = await prisma.agentApprovalRequest.findUnique({ where: { id: merge.body.approval.id } })
-    expect(approval?.toolArgs).toEqual({ branchId, approvedMigrations: ['CREATE EXTENSION IF NOT EXISTS fuzzystrmatch'] })
+    // Nothing but the statement was staged on the branch, so the approval pins no row security or function.
+    expect(approval?.toolArgs).toEqual({ branchId, approvedMigrations: ['CREATE EXTENSION IF NOT EXISTS fuzzystrmatch'], approvedSteps: [] })
     const decided = await decideApproval({ projectId: projects.guarded.id, approvalId: merge.body.approval.id, approverUserId: ownerId, decision: 'approve' })
     expect(decided.status).toBe('executed')
     expect(await installedIn('fuzzystrmatch')).toBe('public')

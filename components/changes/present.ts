@@ -32,6 +32,16 @@ export function awaitsDecision(c: Pick<ChangeSummary, 'outcome'>): boolean {
 }
 
 /**
+ * Who a change is credited to, in the row and the drawer: who made it, or for
+ * a branch merge who merged it and who wrote it, so the two are never read as
+ * one person ("Ada, merging branch add-refunds, written by MCP Key (Lin's
+ * agent)"). The person merging leads it, as their mark leads the row.
+ */
+export function creditOf(c: Pick<ChangeSummary, 'actor'> & { merge?: ChangeSummary['merge'] }): string {
+  return c.merge?.credit ?? c.actor.label
+}
+
+/**
  * The parts of the backend a change can touch, in the sidebar's order: the
  * History page's filter and each row's facts (ChangeSummary.resources).
  * Function environment values are called secrets everywhere now (project
