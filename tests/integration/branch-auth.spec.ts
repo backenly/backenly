@@ -476,4 +476,51 @@ describe('the Express runtime (the self-host door)', () => {
     expect(res.status).toBe(403)
     expect(((await res.json()) as any).code).toBe('BRANCH_SURFACE_UNAVAILABLE')
   }, 60_000)
+
+  // The runtime authenticates x-api-key, then Bearer; the environment was read
+  // from x-api-key or apikey, then Bearer. A preview key in Bearer beside any
+  // value in apikey authenticated as the preview key and ran on production.
+  it('refuses a preview key in Bearer beside another value in apikey, and production gains nothing', async () => {
+    const before = await emails(mainSchema)
+    const res = await fetch(`${base}/api/v1/${projectId}/auth/signup`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${previewKey}`,
+        apikey: 'not-a-key',
+        'x-forwarded-for': '10.78.0.2',
+      },
+      body: JSON.stringify({ email: 'decoy@example.test', password: PASSWORD }),
+    })
+    expect(res.status).toBe(400)
+    expect(((await res.json()) as any).code).toBe('CONFLICTING_API_KEYS')
+    expect(await emails(mainSchema)).toEqual(before)
+    expect(await emails(qa.schemaName)).not.toContain('decoy@example.test')
+  }, 60_000)
+
+  it('refuses the same pair on a surface a branch key may not reach, instead of letting it through to production', async () => {
+    const res = await fetch(`${base}/api/v1/${projectId}/auth/forgot-password`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${previewKey}`, apikey: 'not-a-key' },
+      body: JSON.stringify({ email: 'tester@example.test' }),
+    })
+    expect(res.status).toBe(400)
+    expect(((await res.json()) as any).code).toBe('CONFLICTING_API_KEYS')
+  }, 60_000)
+
+  it('still serves one key sent in two places, as supabase-js sends it', async () => {
+    const res = await fetch(`${base}/api/v1/${projectId}/auth/signup`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${previewKey}`,
+        apikey: previewKey,
+        'x-forwarded-for': '10.78.0.3',
+      },
+      body: JSON.stringify({ email: 'twice@example.test', password: PASSWORD }),
+    })
+    expect(res.status).toBe(201)
+    expect(await emails(qa.schemaName)).toContain('twice@example.test')
+    expect(await emails(mainSchema)).not.toContain('twice@example.test')
+  }, 60_000)
 })

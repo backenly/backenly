@@ -26,9 +26,12 @@ jest.mock('@/lib/data-plane/regional', () => ({
   projectApiOrigin: async (_projectId: string, homeOrigin: string) => homeOrigin,
 }))
 
+import { presentedApiKeys } from '@/lib/branches/key-scope'
 import {
+  CONFLICTING_API_KEYS,
   MCP_KEY_HINT,
   MCP_KEY_IN_APP,
+  refuseMisplacedKey,
   isKeyPlacementRefusal,
   isMcpCredential,
   mcpKeyInAppRefusal,
@@ -62,6 +65,30 @@ describe('isMcpCredential', () => {
     expect(isMcpCredential({ scope: 'runtime', keyType: 'public' })).toBe(false)
     expect(isMcpCredential({ scope: null, keyType: null })).toBe(false)
     expect(isMcpCredential({})).toBe(false)
+  })
+})
+
+describe('a request presenting more than one key', () => {
+  const headers = (h: Record<string, string>) => ({ get: (name: string) => h[name.toLowerCase()] ?? null })
+
+  it('is every distinct key, from every place one is read, a JWT in Bearer excluded', () => {
+    expect(presentedApiKeys(headers({ 'x-api-key': 'k1' }))).toEqual(['k1'])
+    expect(presentedApiKeys(headers({ authorization: 'Bearer k2', apikey: 'k1' }))).toEqual(['k1', 'k2'])
+    expect(presentedApiKeys(headers({ apikey: 'k1', authorization: 'Bearer k1' }))).toEqual(['k1'])
+    expect(presentedApiKeys(headers({ 'x-api-key': 'k1', authorization: 'Bearer a.b.c' }))).toEqual(['k1'])
+    expect(presentedApiKeys(headers({}), new URL('http://x/api/v1/p?apiKey=k1&apiKey=k3&api_key=k1'))).toEqual(['k1', 'k3'])
+    expect(presentedApiKeys(headers({}))).toEqual([])
+  })
+
+  it('is refused at the door before any key is looked up, in the surface’s own words', async () => {
+    const v1 = await refuseMisplacedKey('/api/v1/p/auth/signup', headers({ authorization: 'Bearer svc_preview_x', apikey: 'decoy' }), null, 'POST')
+    expect(v1).toEqual({ status: 400, body: expect.objectContaining({ code: CONFLICTING_API_KEYS, error: expect.stringMatching(/more than one API key/) }) })
+    const v2 = await refuseMisplacedKey('/api/v2/p/notes', headers({ 'x-api-key': 'a', apikey: 'b' }), null, 'GET')
+    expect(v2).toEqual({ status: 400, body: expect.objectContaining({ code: CONFLICTING_API_KEYS, message: expect.any(String) }) })
+  })
+
+  it('is not a request with no key', async () => {
+    expect(await refuseMisplacedKey('/api/v1/p/x', headers({}), null, 'GET')).toBeNull()
   })
 })
 

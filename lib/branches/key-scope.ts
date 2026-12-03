@@ -128,6 +128,36 @@ interface HeaderSource {
 }
 
 /**
+ * Every distinct API key the request presents, from every place
+ * `presentedApiKey` reads one.
+ *
+ * The authenticators do not all read those places in the same order: the
+ * runtime takes x-api-key, then Bearer, then the query, and this module takes
+ * x-api-key or apikey, then the query, then Bearer. A request presenting two
+ * different keys could therefore be authenticated by one and placed (main or a
+ * preview branch, refused here or not) by the other: a preview key in Bearer
+ * beside a value in apikey authenticated as the preview key and ran against
+ * production. A request carrying more than one key is refused at the door
+ * (lib/security/key-placement.ts), so every later reader sees the same one.
+ */
+export function presentedApiKeys(headers: HeaderSource, url?: URL | null): string[] {
+  const keys: string[] = []
+  const add = (value: string | null | undefined) => {
+    const v = (value || '').trim()
+    if (v && !keys.includes(v)) keys.push(v)
+  }
+  add(headers.get('x-api-key'))
+  add(headers.get('apikey'))
+  for (const name of ['apiKey', 'api_key']) for (const v of url?.searchParams.getAll(name) ?? []) add(v)
+  const auth = (headers.get('authorization') || '').trim()
+  if (auth.toLowerCase().startsWith('bearer ')) {
+    const value = auth.slice(7).trim()
+    if (value && value.split('.').length !== 3) add(value)
+  }
+  return keys
+}
+
+/**
  * The API key a request presents, wherever the runtime accepts one from:
  * `x-api-key`, PostgREST's `apikey`, `?apiKey=` / `?api_key=` (EventSource
  * cannot set headers) and `Authorization: Bearer <key>`.
