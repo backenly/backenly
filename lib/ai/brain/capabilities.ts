@@ -635,7 +635,7 @@ export const TOOL_CAPABILITIES: Capability[] = [
   {
     id: 'set_auth_email_template',
     name: 'Brand an auth email',
-    what: 'Replace the default verification, password_reset or magic_link email with the app\'s own subject and HTML. It must include {{ctaUrl}} and may use {{appName}}, {{email}} and {{expiry}}.',
+    what: 'Replace the default verification, password_reset, magic_link or email_code email with the app\'s own subject and HTML. A link email must include {{ctaUrl}}, the email_code email {{code}}; each may use {{appName}}, {{email}} and {{expiry}}.',
     tool: 'set_auth_email_template',
   },
   {
@@ -647,7 +647,7 @@ export const TOOL_CAPABILITIES: Capability[] = [
   {
     id: 'set_auth_email_policy',
     name: 'Auth email policy',
-    what: 'Set the app name and URL auth emails use, whether sign-in requires a verified email, and whether magic links are on. Requiring verification needs a working sender first, and existing users are recorded as verified when it is turned on.',
+    what: 'Set the app name and URL auth emails use, whether sign-in requires a verified email, whether magic links are on, whether anyone may sign up, and how many days a session lasts however often it is refreshed. Requiring verification needs a working sender first, and existing users are recorded as verified when it is turned on.',
     tool: 'set_auth_email_policy',
   },
 

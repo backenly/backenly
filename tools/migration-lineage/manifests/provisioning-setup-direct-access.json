@@ -4,7 +4,7 @@
   "source": "scripts/setup-direct-access.sql",
   "derivation": "replayed",
   "confidence": "derived",
-  "notes": "Observed by replaying scripts/setup-direct-access.sql into a throwaway cluster (PostgreSQL 16.15 (Ubuntu 16.15-0ubuntu0.24.04.1) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit) on top of the schema.prisma projection, in the order scripts/postgrest-install.sh applies. Roles, grants and default privileges are cluster or database state rather than schema objects, and are reported in the provisioning inventory instead of here.",
+  "notes": "Observed by replaying scripts/setup-direct-access.sql into a throwaway cluster (PostgreSQL 16.4, compiled by Visual C++ build 1940, 64-bit) on top of the schema.prisma projection, in the order scripts/postgrest-install.sh applies. Roles, grants and default privileges are cluster or database state rather than schema objects, and are reported in the provisioning inventory instead of here.",
   "entries": [
     {
       "key": "event_trigger backenly_ddl_watch",
@@ -99,7 +99,7 @@
         "config": [
           "search_path=pg_catalog, public"
         ],
-        "body_sha256": "TB/U/+YO6i5OoTuk3AMtDVnqMafrTit2qhrXxOlMa6g="
+        "body_sha256": "feCt2z28a0XpGqGjCjGSC17NVLbBDv2ByO7dG5Ce4SA="
       }
     },
     {
@@ -115,7 +115,7 @@
         "config": [
           "search_path=pg_catalog, public"
         ],
-        "body_sha256": "sBInjy22HnEvrIGOh85e+FsX2QKptcoG9SAs7Vha7Vs="
+        "body_sha256": "Q/1o0+xo5t4ed+Sj5vDD2TS8p2SHiUaaq5v5qEz18BY="
       }
     },
     {
@@ -132,6 +132,22 @@
           "search_path=pg_catalog, public"
         ],
         "body_sha256": "CReeBpAmFZoK3IFgYxmH7XWWoMfzAuu4O8Lsm4nOmK4="
+      }
+    },
+    {
+      "key": "routine public.backenly_direct_login_elsewhere(p_role text)",
+      "expect": {
+        "result": "boolean",
+        "kind": "f",
+        "language": "sql",
+        "security_definer": false,
+        "volatility": "s",
+        "strict": false,
+        "leakproof": false,
+        "config": [
+          "search_path=pg_catalog"
+        ],
+        "body_sha256": "T0CMSNve9+XtYColOgEMuohKl84edODu4vt8uJbZ3JU="
       }
     },
     {
@@ -235,7 +251,7 @@
       "expect": {
         "result": "boolean",
         "kind": "f",
-        "language": "sql",
+        "language": "plpgsql",
         "security_definer": true,
         "volatility": "s",
         "strict": false,
@@ -243,7 +259,7 @@
         "config": [
           "search_path=pg_catalog"
         ],
-        "body_sha256": "EoazBQ1cNLWbdcXg+zCP/Y25avqix35VsE9zm7inoI0="
+        "body_sha256": "kqF60mank1qS1Hh8g5AIGeJgJsx5t0ua1EJI+VDDOSE="
       }
     },
     {

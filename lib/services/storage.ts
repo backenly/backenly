@@ -10,6 +10,8 @@ import { StorageUnavailableError } from '@/lib/storage/errors'
 import { signExportToken } from '@/lib/storage/export-token'
 import { getProjectQuota } from '@/lib/services/storageQuota'
 import { UploadRejectedError, assertFileAllowed, assertFileSize } from '@/lib/storage/upload-policy'
+import { checksumOf, fileExistsError, lockObjectName, mustNotOverwrite, nameHeld } from '@/lib/storage/object-claims'
+import { markStorageObjectDeleted, markStorageObjectRestored, recordStorageObject, removeStorageObject } from '@/lib/storage/object-metadata'
 import { NEW_BUCKET_UPLOADS, uploadRuleOf, type UploadRule } from '@/lib/storage/upload-access'
 
 /**
@@ -28,6 +30,24 @@ export function ownThumbnailPath(filePath: unknown, processingResult: unknown): 
 /** Bucket writes are governed changes (lib/changes/ledger.ts); one made inside another change joins it. */
 const governed = async <T>(projectId: string, title: string, fn: () => Promise<T>) => (await import('@/lib/changes/ledger')).governedChange(projectId, title, fn)
 
+/**
+ * How one upload is stored. `exact`: the name exactly as given, refused
+ * (409 FILE_EXISTS) when another file holds it, never renamed or replaced
+ * (lib/storage/object-claims.ts). `checksumSha256`: the SHA-256 the client
+ * declared (base64, as x-amz-checksum-sha256), checked against the bytes.
+ */
+export interface UploadOptions {
+  isPublic?: boolean
+  projectId: string
+  uploadedBy?: string
+  uploader?: UploaderRecord
+  maxFilesPerBucket?: number
+  exact?: boolean
+  checksumSha256?: string | null
+  /** The row that held the name while this upload was in flight (a multipart upload's tracking row): not another file. */
+  claimedBy?: string
+}
+
 export interface StorageService {
   // Bucket operations
   /**
@@ -44,7 +64,7 @@ export interface StorageService {
   uploadFile(
     bucketId: string,
     file: { name: string; buffer: Buffer; mimeType?: string },
-    options: { isPublic?: boolean; projectId: string; uploadedBy?: string; uploader?: UploaderRecord; maxFilesPerBucket?: number }
+    options: UploadOptions
   ): Promise<{ id: string; name: string; path: string; url: string; size: bigint }>
   /**
    * Store a file from parts already on this disk, without holding it in
@@ -54,7 +74,7 @@ export interface StorageService {
     bucketId: string,
     chunkPaths: string[],
     file: { name: string; mimeType?: string },
-    options: { isPublic?: boolean; projectId: string; uploadedBy?: string; uploader?: UploaderRecord; maxFilesPerBucket?: number }
+    options: UploadOptions
   ): Promise<{ id: string; name: string; path: string; url: string; size: bigint }>
   listFiles(bucketId: string | undefined, projectId: string, options?: { limit?: number; offset?: number; search?: string }): Promise<Array<{
     id: string
@@ -275,14 +295,15 @@ export class LocalStorageService implements StorageService {
   async uploadFile(
     bucketId: string,
     file: { name: string; buffer: Buffer; mimeType?: string },
-    options: { isPublic?: boolean; projectId: string; uploadedBy?: string; uploader?: UploaderRecord; maxFilesPerBucket?: number }
+    options: UploadOptions
   ) {
     const fileSize = BigInt(file.buffer.length)
+    const checksumSha256 = checksumOf(file.buffer, options.checksumSha256)
     return this.executeUpload(
       bucketId,
       file,
       fileSize,
-      options,
+      { ...options, checksumSha256 },
       (fileSize, bucket) => assertFileSize(fileSize, { bucketMaxBytes: bucket.maxFileSizeBytes }),
       async (destinationFilePath) => {
         await fs.writeFile(destinationFilePath, file.buffer)
@@ -299,7 +320,7 @@ export class LocalStorageService implements StorageService {
     bucketId: string,
     chunkPaths: string[],
     file: { name: string; mimeType?: string },
-    options: { isPublic?: boolean; projectId: string; uploadedBy?: string; uploader?: UploaderRecord; maxFilesPerBucket?: number }
+    options: UploadOptions
   ) {
     // Measure actual file size on disk across all uploaded chunks
     let totalBytes = BigInt(0)
@@ -316,7 +337,8 @@ export class LocalStorageService implements StorageService {
       bucketId,
       file,
       totalBytes,
-      options,
+      // No checksum: the parts are streamed together, never held whole.
+      { ...options, checksumSha256: null },
       // Size check callback: enforces MAX_ASSEMBLED_BYTES and bucket limit, bypassing 100 MB buffered limit
       (size, bucket) => {
         if (size > maxAssembledBytes) {
@@ -361,7 +383,7 @@ export class LocalStorageService implements StorageService {
     bucketId: string,
     file: { name: string; mimeType?: string },
     fileSize: bigint,
-    options: { isPublic?: boolean; projectId: string; uploadedBy?: string; uploader?: UploaderRecord; maxFilesPerBucket?: number },
+    options: UploadOptions,
     assertCeiling: (size: bigint, bucket: any) => void,
     writeBytes: (destinationFilePath: string, bucketDir: string, uniqueName: string) => Promise<void>
   ) {
@@ -462,6 +484,8 @@ export class LocalStorageService implements StorageService {
         bucketId,
         name: file.name,
         deletedAt: null, // Ignore soft-deleted files
+        // This upload's own tracking row is not another file.
+        ...(options.claimedBy ? { NOT: { id: options.claimedBy } } : {}),
       },
     })
 
@@ -469,16 +493,18 @@ export class LocalStorageService implements StorageService {
     let version = 1
     const originalName = file.name
 
+    // An exact upload, or a bucket that refuses overwrites, never takes a
+    // name another file holds (lib/storage/object-claims.ts): refused here,
+    // and again under the name's lock when the row is written.
+    const noOverwrite = mustNotOverwrite(bucket, options.exact === true)
+    if (existingFile && noOverwrite) throw fileExistsError(file.name)
+
     if (existingFile) {
       const strategy = bucket.overwriteStrategy
 
       switch (strategy) {
         case 'deny':
-          throw new UploadRejectedError(
-            'FILE_EXISTS',
-            `File "${file.name}" already exists in this bucket. ` +
-            `Overwriting is not allowed. Please rename your file or delete the existing one.`
-          )
+          throw fileExistsError(file.name)
 
         case 'replace':
           // Soft delete the existing file (we'll handle this in transaction)
@@ -537,9 +563,17 @@ export class LocalStorageService implements StorageService {
     await writeBytes(filePath, bucketDir, uniqueName)
 
     // Create database record and update project storage usage
-    const storageFile = await prisma.$transaction(async (tx) => {
+    let storageFile: Awaited<ReturnType<typeof prisma.storageFile.create>>
+    try {
+    storageFile = await prisma.$transaction(async (tx) => {
+      // The name is claimed under its lock: of two uploads racing for it, one
+      // writes its row and the other is refused.
+      if (noOverwrite) {
+        await lockObjectName(tx, bucketId, finalFileName)
+        if (await nameHeld(tx, bucketId, finalFileName, options.claimedBy)) throw fileExistsError(finalFileName)
+      }
       // If strategy is 'replace', soft delete the existing file
-      if (existingFile && bucket.overwriteStrategy === 'replace') {
+      if (existingFile && bucket.overwriteStrategy === 'replace' && !noOverwrite) {
         await tx.storageFile.update({
           where: { id: existingFile.id },
           data: {
@@ -584,7 +618,11 @@ export class LocalStorageService implements StorageService {
           isPublic: isPublicFile,
           projectId: options.projectId, // Required - use validated projectId
           uploadedBy: options?.uploadedBy || null,
-          ...(options?.uploader ? { metadata: { uploader: { ...options.uploader } } } : {}),
+          metadata: {
+            ...(options?.uploader ? { uploader: { ...options.uploader } } : {}),
+            ...(options.checksumSha256 ? { checksumSha256: options.checksumSha256 } : {}),
+            ...(options.exact ? { exact: true } : {}),
+          },
           processingStatus: 'pending', // Will be updated by storageProcessing hook (#77)
         },
       })
@@ -600,6 +638,29 @@ export class LocalStorageService implements StorageService {
       })
 
       return storageFile
+    })
+    } catch (error) {
+      // Refused, or failed, after the bytes were written: they are no file's.
+      await fs.unlink(filePath).catch(() => {})
+      throw error
+    }
+
+    // Its record in the project's own database, for a customer-managed project
+    // (lib/storage/object-metadata.ts), before the upload reports success.
+    if (existingFile && bucket.overwriteStrategy === 'replace' && !noOverwrite) {
+      await markStorageObjectDeleted(options.projectId, existingFile.id)
+    }
+    await recordStorageObject(options.projectId, {
+      id: storageFile.id,
+      bucketId,
+      bucketName: bucket.name,
+      path: finalFileName,
+      size: storageFile.size,
+      mimeType: storageFile.mimeType,
+      checksumSha256: options.checksumSha256 ?? null,
+      version: storageFile.version,
+      uploadedBy: storageFile.uploadedBy,
+      createdAt: storageFile.createdAt,
     })
 
     // Trigger post-upload file processing (#77) — non-blocking, runs in background
@@ -831,6 +892,8 @@ export class LocalStorageService implements StorageService {
       })
     })
 
+    await markStorageObjectDeleted(projectId, fileId)
+
     // Note: Physical file deletion happens via background cleanup job
     // Files stay on disk for X days (configurable) for safety/recovery
   }
@@ -983,6 +1046,7 @@ export class LocalStorageService implements StorageService {
     await prisma.storageFile.delete({
       where: { id: fileId },
     })
+    await removeStorageObject(projectId, fileId)
   }
 
   /**
@@ -1041,6 +1105,7 @@ export class LocalStorageService implements StorageService {
         await prisma.storageFile.delete({
           where: { id: file.id },
         })
+        await removeStorageObject(file.projectId, file.id)
 
         successCount++
         console.log(`[Storage Cleanup] Permanently deleted: ${file.name} (deleted on ${file.deletedAt?.toISOString()})`)
@@ -1085,8 +1150,18 @@ export class LocalStorageService implements StorageService {
       throw new Error('File does not belong to this project')
     }
 
+    // A file that was never to be written over does not come back over one
+    // that took its name meanwhile (lib/storage/object-claims.ts).
+    const bucketOf = await prisma.storageBucket.findUnique({ where: { id: file.bucketId }, select: { overwriteStrategy: true } })
+    const exact = (file.metadata as { exact?: unknown } | null)?.exact === true
+    const guarded = mustNotOverwrite(bucketOf ?? {}, exact)
+
     // Restore file and increment storage counter
     await prisma.$transaction(async (tx) => {
+      if (guarded) {
+        await lockObjectName(tx, file.bucketId, file.name)
+        if (await nameHeld(tx, file.bucketId, file.name, file.id)) throw fileExistsError(file.name)
+      }
       await tx.storageFile.update({
         where: { id: fileId },
         data: {
@@ -1105,6 +1180,7 @@ export class LocalStorageService implements StorageService {
         },
       })
     })
+    await markStorageObjectRestored(projectId, fileId)
 
     return { success: true }
   }

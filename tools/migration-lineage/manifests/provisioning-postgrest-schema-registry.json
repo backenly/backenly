@@ -35,10 +35,82 @@
       }
     },
     {
+      "key": "column public.backenly_pgrst_security_mode.mode",
+      "expect": {
+        "type": "text",
+        "type_schema": "pg_catalog",
+        "udt": "text",
+        "typtype": "b",
+        "not_null": true,
+        "default_expr": null,
+        "identity": "",
+        "generated": "",
+        "collation": null
+      }
+    },
+    {
+      "key": "column public.backenly_pgrst_security_mode.schema_name",
+      "expect": {
+        "type": "text",
+        "type_schema": "pg_catalog",
+        "udt": "text",
+        "typtype": "b",
+        "not_null": true,
+        "default_expr": null,
+        "identity": "",
+        "generated": "",
+        "collation": null
+      }
+    },
+    {
+      "key": "column public.backenly_pgrst_security_mode.set_at",
+      "expect": {
+        "type": "timestamp with time zone",
+        "type_schema": "pg_catalog",
+        "udt": "timestamptz",
+        "typtype": "b",
+        "not_null": true,
+        "default_expr": "now()",
+        "identity": "",
+        "generated": "",
+        "collation": null
+      }
+    },
+    {
       "key": "constraint public.backenly_pgrst_schema_registry.backenly_pgrst_schema_registry_pkey",
       "expect": {
         "type": "p",
         "definition": "PRIMARY KEY (schema_name)",
+        "deferrable": false,
+        "deferred": false,
+        "validated": true
+      }
+    },
+    {
+      "key": "constraint public.backenly_pgrst_security_mode.backenly_pgrst_security_mode_mode_check",
+      "expect": {
+        "type": "c",
+        "definition": "CHECK (mode = 'customer'::text)",
+        "deferrable": false,
+        "deferred": false,
+        "validated": true
+      }
+    },
+    {
+      "key": "constraint public.backenly_pgrst_security_mode.backenly_pgrst_security_mode_pkey",
+      "expect": {
+        "type": "p",
+        "definition": "PRIMARY KEY (schema_name)",
+        "deferrable": false,
+        "deferred": false,
+        "validated": true
+      }
+    },
+    {
+      "key": "constraint public.backenly_pgrst_security_mode.backenly_pgrst_security_mode_schema_name_check",
+      "expect": {
+        "type": "c",
+        "definition": "CHECK (schema_name ~ '^workspace_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'::text)",
         "deferrable": false,
         "deferred": false,
         "validated": true
@@ -68,6 +140,17 @@
       "key": "index public.backenly_pgrst_schema_registry.backenly_pgrst_schema_registry_pkey",
       "expect": {
         "definition": "CREATE UNIQUE INDEX backenly_pgrst_schema_registry_pkey ON public.backenly_pgrst_schema_registry USING btree (schema_name)",
+        "unique": true,
+        "primary": true,
+        "method": "btree",
+        "predicate": null,
+        "constraint_backed": true
+      }
+    },
+    {
+      "key": "index public.backenly_pgrst_security_mode.backenly_pgrst_security_mode_pkey",
+      "expect": {
+        "definition": "CREATE UNIQUE INDEX backenly_pgrst_security_mode_pkey ON public.backenly_pgrst_security_mode USING btree (schema_name)",
         "unique": true,
         "primary": true,
         "method": "btree",
@@ -170,6 +253,22 @@
       }
     },
     {
+      "key": "routine public.backenly_pgrst_is_customer_managed(target_schema text)",
+      "expect": {
+        "result": "boolean",
+        "kind": "f",
+        "language": "sql",
+        "security_definer": true,
+        "volatility": "s",
+        "strict": false,
+        "leakproof": false,
+        "config": [
+          "search_path=pg_catalog, public"
+        ],
+        "body_sha256": "97/AH+gQcL8LSuH5vXOnTVz85DOBaYBlUUVFH4bSEqY="
+      }
+    },
+    {
       "key": "routine public.backenly_pgrst_on_schema_create()",
       "expect": {
         "result": "event_trigger",
@@ -230,7 +329,7 @@
         "config": [
           "search_path=pg_catalog, public"
         ],
-        "body_sha256": "ZFezoz+xqQ2ov39fDbW4ufQ8WzcRYcR8Ott26mPhrw8="
+        "body_sha256": "xWYqnwTUuYPgqTC1xM7cVolXRMKiy7bW766jHr9i4YU="
       }
     },
     {
@@ -266,6 +365,22 @@
       }
     },
     {
+      "key": "routine public.backenly_pgrst_set_security_mode(target_schema text, new_mode text)",
+      "expect": {
+        "result": "text",
+        "kind": "f",
+        "language": "plpgsql",
+        "security_definer": true,
+        "volatility": "v",
+        "strict": false,
+        "leakproof": false,
+        "config": [
+          "search_path=pg_catalog, public"
+        ],
+        "body_sha256": "T6BEo5YqAOpJPJxwLBtbna6mwe3G2PwxFqjH3mehamI="
+      }
+    },
+    {
       "key": "routine public.backenly_pgrst_unregister_schema(target_schema text)",
       "expect": {
         "result": "text",
@@ -295,6 +410,16 @@
     },
     {
       "key": "table public.backenly_pgrst_schema_registry",
+      "expect": {
+        "kind": "r",
+        "persistence": "p",
+        "partition": false,
+        "rls": false,
+        "force_rls": false
+      }
+    },
+    {
+      "key": "table public.backenly_pgrst_security_mode",
       "expect": {
         "kind": "r",
         "persistence": "p",

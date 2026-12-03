@@ -7,14 +7,25 @@ import { prisma } from '@/lib/db'
 import { incrementStorageUsed } from '@/lib/services/storageQuota'
 import { storageService } from '@/lib/services/storage'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
+import { getS3Client, getS3Config, isS3Configured } from '@/lib/services/s3-config'
+import { confirmClaim, fileExistsError, mustNotOverwrite } from '@/lib/storage/object-claims'
+import { recordStorageObject } from '@/lib/storage/object-metadata'
+import { withFileName } from '@/lib/storage/file-names'
 
 /**
  * POST /v1/{projectId}/storage/confirm-upload
  *
  * Confirms that a direct-to-S3 (pre-signed URL) upload has completed.
  * The client calls this endpoint after PUT-ing the file to S3 so the server can:
- *   1. Mark the StorageFile record status from 'pending' → 'complete'
- *   2. Increment the project's storage quota usage
+ *   1. Check the object is there, and record its size, ETag and SHA-256
+ *      (when the upload sent one) from S3 itself
+ *   2. Check a name that must not be written over is still this upload's
+ *      (lib/storage/object-claims.ts): an upload that outlived its claim, and
+ *      found the name taken, is refused (409 FILE_EXISTS) and its object removed
+ *   3. Mark the StorageFile record status from 'pending' → 'complete', and write
+ *      its record in the project's own database when the project keeps one
+ *      (lib/storage/object-metadata.ts)
+ *   4. Increment the project's storage quota usage
  *
  * Required because the server is NOT in the S3 upload path — it only issues
  * the pre-signed URL, then the client uploads directly to S3.  Without this
@@ -51,7 +62,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
 
     const fileRecord = await prisma.storageFile.findFirst({
       where: { id: fileId, projectId: context.projectId },
-      include: { bucket: { select: { name: true, uploadPolicy: true } } },
+      include: { bucket: { select: { name: true, uploadPolicy: true, overwriteStrategy: true } } },
     })
 
     if (!fileRecord) {
@@ -98,15 +109,74 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     const uploadRuleCheck = await requireUploadRule(context, fileRecord.bucket)
     if (uploadRuleCheck) return uploadRuleCheck
 
-    // Mark as complete
-    await prisma.storageFile.update({
-      where: { id: fileRecord.id },
-      data: { metadata: { ...meta, status: 'complete', url } },
+    // What S3 itself has at the key: the object must be there, and its size,
+    // ETag and SHA-256 are recorded from it, not from what the signer was told.
+    let size = fileRecord.size
+    let etag: string | null = null
+    let checksumSha256: string | null = typeof meta.checksumSha256 === 'string' ? meta.checksumSha256 : null
+    const s3Key = typeof meta.s3Key === 'string' ? meta.s3Key : null
+    if (s3Key && process.env.STORAGE_DRIVER === 's3' && isS3Configured()) {
+      try {
+        const { HeadObjectCommand } = await import('@aws-sdk/client-s3')
+        const head = await getS3Client().send(
+          new HeadObjectCommand({ Bucket: getS3Config().bucket, Key: s3Key, ChecksumMode: 'ENABLED' }),
+        )
+        if (typeof head.ContentLength === 'number') size = BigInt(head.ContentLength)
+        etag = head.ETag ?? null
+        checksumSha256 = head.ChecksumSHA256 ?? checksumSha256
+      } catch (err: any) {
+        if (err?.name === 'NotFound' || err?.$metadata?.httpStatusCode === 404) {
+          return createErrorResponse(ErrorCodes.CONFLICT, 'Nothing has been uploaded to this link yet: PUT the file to uploadUrl first, then confirm.', 409)
+        }
+        console.warn('[ConfirmUpload] Could not read the object from S3:', err?.message)
+      }
+    }
+
+    // Marked complete. A name that must not be written over is checked and
+    // marked under its lock in one transaction: still this upload's, or the
+    // upload is refused and its object removed, since its claim ran out and
+    // another upload took the name meanwhile.
+    const stored = {
+      size,
+      metadata: { ...meta, status: 'complete', url, ...(etag ? { etag } : {}), ...(checksumSha256 ? { checksumSha256 } : {}) },
+    }
+    const kept = mustNotOverwrite(fileRecord.bucket, meta.exact === true)
+      ? await confirmClaim(fileRecord.bucketId, fileRecord.name, fileRecord.id, stored)
+      : (await prisma.storageFile.update({ where: { id: fileRecord.id }, data: stored }), true)
+    if (!kept) {
+      await prisma.storageFile.update({
+        where: { id: fileRecord.id },
+        data: { deletedAt: new Date(), metadata: { ...meta, status: 'conflict' } },
+      })
+      if (s3Key && process.env.STORAGE_DRIVER === 's3' && isS3Configured()) {
+        const { DeleteObjectCommand } = await import('@aws-sdk/client-s3')
+        await getS3Client()
+          .send(new DeleteObjectCommand({ Bucket: getS3Config().bucket, Key: s3Key }))
+          .catch((err: any) => console.warn('[ConfirmUpload] Could not remove the object of a refused upload:', err?.message))
+      }
+      const named = await withFileName(context.projectId, { id: fileRecord.id, name: fileRecord.name })
+      return createErrorResponse(ErrorCodes.CONFLICT, fileExistsError(named.name).message, 409)
+    }
+
+    // Its record in the project's own database, for a customer-managed project,
+    // before the upload reports success.
+    await recordStorageObject(context.projectId, {
+      id: fileRecord.id,
+      bucketId: fileRecord.bucketId,
+      bucketName: fileRecord.bucket.name,
+      path: (await withFileName(context.projectId, { id: fileRecord.id, name: fileRecord.name })).name,
+      size,
+      mimeType: fileRecord.mimeType,
+      checksumSha256,
+      etag,
+      version: fileRecord.version,
+      uploadedBy: fileRecord.uploadedBy,
+      createdAt: fileRecord.createdAt,
     })
 
     // Increment quota usage (non-blocking)
-    if (fileRecord.size) {
-      incrementStorageUsed(context.projectId, fileRecord.size).catch(
+    if (size) {
+      incrementStorageUsed(context.projectId, size).catch(
         (err: any) => console.warn('[Storage] Failed to increment storage usage after confirm-upload:', err?.message)
       )
     }
@@ -115,8 +185,9 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       id: fileRecord.id,
       path: fileRecord.path,
       url,
-      size: Number(fileRecord.size),
+      size: Number(size),
       status: 'complete',
+      ...(checksumSha256 ? { checksumSha256 } : {}),
     })
   } catch (error: any) {
     console.error('[ConfirmUpload] Error:', error)

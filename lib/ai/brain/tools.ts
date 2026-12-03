@@ -1118,16 +1118,16 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     {},
     []),
   fn('set_auth_email_template',
-    'Replace the default verification, password_reset or magic_link email with the app\'s own subject and HTML. It must include {{ctaUrl}}; it may use {{appName}}, {{email}} and {{expiry}}.',
+    'Replace the default verification, password_reset, magic_link or email_code email with the app\'s own subject and HTML. A link email must include {{ctaUrl}}; the email_code email must include {{code}} and may include {{ctaUrl}}. Each may use {{appName}}, {{email}} and {{expiry}}.',
     {
-      kind: { type: 'string', enum: ['verification', 'password_reset', 'magic_link'] },
+      kind: { type: 'string', enum: ['verification', 'password_reset', 'magic_link', 'email_code'] },
       subject: { type: 'string' },
       bodyHtml: { type: 'string' },
     },
     ['kind', 'subject', 'bodyHtml']),
   fn('reset_auth_email_template',
     'Go back to Backenly\'s default template for one auth email.',
-    { kind: { type: 'string', enum: ['verification', 'password_reset', 'magic_link'] } },
+    { kind: { type: 'string', enum: ['verification', 'password_reset', 'magic_link', 'email_code'] } },
     ['kind']),
   fn('set_auth_email_policy',
     'Set what this project\'s auth emails say and when they are required. Pass only the fields to change. ' +
@@ -1139,6 +1139,15 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
       appUrl: { type: 'string', description: 'The app\'s base URL; password reset links land on it. Empty falls back to the published URL.' },
       requireEmailVerification: { type: 'boolean', description: 'Refuse sign-in until the address is verified.' },
       magicLinksEnabled: { type: 'boolean', description: 'Offer passwordless sign-in by emailed link. Off until turned on, and turning it on needs appUrl: the link signs the user in by sending them to the app there.' },
+      allowSignUps: { type: 'boolean', description: 'Whether anyone may create an account. Off, sign-up is refused and only the app\'s server creates accounts, with a service-role key on /auth/admin/users. On by default.' },
+      // The range is in the words and checked by the save, not in the schema: an
+      // MCP tool copies the schema, and every byte of it is in each tools/list.
+      sessionLifetimeDays: {
+        type: 'integer',
+        description: 'Days a session lasts however often it is refreshed, 1 to 365; 0 takes the limit away. Applies to sessions started from then on. With none set a session has no limit, or 30 days on a project whose migrations manage its security.',
+      },
+      emailCodesEnabled: { type: 'boolean', description: 'Offer sign-in with a six-digit code emailed to the user and typed into the app (POST /auth/otp, then /auth/otp/verify). Off until turned on, and turning it on needs a working sender.' },
+      emailCodeMinutes: { type: 'integer', description: 'Minutes an emailed code lasts, 5 to 15. Default 10.' },
     },
     []),
   fn('fix_backend',

@@ -130,6 +130,26 @@ BEGIN
     RAISE EXCEPTION 'Refusing to prepare %: not a workspace schema', target_schema;
   END IF;
 
+  -- A project whose own migrations write its grants (customer-managed
+  -- security, backenly_pgrst_is_customer_managed in
+  -- postgrest-schema-registry.sql) keeps every one of them: nothing is granted
+  -- and no default privilege is set. This runs again on every registration,
+  -- self-heal and restore, so granting here would undo each REVOKE the project
+  -- made. Backenly's own tables are still closed to the API roles, as on every
+  -- project.
+  --
+  -- Asked only once the helper exists: postgrest-install.sh installs it
+  -- first, but a database that took this file without the newer registry file
+  -- must keep provisioning rather than fail every CREATE SCHEMA. Two
+  -- statements, not one AND: PL/pgSQL plans an expression whole, so a call in
+  -- the same expression is resolved even when the test before it is false.
+  IF to_regprocedure('public.backenly_pgrst_is_customer_managed(text)') IS NOT NULL THEN
+    IF public.backenly_pgrst_is_customer_managed(target_schema) THEN
+      PERFORM public.backenly_pgrst_revoke_internal(target_schema);
+      RETURN;
+    END IF;
+  END IF;
+
   EXECUTE format('GRANT USAGE ON SCHEMA %I TO anon, authenticated, service_role', target_schema);
   EXECUTE format(
     'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA %I TO authenticated, service_role',
@@ -171,6 +191,7 @@ DECLARE
   registered text[];
   touched    boolean := false;
   sch        text;
+  customer   boolean;
 BEGIN
   registered := string_to_array(public.backenly_pgrst_current_schemas(), ',');
   IF registered IS NULL OR array_length(registered, 1) IS NULL THEN
@@ -196,17 +217,33 @@ BEGIN
 
     sch := obj.schema_name;
     touched := true;
+    -- A project that writes its own grants, policies and defaults
+    -- (customer-managed security, postgrest-schema-registry.sql) gets none of
+    -- the three below. The schema-cache reload at the end still happens, so a
+    -- table, view or function it creates is served at once, and Backenly's own
+    -- tables are still closed to the API roles. Asked only once the helper
+    -- exists, as in prepare_schema: a failing event trigger aborts the DDL
+    -- that fired it, in every schema of the database.
+    customer := false;
+    IF to_regprocedure('public.backenly_pgrst_is_customer_managed(text)') IS NOT NULL THEN
+      customer := public.backenly_pgrst_is_customer_managed(sch);
+    END IF;
 
     -- A newly created table has no grants; without this it is visible in the
     -- cache but answers 403, which reads like a permissions bug rather than a
     -- provisioning gap.
     IF obj.command_tag IN ('CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO') THEN
-      EXECUTE format(
-        'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA %I TO authenticated, service_role',
-        sch);
-      EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO anon', sch);
-      EXECUTE format(
-        'GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA %I TO authenticated, service_role', sch);
+      -- ON ALL TABLES re-grants every table, not only the new one, which is
+      -- exactly what must not happen to a grant a customer-managed project
+      -- narrowed.
+      IF NOT customer THEN
+        EXECUTE format(
+          'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA %I TO authenticated, service_role',
+          sch);
+        EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO anon', sch);
+        EXECUTE format(
+          'GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA %I TO authenticated, service_role', sch);
+      END IF;
       -- Re-assert the exclusion: the blanket grant above covers `users` too if
       -- the project just created it.
       PERFORM public.backenly_pgrst_revoke_internal(sch);
@@ -216,7 +253,7 @@ BEGIN
     -- table that gains `deleted_at` later would otherwise serve deleted rows
     -- until someone re-registered the schema by hand. Cheap and idempotent —
     -- the function only touches tables that lack the policy.
-    IF obj.command_tag IN ('CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO', 'ALTER TABLE') THEN
+    IF NOT customer AND obj.command_tag IN ('CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO', 'ALTER TABLE') THEN
       PERFORM public.backenly_pgrst_apply_soft_delete(sch);
       -- A table that gains an owner column later must get its default too, or
       -- inserts against it start 403ing for no visible reason.

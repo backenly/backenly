@@ -599,11 +599,11 @@ describe('integrations', () => {
 describe('auth email', () => {
   const smtpPassword = `fixture-${crypto.randomBytes(8).toString('hex')}`
 
-  it('shows the sender and the three templates, for a read-only key too', async () => {
+  it('shows the sender and every template, the emailed code included, for a read-only key too', async () => {
     const r = await call(RO_KEY, 'auth', { action: 'email_settings' })
     expect(r.body.ok).toBe(true)
     expect(r.body.data.smtp).toMatchObject({ configured: false, passwordConfigured: false })
-    expect(r.body.data.templates.map((t: any) => t.kind)).toEqual(['verification', 'password_reset', 'magic_link'])
+    expect(r.body.data.templates.map((t: any) => t.kind)).toEqual(['verification', 'password_reset', 'magic_link', 'email_code'])
   }, 60_000)
 
   it('refuses a template without the link it exists to deliver, and saves nothing', async () => {

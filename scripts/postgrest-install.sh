@@ -61,6 +61,8 @@ for fn in \
   backenly_pgrst_revoke_internal \
   backenly_pgrst_prepare_schema \
   backenly_pgrst_reload \
+  backenly_pgrst_is_customer_managed \
+  backenly_pgrst_set_security_mode \
   backenly_fn_role_name \
   backenly_fn_role_sync \
   backenly_fn_role_drop \
@@ -99,7 +101,7 @@ if [ "$missing" -ne 0 ]; then
   exit 1
 fi
 
-echo "  10 functions + 2 event triggers + 4 roles present."
+echo "  13 functions + 3 event triggers + 4 roles present."
 echo
 echo "  Registered schemas: $(db_admin_psql -tAqc 'SELECT public.backenly_pgrst_current_schemas()' | tr -d '[:space:]')"
 echo

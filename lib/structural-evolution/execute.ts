@@ -102,6 +102,12 @@ async function runLadder(input: {
     return { status: 'refused', executionId, planVersion: plan?.planVersion ?? null, haltReason: reason, stoppedBecause: because, steps: [] }
   }
 
+  // A project whose own migrations write its schema and access rules is not
+  // reshaped by a ladder that moves columns into a new table and gives it
+  // policies and grants of Backenly's, whoever consented.
+  const { isCustomerManaged, customerManagedRefusal } = await import('@/lib/security/security-mode')
+  if (await isCustomerManaged(projectId)) return refuse(customerManagedRefusal('The table extraction'), 'capability')
+
   const approval = await readLiveEvolutionApproval(projectId, planId)
   if (!approval) return refuse('nobody has consented to this extraction, or the consent was withdrawn', 'consent')
 

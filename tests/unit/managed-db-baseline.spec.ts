@@ -135,6 +135,11 @@ const FORWARD_MIGRATIONS = [
   '20261202120000_branch_staged_steps',
   '20261202130000_approval_request_card',
   '20261203120000_merge_authorship',
+  '20261204120000_project_security_mode',
+  '20261204130000_auth_session_lifetime',
+  '20261204140000_auth_sign_up_mode',
+  '20261204150000_auth_email_codes',
+  '20261204160000_project_rpc_enabled',
 ]
 
 describe('the assembled migration workspace', () => {

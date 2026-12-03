@@ -1,9 +1,18 @@
 import type { BackenlyClient } from './client.js'
 import type { AuthResponse, User } from './types.js'
-import { normalizeError } from './errors.js'
+import { normalizeError, pathSegment } from './errors.js'
+import { AdminAuthModule, type EndUserSession } from './auth-admin.js'
 
 export class AuthModule {
   constructor(private client: BackenlyClient) {}
+
+  /**
+   * The admin users API (create, list, change, block, delete accounts). It
+   * takes a service-role key, from your server; see AdminAuthModule.
+   */
+  get admin(): AdminAuthModule {
+    return new AdminAuthModule(this.client)
+  }
 
   private get baseUrl() {
     return `/api/v1/${this.client.getProjectId()}/auth`
@@ -131,20 +140,64 @@ export class AuthModule {
    * Revoked tokens are immediately rejected by all protected endpoints —
    * they cannot be reused even before their natural expiry.
    *
+   * `scope`: 'local' (the default) ends this session, 'global' every session
+   * of the user, and 'others' every session but this one, which stays signed in.
+   * This session is cleared here whatever the server answers, except for
+   * 'others'. Ending only this session never throws; 'others' and 'global'
+   * throw when the server did not sign the other sessions out, since then
+   * they are still signed in.
+   *
    * @example
    * await backend.auth.logout()
+   * await backend.auth.logout({ scope: 'others' }) // sign out every other device
    */
-  async logout(opts?: { token?: string }): Promise<void> {
+  async logout(opts?: { token?: string; scope?: 'local' | 'others' | 'global' }): Promise<void> {
+    const keepsThisSession = opts?.scope === 'others'
+    const endsOthers = opts?.scope === 'others' || opts?.scope === 'global'
     try {
       const currentToken = opts?.token ?? this.client.getUserToken()
       await this.client.request(`${this.baseUrl}/logout`, {
         method: 'POST',
-        body: JSON.stringify(currentToken ? { token: currentToken } : {}),
+        body: JSON.stringify({
+          ...(currentToken ? { token: currentToken } : {}),
+          ...(opts?.scope ? { scope: opts.scope } : {}),
+        }),
       })
-    } catch {
-      // Logout must never throw — even if the server rejects, clear locally
+    } catch (error) {
+      // Ending this session never throws: even if the server refuses, it is
+      // cleared here. Signing the others out is a different promise: when the
+      // server did not, they are still signed in, and the caller must know.
+      if (endsOthers) throw normalizeError(error)
     } finally {
-      this.client.setUserToken(null)
+      if (!keepsThisSession) this.client.setUserToken(null)
+    }
+  }
+
+  /**
+   * The signed-in user's live sessions, newest first; the one this client
+   * holds is marked `current`. For a "devices" list with a sign-out button.
+   */
+  async listSessions(): Promise<EndUserSession[]> {
+    try {
+      const response = await this.client.request(`${this.baseUrl}/sessions`, { method: 'GET' })
+      return (response?.data ?? response)?.sessions ?? []
+    } catch (error) {
+      throw normalizeError(error)
+    }
+  }
+
+  /**
+   * Sign out one of the signed-in user's own sessions, by its id from
+   * listSessions(). Every other session keeps working. Revoking the current
+   * one also forgets its token here.
+   */
+  async revokeSession(sessionId: string): Promise<void> {
+    try {
+      await this.client.request(`${this.baseUrl}/sessions/${pathSegment(sessionId, 'A session id')}`, { method: 'DELETE' })
+      // The token names its session (its session_id claim).
+      if (this.tokenClaims()?.session_id === sessionId) this.client.setUserToken(null)
+    } catch (error) {
+      throw normalizeError(error)
     }
   }
 
@@ -251,6 +304,53 @@ export class AuthModule {
         body: JSON.stringify(opts),
       })
       return response?.data ?? response
+    } catch (error) {
+      throw normalizeError(error)
+    }
+  }
+
+  /**
+   * Sign-in by emailed code, step one: emails the user a six-digit code to
+   * type into the app. It answers the same whether or not the address has an
+   * account; a new address gets one when its code is verified, unless the
+   * project's sign-ups are closed or `createUser` is false (codes then go
+   * only to addresses that have an account). Email codes must be turned on
+   * for the project (Auth, in the console), with a working sender.
+   *
+   * @example
+   * await backend.auth.requestEmailCode({ email })
+   * // …the user types the code from the email…
+   * const { user } = await backend.auth.verifyEmailCode({ email, code })
+   */
+  async requestEmailCode(opts: { email: string; createUser?: boolean }): Promise<{ message: string }> {
+    try {
+      const response = await this.client.request(`${this.baseUrl}/otp`, {
+        method: 'POST',
+        body: JSON.stringify({ email: opts.email, ...(opts.createUser !== undefined ? { createUser: opts.createUser } : {}) }),
+      })
+      return response?.data ?? response
+    } catch (error) {
+      throw normalizeError(error)
+    }
+  }
+
+  /**
+   * Sign-in by emailed code, step two: the code the user typed, for the
+   * address it was sent to. Signs the user in and stores the session. A wrong
+   * or expired code throws; after five wrong tries the code stops working and
+   * the user asks for a new one.
+   */
+  async verifyEmailCode(opts: { email: string; code: string }): Promise<AuthResponse> {
+    try {
+      const response = await this.client.request(`${this.baseUrl}/otp/verify`, {
+        method: 'POST',
+        body: JSON.stringify({ email: opts.email, code: opts.code }),
+      })
+      const data = response?.data ?? response
+      if (data?.token) {
+        this.client.setUserToken(data.token)
+      }
+      return data
     } catch (error) {
       throw normalizeError(error)
     }
@@ -365,13 +465,8 @@ export class AuthModule {
    */
   async getUser(): Promise<User | null> {
     try {
-      const token = this.client.getUserToken()
-      if (!token) return null
-
       // Decode from the stored JWT payload without a server round-trip
-      const parts = token.split('.')
-      if (parts.length !== 3) return null
-      const payload = JSON.parse(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/')))
+      const payload = this.tokenClaims()
       if (!payload?.userId) return null
 
       return {
@@ -379,6 +474,18 @@ export class AuthModule {
         email: payload.email,
         name: payload.name,
       } as User
+    } catch {
+      return null
+    }
+  }
+
+  /** The stored token's claims, read without checking its signature (the server checks it). */
+  private tokenClaims(): Record<string, any> | null {
+    try {
+      const token = this.client.getUserToken()
+      const parts = token?.split('.') ?? []
+      if (parts.length !== 3) return null
+      return JSON.parse(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/')))
     } catch {
       return null
     }

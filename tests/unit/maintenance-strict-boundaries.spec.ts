@@ -55,6 +55,13 @@ jest.mock('@/lib/ai/minimal-executor', () => ({
   executeAction: (...a: any[]) => mockExecuteAction(...(a as [])),
 }))
 
+// A project whose tables Backenly manages. The refusal on a customer-managed
+// one is tests/integration/customer-managed-security-app.spec.ts.
+jest.mock('@/lib/security/security-mode', () => ({
+  isCustomerManaged: async () => false,
+  customerManagedRefusal: (what: string) => `${what}: refused`,
+}))
+
 import { executeMaintenanceAddStructure, ALLOWED_COLUMN_TYPES } from '@/lib/autonomy/maintenance/primitives/add-structure'
 
 const SPEC = { projectId: 'p1', table: 'sessions', column: 'lifecycle_state', columnType: 'text' }

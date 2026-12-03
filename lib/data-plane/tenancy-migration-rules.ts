@@ -53,6 +53,7 @@ export type RefusalCode =
   | 'moved_schemas_present'
   | 'extension'
   | 'policy_role'
+  | 'security_mode'
 
 export type MigrationOutcome = 'moved' | 'dry_run_ok' | 'refused' | 'aborted'
 
@@ -194,8 +195,10 @@ export function defaultWaits(bounds: {
  * by tableSignature (lib/changes/catalog.ts), which leaves out grants, oids,
  * column order and what the data plane and direct access add on their own;
  * owners are not in a catalog snapshot at all. Objects compare by sameObject.
+ * For a customer-managed project (`{ dataPlane: true }`) the data plane's
+ * soft-delete policy and owner defaults are compared too: it adds neither there.
  */
-export function catalogDifferences(source: CatalogSnapshot, target: CatalogSnapshot): string[] {
+export function catalogDifferences(source: CatalogSnapshot, target: CatalogSnapshot, options: { dataPlane?: boolean } = {}): string[] {
   const out: string[] = []
   const sourceTables = Object.keys(source.tables).sort()
   const targetTables = Object.keys(target.tables).sort()
@@ -205,7 +208,7 @@ export function catalogDifferences(source: CatalogSnapshot, target: CatalogSnaps
       out.push(`table ${name} is missing`)
       continue
     }
-    if (tableSignature(source.tables[name]) !== tableSignature(there)) out.push(`table ${name} differs`)
+    if (tableSignature(source.tables[name], options) !== tableSignature(there, options)) out.push(`table ${name} differs`)
   }
   for (const name of targetTables) if (!source.tables[name]) out.push(`table ${name} is extra`)
 
@@ -348,6 +351,54 @@ export function splitRestoreList(list: string): { rest: string; policies: string
 }
 
 /**
+ * A restore list's SCHEMA entries apart from the rest, each half a list
+ * pg_restore reads as given (the comment lines go to both). pg_dump puts the
+ * schemas first anyway; restored apart, a statement can run between a schema
+ * being made and anything being made in it (customerManagedSql).
+ */
+export function splitSchemaEntries(list: string): { schemas: string; rest: string } {
+  const schemas: string[] = []
+  const rest: string[] = []
+  for (const line of list.split('\n')) {
+    const entry = /^\d+; \d+ \d+ (.*)$/.exec(line)?.[1]
+    if (entry === undefined) {
+      schemas.push(line)
+      rest.push(line)
+    } else if (entry.startsWith('SCHEMA ')) {
+      schemas.push(line)
+    } else {
+      rest.push(line)
+    }
+  }
+  return { schemas: schemas.join('\n'), rest: rest.join('\n') }
+}
+
+const CANONICAL_SCHEMA = /^workspace_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/**
+ * For a project whose own migrations write its access rules (customer-managed
+ * security, lib/security/security-mode.ts): the statement the replay runs
+ * right after its schemas are made, before any table. The project database
+ * learns the project's mode from a row of its own
+ * (backenly_pgrst_set_security_mode, scripts/sql/postgrest-schema-registry.sql).
+ * Told only after the move, its event triggers took every restored table as a
+ * managed project's: an owner default on each owner column that had none, the
+ * soft-delete policy, and the default privileges that grant the API roles
+ * every table the application makes later. Told here, they add none of them,
+ * and the default privileges registering the schema just set are taken back.
+ */
+export function customerManagedSql(canonical: string): string {
+  if (!CANONICAL_SCHEMA.test(canonical)) throw new Error(`not a canonical workspace schema: ${canonical}`)
+  return [
+    '',
+    "-- Backenly: this project's migrations write its access rules. Said as soon as its schema exists, so the",
+    "-- project database's event triggers grant nothing, add no policy and set no default as the tables below are restored.",
+    `DO $backenly_replay$ BEGIN PERFORM public.backenly_pgrst_set_security_mode('${canonical}', 'customer'); END $backenly_replay$;`,
+    '',
+  ].join('\n')
+}
+
+/**
  * Between the two halves of the replay (splitRestoreList): every policy in the
  * moved schemas is dropped. They are only what the template's event triggers
  * made as the tables were restored; the source's follow.
@@ -474,12 +525,20 @@ export function postgrestProbeTable(tables: readonly string[], readableAtSource:
 /** Whose privileges a move carries: PUBLIC and the roles the REST API serves requests as. */
 export const CARRIED_GRANTEES = ['PUBLIC', 'anon', 'authenticated', 'service_role'] as const
 
-/** One relation's or routine's privileges for CARRIED_GRANTEES, as `grantee PRIVILEGE` lines, sorted. */
+/** One object's privileges for CARRIED_GRANTEES, as `grantee PRIVILEGE` lines, sorted. */
 export interface ObjectPrivileges {
-  /** `table` (a table, view, materialized view or foreign table), `sequence` or `routine`. */
-  kind: 'table' | 'sequence' | 'routine'
-  /** Quoted and schema-qualified: format('%I.%I') for a relation, regprocedure for a routine. */
+  /**
+   * `table` (a table, view, materialized view or foreign table), `sequence`,
+   * `routine`, `schema`, or `column` (one column's own grants, beside its table's).
+   */
+  kind: 'table' | 'sequence' | 'routine' | 'schema' | 'column'
+  /**
+   * Quoted: format('%I.%I') for a relation (a column's table), regprocedure for
+   * a routine, format('%I') for a schema.
+   */
   identity: string
+  /** A column's name, quoted (format('%I')); only for a column. */
+  column?: string
   grants: string[]
 }
 
@@ -496,7 +555,13 @@ export interface ObjectPrivileges {
  * A table grant narrowed in the canonical schema is carried too, and then lasts
  * as long as it would have at the source: registering the schema (every resume,
  * the move's own included) and making a table in it give the API roles its
- * tables again, in both databases (backenly_pgrst_prepare_schema).
+ * tables again, in both databases (backenly_pgrst_prepare_schema), unless the
+ * project's migrations write its access rules, which nothing re-grants.
+ *
+ * The schemas' own grants (USAGE) and each column's are carried the same way:
+ * pg_dump without privileges drops both, so a column the API roles were given
+ * alone came out closed, and USAGE a project took back came out given again by
+ * the registration that runs as the replay makes the schema.
  */
 export function privilegeDifferences(source: Map<string, ObjectPrivileges>, target: Map<string, ObjectPrivileges>): string[] {
   const out: string[] = []
@@ -506,7 +571,7 @@ export function privilegeDifferences(source: Map<string, ObjectPrivileges>, targ
     const missing = a.grants.filter((g) => !b.grants.includes(g))
     const extra = b.grants.filter((g) => !a.grants.includes(g))
     if (missing.length || extra.length) {
-      out.push(`${a.kind} ${a.identity}:${missing.length ? ' lacks ' + missing.join(', ') : ''}${extra.length ? ' has ' + extra.join(', ') + ' it did not' : ''}`)
+      out.push(`${a.kind} ${a.identity}${a.column ? `.${a.column}` : ''}:${missing.length ? ' lacks ' + missing.join(', ') : ''}${extra.length ? ' has ' + extra.join(', ') + ' it did not' : ''}`)
     }
   }
   return out
@@ -514,8 +579,15 @@ export function privilegeDifferences(source: Map<string, ObjectPrivileges>, targ
 
 /** The statements that give `target` exactly the privileges `source` holds for CARRIED_GRANTEES. */
 export function privilegeStatements(source: ObjectPrivileges): string[] {
-  const on = `${source.kind === 'routine' ? 'ROUTINE' : source.kind === 'sequence' ? 'SEQUENCE' : 'TABLE'} ${source.identity}`
-  const out = [`REVOKE ALL ON ${on} FROM ${CARRIED_GRANTEES.join(', ')}`]
+  const keyword = { routine: 'ROUTINE', sequence: 'SEQUENCE', schema: 'SCHEMA', table: 'TABLE', column: 'TABLE' }[source.kind]
+  if (!keyword) throw new Error(`not a carried object: ${source.kind}`)
+  const on = `${keyword} ${source.identity}`
+  // A column's privileges are named with it, `SELECT ("c") ON TABLE t`. A
+  // table's REVOKE takes its columns' too, so the replay carries tables first.
+  const column = source.kind === 'column' ? source.column : undefined
+  if (source.kind === 'column' && !column) throw new Error(`a column's privileges need its name: ${source.identity}`)
+  const named = (privilege: string) => (column ? `${privilege} (${column})` : privilege)
+  const out = [`REVOKE ${named('ALL')} ON ${on} FROM ${CARRIED_GRANTEES.join(', ')}`]
   const byGrantee = new Map<string, string[]>()
   for (const line of source.grants) {
     const [grantee, privilege] = line.split(' ')
@@ -526,7 +598,7 @@ export function privilegeStatements(source: ObjectPrivileges): string[] {
   }
   for (const grantee of CARRIED_GRANTEES) {
     const privileges = byGrantee.get(grantee)
-    if (privileges) out.push(`GRANT ${privileges.join(', ')} ON ${on} TO ${grantee}`)
+    if (privileges) out.push(`GRANT ${privileges.map(named).join(', ')} ON ${on} TO ${grantee}`)
   }
   return out
 }

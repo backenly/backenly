@@ -260,10 +260,10 @@ const LIST: ComparisonData[] = [
     migration: {
       heading: 'Moving from Supabase',
       body: "Backenly's SDK has a Supabase-compatible entry point, so most supabase-js query code works unchanged. Data moves with pg_dump, since both sides are plain PostgreSQL.",
-      carries: ['Filters and ordering', 'Related rows in one request', 'Upsert', 'Exact counts', '{ data, error } results'],
+      carries: ['Filters and ordering', 'Related rows in one request', 'Upsert', 'Exact counts', '{ data, error } results', 'rpc() to your own SQL functions'],
       limits: [
         'There is no migration service. Nothing here is done for you, on any plan.',
-        'rpc() is not supported. Stored-procedure calls move into event, HTTP or scheduled functions.',
+        'rpc() works once RPC is turned on in the project\'s settings. It is off by default.',
         'Row-level security policies are rewritten, not converted.',
         "Auth and storage are Backenly's own. Common calls work; check anything Supabase-specific.",
         'Moving the data and running the cutover are your work.',

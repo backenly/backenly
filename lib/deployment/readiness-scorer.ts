@@ -463,25 +463,35 @@ async function checkRlsApplied(
 
   const undecidableDetails = undecidable.map((u) => `✗ ${u.tableName} — ${u.reason}`)
 
-  if (!autoFix) {
+  // A project whose migrations write its policies is told what is missing and
+  // given nothing: every go-live deploy runs this with autoFix, and the rules
+  // belong in its next migration.
+  const { isCustomerManaged } = await import('@/lib/security/security-mode')
+  const customerManaged = autoFix && (await isCustomerManaged(projectId))
+
+  if (!autoFix || customerManaged) {
     const total = needsRls.length + undecidable.length
     return {
       ...base,
       status: 'fail',
       message:
         `${total} table${total > 1 ? 's are' : ' is'} missing RLS` +
-        (held
-          ? '. Not fixed: this project\'s production is protected, so a rule for them waits for a person. set_rls ' +
-            'asks for rules written out; with a branchId it tests them on that preview branch, and they reach ' +
-            'production with its merge'
-          : ''),
+        (customerManaged
+          ? ': security is managed by your migrations, so Backenly applied nothing'
+          : held
+            ? '. Not fixed: this project\'s production is protected, so a rule for them waits for a person. set_rls ' +
+              'asks for rules written out; with a branchId it tests them on that preview branch, and they reach ' +
+              'production with its merge'
+            : ''),
       details: [
-        // Held, nothing is applied: what would fit is said, not what will happen.
+        // Held or customer-managed, nothing is applied: what would fit is said, not what will happen.
         ...needsRls.map((t) =>
-          held
-            ? `✗ ${t.tableName} — no rule yet; ${t.plan.template} fits: ${t.plan.reason.replace(/\.$/, '')}. ` +
-              `set_rls with those rules written out asks for them, and its card lists each rule`
-            : `✗ ${t.tableName} — will apply ${t.plan.template}: ${t.plan.reason}`),
+          customerManaged
+            ? `✗ ${t.tableName}: no row-level security policy`
+            : held
+              ? `✗ ${t.tableName} — no rule yet; ${t.plan.template} fits: ${t.plan.reason.replace(/\.$/, '')}. ` +
+                `set_rls with those rules written out asks for them, and its card lists each rule`
+              : `✗ ${t.tableName} — will apply ${t.plan.template}: ${t.plan.reason}`),
         ...undecidableDetails,
       ],
       fixApplied: false,

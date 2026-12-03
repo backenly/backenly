@@ -1703,6 +1703,16 @@ async function _executeAutoFix(
     return { findingId, outcome: 'notify_only', message: `No fix action mapped for type: ${type}` }
   }
 
+  // A project whose migrations write its access rules: the finding is
+  // reported and left open, and only the repairs that touch none of its grants,
+  // policies, defaults or columns run (lib/security/security-mode.ts). Before
+  // the breaker, which counts mutations: none happens here.
+  const { autonomousRepairRefusal } = await import('@/lib/security/security-mode')
+  const customerManagedRefusal = await autonomousRepairRefusal(projectId, fixAction.action)
+  if (customerManagedRefusal) {
+    return { findingId, outcome: 'notify_only', message: customerManagedRefusal }
+  }
+
   // Autonomy circuit breaker — hard ceiling on autonomous mutations/project/
   // window. Tripping degrades to pending_approval (non-destructive), never a
   // silent skip: the finding stays visible and a human can still act on it.

@@ -63,6 +63,105 @@ $$;
 `.trim()
 }
 
+/** All of the caller's claims, as jsonb (Supabase's auth.jwt()). */
+export const JWT_FN = 'backenly_jwt'
+/** When the caller signed in, from the session's auth_time claim. */
+export const AUTH_TIME_FN = 'backenly_auth_time'
+/** Whether the caller's session is live: not signed out, not ended, and theirs. */
+export const SESSION_LIVE_FN = 'backenly_session_is_live'
+/** The session helpers every workspace schema with sessions carries, beside the claim reader. */
+export const SESSION_HELPER_FUNCTIONS = [JWT_FN, AUTH_TIME_FN, SESSION_LIVE_FN] as const
+
+/**
+ * SQL for the per-schema session helpers (lib/auth/end-user-sessions.ts). The
+ * claims are whatever the request carries in `request.jwt.claims`: PostgREST
+ * sets them from the token the gateway mints (lib/postgrest/gateway.ts), and a
+ * function's SQL from its caller (lib/services/rls-session.ts).
+ *
+ *   backenly_jwt()             jsonb of every claim; '{}' when there are none
+ *   backenly_auth_time()       timestamptz of auth_time; NULL when absent or malformed
+ *   backenly_session_is_live() true only for claims naming a session of the
+ *                              `sub` user that is not revoked and not past its
+ *                              absolute limit. False, never an error, for no
+ *                              claims, malformed claims, an unknown session or
+ *                              another user's. SECURITY DEFINER because the
+ *                              sessions table is closed to every API role; its
+ *                              search_path is fixed and it reads nothing else.
+ *
+ * Callable by every role, as PostgreSQL's default for functions: a policy
+ * written TO authenticated, a function's login and a direct-access login all
+ * need them. PL/pgSQL, so the session check can be installed before the
+ * schema has its sessions table.
+ */
+export function sessionHelperStatements(schema: string): string[] {
+  const s = `"${schema.replace(/"/g, '""')}"`
+  return [`
+CREATE OR REPLACE FUNCTION ${s}."${JWT_FN}"()
+RETURNS jsonb
+LANGUAGE plpgsql
+STABLE
+AS $fn$
+BEGIN
+  RETURN coalesce(nullif(current_setting('request.jwt.claims', true), '')::jsonb, '{}'::jsonb);
+EXCEPTION WHEN others THEN
+  RETURN '{}'::jsonb;
+END
+$fn$`, `
+CREATE OR REPLACE FUNCTION ${s}."${AUTH_TIME_FN}"()
+RETURNS timestamptz
+LANGUAGE plpgsql
+STABLE
+AS $fn$
+DECLARE
+  v text;
+BEGIN
+  v := nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'auth_time';
+  IF v IS NULL OR v !~ '^[0-9]{1,12}$' THEN
+    RETURN NULL;
+  END IF;
+  RETURN to_timestamp(v::bigint);
+EXCEPTION WHEN others THEN
+  RETURN NULL;
+END
+$fn$`, `
+CREATE OR REPLACE FUNCTION ${s}."${SESSION_LIVE_FN}"()
+RETURNS boolean
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $fn$
+DECLARE
+  claims jsonb;
+  sid    text;
+  sub    text;
+BEGIN
+  BEGIN
+    claims := nullif(current_setting('request.jwt.claims', true), '')::jsonb;
+  EXCEPTION WHEN others THEN
+    RETURN false;
+  END;
+  IF claims IS NULL OR jsonb_typeof(claims) <> 'object' THEN
+    RETURN false;
+  END IF;
+  sid := claims ->> 'session_id';
+  sub := claims ->> 'sub';
+  IF sid IS NULL OR sub IS NULL OR sub = ''
+     OR sid !~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' THEN
+    RETURN false;
+  END IF;
+  IF to_regclass('${s.replace(/'/g, "''")}."_sessions"') IS NULL THEN
+    RETURN false;
+  END IF;
+  RETURN EXISTS (
+    SELECT 1 FROM ${s}."_sessions" ss
+     WHERE ss.id = sid::uuid AND ss.user_id = sub AND ss.revoked_at IS NULL
+       AND (ss.not_after IS NULL OR ss.not_after > now())
+  );
+END
+$fn$`].map((statement) => statement.trim())
+}
+
 /** An expression reading one claim, for use inside a policy. */
 export function claimExpr(schema: string, claim: string): string {
   return `"${schema}"."${JWT_CLAIM_FN}"('${claim}')`

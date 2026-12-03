@@ -134,7 +134,7 @@ Agent: Not available over MCP. Sent to the Review Queue as
       'MCP hosts read their manifest at process start. Tools are absent from the session that installed them until the host restarts. This is the single most common "it did not work" report, and it is not a bug.',
       'The advertised surface is capped at 23 tools on purpose. Capabilities beyond it (preview-branch discard, vector search, schema adoption) are reached by describing them to backend_chat rather than by a named tool.',
       'There is no raw-SQL path for mutating structure. Operations the migration parser cannot map are refused rather than passed through.',
-      'Backenly exposes no SQL functions, so there is no rpc() surface. Custom logic runs as an event, cron, or HTTP function.',
+      'SQL functions are callable at /rpc/{function} only after the project turns RPC on in its settings; it is off by default. Logic that is not SQL runs as an event, cron, or HTTP function.',
     ],
     faq: [
       {
@@ -327,7 +327,7 @@ const { data, error } = await supabase
       { name: 'Autonomy loop', detail: 'Continuous monitoring and repair of the reversible safe band, the capability that has no Supabase equivalent.' },
     ],
     limitations: [
-      'rpc() is refused. Backenly exposes no SQL functions by design, so any stored-procedure call sites need re-homing as event, cron, or HTTP functions.',
+      'rpc() calls the project\'s own PostgreSQL functions once RPC is turned on in its settings. It is off by default, and each function\'s EXECUTE grants decide who may call it.',
       'Policies must be re-authored. They are not translated automatically from Supabase\'s dialect.',
       'Storage and auth are Backenly\'s implementations, not Supabase\'s. The compat layer maps the common auth calls; anything provider-specific needs checking.',
       'This is a client-compatibility bridge, not a one-click migration. Moving data and cutting over remain manual work.',

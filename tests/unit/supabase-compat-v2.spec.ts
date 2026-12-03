@@ -293,11 +293,41 @@ describe('errors keep their PostgREST structure', () => {
   })
 })
 
-describe('rpc stays refused, and is now the ONLY refusal', () => {
-  it('names the Backenly equivalent', async () => {
-    const { sb } = harness()
+describe("rpc calls the project's own PostgreSQL functions", () => {
+  it('POSTs the arguments to /api/v1/{projectId}/rpc/{fn} and resolves the result as data', async () => {
+    const { sb, calls } = harness({ body: { id: 's1', taken: true } })
+    const res = await sb.rpc('reserve_slot', { p_slot_id: 's1' })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toMatchObject({ method: 'POST', path: '/api/v1/proj-1/rpc/reserve_slot' })
+    expect(JSON.parse(calls[0].body!)).toEqual({ p_slot_id: 's1' })
+    expect(res).toMatchObject({ data: { id: 's1', taken: true }, error: null, status: 200 })
+  })
+
+  it('sends a get: true call as a GET with the arguments in the query', async () => {
+    const { sb, calls } = harness({ body: [] })
+    await sb.rpc('open_slots', { day: '2026-12-07', ids: [1, 2] }, { get: true })
+    expect(calls[0].method).toBe('GET')
+    expect(calls[0].body).toBeUndefined()
+    expect(calls[0].path.split('?')[0]).toBe('/api/v1/proj-1/rpc/open_slots')
+    expect(valueOf(calls[0].path, 'day')).toBe('2026-12-07')
+    expect(valueOf(calls[0].path, 'ids')).toBe('[1,2]')
+  })
+
+  it("resolves PostgreSQL's error as { data: null, error }, never a throw", async () => {
+    const { sb } = harness({ status: 400, body: { message: 'slot already taken', code: 'P0001', details: null, hint: 'pick another' } })
+    const res = await sb.rpc('reserve_slot', { p_slot_id: 's1' })
+    expect(res).toMatchObject({
+      data: null,
+      error: { message: 'slot already taken', code: 'P0001', details: null, hint: 'pick another' },
+      status: 400,
+    })
+  })
+
+  it("resolves the API's refusal of a project with RPC off the same way", async () => {
+    // The shape server/routes/rpc-handler.ts answers with.
+    const message = 'Calling database functions over HTTP is off for this project.'
+    const { sb } = harness({ status: 404, body: { error: message, code: 'RPC_DISABLED' } })
     const res = await sb.rpc('my_fn')
-    expect(res.error?.code).toBe('UNSUPPORTED')
-    expect(res.error?.message).toMatch(/HTTP AI function/)
+    expect(res).toMatchObject({ data: null, error: { code: 'RPC_DISABLED', message }, status: 404 })
   })
 })

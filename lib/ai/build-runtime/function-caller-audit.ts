@@ -106,9 +106,10 @@ const REQUEST_ID_KEYS = new Set(['userid', 'ownerid', 'renterid', 'authorid', 'c
 const PROJECT_KEY_NOTE =
   "The project's API key is no proof of a user: the publishable key ships to every browser that loads the app."
 
-// The claim names the user as Backenly's own sessions carry it: sign-in signs
-// { userId, email, projectId, role } (lib/auth/end-user-session.ts
-// signEndUserToken), with no `sub`, so `payload.sub` would read undefined.
+// The claim names the user as every Backenly session carries it: sign-in signs
+// { userId, email, projectId, role }, and since sessions `sub` too
+// (lib/auth/end-user-sessions.ts), but a token from before them has no `sub`,
+// so `payload.sub` would read undefined there while `payload.userId` never does.
 const IDENTITY_RECOMMENDATION =
   'Take the user only from a verified token: `const payload = verifyToken(token)`, answer 401 when it is null, ' +
   'then use payload.userId, the claim a Backenly session carries. A user id in the body or query may only be compared with it. ' +

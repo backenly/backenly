@@ -24,7 +24,7 @@ import { createHash } from 'crypto'
 import { prisma } from '@/lib/db'
 import { workspaceRawClient } from '@/lib/data-plane/regional'
 import { executeInWorkspaceSchema, queryWorkspaceSchema } from './workspaceDatabase'
-import { rlsSessionSql, rlsSessionParams } from './rls-session'
+import { rlsSessionSql, rlsSessionParams, type EndUserSqlClaims } from './rls-session'
 import {
   jwtClaimFunctionSql,
   claimExpr,
@@ -46,6 +46,14 @@ import {
 } from './rls-ownership'
 import type { ExistsContext } from '@/lib/db/sql-expression'
 import { PRE_RULE_MARK, teamsTriggerSql, TEAMS_TRIGGERS } from '@/lib/security/teams-triggers'
+import {
+  CUSTOMER_MANAGED_CODE,
+  CustomerManagedSecurityError,
+  customerManagedRefusal,
+  isCustomerManaged,
+  securityModeOrUnknown,
+  isPlatformOwnedTable,
+} from '@/lib/security/security-mode'
 import type { TableChange } from '@/lib/changes/types'
 
 /**
@@ -547,7 +555,11 @@ export interface RlsTarget {
 export interface PolicyInstallResult {
   success: boolean
   message: string
-  /** Why nothing was installed, when a caller can act on it: RULES_CHANGED_SINCE_APPROVAL. */
+  /**
+   * Why nothing was installed, when a caller can act on it:
+   * CUSTOMER_MANAGED_SECURITY (lib/security/security-mode.ts) or
+   * RULES_CHANGED_SINCE_APPROVAL.
+   */
   code?: string
   /**
    * Invitations withdrawn because they were written before the teams rules
@@ -628,12 +640,26 @@ export async function checkCustomRules(
 
 /**
  * Enable RLS on a workspace table and install the policy.
+ *
+ * Every rule Backenly writes comes through here: set_rls and add_rls, the
+ * autonomy loop's policy repairs, the auto-RLS paths, the teams rules and the
+ * readiness fixer. On a project whose own migrations write its policies
+ * (lib/security/security-mode.ts) it refuses and changes nothing, on main and
+ * on its preview branches alike. Backenly's own tables keep the rules Backenly
+ * gives them either way.
  */
 export async function applyPermissionPolicy(
   projectId: string,
   config: PolicyConfig,
   target: RlsTarget = {},
 ): Promise<PolicyInstallResult> {
+  if (!isPlatformOwnedTable(config.tableName) && (await isCustomerManaged(projectId))) {
+    return {
+      success: false,
+      message: customerManagedRefusal(`Row-level security on "${config.tableName}"`),
+      code: CUSTOMER_MANAGED_CODE,
+    }
+  }
   const result = await installPermissionPolicy(projectId, config, target)
   // A rule someone chose replaces the one Backenly closed a table with when it
   // could not tell who owns a row: from here on it is theirs, and the
@@ -2873,6 +2899,8 @@ export async function forceAdminOnlyTables(
   projectId: string,
   opts: { apply: boolean },
 ): Promise<Array<{ schema: string; tables: string[]; forced: boolean }>> {
+  // A project whose migrations write its policies keeps them as written.
+  if (await isCustomerManaged(projectId)) return []
   const { resolveWorkspaceSchema } = await import('./workspace-pool')
   const main = await resolveWorkspaceSchema(projectId)
   const branches = await prisma.workspaceBranch.findMany({ where: { projectId, status: 'active' }, select: { schemaName: true } })
@@ -3203,6 +3231,8 @@ export interface TeamsTablesRepair {
  * by scripts/secure-teams-tables.ts.
  */
 export async function secureTeamsTables(projectId: string, opts: { apply: boolean }): Promise<TeamsTablesRepair[]> {
+  // A project whose migrations write its policies keeps them as written.
+  if (await isCustomerManaged(projectId)) return []
   const { resolveWorkspaceSchema } = await import('./workspace-pool')
   const main = await resolveWorkspaceSchema(projectId)
   const branches = await prisma.workspaceBranch.findMany({ where: { projectId, status: 'active' }, select: { schemaName: true } })
@@ -3356,6 +3386,11 @@ export async function removePermissionPolicy(
   projectId: string,
   tableName: string
 ): Promise<{ rlsEnabled: boolean; policyCount: number; message: string }> {
+  // Thrown rather than reported: every caller turns a throw into the refusal
+  // it shows, and none of them may read a result as the rules having gone.
+  if (!isPlatformOwnedTable(tableName) && (await isCustomerManaged(projectId))) {
+    throw new CustomerManagedSecurityError(`Row-level security on "${tableName}"`)
+  }
   const schemaName = `workspace_${projectId}`
 
   await dropBackenlyPolicies(projectId, schemaName, tableName)
@@ -3442,6 +3477,11 @@ export async function removePermissionPolicy(
  * @param isServiceRole true for service-role API keys that bypass RLS entirely.
  * @param sql           The SQL query to execute.
  * @param values        Positional parameters for the SQL query.
+ * @param userRole      The end user's application role, from their verified token.
+ * @param endUser       The rest of what their verified token tells SQL: address,
+ *                      session and token times (lib/services/rls-session.ts), so a
+ *                      policy reads backenly_jwt() and backenly_session_is_live()
+ *                      alike here and through the REST API.
  */
 export async function executeWithUserContext<T = any>(
   projectId: string,
@@ -3449,7 +3489,8 @@ export async function executeWithUserContext<T = any>(
   isServiceRole: boolean,
   sql: string,
   values: unknown[] = [],
-  userRole: string = 'user'
+  userRole: string = 'user',
+  endUser: EndUserSqlClaims | null = null,
 ): Promise<T[]> {
   // The temporary DIAG_PROFILES_CALLER stack logger that lived here is removed:
   // it did its job. It identified the caller of the bare-placeholder `profiles`
@@ -3467,7 +3508,7 @@ export async function executeWithUserContext<T = any>(
   return db.$transaction(async (tx) => {
     await tx.$executeRawUnsafe(
       rlsSessionSql(),
-      ...rlsSessionParams({ userId, isServiceRole, userRole }),
+      ...rlsSessionParams({ userId, isServiceRole, userRole, ...(endUser ?? {}) }),
     )
     return tx.$queryRawUnsafe<T[]>(sql, ...values)
   })
@@ -3525,6 +3566,43 @@ export async function autoApplyRlsIfNeeded(
   target: RlsTarget = {},
   opts: { closeWhenUndecidable?: boolean } = {},
 ): Promise<AutoRlsOutcome> {
+  // A project whose migrations write its policies gets none from Backenly, and
+  // none of its grants either (the event trigger skips them), so a table made
+  // here is closed to the API until its migrations open it.
+  const mode = isPlatformOwnedTable(tableName) ? 'managed' : await securityModeOrUnknown(projectId)
+  if (mode === 'unknown') {
+    // Who manages its security could not be read. Leaving the table alone, as
+    // for a customer-managed project, would leave it open on a managed one,
+    // whose database grants the API roles every new table; adding Backenly's
+    // policy would write into a customer-managed one. Row-level security on
+    // with no policy closes it either way and writes no rule: service-role
+    // keys only, until a person or the project's migrations decide.
+    const schema = target.schemaName ?? `workspace_${projectId}`
+    try {
+      await executeInWorkspaceSchema(projectId, `ALTER TABLE "${schema}"."${tableName.replace(/"/g, '""')}" ENABLE ROW LEVEL SECURITY;`)
+    } catch (err) {
+      console.warn(`[AutoRLS] ⚠️ Could not close "${tableName}" while its security mode was unreadable: ${(err as Error)?.message ?? err}`)
+      return { template: null, applied: false, closedByDefault: false, notice: rlsNotSetNotice(tableName, 'the project\'s security mode could not be read, and the table could not be closed') }
+    }
+    return {
+      template: null,
+      applied: true,
+      closedByDefault: true,
+      notice:
+        `"${tableName}" is closed (row-level security on, no policy): only service-role keys can reach it, because ` +
+        `who manages this project's security could not be read just now. Give it rules once that clears.`,
+    }
+  }
+  if (mode === 'customer') {
+    return {
+      template: null,
+      applied: false,
+      closedByDefault: false,
+      notice:
+        `"${tableName}": this project's security is managed by its own migrations, so Backenly added no grant ` +
+        `or policy. The REST API cannot reach it until a migration grants access and writes its policies.`,
+    }
+  }
   const plan = await inferRlsPlan(projectId, tableName, target.schemaName)
   const schemaName = target.schemaName ?? `workspace_${projectId}`
 
@@ -3676,6 +3754,9 @@ function isPlatformKeptPolicy(p: LivePolicyRow): boolean {
 export async function reconcileAutoRls(
   projectId: string,
 ): Promise<Array<{ tableName: string; template: PolicyTemplate | null; applied: boolean; message: string }>> {
+  // Runs after every governed CREATE TABLE, ADD COLUMN and foreign key: on a
+  // project whose migrations write its policies there is nothing it may do.
+  if (await isCustomerManaged(projectId)) return []
   const schemaName = `workspace_${projectId}`
   const catalog = await loadOwnershipCatalog(projectId)
   const out: Array<{ tableName: string; template: PolicyTemplate | null; applied: boolean; message: string }> = []

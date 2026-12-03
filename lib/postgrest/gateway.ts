@@ -53,6 +53,26 @@ export interface InternalClaims {
   aud?: string
   /** Only with `aud`: the project's database (`p_<32 hex>`), which the host serves it from. */
   db?: string
+  /**
+   * Only for a signed-in end user, taken from their verified token by the
+   * runtime's check (server/lib/end-user-identity.ts), never from the request:
+   * their address, application role, and session (lib/auth/end-user-sessions.ts),
+   * which SQL reads with backenly_jwt(), backenly_auth_time() and
+   * backenly_session_is_live().
+   */
+  email?: string
+  user_role?: string
+  session_id?: string
+  amr?: Array<{ method: string; timestamp: number }>
+  aal?: string
+  auth_time?: number
+}
+
+/** What the runtime verified about a signed-in end user, for the claims PostgREST hands to SQL. */
+export interface VerifiedEndUser {
+  email?: string | null
+  role?: string | null
+  session?: { session_id: string; amr: Array<{ method: string; timestamp: number }>; aal: string; auth_time: number } | null
 }
 
 /**
@@ -236,6 +256,8 @@ export function internalClaimsFor(input: {
   endUserId?: string | null
   serviceRole?: boolean
   database?: string | null
+  /** The signed-in end user's verified address, role and session, when there is one. */
+  endUser?: VerifiedEndUser | null
 }): InternalClaims {
   const projectId = profileForProject(input.projectId).replace(/^workspace_/, '')
 
@@ -244,6 +266,15 @@ export function internalClaimsFor(input: {
     claims = { role: 'service_role', project_id: projectId }
   } else if (input.endUserId) {
     claims = { role: 'authenticated', sub: String(input.endUserId), project_id: projectId }
+    const u = input.endUser
+    if (u?.email) claims.email = u.email
+    if (u?.role) claims.user_role = u.role
+    if (u?.session) {
+      claims.session_id = u.session.session_id
+      claims.amr = u.session.amr
+      claims.aal = u.session.aal
+      claims.auth_time = u.session.auth_time
+    }
   } else {
     claims = { role: 'anon', project_id: projectId }
   }

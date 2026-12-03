@@ -39,7 +39,7 @@
 import { createHash } from 'crypto'
 import { prisma } from '@/lib/db/prisma'
 import { answersFromCopy, authorizingKeyByHash } from '@/lib/auth-projection/read'
-import { presentedApiKey } from '@/lib/branches/key-scope'
+import { presentedApiKey, presentedApiKeys } from '@/lib/branches/key-scope'
 import {
   SERVICE_ROLE_IN_BROWSER,
   detectBrowserOrigin,
@@ -86,9 +86,14 @@ export const MCP_KEY_HINT =
   'If this MCP key was committed or shipped, revoke it in Connect → Agents and generate a new one.'
 
 export interface KeyPlacementRefusal {
-  status: 403
+  status: 400 | 403
   body: Record<string, string>
 }
+
+/** A request presenting more than one API key, which differ (lib/branches/key-scope.ts presentedApiKeys). */
+export const CONFLICTING_API_KEYS = 'CONFLICTING_API_KEYS'
+const CONFLICTING_API_KEYS_MESSAGE =
+  'This request presents more than one API key, and they differ. Send exactly one, in x-api-key, apikey, Authorization: Bearer or ?apiKey=.'
 
 /**
  * A refusal in the error vocabulary of the surface that was called.
@@ -97,17 +102,21 @@ export interface KeyPlacementRefusal {
  * refusal do. /api/v2 promises PostgREST's grammar, whose clients read
  * `message`, so it answers `{ code, message, hint }` as server/routes/v2.ts does.
  */
-function refusal(pathname: string, code: string, message: string, hint?: string): KeyPlacementRefusal {
+function refusal(pathname: string, code: string, message: string, hint?: string, status: 400 | 403 = 403): KeyPlacementRefusal {
   const v2 = /^\/api\/v2(\/|$)/.test(pathname.split(/[?#]/)[0])
   const withHint = hint ? { hint } : {}
   return {
-    status: 403,
+    status,
     body: v2 ? { code, message, ...withHint } : { error: message, code, ...withHint },
   }
 }
 
 export function mcpKeyInAppRefusal(keyName: string | null, pathname: string): KeyPlacementRefusal {
   return refusal(pathname, MCP_KEY_IN_APP, mcpKeyRefusalMessage(keyName), MCP_KEY_HINT)
+}
+
+export function conflictingApiKeysRefusal(pathname: string): KeyPlacementRefusal {
+  return refusal(pathname, CONFLICTING_API_KEYS, CONFLICTING_API_KEYS_MESSAGE, undefined, 400)
 }
 
 export function serviceRoleInBrowserRefusal(keyName: string | null, pathname: string): KeyPlacementRefusal {
@@ -201,6 +210,9 @@ export async function refuseMisplacedKey(
   url?: URL | null,
   method = 'GET',
 ): Promise<KeyPlacementRefusal | null> {
+  // Before anything reads "the" key: with two, the authenticator and every
+  // check after it could each pick a different one.
+  if (presentedApiKeys(headers, url).length > 1) return conflictingApiKeysRefusal(pathname)
   const key = presentedApiKey(headers, url)
   if (!key) return null
 

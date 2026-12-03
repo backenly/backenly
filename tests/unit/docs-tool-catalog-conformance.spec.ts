@@ -115,6 +115,14 @@ describe('the agent docs describe the real MCP surface', () => {
       'backenly_types', 'service_key', 'x_backenly_key', 'redirect_to',
       // Key prefixes: what a preview branch's keys start with.
       'proj_preview_', 'svc_preview_',
+      // An end user's token claims, as SQL reads them (lib/auth/end-user-sessions.ts).
+      'session_id', 'auth_time', 'user_role',
+      // Supabase's field names the admin users API accepts beside its own.
+      'user_metadata', 'email_confirm',
+      // Prefixes of Backenly's own functions, which /rpc refuses (lib/postgrest/rpc.ts).
+      'backenly_', 'bkn_', 'pgrst_',
+      // A customer-managed project's file records and their columns (lib/storage/object-metadata.ts).
+      'storage_objects', 'bucket_id', 'bucket_name', 'mime_type', 'checksum_sha256', 'uploaded_by',
     ])
     // The RLS template names come from the add_rls enum itself, so documenting
     // a new template never needs this list edited, and a template that is

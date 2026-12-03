@@ -40,6 +40,27 @@ With `branchId`, `set_rls` installs the rules on that preview branch only, where
 
 `/db/<table>` is live the moment a table exists, resolved from the PostgreSQL catalog per request; there is no API generation step. The one exception is `users`, which is served only through `/auth/*` because it holds password hashes. Headers and grammars are in `client-setup`.
 
+## Database functions (RPC)
+
+`POST /api/v1/{projectId}/rpc/{function}` with the arguments as a JSON object runs one of the project's own PostgreSQL functions; `GET` with the arguments in the query string calls a `STABLE` or `IMMUTABLE` one. Off until turned on in Settings, under Security; turning on migration-managed security turns it on too, and it can be turned off again there. Each call counts against the key's rate limit, as a `/db` request does. Send the key in `x-api-key` and a signed-in user's token as `X-User-Token`, as for `/db`.
+
+- The function runs as the caller, in one transaction: a `SECURITY INVOKER` function sees `request.jwt.claims` (`sub`, `role`, the user's role, the session) and is held to row-level security; an error anywhere rolls everything back; a `SELECT … FOR UPDATE` holds its lock until the call ends.
+- Who may call it is its `EXECUTE` grants. Functions are executable by `PUBLIC` when created, the publishable key included: `REVOKE EXECUTE ON FUNCTION f(…) FROM PUBLIC; GRANT EXECUTE ON FUNCTION f(…) TO authenticated;` admits signed-in users only. A `SECURITY DEFINER` function needs `SET search_path = …` and its own caller checks.
+- The answer is the function's result as PostgreSQL returns it. An error is PostgREST's shape, `{ code, message, details, hint }`: what the function raised (`RAISE EXCEPTION … USING ERRCODE`, `DETAIL`, `HINT`) is passed on, with the schema's name taken out; `40001` answers 409, so a compare-and-set that lost can say so.
+- Names starting `backenly_`, `bkn_`, `pgrst_` or `_` are Backenly's own and refused (403). A project with RPC off answers 404 `RPC_DISABLED`.
+- A call is never sent twice unless PostgREST refused it before running anything (a schema cache reload, or a function created a moment ago).
+
+## Security managed by your migrations
+
+A project can let its own SQL migrations write its grants, policies and column defaults (Settings, under Security: "Security managed by your migrations"). On such a project:
+
+- A new table gets no grants from Backenly, no policy from a template and no owner-column default. The migration that creates it grants what the app's roles (`anon`, `authenticated`) may do and writes its policies.
+- `set_rls` and Backenly's own policy repairs refuse with `CUSTOMER_MANAGED_SECURITY`, saying why, and `apply_migration` refuses, because it adds Backenly's own columns to each table it creates. Run the migration over the project's read-write database connection (Direct access, below) instead.
+- Health checks report what they find in the access rules and repair none of it. Grants, policies and function owners come back as they were after a restore.
+- RPC is always on.
+
+Backenly's own tables, `users` and the ones starting with `_`, stay closed to the REST API either way. Turning the setting on changes nothing that exists.
+
 ## Direct access
 
 `connect { action: "database_credentials" }` issues a read-only Postgres role on demand, and a read-write role only after a human arms it in the dashboard. `pg_dump` of the workspace schema works when run with `--enable-row-security` (the copied command includes it; without the flag, pg_dump refuses every RLS table the read-only role is subject to). A read-write role changes rows only: Postgres refuses it any schema change unless a human allows schema changes over it in the dashboard, which is possible only on a database that holds one project (a self-hosted deployment), never on one other projects share (Backenly Cloud's). Allowed, DDL run over it bypasses the kernel; reconcile it afterwards with `adopt_external_schema`, which updates Backenly's metadata and never emits DDL itself.

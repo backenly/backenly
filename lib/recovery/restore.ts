@@ -781,6 +781,20 @@ async function reconcileDerivedState(
     reowned.push('backenly_pgrst_schema_registry')
   }
 
+  // Which schemas manage their own security (scripts/sql/postgrest-schema-registry.sql):
+  // the installer's, like the registry, so only its definer functions write it.
+  const securityModeExists = (
+    await psql(
+      admin,
+      `SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public' AND c.relname = 'backenly_pgrst_security_mode'`,
+    )
+  ).trim()
+  if (securityModeExists !== '0') {
+    await psql(admin, `ALTER TABLE public.backenly_pgrst_security_mode OWNER TO ${quoteIdent(adminRole)}`)
+    reowned.push('backenly_pgrst_security_mode')
+  }
+
   const functions = (
     await psql(
       admin,

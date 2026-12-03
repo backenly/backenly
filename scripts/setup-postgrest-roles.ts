@@ -109,6 +109,33 @@ async function main() {
     process.exit(1)
   }
 
+  // A project whose own migrations manage its security (lib/security/security-mode.ts)
+  // keeps the grants they made: the blanket grants below would widen them, with
+  // EXECUTE on every function to anon among them. Refused, so nobody runs the
+  // printed statements by hand either. A database without the projects table
+  // or its column has no such project; a mode that cannot be read otherwise is
+  // refused, as the platform does.
+  let mode: string | null = null
+  try {
+    const rows = await prisma.$queryRawUnsafe<Array<{ mode: string | null }>>(
+      `SELECT "securityMode" AS mode FROM "projects" WHERE id = $1`,
+      projectId,
+    )
+    mode = rows[0]?.mode ?? null
+  } catch (err: any) {
+    // 42P01: no projects table here; 42703: no securityMode column.
+    if (!/42P01|42703|does not exist/.test(String(err?.message ?? ''))) {
+      console.error(`Could not read project ${projectId}'s security mode, so nothing was changed:`, err?.message ?? err)
+      process.exit(1)
+    }
+  }
+  if (mode === 'customer') {
+    console.error(
+      `Project ${projectId}'s security is managed by its own migrations: these grants would widen what they allow, so nothing was changed.`,
+    )
+    process.exit(1)
+  }
+
   const statements: string[] = []
 
   // Roles are cluster-wide; creating them is idempotent via the DO guard.

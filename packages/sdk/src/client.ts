@@ -28,6 +28,7 @@ import { BackenlyError, errorFromResponse, normalizeError } from './errors.js'
  *
  * Advanced:
  *   backend.from('posts').select().eq('status', 'active').limit(10)
+ *   backend.rpc('reserve_slot', { p_slot_id: id })      // a PostgreSQL function
  */
 export class BackenlyClient {
   private projectId: string
@@ -179,6 +180,66 @@ export class BackenlyClient {
 
   from<T = any>(table: string): QueryBuilder<T> {
     return new QueryBuilder<T>(this, table)
+  }
+
+  // ── Database functions ────────────────────────────────────────────────────
+
+  /**
+   * Call one of the project's own PostgreSQL functions, with its arguments by
+   * name, and resolve to what it returns (rows for a set-returning function,
+   * null for a void one). The function runs as the caller: a signed-in user's
+   * token is sent with it, and its EXECUTE grants decide who may call it.
+   *
+   * The endpoint is off until turned on in the project's settings, under
+   * Security (always on while the project's migrations manage its security).
+   * `get: true` calls a STABLE or IMMUTABLE function with GET, its arguments
+   * in the query string.
+   *
+   * A table named `rpc` is reached with backend.from('rpc').
+   *
+   * @example
+   * const slot = await backend.rpc('reserve_slot', { p_slot_id: id })
+   */
+  async rpc<T = any>(fn: string, args: Record<string, unknown> = {}, opts?: { get?: boolean }): Promise<T> {
+    const base = `/api/v1/${this.projectId}/rpc/${encodeURIComponent(fn)}`
+    let response: Response
+    try {
+      if (opts?.get) {
+        const qs = new URLSearchParams()
+        for (const [k, v] of Object.entries(args)) qs.set(k, typeof v === 'string' ? v : JSON.stringify(v))
+        const query = qs.toString()
+        response = await this.rawRequest(`${base}${query ? `?${query}` : ''}`, { method: 'GET' })
+      } else {
+        response = await this.rawRequest(base, { method: 'POST', body: JSON.stringify(args) })
+      }
+    } catch (error) {
+      throw normalizeError(error)
+    }
+
+    const text = await response.text()
+    let body: any = null
+    if (text) {
+      try {
+        body = JSON.parse(text)
+      } catch {
+        body = text
+      }
+    }
+    if (!response.ok) {
+      // PostgreSQL's own error ({ message, code, details, hint }, code being
+      // its SQLSTATE or a PGRST code), or Backenly's ({ error, code }).
+      const b = body && typeof body === 'object' ? body : {}
+      const message =
+        b.message ??
+        (typeof b.error === 'string' ? b.error : b.error?.message) ??
+        `rpc("${fn}") failed with status ${response.status}`
+      const code = b.code ?? b.error?.code
+      throw new BackenlyError(message, code, response.status, {
+        ...(b.details != null ? { details: b.details } : {}),
+        ...(b.hint ? { hint: b.hint } : {}),
+      })
+    }
+    return body as T
   }
 
   // ── Token management ──────────────────────────────────────────────────────

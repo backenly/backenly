@@ -2,8 +2,17 @@ import { BackenlyClient } from './client.js'
 
 export { BackenlyClient } from './client.js'
 export { AuthModule } from './auth.js'
+export { AdminAuthModule } from './auth-admin.js'
+export type {
+  AdminUser,
+  AdminCreateUserInput,
+  AdminUpdateUserInput,
+  AdminUserList,
+  EndUserSession,
+} from './auth-admin.js'
 export { QueryBuilder, TableClient } from './database.js'
 export { StorageModule } from './storage.js'
+export type { StorageUploadOptions, SignedUrl, SignedUploadOptions, SignedUpload } from './storage.js'
 
 // Realtime
 export { RealtimeModule } from './realtime.js'

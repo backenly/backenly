@@ -135,8 +135,8 @@ async function handleGET(request: NextRequest, props: { params: Promise<{ projec
     const dataSql  = `SELECT * FROM "${schemaName}"."${tableName}" ${whereClause} ${orderByClause} LIMIT ${limit} OFFSET ${effectiveOffset}`
 
     const [countResult, rows] = await Promise.all([
-      executeWithUserContext<{ count: number }>(context.projectId, context.endUserId ?? '', context.apiKey.serviceRole, countSql, bound.values, context.endUserRole ?? 'user'),
-      executeWithUserContext<any>(context.projectId, context.endUserId ?? '', context.apiKey.serviceRole, dataSql, bound.values, context.endUserRole ?? 'user'),
+      executeWithUserContext<{ count: number }>(context.projectId, context.endUserId ?? '', context.apiKey.serviceRole, countSql, bound.values, context.endUserRole ?? 'user', context.endUserClaims ?? null),
+      executeWithUserContext<any>(context.projectId, context.endUserId ?? '', context.apiKey.serviceRole, dataSql, bound.values, context.endUserRole ?? 'user', context.endUserClaims ?? null),
     ])
 
     const total = countResult[0]?.count ?? 0
@@ -264,8 +264,8 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     const dataSql  = `SELECT ${selectClause} FROM "${schemaName}"."${tableName}" ${whereClause} ${orderByClause} LIMIT ${Number(limit)} OFFSET ${Number(offset)}`
 
     const [countResult, rows] = await Promise.all([
-      executeWithUserContext<{ count: number }>(context.projectId, context.endUserId ?? '', context.apiKey.serviceRole, countSql, bound.values, context.endUserRole ?? 'user'),
-      executeWithUserContext<any>(context.projectId, context.endUserId ?? '', context.apiKey.serviceRole, dataSql, bound.values, context.endUserRole ?? 'user'),
+      executeWithUserContext<{ count: number }>(context.projectId, context.endUserId ?? '', context.apiKey.serviceRole, countSql, bound.values, context.endUserRole ?? 'user', context.endUserClaims ?? null),
+      executeWithUserContext<any>(context.projectId, context.endUserId ?? '', context.apiKey.serviceRole, dataSql, bound.values, context.endUserRole ?? 'user', context.endUserClaims ?? null),
     ])
 
     const total = countResult[0]?.count ?? 0

@@ -229,7 +229,17 @@ async function resolveCallerIdentity(
     // The caller's own session counts its user active this month, as at every data door.
     const endUser = await liveSession(projectId, token, sessions, { countActivity: true })
     if (!endUser || endUser === 'blocked') return { userId: null, isServiceRole: false }
-    return { userId: endUser.userId, isServiceRole: false, userRole: endUser.role }
+    // The session too, so the function's SQL sees the claims a REST request
+    // does: session_id, amr, aal, auth_time (lib/services/rls-session.ts).
+    return {
+      userId: endUser.userId,
+      isServiceRole: false,
+      userRole: endUser.role,
+      email: endUser.email ?? null,
+      session: endUser.session ?? null,
+      iat: endUser.iat ?? null,
+      exp: endUser.exp ?? null,
+    }
   }
 
   // A token without a project claim was not issued by end-user auth: only code

@@ -469,7 +469,7 @@ const nextConfig = {
       // A function's answer and the REST APIs' are data for the app that called
       // them, never a page of this site (lib/security/data-answers.ts). On
       // every such path (isDataAnswerPath there: /api/v1/[{projectId}/][db/]fn/…,
-      // /api/v1/[{projectId}/]db…, /api/v2/…, in any case), this policy
+      // /api/v1/{projectId}/rpc/…, /api/v1/[{projectId}/]db…, /api/v2/…, in any case), this policy
       // replaces the site's: a document made from an answer is sandboxed with
       // nothing allowed, so it has no script, no style and no access to this
       // origin. After the site-wide rule, because the later rule's value is the
@@ -479,6 +479,7 @@ const nextConfig = {
       ...[
         '/api/v1/fn/:path+',
         '/api/v1/:projectId/fn/:path+',
+        '/api/v1/:projectId/rpc/:path+',
         '/api/v1/db/:path*',
         '/api/v1/:projectId/db/:path*',
         '/api/v2/:path*',

@@ -39,6 +39,18 @@ export class BackenlyError extends Error {
   }
 }
 
+/**
+ * An id as one segment of a request path: encoded, so a "/" in it cannot
+ * reach another route, and never "." or "..", which a URL resolves away
+ * to the route above (a "%" is encoded, so no other spelling of a dot gets through).
+ */
+export function pathSegment(id: unknown, what: string): string {
+  if (typeof id !== 'string' || id === '' || /^\.{1,2}$/.test(id)) {
+    throw new BackenlyError(`${what} must be the id Backenly returned.`, 'INVALID_ID', 400)
+  }
+  return encodeURIComponent(id)
+}
+
 export function normalizeError(error: any): BackenlyError {
   if (error instanceof BackenlyError) return error
 

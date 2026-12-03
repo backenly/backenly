@@ -52,8 +52,10 @@ export function environmentHeaderValue(branchName?: string | null): string {
 /** What a branch-bound key can reach, as a caller should read it. */
 export const BRANCH_SCOPED_SURFACES = [
   '/api/v1/{projectId}/db/*',
+  '/api/v1/{projectId}/rpc/*',
   '/api/v2/{projectId}/*',
-  '/api/v1/{projectId}/auth/{signup,signin,refresh-token,logout}',
+  '/api/v1/{projectId}/auth/{signup,signin,refresh-token,logout,sessions,otp,otp/verify}',
+  '/api/v1/{projectId}/auth/admin/users/*',
 ] as const
 
 /**
@@ -64,7 +66,10 @@ export const BRANCH_SCOPED_SURFACES = [
  * so nothing could say which branch the token in it belongs to.
  */
 export const BRANCH_SCOPED_AUTH_ACTIONS: ReadonlySet<string> = new Set([
-  'signup', 'register', 'signin', 'login', 'refresh-token', 'refresh', 'logout',
+  'signup', 'register', 'signin', 'login', 'refresh-token', 'refresh', 'logout', 'sessions',
+  // An emailed code is typed into the app, which presents its key; the code
+  // email's link is not, and a branch's code carries none (lib/services/end-user-email-codes.ts).
+  'otp',
 ])
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -94,7 +99,22 @@ export function isBranchScopedRuntimePath(pathname: string): boolean {
     // /db/{table}/vector-search is served by Next against main, not by the
     // data plane, even though it hangs off the CRUD prefix.
     if (section === 'db') return rest.length >= 3 && rest[3]?.toLowerCase() !== 'vector-search'
-    if (section === 'auth') return rest.length === 3 && BRANCH_SCOPED_AUTH_ACTIONS.has(rest[2].toLowerCase())
+    // A database function, run on the key's own schema (server/routes/rpc-handler.ts).
+    if (section === 'rpc') return rest.length === 3
+    if (section === 'auth') {
+      const action = rest[2]?.toLowerCase() ?? ''
+      if (rest.length === 3) return BRANCH_SCOPED_AUTH_ACTIONS.has(action)
+      // The admin users API manages the key's own environment's users
+      // (lib/services/end-user-admin.ts): /admin/users, /admin/users/{id},
+      // /admin/users/{id}/sessions.
+      if (action === 'admin' && rest[3]?.toLowerCase() === 'users') {
+        return rest.length === 4 || rest.length === 5 || (rest.length === 6 && rest[5].toLowerCase() === 'sessions')
+      }
+      // One of the signed-in user's own sessions, by id (lib/auth/end-user-sessions.ts),
+      // or a typed code's verification (never the code email's link page).
+      if (rest.length === 4) return action === 'sessions' || (action === 'otp' && rest[3].toLowerCase() === 'verify')
+      return false
+    }
     return false
   }
 
@@ -105,6 +125,36 @@ export function isBranchScopedRuntimePath(pathname: string): boolean {
 
 interface HeaderSource {
   get(name: string): string | null | undefined
+}
+
+/**
+ * Every distinct API key the request presents, from every place
+ * `presentedApiKey` reads one.
+ *
+ * The authenticators do not all read those places in the same order: the
+ * runtime takes x-api-key, then Bearer, then the query, and this module takes
+ * x-api-key or apikey, then the query, then Bearer. A request presenting two
+ * different keys could therefore be authenticated by one and placed (main or a
+ * preview branch, refused here or not) by the other: a preview key in Bearer
+ * beside a value in apikey authenticated as the preview key and ran against
+ * production. A request carrying more than one key is refused at the door
+ * (lib/security/key-placement.ts), so every later reader sees the same one.
+ */
+export function presentedApiKeys(headers: HeaderSource, url?: URL | null): string[] {
+  const keys: string[] = []
+  const add = (value: string | null | undefined) => {
+    const v = (value || '').trim()
+    if (v && !keys.includes(v)) keys.push(v)
+  }
+  add(headers.get('x-api-key'))
+  add(headers.get('apikey'))
+  for (const name of ['apiKey', 'api_key']) for (const v of url?.searchParams.getAll(name) ?? []) add(v)
+  const auth = (headers.get('authorization') || '').trim()
+  if (auth.toLowerCase().startsWith('bearer ')) {
+    const value = auth.slice(7).trim()
+    if (value && value.split('.').length !== 3) add(value)
+  }
+  return keys
 }
 
 /**

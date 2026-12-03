@@ -68,7 +68,9 @@ export const ACCEPTANCE_CASES: AcceptanceCase[] = [
   { id: 'PROTO-INITIALIZE', area: 'Protocol', title: 'initialize, and an unknown revision answered with a known one', evidence: unit('mcp-remote-protocol.spec.ts', 'answers a 2025-11-25 initialize in that revision', 'answers a revision it does not know with one it does') },
   { id: 'PROTO-DISCOVERY', area: 'Protocol', title: 'discovery and list without a prior initialize', evidence: unit('mcp-remote-protocol.spec.ts', 'serves tools/list statelessly, without a prior initialize') },
   { id: 'PROTO-TOOLS-LIST', area: 'Protocol', title: 'tools/list: the full catalog with titles and annotations', evidence: unit('mcp-remote-protocol.spec.ts', 'lists the full catalog, with titles and annotations, to a read-write key') },
-  { id: 'PROTO-TOOLS-LIST-SIZE', area: 'Protocol', title: 'tools/list within its size budget, for both keys', evidence: unit('mcp-tool-list-size.spec.ts', 'fits a read-write key’s tools/list in 30.86 KB', 'fits a read-only key’s tools/list in 12.62 KB', 'hands the model at most 27.26 KB of tool definitions') },
+  // The budgets themselves live in mcp-tool-list-size.spec.ts, whose titles carry them; named here
+  // without the numbers, so raising a documented budget there does not fail this.
+  { id: 'PROTO-TOOLS-LIST-SIZE', area: 'Protocol', title: 'tools/list within its size budget, for both keys', evidence: unit('mcp-tool-list-size.spec.ts', 'fits a read-write key’s tools/list in ', 'fits a read-only key’s tools/list in ', 'hands the model at most ') },
   { id: 'PROTO-TOOLS-CALL', area: 'Protocol', title: 'tools/call returns the handler body', evidence: unit('mcp-remote-protocol.spec.ts', 'returns a successful call as the handler body, as text and as structuredContent', 'routes backend_chat to the brain and keeps its approval object, adding nothing') },
   { id: 'PROTO-RESOURCES', area: 'Protocol', title: 'resources: list, read, unknown refused', evidence: unit('mcp-remote-protocol.spec.ts', 'lists its resources and reads one through its read-only tool', 'refuses an unknown resource as invalid params, naming the uri') },
   { id: 'PROTO-STRUCTURED', area: 'Protocol', title: 'structured results for success and refusal', evidence: unit('mcp-remote-protocol.spec.ts', 'returns a refusal with its code, hint and what already landed') },
@@ -129,7 +131,7 @@ export const ACCEPTANCE_CASES: AcceptanceCase[] = [
 
   // ── Auth ───────────────────────────────────────────────────────────────────
   { id: 'AUTH-ENABLE', area: 'Auth', title: 'enable auth and teams', evidence: golden('turns on end-user auth and teams') },
-  { id: 'AUTH-STATE', area: 'Auth', title: 'auth email state, for a read-only key too', evidence: ops('shows the sender and the three templates, for a read-only key too') },
+  { id: 'AUTH-STATE', area: 'Auth', title: 'auth email state, for a read-only key too', evidence: ops('shows the sender and every template, the emailed code included, for a read-only key too') },
   { id: 'AUTH-ADMIN', area: 'Auth', title: 'list users; blocking a user waits for a human', evidence: gap('AUTH-ADMIN') },
   { id: 'AUTH-SETTINGS', area: 'Auth', title: 'templates and SMTP, secrets never returned', evidence: ops('saves a template and puts the default back', 'stores the password and never returns it', 'refuses a template without the link it exists to deliver') },
   { id: 'AUTH-PROVIDER', area: 'Auth', title: 'an OAuth provider configured with real credentials', evidence: staging({
