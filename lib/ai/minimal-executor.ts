@@ -12259,6 +12259,9 @@ async function executeListFiles(params: any, projectId: string): Promise<Executi
     // A regional project's names are kept in its region, so they are searched
     // there and read back from there (lib/storage/file-names.ts).
     const { fileIdsNamed, withFileNames } = await import('@/lib/storage/file-names')
+    // Stored files only, never an upload still in flight, and a prefix or
+    // search with its LIKE wildcards taken literally (lib/storage/file-listing.ts).
+    const { STORED_FILES, likePattern } = await import('@/lib/storage/file-listing')
     const term = prefix || search
     const namedIds = term ? await fileIdsNamed(projectId, term, prefix ? 'starts' : 'contains') : null
     const rows = await prisma.storageFile.findMany({
@@ -12266,12 +12269,13 @@ async function executeListFiles(params: any, projectId: string): Promise<Executi
         projectId,
         ...(bucket ? { bucketId: bucket.id } : {}),
         deletedAt: null,
+        AND: [STORED_FILES],
         ...(namedIds
           ? { id: { in: namedIds } }
           : prefix
-            ? { name: { startsWith: prefix } }
+            ? { name: { startsWith: likePattern(prefix) } }
             : search
-              ? { name: { contains: search, mode: 'insensitive' } }
+              ? { name: { contains: likePattern(search), mode: 'insensitive' } }
               : {}),
       },
       take: limit,
