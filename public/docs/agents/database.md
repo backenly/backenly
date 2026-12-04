@@ -58,8 +58,11 @@ A project can let its own SQL migrations write its grants, policies and column d
 - `set_rls` and Backenly's own policy repairs refuse with `CUSTOMER_MANAGED_SECURITY`, saying why, and `apply_migration` refuses, because it adds Backenly's own columns to each table it creates. Run the migration over the project's read-write database connection (Direct access, below) instead.
 - Health checks report what they find in the access rules and repair none of it. Grants, policies and function owners come back as they were after a restore.
 - RPC is always on.
+- The table routes under `/api/v1/{projectId}/database/*` (the native SDK's table calls), the store routes and a Function's `ctx.db` called by an end user run as the tables' owner, which your policies do not filter, so they serve service-role keys only, from a server: any other key gets 403 `USE_REST_API`. Use the REST API, `/api/v2/{projectId}/{table}` (what `@backenly/sdk/supabase` calls), which runs as the caller's own role. Realtime streams carry changes to service-role keys only (403 `REALTIME_NOT_AVAILABLE` otherwise).
 
 Backenly's own tables, `users` and the ones starting with `_`, stay closed to the REST API either way. Turning the setting on changes nothing that exists.
+
+In either mode, a table whose row-level security is on but not forced is served by those owner-run paths to service-role keys only (403 `ROW_SECURITY_NOT_FORCED`), because PostgreSQL does not apply a table's policies to its owner unless the table forces them. Every rule Backenly installs forces it; for a table of your own, run `ALTER TABLE ... FORCE ROW LEVEL SECURITY` or use the REST API.
 
 ## Direct access
 

@@ -12,7 +12,7 @@ import { whereConditions } from '@/lib/api/v1/where'
 import type { QueryContext } from '@/lib/db/query-errors'
 import { columnTypes } from '@/lib/mcp/runtime-db'
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
-import { legacyDataRefusal, unforcedTableRefusal } from '@/lib/api/v1/customer-managed-data'
+import { LegacyDataRefusedError, legacyDataRefusal, unforcedTableRefusal } from '@/lib/api/v1/customer-managed-data'
 import { resolveEndUserFromToken } from '../lib/end-user-identity'
 import { applyIncludes, UnknownRelationError } from '@/lib/services/relational-include'
 import { workspaceTableExists } from '@/lib/mcp/schema-introspection'
@@ -255,6 +255,11 @@ router.post('/:projectId/database/query', asyncRoute(v1AuthMiddleware), asyncRou
       limit, page: Math.floor(offset / limit), total, hasMore: offset + rows.length < total,
     })
   } catch (error: any) {
+    // A related table an include named that does not force row-level security (relational-include.ts).
+    if (error instanceof LegacyDataRefusedError) {
+      res.status(error.status).json({ success: false, error: error.message, code: error.code })
+      return
+    }
     if (error instanceof UnknownRelationError) {
       sendError(res, ErrorCodes.VALIDATION_ERROR, error.message, 400, {
         relation: error.relation, table: error.table, available: error.available,

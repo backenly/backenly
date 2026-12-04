@@ -24,10 +24,46 @@
  *  4. The cause, not the mode, decides on the generic table routes: a table
  *     whose row-level security is on but not forced (as a project switched
  *     back from managing its own security keeps it) is refused to every key
- *     but a service-role one, 403 ROW_SECURITY_NOT_FORCED, in either mode.
+ *     but a service-role one, 403 ROW_SECURITY_NOT_FORCED, in either mode;
+ *     so is a related table an include names, the commerce routes' tables,
+ *     and a Function's ctx.db when an end user calls it.
+ *
+ * The production application role is NOSUPERUSER NOBYPASSRLS, and a member of
+ * the role that owns a project's tables. CI's connection is a superuser, which
+ * no row-level security filters, so every query these routes run as the owner
+ * runs here under such a role (as __tests__/database/realtime-row-visibility
+ * does): a forced table's policies then filter it, as in production, and an
+ * unforced one's do not, which is the leak these routes refuse.
  */
 
 import '@/tests/helpers/real-web-standard'
+
+const mockPremise = { role: '' }
+jest.mock('@/lib/services/workspace-rls', () => {
+  const actual = jest.requireActual('@/lib/services/workspace-rls')
+  return {
+    ...actual,
+    executeWithUserContext: async (
+      projectId: string,
+      userId: string,
+      isServiceRole: boolean,
+      sql: string,
+      values: unknown[] = [],
+      userRole = 'user',
+      endUser: Record<string, unknown> | null = null,
+    ) => {
+      if (!mockPremise.role) return actual.executeWithUserContext(projectId, userId, isServiceRole, sql, values, userRole, endUser)
+      const { prisma: db } = jest.requireActual('@/lib/db/prisma')
+      const { rlsSessionSql, rlsSessionParams } = jest.requireActual('@/lib/services/rls-session')
+      return db.$transaction(async (tx: any) => {
+        await tx.$executeRawUnsafe(`SET LOCAL ROLE ${mockPremise.role}`)
+        await tx.$executeRawUnsafe(rlsSessionSql(), ...rlsSessionParams({ userId, isServiceRole, userRole, ...(endUser ?? {}) }))
+        return tx.$queryRawUnsafe(sql, ...values)
+      })
+    },
+  }
+})
+
 import http from 'http'
 import type { AddressInfo } from 'net'
 import { randomBytes, randomUUID } from 'crypto'
@@ -46,6 +82,8 @@ interface Fixture {
   publishable: string
   service: string
   userToken: string
+  userA: string
+  userB: string
 }
 let customer: Fixture
 let managed: Fixture
@@ -104,6 +142,26 @@ async function project(mode: 'customer' | 'managed'): Promise<Fixture> {
     await prisma.$executeRawUnsafe(`CREATE POLICY own_read ON ${s}.loose FOR SELECT TO authenticated USING (owner = ${s}.backenly_jwt_claim('sub'))`)
     await prisma.$executeRawUnsafe(`INSERT INTO ${s}.loose (owner, body) VALUES ($1, 'a secret of A')`, userA)
     await prisma.table.create({ data: { projectId, name: 'loose' } })
+    // A channel every user may read (forced), and its messages, unforced, with
+    // a policy that keeps A's message from B: an include must not read them.
+    await prisma.$executeRawUnsafe(`CREATE TABLE ${s}.channels (id text PRIMARY KEY DEFAULT gen_random_uuid()::text, name text)`)
+    await prisma.$executeRawUnsafe(`ALTER TABLE ${s}.channels ENABLE ROW LEVEL SECURITY`)
+    await prisma.$executeRawUnsafe(`ALTER TABLE ${s}.channels FORCE ROW LEVEL SECURITY`)
+    await prisma.$executeRawUnsafe(`CREATE POLICY open_read ON ${s}.channels FOR SELECT USING (true)`)
+    await prisma.$executeRawUnsafe(
+      `CREATE TABLE ${s}.messages (id text PRIMARY KEY DEFAULT gen_random_uuid()::text, channel_id text REFERENCES ${s}.channels(id), owner text NOT NULL, body text)`,
+    )
+    await prisma.$executeRawUnsafe(`ALTER TABLE ${s}.messages ENABLE ROW LEVEL SECURITY`)
+    await prisma.$executeRawUnsafe(`CREATE POLICY own_read ON ${s}.messages FOR SELECT TO authenticated USING (owner = ${s}.backenly_jwt_claim('sub'))`)
+    const [channel] = await prisma.$queryRawUnsafe<Array<{ id: string }>>(`INSERT INTO ${s}.channels (name) VALUES ('general') RETURNING id`)
+    await prisma.$executeRawUnsafe(`INSERT INTO ${s}.messages (channel_id, owner, body) VALUES ($1, $2, 'a secret of A')`, channel.id, userA)
+    await prisma.table.create({ data: { projectId, name: 'channels' } })
+    await prisma.table.create({ data: { projectId, name: 'messages' } })
+    // A store's orders, row-level security on and not forced.
+    await prisma.$executeRawUnsafe(`CREATE TABLE ${s}.orders (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), owner text NOT NULL, total numeric)`)
+    await prisma.$executeRawUnsafe(`ALTER TABLE ${s}.orders ENABLE ROW LEVEL SECURITY`)
+    await prisma.$executeRawUnsafe(`INSERT INTO ${s}.orders (owner, total) VALUES ($1, 4242)`, userA)
+    await prisma.table.create({ data: { projectId, name: 'orders' } })
   }
   await prisma.$executeRawUnsafe(`GRANT USAGE ON SCHEMA ${s} TO authenticated`)
   await prisma.$executeRawUnsafe(`GRANT SELECT ON ${s}.notes TO authenticated`)
@@ -113,7 +171,14 @@ async function project(mode: 'customer' | 'managed'): Promise<Fixture> {
 
   const secret = await JWTSecretManager.getOrCreateSecret(projectId)
   const session = await startEndUserSession({ db: prisma, schemaName: schema, projectId, secret, user: { id: userB, email: 'b@example.test' }, method: 'password' })
-  return { projectId, publishable: await makeKey(projectId, false), service: await makeKey(projectId, true), userToken: session.token }
+  return {
+    projectId,
+    publishable: await makeKey(projectId, false),
+    service: await makeKey(projectId, true),
+    userToken: session.token,
+    userA,
+    userB,
+  }
 }
 
 const query = (_f: Fixture, table = 'notes') => `table=${table}`
@@ -155,6 +220,18 @@ beforeAll(async () => {
   END $$`)
   customer = await project('customer')
   managed = await project('managed')
+  const [who] = await prisma.$queryRawUnsafe<Array<{ rolsuper: boolean; user: string }>>(
+    `SELECT rolsuper, current_user AS "user" FROM pg_roles WHERE rolname = current_user`,
+  )
+  if (who.rolsuper) {
+    await prisma.$executeRawUnsafe(`DO $$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'backenly_rls_premise') THEN
+        CREATE ROLE backenly_rls_premise NOSUPERUSER NOBYPASSRLS;
+      END IF;
+    END $$`)
+    await prisma.$executeRawUnsafe(`GRANT "${who.user}" TO backenly_rls_premise`)
+    mockPremise.role = 'backenly_rls_premise'
+  }
   const { default: app } = await import('@/server/app')
   server = http.createServer(app)
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -221,10 +298,14 @@ describe('a service-role key on a customer-managed project', () => {
 })
 
 describe('a project whose security Backenly manages', () => {
-  it('is served as before', async () => {
+  it('is served as before, its forced table filtered by its policy: user B reads none of the rows of A', async () => {
     const out = await nextRoute('database/query', 'GET', managed, managed.publishable)
     expect(out.status).toBe(200)
     expect(out.text).not.toContain('USE_REST_API')
+    expect(out.text).not.toContain('a secret of A')
+    const runtime = await runtimeRoute('database/query', managed, managed.publishable, { table: 'notes' })
+    expect(runtime.status).toBe(200)
+    expect(runtime.text).not.toContain('a secret of A')
   })
 })
 
@@ -259,5 +340,41 @@ describe('a table whose row-level security is on but not forced, in a managed pr
     const out = await nextRoute('database/query', 'GET', managed, managed.service, undefined, 'loose')
     expect(out.status).toBe(200)
     expect(out.text).toContain('a secret of A')
+  })
+})
+
+describe('an include, the commerce routes and a Function, on tables whose row-level security is not forced', () => {
+  it('refuses an include naming such a table, 403 ROW_SECURITY_NOT_FORCED, with none of its rows', async () => {
+    const out = await runtimeRoute('database/query', managed, managed.publishable, { table: 'channels', include: { messages: true } })
+    expect(out.status).toBe(403)
+    expect(out.text).toContain('ROW_SECURITY_NOT_FORCED')
+    expect(out.text).toContain('messages')
+    expect(out.text).not.toContain('a secret of A')
+    // The channel alone is served, and a server's key gets the include.
+    expect((await runtimeRoute('database/query', managed, managed.publishable, { table: 'channels' })).status).toBe(200)
+    const server = await runtimeRoute('database/query', managed, managed.service, { table: 'channels', include: { messages: true } })
+    expect(server.status).toBe(200)
+    expect(server.text).toContain('a secret of A')
+  })
+
+  it('refuses the store summary while its orders table does not force row-level security', async () => {
+    const out = await nextRoute('stats/summary', 'GET', managed, managed.publishable)
+    expect(out.status).toBe(403)
+    expect(out.text).toContain('ROW_SECURITY_NOT_FORCED')
+    expect(out.text).not.toContain('4242')
+  })
+
+  it('refuses a Function ctx.db for an end user where the policies of the table would not apply, and serves the service role', async () => {
+    const { __testing } = await import('@/lib/services/ai-functions/executor')
+    const endUser = (f: Fixture) => __testing.buildDbProxy(f.projectId, { serviceRole: false, endUserId: f.userB, endUserRole: 'user' })
+    await expect(endUser(customer)['db.query'](['notes', undefined, undefined])).rejects.toMatchObject({ code: 'USE_REST_API' })
+    await expect(endUser(customer)['db.insert'](['notes', { owner: 'x', body: 'y' }])).rejects.toMatchObject({ code: 'USE_REST_API' })
+    await expect(endUser(managed)['db.query'](['loose', undefined, undefined])).rejects.toMatchObject({ code: 'ROW_SECURITY_NOT_FORCED' })
+    await expect(endUser(managed)['db.delete'](['loose', { owner: 'x' }])).rejects.toMatchObject({ code: 'ROW_SECURITY_NOT_FORCED' })
+    // A forced table is read with its policy applied: B sees none of the notes of A.
+    expect(await endUser(managed)['db.query'](['notes', undefined, undefined])).toEqual([])
+    // The service role is not asked, and reads every row.
+    const rows = await __testing.buildDbProxy(customer.projectId, { serviceRole: true })['db.query'](['notes', undefined, undefined])
+    expect(JSON.stringify(rows)).toContain('a secret of A')
   })
 })

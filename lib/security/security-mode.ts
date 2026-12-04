@@ -120,6 +120,44 @@ export async function isCustomerManagedForRequest(projectId: string): Promise<bo
   }
 }
 
+const requestModeStates = new Map<string, { mode: SecurityMode; at: number }>()
+const requestModeReads = new Map<string, Promise<SecurityMode | 'unknown'>>()
+/** How long a definite answer stands in for a read that fails. */
+const REQUEST_MODE_FALLBACK_MS = 60_000
+
+/**
+ * securityModeOrUnknown for a check made on every request (the v1 table routes,
+ * lib/api/v1/customer-managed-data.ts). A definite answer is reused for ten
+ * seconds, as isCustomerManagedForRequest's is, so the platform database, a
+ * round trip away outside the home region, is read once per project in that
+ * time rather than on every request, and requests that arrive together share
+ * one read. When a read fails, the last definite answer stands for up to a
+ * minute after it was read, as realtime's does (lib/realtime/visibility.ts), so
+ * a moment the platform database does not answer is not an outage; after that
+ * the answer is 'unknown'. A failed read is never kept.
+ */
+export async function securityModeForRequest(projectId: string): Promise<SecurityMode | 'unknown'> {
+  const hit = requestModeStates.get(projectId)
+  if (hit && Date.now() - hit.at < REQUEST_MODE_CACHE_MS) return hit.mode
+  const pending = requestModeReads.get(projectId)
+  if (pending) return pending
+  const read = (async (): Promise<SecurityMode | 'unknown'> => {
+    try {
+      const mode = await getSecurityMode(projectId)
+      if (requestModeStates.size > 5_000) requestModeStates.clear()
+      requestModeStates.set(projectId, { mode, at: Date.now() })
+      return mode
+    } catch {
+      const last = requestModeStates.get(projectId)
+      return last && Date.now() - last.at < REQUEST_MODE_FALLBACK_MS ? last.mode : 'unknown'
+    } finally {
+      requestModeReads.delete(projectId)
+    }
+  })()
+  requestModeReads.set(projectId, read)
+  return read
+}
+
 /**
  * Backenly's own tables: `users` holds the project's end users and their
  * password hashes, and the `_`-prefixed tables are its bookkeeping. Their rules
@@ -324,10 +362,14 @@ export async function setSecurityMode(
       console.warn(`[SecurityMode] ${projectId} is now ${mode}, but the audit entry was not written:`, (err as Error)?.message)
     })
 
+  // This process answers from the row at once; others within ten seconds.
+  requestModeCache.delete(projectId)
+  requestModeStates.delete(projectId)
   return { mode, changed: true }
 }
 
 /** Forget the request-path answers, so the next request reads the row: for tests and tools that change the mode directly. */
 export function clearRequestModeCache(): void {
   requestModeCache.clear()
+  requestModeStates.clear()
 }
