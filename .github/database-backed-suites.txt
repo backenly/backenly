@@ -2838,3 +2838,10 @@ tests/integration/emailed-links-open-in-project-region.spec.ts
 # over projects with a login; the parity gate's fixture migration runs on a
 # fresh project's first try. Needs a real Postgres for the catalog.
 tests/integration/session-helpers-before-first-sign-in.spec.ts
+# Realtime fails closed for a project whose security its own migrations manage:
+# the check that a subscriber may read a changed row runs as the application's
+# role, which a table that does not force row-level security does not filter,
+# so another user's row reached every subscriber. Such a project's changes go
+# to service-role subscribers only, and both SSE routes refuse any other key
+# with REALTIME_NOT_AVAILABLE. Needs a real Postgres for the row checks.
+tests/integration/realtime-customer-managed-fail-closed.spec.ts
