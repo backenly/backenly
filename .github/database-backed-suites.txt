@@ -2824,3 +2824,8 @@ tests/integration/rpc-endpoint.spec.ts
 # project's storage_objects following upload, delete, restore and removal,
 # reconciled, lockable by a function. Needs a real Postgres.
 tests/integration/storage-objects.spec.ts
+# A project's restore window is the plan it bills to (its organization's, not
+# its creator's own), its vaults are kept for that window plus the grace week,
+# and a plan that cannot be read purges nothing and refuses no restore for its
+# age. Needs a real Postgres for the project, its change records and vaults.
+tests/integration/change-window-reads-project-plan.spec.ts
