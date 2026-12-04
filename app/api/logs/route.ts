@@ -43,82 +43,35 @@ export async function GET(request: NextRequest) {
       // requests mapped into the same shape — and pages, counts and groups in
       // the database so the explorer's numbers are about the union, not about
       // whichever source happened to fill the page.
-      const values: unknown[] = [projectId]
-      const n = () => `$${values.length}`
-
-      // Log-side conditions mirror the old prisma where-clause.
-      const logConds: string[] = [`"projectId" = $1`]
-      if (params.type && params.type !== 'all') { values.push(params.type); logConds.push(`"type" = ${n()}`) }
-      if (params.severity && params.severity !== 'all') { values.push(params.severity); logConds.push(`"severity" = ${n()}`) }
-      if (params.service) { values.push(params.service); logConds.push(`"service" = ${n()}`) }
-      if (params.search) {
-        values.push(`%${params.search}%`)
-        const i = n()
-        logConds.push(`("message" ILIKE ${i} OR "endpoint" ILIKE ${i} OR "service" ILIKE ${i})`)
-      }
-      if (params.startDate) { values.push(new Date(params.startDate).toISOString()); logConds.push(`"timestamp" >= (${n()}::timestamptz AT TIME ZONE 'UTC')`) }
-      if (params.endDate) { values.push(new Date(params.endDate).toISOString()); logConds.push(`"timestamp" <= (${n()}::timestamptz AT TIME ZONE 'UTC')`) }
-
-      // Request-side conditions: runtime rows surface as type 'api', with
-      // severity derived from the status code. Preview-branch traffic is kept
-      // out, matching every production monitoring reader.
-      const reqConds: string[] = [`"projectId" = $1`, `"branchId" IS NULL`]
-      if (params.type && params.type !== 'all' && params.type !== 'api') reqConds.push('FALSE')
-      if (params.severity && params.severity !== 'all') {
-        if (params.severity === 'error') reqConds.push(`"statusCode" >= 500`)
-        else if (params.severity === 'warning') reqConds.push(`"statusCode" >= 400 AND "statusCode" < 500`)
-        else if (params.severity === 'info') reqConds.push(`"statusCode" < 400`)
-        else reqConds.push('FALSE') // debug has no runtime equivalent
-      }
-      if (params.service && params.service !== 'runtime') reqConds.push('FALSE')
-      if (params.search) {
-        values.push(`%${params.search}%`)
-        const i = n()
-        reqConds.push(`("path" ILIKE ${i} OR "method" ILIKE ${i})`)
-      }
-      if (params.startDate) { values.push(new Date(params.startDate).toISOString()); reqConds.push(`"timestamp" >= (${n()}::timestamptz AT TIME ZONE 'UTC')`) }
-      if (params.endDate) { values.push(new Date(params.endDate).toISOString()); reqConds.push(`"timestamp" <= (${n()}::timestamptz AT TIME ZONE 'UTC')`) }
-
-      const unionSql = `
-        SELECT "id", "type", "severity", "message", "service", "endpoint",
-               "method", "statusCode", "duration", "timestamp"
-          FROM "logs"
-         WHERE ${logConds.join(' AND ')}
-        UNION ALL
-        SELECT "id",
-               'api' AS "type",
-               CASE WHEN "statusCode" >= 500 THEN 'error'
-                    WHEN "statusCode" >= 400 THEN 'warning'
-                    ELSE 'info' END AS "severity",
-               "method" || ' ' || "path" || ' -> ' || "statusCode"::text AS "message",
-               'runtime' AS "service",
-               "path" AS "endpoint",
-               "method",
-               "statusCode",
-               "duration",
-               "timestamp"
-          FROM "api_request_logs"
-         WHERE ${reqConds.join(' AND ')}`
+      //
+      // The rows are built twice: once with every filter, for the page and its
+      // total, and once with every filter but the level, for the count beside
+      // each level in the Level menu. Counted with the level applied, choosing
+      // Errors read "Warnings 0, Info 0".
+      const listed = unionOf(projectId, params)
+      const leveled = unionOf(projectId, { ...params, severity: undefined })
 
       const { prisma: rawDb } = await import('@/lib/db/prisma')
       const [logs, totalRows, severityGroups] = await Promise.all([
         rawDb.$queryRawUnsafe<any[]>(
-          `SELECT * FROM (${unionSql}) u ORDER BY "timestamp" DESC LIMIT ${limit} OFFSET ${skip}`,
-          ...values
+          `SELECT * FROM (${listed.sql}) u ORDER BY "timestamp" DESC LIMIT ${limit} OFFSET ${skip}`,
+          ...listed.values
         ),
         rawDb.$queryRawUnsafe<Array<{ count: number }>>(
-          `SELECT COUNT(*)::int AS count FROM (${unionSql}) u`,
-          ...values
+          `SELECT COUNT(*)::int AS count FROM (${listed.sql}) u`,
+          ...listed.values
         ),
         rawDb.$queryRawUnsafe<Array<{ severity: string; count: number }>>(
-          `SELECT "severity", COUNT(*)::int AS count FROM (${unionSql}) u GROUP BY "severity"`,
-          ...values
+          `SELECT "severity", COUNT(*)::int AS count FROM (${leveled.sql}) u GROUP BY "severity"`,
+          ...leveled.values
         ),
       ])
       const total = totalRows[0]?.count ?? 0
 
       // Zeroes are kept explicit. A severity missing from the group-by means
-      // none matched, and the UI renders a count of 0 rather than a gap.
+      // none matched, and the UI renders a count of 0 rather than a gap. Each
+      // level's count follows every filter but the level; `total` is the page's
+      // own total, with the level applied.
       const severityCounts = { error: 0, warning: 0, info: 0, debug: 0 }
       for (const g of severityGroups) {
         if (g.severity in severityCounts) {
@@ -155,3 +108,68 @@ export async function GET(request: NextRequest) {
   }
 }
 
+type Filters = Pick<z.infer<typeof querySchema>, 'type' | 'severity' | 'service' | 'search' | 'startDate' | 'endDate'>
+
+/**
+ * The explorer's rows for one project, as one SQL union with its bound
+ * values: legacy Log rows and runtime requests, each filtered by `f`.
+ */
+function unionOf(projectId: string, f: Filters): { sql: string; values: unknown[] } {
+  const values: unknown[] = [projectId]
+  const n = () => `$${values.length}`
+
+  // Log-side conditions mirror the old prisma where-clause.
+  const logConds: string[] = [`"projectId" = $1`]
+  if (f.type && f.type !== 'all') { values.push(f.type); logConds.push(`"type" = ${n()}`) }
+  if (f.severity && f.severity !== 'all') { values.push(f.severity); logConds.push(`"severity" = ${n()}`) }
+  if (f.service) { values.push(f.service); logConds.push(`"service" = ${n()}`) }
+  if (f.search) {
+    values.push(`%${f.search}%`)
+    const i = n()
+    logConds.push(`("message" ILIKE ${i} OR "endpoint" ILIKE ${i} OR "service" ILIKE ${i})`)
+  }
+  if (f.startDate) { values.push(new Date(f.startDate).toISOString()); logConds.push(`"timestamp" >= (${n()}::timestamptz AT TIME ZONE 'UTC')`) }
+  if (f.endDate) { values.push(new Date(f.endDate).toISOString()); logConds.push(`"timestamp" <= (${n()}::timestamptz AT TIME ZONE 'UTC')`) }
+
+  // Request-side conditions: runtime rows surface as type 'api', with
+  // severity derived from the status code. Preview-branch traffic is kept
+  // out, matching every production monitoring reader.
+  const reqConds: string[] = [`"projectId" = $1`, `"branchId" IS NULL`]
+  if (f.type && f.type !== 'all' && f.type !== 'api') reqConds.push('FALSE')
+  if (f.severity && f.severity !== 'all') {
+    if (f.severity === 'error') reqConds.push(`"statusCode" >= 500`)
+    else if (f.severity === 'warning') reqConds.push(`"statusCode" >= 400 AND "statusCode" < 500`)
+    else if (f.severity === 'info') reqConds.push(`"statusCode" < 400`)
+    else reqConds.push('FALSE') // debug has no runtime equivalent
+  }
+  if (f.service && f.service !== 'runtime') reqConds.push('FALSE')
+  if (f.search) {
+    values.push(`%${f.search}%`)
+    const i = n()
+    reqConds.push(`("path" ILIKE ${i} OR "method" ILIKE ${i})`)
+  }
+  if (f.startDate) { values.push(new Date(f.startDate).toISOString()); reqConds.push(`"timestamp" >= (${n()}::timestamptz AT TIME ZONE 'UTC')`) }
+  if (f.endDate) { values.push(new Date(f.endDate).toISOString()); reqConds.push(`"timestamp" <= (${n()}::timestamptz AT TIME ZONE 'UTC')`) }
+
+  const sql = `
+        SELECT "id", "type", "severity", "message", "service", "endpoint",
+               "method", "statusCode", "duration", "timestamp"
+          FROM "logs"
+         WHERE ${logConds.join(' AND ')}
+        UNION ALL
+        SELECT "id",
+               'api' AS "type",
+               CASE WHEN "statusCode" >= 500 THEN 'error'
+                    WHEN "statusCode" >= 400 THEN 'warning'
+                    ELSE 'info' END AS "severity",
+               "method" || ' ' || "path" || ' -> ' || "statusCode"::text AS "message",
+               'runtime' AS "service",
+               "path" AS "endpoint",
+               "method",
+               "statusCode",
+               "duration",
+               "timestamp"
+          FROM "api_request_logs"
+         WHERE ${reqConds.join(' AND ')}`
+  return { sql, values }
+}
