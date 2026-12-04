@@ -2824,3 +2824,8 @@ tests/integration/rpc-endpoint.spec.ts
 # project's storage_objects following upload, delete, restore and removal,
 # reconciled, lockable by a function. Needs a real Postgres.
 tests/integration/storage-objects.spec.ts
+# The card of every call that waits for a person names what runs: the file and
+# its bucket, the env var's key, the provider, the end-user (looked up by id),
+# the table whose rules go, the frontend's origin, and why a function's delete
+# waits. Real rows for every lookup.
+tests/integration/approval-cards-name-what-runs.spec.ts
