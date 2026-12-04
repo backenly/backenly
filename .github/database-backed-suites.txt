@@ -2824,3 +2824,9 @@ tests/integration/rpc-endpoint.spec.ts
 # project's storage_objects following upload, delete, restore and removal,
 # reconciled, lockable by a function. Needs a real Postgres.
 tests/integration/storage-objects.spec.ts
+# Completing a multipart upload that S3 refuses says why: parts under 5 MiB
+# answer 400 and the upload is aborted, a wrong parts list answers 400 and the
+# upload stays open, an upload S3 no longer has answers 409, S3 trouble 503;
+# a part under 5 MiB before the last is refused when it is sent. S3's answers
+# stubbed; needs a real Postgres for the tracking rows.
+tests/integration/storage-multipart-complete-errors.spec.ts
