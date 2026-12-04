@@ -15,6 +15,12 @@ import {
   changesNotDelivered,
   createVisibilityChecker,
   createVisibleEventQueue,
+  liveDeps,
+  realtimeRefusal,
+  REALTIME_NOT_AVAILABLE,
+  REALTIME_NOT_AVAILABLE_MESSAGE,
+  type RealtimeSecurityMode,
+  type TableRowSecurity,
   visibleChange,
   VisibilityCheckFailed,
   type PrimaryKeyColumn,
@@ -22,6 +28,7 @@ import {
   type RealtimeSubscriber,
   type VisibilityDeps,
 } from '@/lib/realtime/visibility'
+import { securityModeOrUnknown } from '@/lib/security/security-mode'
 
 const PROJECT = '11111111-2222-4333-8444-555555555555'
 const alice: RealtimeSubscriber = { projectId: PROJECT, endUserId: 'alice', endUserRole: 'user', serviceRole: false }
@@ -308,5 +315,134 @@ describe('what a failed check logs', () => {
     } finally {
       error.mockRestore()
     }
+  })
+})
+
+describe('where the check cannot decide', () => {
+  // It runs as the table's owner, which PostgreSQL filters only on a table that
+  // forces row-level security (lib/realtime/visibility.ts, header).
+  const over = (
+    d: { deps: VisibilityDeps },
+    extra: { securityMode?: () => Promise<RealtimeSecurityMode>; rowSecurity?: () => Promise<TableRowSecurity> },
+  ) => createVisibilityChecker({ ...d.deps, ...extra }, { retryDelaysMs: [0, 0] })
+  const mode = (m: RealtimeSecurityMode) => ({ securityMode: async () => m })
+  const rls = (r: TableRowSecurity) => ({ rowSecurity: async () => r })
+  const tableChanges: RealtimeChange[] = [
+    insert('n1'),
+    { type: 'update', table: 'notes', data: { id: 'n1', body: 'new' }, old: { id: 'n1' } },
+    { type: 'delete', table: 'notes', data: { id: 'n1', body: 'secret' } },
+    { type: 'update', table: 'notes', data: null, truncated: true },
+  ]
+  const broadcast = { type: 'broadcast', channel: 'room', payload: { hi: 1 }, timestamp: 1 } as unknown as RealtimeChange
+
+  describe('a project whose security its own migrations manage', () => {
+    it("sends any other key no table's change, not even that a row changed", async () => {
+      const d = deps(true)
+      const checker = over(d, mode('customer'))
+      for (const change of tableChanges) {
+        expect(await visibleChange(alice, change, checker)).toBeNull()
+        expect(await visibleChange(anonymous, change, checker)).toBeNull()
+      }
+      expect(d.visibleRows).not.toHaveBeenCalled()
+    })
+
+    it('still sends a service-role subscriber every change as sent', async () => {
+      const change = insert('n1')
+      expect(await visibleChange(service, change, over(deps(false), mode('customer')))).toBe(change)
+    })
+
+    it('refuses a stream for any key but a server key, with a code every SDK stops on', async () => {
+      const checker = over(deps(true), mode('customer'))
+      expect(await realtimeRefusal(alice, checker)).toEqual({ type: 'error', code: REALTIME_NOT_AVAILABLE, message: REALTIME_NOT_AVAILABLE_MESSAGE })
+      expect(await realtimeRefusal(anonymous, checker)).toMatchObject({ code: 'REALTIME_NOT_AVAILABLE' })
+      expect(await realtimeRefusal(service, checker)).toBeNull()
+      // SDKs from before the code stop on a refusal that names the API key.
+      expect(REALTIME_NOT_AVAILABLE_MESSAGE).toMatch(/api key/i)
+    })
+  })
+
+  describe('a table with row-level security on but not forced, in any project', () => {
+    it("sends any other key nothing of it, even in a project whose security Backenly manages", async () => {
+      const d = deps(true)
+      const checker = over(d, { ...mode('managed'), ...rls('unforced') })
+      const warn = jest.spyOn(console, 'warn').mockImplementation(() => {})
+      try {
+        for (const change of tableChanges) expect(await visibleChange(alice, change, checker)).toBeNull()
+        expect(d.visibleRows).not.toHaveBeenCalled()
+        expect(await visibleChange(service, insert('n1'), checker)).toMatchObject({ data: { id: 'n1' } })
+      } finally {
+        warn.mockRestore()
+      }
+    })
+
+    it('checks a forced table, and one without row-level security, as before', async () => {
+      expect(await visibleChange(alice, insert('n1'), over(deps(true), { ...mode('managed'), ...rls('forced') }))).toMatchObject({ data: { id: 'n1' } })
+      expect(await visibleChange(alice, insert('n2'), over(deps(false), { ...mode('managed'), ...rls('forced') }))).toBeNull()
+      expect(await visibleChange(alice, insert('n3'), over(deps(true), { ...mode('managed'), ...rls('off') }))).toMatchObject({ data: { id: 'n3' } })
+    })
+
+    it('reports a change whose table it could not read as not delivered, never sends it', async () => {
+      const checker = over(deps(true), { ...mode('managed'), rowSecurity: async () => { throw new Error('connection refused') } })
+      await expect(visibleChange(alice, insert('n1'), checker)).rejects.toBeInstanceOf(VisibilityCheckFailed)
+    })
+  })
+
+  describe('a project whose mode cannot be read', () => {
+    it('reports its table changes as not delivered, once for the run, and keeps the stream', async () => {
+      const sent: RealtimeChange[] = []
+      const deliver = createVisibleEventQueue(alice, (change) => sent.push(change), over(deps(true), mode('unknown')))
+      deliver(insert('n1'))
+      deliver(insert('n2'))
+      await settle()
+      expect(sent).toEqual([expect.objectContaining({ type: 'error', code: CHANGES_NOT_DELIVERED, table: 'notes' })])
+      expect(await realtimeRefusal(alice, over(deps(true), mode('unknown')))).toBeNull()
+    })
+
+    it("lets frames that are not a table's through: broadcast and presence", async () => {
+      for (const m of ['unknown', 'customer', 'managed'] as RealtimeSecurityMode[]) {
+        expect(await visibleChange(alice, broadcast, over(deps(false), { ...mode(m), ...rls('unforced') }))).toBe(broadcast)
+      }
+    })
+
+    it('goes on with the last answer for a minute, then reports the changes', async () => {
+      let answer: RealtimeSecurityMode = 'managed'
+      const checker = over(deps(true), { securityMode: async () => answer })
+      const now = jest.spyOn(Date, 'now')
+      try {
+        now.mockReturnValue(1_000_000)
+        expect(await visibleChange(alice, insert('n1'), checker)).toMatchObject({ data: { id: 'n1' } })
+        answer = 'unknown'
+        now.mockReturnValue(1_000_000 + 30_000)
+        expect(await visibleChange(alice, insert('n2'), checker)).toMatchObject({ data: { id: 'n2' } })
+        now.mockReturnValue(1_000_000 + 61_000)
+        await expect(visibleChange(alice, insert('n3'), checker)).rejects.toBeInstanceOf(VisibilityCheckFailed)
+      } finally {
+        now.mockRestore()
+      }
+    })
+  })
+
+  it('asks for the mode once at a time and once in a while, not for every change', async () => {
+    const asked = jest.fn(async (): Promise<RealtimeSecurityMode> => {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      return 'managed'
+    })
+    const checker = over(deps(true), { securityMode: asked })
+    await Promise.all(Array.from({ length: 5 }, (_, i) => visibleChange(alice, insert(`c${i}`), checker)))
+    for (let i = 0; i < 5; i++) await visibleChange(alice, insert(`s${i}`), checker)
+    expect(asked).toHaveBeenCalledTimes(1)
+  })
+
+  it('leaves a project whose security Backenly manages, with forced tables, as it was', async () => {
+    const checker = over(deps(true), { ...mode('managed'), ...rls('forced') })
+    expect(await realtimeRefusal(alice, checker)).toBeNull()
+    expect(await visibleChange(alice, insert('n1'), checker)).toMatchObject({ data: { id: 'n1' } })
+    // A checker built without either, as tests build them: managed and forced.
+    expect(await realtimeRefusal(alice, checkerOver(deps(true)))).toBeNull()
+  })
+
+  it('is asked by the live checks every stream shares', () => {
+    expect(liveDeps.securityMode).toBe(securityModeOrUnknown)
+    expect(typeof liveDeps.rowSecurity).toBe('function')
   })
 })
