@@ -64,11 +64,20 @@ interface Upload {
 let uploads: Upload[] = []
 /** What the upload route answers next. */
 let uploadAnswer: { status: number; body: unknown } = { status: 200, body: {} }
+/** Every POST /broadcast, as sent. */
+let broadcasts: Array<{ channel: string; payload: any }> = []
+/** What the broadcast route answers next. */
+let broadcastAnswer: { status: number; body: unknown } = { status: 200, body: { success: true } }
 
 const fetchMock = jest.fn(async (input: string | URL, init?: RequestInit) => {
   const path = new URL(String(input)).pathname
   if (path === `/api/v1/${PROJECT_ID}/realtime/ticket`) {
     return { ok: true, status: 200, json: async () => ({ ticket: `ticket-${FakeEventSource.opened.length + 1}` }) }
+  }
+  if (path === `/api/v1/${PROJECT_ID}/broadcast`) {
+    broadcasts.push(JSON.parse(String(init!.body)))
+    const { status, body } = broadcastAnswer
+    return { ok: status >= 200 && status < 300, status, json: async () => body }
   }
   if (path === `/api/v1/${PROJECT_ID}/storage/upload`) {
     const form = init!.body as FormData
@@ -107,6 +116,8 @@ let warn: jest.SpyInstance
 beforeEach(() => {
   FakeEventSource.opened = []
   uploads = []
+  broadcasts = []
+  broadcastAnswer = { status: 200, body: { success: true } }
   fetchMock.mockClear()
   warn = jest.spyOn(console, 'warn').mockImplementation(() => {})
 })
@@ -243,10 +254,8 @@ describe("the stream's own frames", () => {
     await jest.advanceTimersByTimeAsync(60_000)
     await settle()
 
-    expect(statuses).toEqual([
-      ['SUBSCRIBED', undefined],
-      ['CHANNEL_ERROR', 'This project is paused.'],
-    ])
+    // Refused before it connected: never SUBSCRIBED.
+    expect(statuses).toEqual([['CHANNEL_ERROR', 'This project is paused.']])
     expect(FakeEventSource.opened).toHaveLength(1)
   })
 
@@ -256,12 +265,234 @@ describe("the stream's own frames", () => {
       { event: '*', table: 'rooms' },
     ])
 
+    stream.send({ type: 'connected', projectId: PROJECT_ID, channel: `workspace_${PROJECT_ID}_changes` })
     stream.send({ type: 'error', message: 'Failed to connect to realtime stream' })
 
     expect(statuses).toEqual([
       ['SUBSCRIBED', undefined],
       ['CHANNEL_ERROR', 'Failed to connect to realtime stream'],
     ])
+  })
+})
+
+// supabase-js reports SUBSCRIBED once the server has accepted the channel, and
+// CHANNEL_ERROR for a listener it cannot serve. The shim reported SUBSCRIBED at
+// once, whatever the channel asked for, ignored a postgres_changes `filter`,
+// and dropped broadcast and presence listeners without a word (production audit
+// 2026-12-05, S10).
+describe('subscribe() status', () => {
+  it('is SUBSCRIBED once the stream has connected, not before', async () => {
+    const { statuses, stream } = await listen([{ event: '*', table: 'messages' }])
+    expect(statuses).toEqual([])
+
+    stream.send({ type: 'connected', projectId: PROJECT_ID, channel: `workspace_${PROJECT_ID}_changes` })
+    expect(statuses).toEqual([['SUBSCRIBED', undefined]])
+  })
+
+  it('is SUBSCRIBED for a second channel on a stream that is already connected', async () => {
+    const supabase = client()
+    const statuses: string[] = []
+    const first = supabase
+      .channel('first')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'messages' }, () => {})
+      .subscribe((status) => statuses.push(`first:${status}`))
+    channels.push({ supabase, channel: first })
+    await settle()
+    latestStream().send({ type: 'connected', projectId: PROJECT_ID, channel: `workspace_${PROJECT_ID}_changes` })
+
+    const second = supabase
+      .channel('second')
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages' }, () => {})
+      .subscribe((status) => statuses.push(`second:${status}`))
+    channels.push({ supabase, channel: second })
+    await settle()
+
+    expect(statuses).toEqual(['first:SUBSCRIBED', 'second:SUBSCRIBED'])
+    expect(FakeEventSource.opened).toHaveLength(1)
+  })
+
+  it('is CHANNEL_ERROR where no stream can be opened, as on a server', async () => {
+    const savedWindow = (globalThis as any).window
+    delete (globalThis as any).window
+    try {
+      const supabase = client()
+      const statuses: Array<[string, string | undefined]> = []
+      const channel = supabase
+        .channel('room')
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'messages' }, () => {})
+        .subscribe((status, err) => statuses.push([status, err?.message]))
+      channels.push({ supabase, channel })
+      await settle()
+
+      expect(statuses).toEqual([['CHANNEL_ERROR', expect.stringContaining('browser')]])
+      expect(FakeEventSource.opened).toHaveLength(0)
+    } finally {
+      ;(globalThis as any).window = savedWindow
+    }
+  })
+})
+
+describe('postgres_changes filters', () => {
+  /** One listener with a filter; the changes it was handed. */
+  async function filtered(filter: string, table = 'messages') {
+    const supabase = client()
+    const received: Payload[] = []
+    const statuses: Array<[string, string | undefined]> = []
+    const channel = supabase
+      .channel('room')
+      .on('postgres_changes', { event: '*', schema: 'public', table, filter }, (payload: Payload) => received.push(payload))
+      .subscribe((status, err) => statuses.push([status, err?.message]))
+    channels.push({ supabase, channel })
+    await settle()
+    return { received, statuses, stream: latestStream() }
+  }
+
+  it('hands over only the rows the filter matches: room_id=eq.5', async () => {
+    const { received, stream } = await filtered('room_id=eq.5')
+
+    stream.send({ type: 'insert', table: 'messages', data: { id: 'm1', room_id: 5 }, old: null })
+    stream.send({ type: 'insert', table: 'messages', data: { id: 'm2', room_id: 7 }, old: null })
+    stream.send({ type: 'update', table: 'messages', data: { id: 'm3', room_id: 5 }, old: { id: 'm3' } })
+
+    expect(received.map((p) => p.new.id)).toEqual(['m1', 'm3'])
+  })
+
+  it('compares numbers as numbers and reads in() lists with quoted values', async () => {
+    const qty = await filtered('qty=gt.9', 'orders')
+    qty.stream.send({ type: 'insert', table: 'orders', data: { id: 'o1', qty: 10 }, old: null })
+    qty.stream.send({ type: 'insert', table: 'orders', data: { id: 'o2', qty: 9 }, old: null })
+    expect(qty.received.map((p) => p.new.id)).toEqual(['o1'])
+
+    const status = await filtered('status=in.(open,"on hold")', 'orders')
+    status.stream.send({ type: 'insert', table: 'orders', data: { id: 'o3', status: 'on hold' }, old: null })
+    status.stream.send({ type: 'insert', table: 'orders', data: { id: 'o4', status: 'closed' }, old: null })
+    status.stream.send({ type: 'insert', table: 'orders', data: { id: 'o5', status: 'open' }, old: null })
+    expect(status.received.map((p) => p.new.id)).toEqual(['o3', 'o5'])
+  })
+
+  it('reads is, not. and several conditions joined by commas', async () => {
+    const { received, stream } = await filtered('deleted_at=is.null,status=not.eq.done', 'tasks')
+
+    stream.send({ type: 'insert', table: 'tasks', data: { id: 't1', deleted_at: null, status: 'open' }, old: null })
+    stream.send({ type: 'insert', table: 'tasks', data: { id: 't2', deleted_at: '2026-12-01T00:00:00Z', status: 'open' }, old: null })
+    stream.send({ type: 'insert', table: 'tasks', data: { id: 't3', deleted_at: null, status: 'done' }, old: null })
+
+    expect(received.map((p) => p.new.id)).toEqual(['t1'])
+  })
+
+  it('does not hand over a change whose row lacks the filtered column, as a delete carrying only its key', async () => {
+    const byRoom = await filtered('room_id=eq.5')
+    byRoom.stream.send({ type: 'delete', table: 'messages', data: { id: 'm1' }, old: null })
+    expect(byRoom.received).toEqual([])
+
+    const byId = await filtered('id=eq.m1')
+    byId.stream.send({ type: 'delete', table: 'messages', data: { id: 'm1' }, old: null })
+    expect(byId.received).toEqual([{ eventType: 'DELETE', new: {}, old: { id: 'm1' }, table: 'messages', schema: 'public' }])
+  })
+
+  it('refuses a filter it cannot apply with CHANNEL_ERROR, and opens no stream', async () => {
+    const { statuses } = await filtered('body=match.^hi')
+
+    expect(statuses).toEqual([['CHANNEL_ERROR', expect.stringContaining('match')]])
+    expect(FakeEventSource.opened).toHaveLength(0)
+  })
+
+  it('without a table, hands over every table\'s changes', async () => {
+    const supabase = client()
+    const received: Payload[] = []
+    const channel = supabase
+      .channel('room')
+      .on('postgres_changes', { event: 'INSERT', schema: 'public' }, (payload: Payload) => received.push(payload))
+      .subscribe()
+    channels.push({ supabase, channel })
+    await settle()
+    const stream = latestStream()
+
+    stream.send({ type: 'insert', table: 'messages', data: { id: 'm1' }, old: null })
+    stream.send({ type: 'insert', table: 'rooms', data: { id: 'r1' }, old: null })
+
+    expect(received.map((p) => p.table)).toEqual(['messages', 'rooms'])
+  })
+})
+
+describe('broadcast', () => {
+  async function listening(name: string, event: string, config?: Record<string, unknown>) {
+    const supabase = client()
+    const received: any[] = []
+    const statuses: Array<[string, string | undefined]> = []
+    const channel = (supabase as any)
+      .channel(name, config ? { config } : undefined)
+      .on('broadcast', { event }, (message: any) => received.push(message))
+      .subscribe((status: string, err?: Error) => statuses.push([status, err?.message]))
+    channels.push({ supabase, channel })
+    await settle()
+    return { channel, received, statuses, stream: latestStream() }
+  }
+
+  it("hands a listener the channel's messages for its event, as supabase-js does", async () => {
+    const { received, stream } = await listening('room', 'cursor')
+    stream.send({ type: 'connected', projectId: PROJECT_ID, channel: `workspace_${PROJECT_ID}_changes` })
+
+    stream.send({ type: 'broadcast', channel: 'room', payload: { event: 'cursor', payload: { x: 1 }, sender: 'someone-else' }, timestamp: 1 })
+    stream.send({ type: 'broadcast', channel: 'room', payload: { event: 'typing', payload: { who: 'a' }, sender: 'someone-else' }, timestamp: 2 })
+    stream.send({ type: 'broadcast', channel: 'lobby', payload: { event: 'cursor', payload: { x: 9 }, sender: 'someone-else' }, timestamp: 3 })
+
+    expect(received).toEqual([{ type: 'broadcast', event: 'cursor', payload: { x: 1 } }])
+  })
+
+  it('send() posts the message to the channel and resolves ok; another client receives it, the sender does not', async () => {
+    const sender = await listening('room', '*')
+    const out = await sender.channel.send({ type: 'broadcast', event: 'cursor', payload: { x: 2 } })
+
+    expect(out).toBe('ok')
+    expect(broadcasts).toEqual([{ channel: 'room', payload: { event: 'cursor', payload: { x: 2 }, sender: expect.any(String) } }])
+
+    // The message comes back on every stream, the sender's included.
+    const echo = { type: 'broadcast', channel: 'room', payload: broadcasts[0].payload, timestamp: 4 }
+    sender.stream.send(echo)
+    expect(sender.received).toEqual([])
+
+    const other = await listening('room', '*')
+    other.stream.send(echo)
+    expect(other.received).toEqual([{ type: 'broadcast', event: 'cursor', payload: { x: 2 } }])
+  })
+
+  it('hands the sender its own messages when the channel asks for them', async () => {
+    const { channel, received, stream } = await listening('room', 'cursor', { broadcast: { self: true } })
+    await channel.send({ type: 'broadcast', event: 'cursor', payload: { x: 3 } })
+    stream.send({ type: 'broadcast', channel: 'room', payload: broadcasts[0].payload, timestamp: 5 })
+
+    expect(received).toEqual([{ type: 'broadcast', event: 'cursor', payload: { x: 3 } }])
+  })
+
+  it('send() resolves error when the server refuses it', async () => {
+    broadcastAnswer = { status: 413, body: { error: 'payload too large (max ~6 KB)' } }
+    const { channel } = await listening('room', 'cursor')
+
+    expect(await channel.send({ type: 'broadcast', event: 'cursor', payload: { blob: 'x' } })).toBe('error')
+  })
+
+  it('refuses a channel name Backenly broadcast cannot carry, with CHANNEL_ERROR that names the rule', async () => {
+    const { statuses } = await listening('room:42', 'cursor')
+
+    expect(statuses).toEqual([['CHANNEL_ERROR', expect.stringContaining('letters, digits')]])
+    expect(FakeEventSource.opened).toHaveLength(0)
+  })
+})
+
+describe('presence', () => {
+  it('is CHANNEL_ERROR pointing to backend.presence, and opens no stream', async () => {
+    const supabase = client()
+    const statuses: Array<[string, string | undefined]> = []
+    const channel = (supabase as any)
+      .channel('room')
+      .on('presence', { event: 'sync' }, () => {})
+      .subscribe((status: string, err?: Error) => statuses.push([status, err?.message]))
+    channels.push({ supabase, channel })
+    await settle()
+
+    expect(statuses).toEqual([['CHANNEL_ERROR', expect.stringContaining('backend.presence')]])
+    expect(FakeEventSource.opened).toHaveLength(0)
   })
 })
 
