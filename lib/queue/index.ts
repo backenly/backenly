@@ -326,10 +326,30 @@ export async function detectAndTimeoutStuckJobs(): Promise<number> {
 
   const stuck = await prisma.backgroundJob.findMany({
     where: { status: 'running', timeoutAt: { lte: now } },
-    select: { id: true },
+    select: { id: true, type: true },
   })
 
-  for (const { id } of stuck) {
+  for (const { id, type } of stuck) {
+    // A build lock's record is bookkeeping for the lock (lib/ai/build-runtime/
+    // build-lock.ts), not a job: nothing ran under it here that could fail or
+    // be terminated. Its holder moves the deadline on every minute while it
+    // holds the lock, so a record past it is one whose holder stopped without
+    // releasing (a deploy or crash mid-build), and the lock ended with that
+    // holder's session. It is closed quietly. Failing it like a job emailed the
+    // owner that a "build_lock job" had permanently failed and been terminated.
+    if (type === 'build_lock') {
+      await prisma.backgroundJob.updateMany({
+        where: { id, status: 'running', timeoutAt: { lte: now } },
+        data: {
+          status: 'completed',
+          completedAt: now,
+          timeoutAt: null,
+          result: { closedBy: 'stuck-job sweep', reason: 'the holder stopped without releasing the lock' },
+        },
+      })
+      continue
+    }
+
     await failJob(id, 'Job execution timed out — exceeded maximum allowed duration')
 
     const job = await prisma.backgroundJob.findUnique({ where: { id } })
@@ -342,11 +362,12 @@ export async function detectAndTimeoutStuckJobs(): Promise<number> {
     }
   }
 
-  if (stuck.length > 0) {
-    console.log(`[Queue] Timed out ${stuck.length} stuck job(s)`)
-  }
+  const lockRecords = stuck.filter((j) => j.type === 'build_lock').length
+  const timedOut = stuck.length - lockRecords
+  if (timedOut > 0) console.log(`[Queue] Timed out ${timedOut} stuck job(s)`)
+  if (lockRecords > 0) console.log(`[Queue] Closed ${lockRecords} build lock record(s) whose holder stopped`)
 
-  return stuck.length
+  return timedOut
 }
 
 // ─── Purge queue ──────────────────────────────────────────────────────────────
