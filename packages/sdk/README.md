@@ -16,7 +16,7 @@ const backend = createClient({
   apiKey: process.env.BACKENLY_CLIENT_KEY!,
 })
 
-const { data } = await backend.from('posts').select().eq('published', true).order('created_at', { ascending: false })
+const { data } = await backend.from('posts').select().eq('published', true).order('createdAt', { ascending: false })
 ```
 
 `apiKey` is a client (publishable) key: Settings → API keys → New key → Client
