@@ -21,6 +21,7 @@
  *   4. Looks up user email and sends templated email (if emailEnabled).
  */
 
+import { randomUUID } from 'crypto'
 import nodemailer, { type Transporter } from 'nodemailer'
 import { prisma } from '@/lib/db/prisma'
 import { buildNotificationEmail } from './email-templates'
@@ -469,8 +470,15 @@ export async function notifyApprovalRequested(
 }
 
 /**
- * Check if we should send a credits_low notification.
- * Avoids re-notifying if we already sent one in the same month.
+ * Send the credits_low notice once per person per month, when usage reaches
+ * 80% of the limit.
+ *
+ * "Once" is recorded in usage_alerts, the ledger the other usage thresholds
+ * use (lib/usage/alerts.ts): an INSERT that only one caller can win, whatever
+ * the person's channels. It used to be "an in-app credits_low notice exists
+ * this month", and with in-app notices turned off for this type there never
+ * was one, so every AI turn past 80% sent another email; deleting the in-app
+ * notice did the same. Keyed by the person it goes to, as before: one a month.
  */
 export async function checkAndNotifyCreditsLow(
   userId: string,
@@ -480,18 +488,23 @@ export async function checkAndNotifyCreditsLow(
 ): Promise<void> {
   if (!limit || used < limit * 0.8) return
 
-  const alreadyNotified = await prisma.platformNotification.findFirst({
-    where: {
-      userId,
-      type: 'credits_low',
-      createdAt: {
-        gte: new Date(new Date().getFullYear(), new Date().getMonth(), 1),
-      },
-    },
+  const first = await prisma.$queryRaw<Array<{ level: string }>>`
+    INSERT INTO "usage_alerts" ("id", "billingAccountId", "period", "axis", "level", "observed", "limit", "createdAt")
+    VALUES (${randomUUID()}, ${userId}, ${month}, ${CREDITS_LOW_AXIS}, '80',
+            ${BigInt(Math.round(used))}, ${BigInt(Math.round(limit))}, (now() AT TIME ZONE 'UTC'))
+    ON CONFLICT ("billingAccountId", "period", "axis", "level") DO NOTHING
+    RETURNING "level"`
+  if (first.length === 0) return
+
+  // Sent before the ledger kept this: the in-app notice is the record of it.
+  const sentEarlier = await prisma.platformNotification.findFirst({
+    where: { userId, type: 'credits_low', metadata: { path: ['month'], equals: month } },
     select: { id: true },
   })
-
-  if (alreadyNotified) return
+  if (sentEarlier) return
 
   await notifyCreditsLow(userId, used, limit, month)
 }
+
+/** The usage_alerts axis that records a month's credits_low notice. */
+export const CREDITS_LOW_AXIS = 'ai_credits_low'

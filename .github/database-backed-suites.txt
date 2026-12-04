@@ -2824,3 +2824,8 @@ tests/integration/rpc-endpoint.spec.ts
 # project's storage_objects following upload, delete, restore and removal,
 # reconciled, lockable by a function. Needs a real Postgres.
 tests/integration/storage-objects.spec.ts
+# "AI credits running low" goes out once a month and "your agent is waiting for
+# your approval" once per burst of parked calls, whether or not the owner keeps
+# in-app notices on for them, and deleting the in-app notice re-arms nothing.
+# Needs a real Postgres for the preferences, approvals, ledger and notices.
+tests/integration/notices-without-the-inbox.spec.ts
