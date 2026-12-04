@@ -44,7 +44,7 @@ import { applyPermissionPolicy, forceAdminOnlyTables } from '@/lib/services/work
 import { GET as queryRoute } from '@/app/api/v1/[projectId]/database/query/route'
 import { mintKey } from '@/lib/auth/key-prefix'
 import { hashApiKey } from '@/server/lib/end-user-identity'
-import { visibleChange, type RealtimeSubscriber } from '@/lib/realtime/visibility'
+import { createVisibilityChecker, liveDeps, visibleChange, type RealtimeSubscriber } from '@/lib/realtime/visibility'
 import { jwtClaimFunctionSql, serviceRoleClause } from '@/lib/postgrest/rls-translation'
 
 let ownerId = ''
@@ -106,12 +106,23 @@ describe('admin_only tables installed before the fix', () => {
     expect(found).toEqual([{ schema, tables: ['ledger'], forced: false }])
   })
 
-  it('are forced, after which an end user receives none of their changes', async () => {
+  it('are forced, after which their own policy keeps their changes from an end user', async () => {
     await prisma.$executeRawUnsafe(`INSERT INTO "${schema}"."ledger" (id, amount) VALUES ($1::uuid, 1)`, secret)
-    expect(await visibleChange(as(alice), ledger())).not.toBeNull()
+    // Unforced, the check could not apply the policy as the owner, so realtime
+    // sends an end user nothing from the table at all (lib/realtime/visibility.ts).
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      expect(await visibleChange(as(alice), ledger(), createVisibilityChecker(liveDeps))).toBeNull()
+      expect(warn.mock.calls.some(([m]) => String(m).includes('not forced'))).toBe(true)
+    } finally {
+      warn.mockRestore()
+    }
 
     expect(await forceAdminOnlyTables(projectId, { apply: true })).toEqual([{ schema, tables: ['ledger'], forced: true }])
-    expect(await visibleChange(as(alice), ledger())).toBeNull()
+    // Forced, the check runs, and the table's own policy refuses the row (a
+    // checker of its own: the shared one keeps a table's state for a minute).
+    expect(await visibleChange(as(alice), ledger(), createVisibilityChecker(liveDeps))).toBeNull()
+    expect(await visibleChange(as(null, true), ledger(), createVisibilityChecker(liveDeps))).not.toBeNull()
     expect(await forceAdminOnlyTables(projectId, { apply: false })).toEqual([])
   })
 })
