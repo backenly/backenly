@@ -313,7 +313,7 @@ function outcomeOf(r: Row, recovery: Row | null, recoveryActor: ChangeActor | nu
 }
 
 /** For a recovery record, `target` is the change it restored. */
-function availabilityFor(r: Row, windowDays: number, target: Row | null): Availability {
+function availabilityFor(r: Row, windowDays: number | null, target: Row | null): Availability {
   return availabilityOf(
     {
       kind: r.kind,
@@ -333,7 +333,7 @@ function availabilityFor(r: Row, windowDays: number, target: Row | null): Availa
   )
 }
 
-async function summarize(projectId: string, rows: Row[], windowDays: number): Promise<ChangeSummary[]> {
+async function summarize(projectId: string, rows: Row[], windowDays: number | null): Promise<ChangeSummary[]> {
   // The latest recovery of each change, for how it ended and for "Reapply".
   const recoveryIds = rows.map((r) => r.recoveredById).filter((x): x is string => !!x)
   const recoveries = recoveryIds.length
@@ -391,7 +391,7 @@ export async function listChanges(
   projectId: string,
   /** `resource`: only the changes that touched it ('database', or a lib/changes/resources id). */
   opts: { limit?: number; beforeSeq?: number; resource?: string } = {},
-): Promise<{ changes: ChangeSummary[]; windowDays: number; nextBeforeSeq: number | null }> {
+): Promise<{ changes: ChangeSummary[]; windowDays: number | null; nextBeforeSeq: number | null }> {
   const limit = Math.min(Math.max(opts.limit ?? 30, 1), 100)
   const rows = await prisma.backendChange.findMany({
     // Snapshot restores are in the history too: the biggest change of all. So
