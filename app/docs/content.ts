@@ -403,6 +403,9 @@ await backend.auth.signIn({ email, password })
       label: 'From your app',
       language: 'js',
       code: `const unsubscribe = backend.realtime.subscribe('messages', (event) => {
+  // The stream's own events reach this callback too.
+  if (event.type === 'connected') return
+  if (event.type === 'error') return showOffline(event.message)
   // event.type is 'insert', 'update' or 'delete'
   render(event)
 })`,
@@ -758,6 +761,7 @@ export function isFromBackenly(rawBody, signatureHeader, secret) {
     },
     notes: [
       'Delivery is at least once. `X-Webhook-Delivery` stays the same when a retry re-sends an event, so use it to discard duplicates.',
+      'On Backenly Cloud, webhooks are part of the Pro plan: on Free you can’t add, edit, test or turn on an endpoint, or send a delivery again. You can still see, turn off and delete the endpoints a project already has, and they keep receiving events. A self-hosted install has no plan limit.',
       'Send test makes a real signed request and shows what your receiver answered.',
       'The `users` table has no row events. Use `auth.user.created` for sign-ups; its payload never includes the password hash.',
       'Webhooks tell your own services about changes. To call a provider such as Stripe or Resend from your backend, use [Integrations](/docs/integrations).',
