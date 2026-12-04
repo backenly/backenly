@@ -155,8 +155,14 @@ function unionOf(projectId: string, f: Filters): { sql: string; values: unknown[
   // rows, so API counts every request, as Monitoring does. No end-user auth
   // event is recorded anywhere else: Log's auth rows are platform sign-ins,
   // with no project.
+  //
+  // The project's own traffic only: Backenly writes its own calls into the
+  // same table (the dashboard assistant's questions as POST /api/ai/chat, by
+  // its rate limiter until it stopped), and runtime paths never start with
+  // /api/, so those rows are left out here as every Monitoring reader leaves
+  // them out (lib/services/metrics.ts RUNTIME_PATH_FILTER).
   const authView = f.type === 'auth'
-  const reqConds: string[] = [`"projectId" = $1`, `"branchId" IS NULL`]
+  const reqConds: string[] = [`"projectId" = $1`, `"branchId" IS NULL`, `"path" NOT LIKE '/api/%'`]
   if (authView) reqConds.push(`"path" LIKE '/auth/%'`)
   else if (f.type && f.type !== 'all' && f.type !== 'api') reqConds.push('FALSE')
   if (f.severity && f.severity !== 'all') {

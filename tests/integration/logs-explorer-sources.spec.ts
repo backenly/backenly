@@ -12,6 +12,8 @@
  *     function, database or system events. Functions read the function runs
  *     (ai_function_logs), Auth the requests to the end-user auth API, and
  *     Database and System are no longer offered.
+ *   - Each question to the dashboard assistant showed as API traffic
+ *     ("POST /api/ai/chat -> 200"), which Monitoring and Overview leave out.
  */
 
 // The console's routes read the session through next/headers, which only a
@@ -95,6 +97,8 @@ beforeAll(async () => {
   await request('/auth/signup', 200, 4, 'POST')
   await request('/auth/signin', 401, 3, 'POST')
   await request('/db/orders', 500, 2, 'POST')
+  // Backenly's own call, as the assistant's rate limiter recorded each question.
+  await request('/api/ai/chat', 200, 1, 'POST')
 
   // A row-update function that ran once and failed once.
   const fn = await prisma.aiFunction.create({
@@ -183,5 +187,15 @@ describe('the sources', () => {
 
   it('offers only sources that have rows to show', () => {
     expect(LOG_SOURCES.map((s) => s.value)).toEqual(['all', 'api', 'auth', 'function'])
+  })
+})
+
+describe('Backenly’s own calls', () => {
+  it('are not the project’s API traffic', async () => {
+    const all = await logs()
+    expect(all.logs.some((l) => (l.endpoint ?? '').startsWith('/api/'))).toBe(false)
+    const api = await logs({ type: 'api' })
+    expect(api.pagination.total).toBe(4)
+    expect(api.stats).toMatchObject({ error: 1, warning: 1, info: 2 })
   })
 })
