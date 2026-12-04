@@ -49,7 +49,7 @@ import { CHECK_ACCOUNT_SQL, isCheckAccountAddress } from '@/lib/services/check-a
 import { canAcceptNewEndUser } from '@/lib/quota/kernel'
 import { emitEndUserCreated } from '@/lib/services/end-user-auth-events'
 import { isDeliverableAddress } from '@/lib/email/address'
-import { ensureEmailVerifiedColumn, type AuthFlowResult } from '@/lib/services/end-user-auth-flows'
+import { addEmailVerifiedColumn, type AuthFlowResult } from '@/lib/services/end-user-auth-flows'
 import type { AuthEnvironment } from '@/lib/branches/auth-environment'
 import { postgresWords, sqlStateOf } from '@/lib/db/existing-rows'
 
@@ -313,7 +313,7 @@ export async function adminCreateUser(ctx: AdminContext, raw: unknown): Promise<
     }
 
     if (verified !== undefined && !schema.columns.has('email_verified')) {
-      await ensureEmailVerifiedColumn(ctx.projectId, ctx.env.schemaName)
+      await addEmailVerifiedColumn(ctx.projectId, ctx.env.schemaName)
       schema = await introspectAuthUsersTable(ctx.projectId, ctx.env.schemaName)
     }
     if (meta !== undefined) schema = await ensureMetadataColumn(ctx, schema)
@@ -457,7 +457,7 @@ export async function adminUpdateUser(ctx: AdminContext, userId: unknown, raw: u
       (input.name !== undefined && !schema.hasName)
     if (missing) schema = await ensureAuthUsersTable(ctx.projectId, { email: null }, ctx.env.schemaName)
     if (verified !== undefined && !schema.columns.has('email_verified')) {
-      await ensureEmailVerifiedColumn(ctx.projectId, ctx.env.schemaName)
+      await addEmailVerifiedColumn(ctx.projectId, ctx.env.schemaName)
       schema = await introspectAuthUsersTable(ctx.projectId, ctx.env.schemaName)
     }
     if (meta !== undefined) schema = await ensureMetadataColumn(ctx, schema)

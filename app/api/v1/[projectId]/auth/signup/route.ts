@@ -19,7 +19,7 @@ import crypto from 'crypto'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
 import { emitEndUserCreated } from '@/lib/services/end-user-auth-events'
 import { getAuthEmailContext } from '@/lib/services/end-user-auth-email'
-import { ensureEmailVerifiedColumn, requestEmailVerification } from '@/lib/services/end-user-auth-flows'
+import { addEmailVerifiedColumn, requestEmailVerification } from '@/lib/services/end-user-auth-flows'
 import { resolveJwtSecret } from '@/lib/services/jwtSecretManager'
 import { startSessionFor } from '@/lib/auth/end-user-session'
 import { SIGNUP_CLOSED_CODE, SIGNUP_CLOSED_MESSAGE, signUpsAllowed } from '@/lib/services/end-user-signup-policy'
@@ -167,14 +167,16 @@ async function signUp(request: NextRequest, projectId: string, env: AuthEnvironm
 
     // Email verification is the project's choice (ProjectAuthConfig, off by
     // default). A project that never turned it on is left exactly as it was: no
-    // column added, no email sent. One that did gets the column BEFORE this
-    // insert, because ensureEmailVerifiedColumn grandfathers rows that exist
-    // when it first adds the column, and this new account must not be one.
-    // Never on a preview branch: the emailed link carries no key, so it could
-    // not say which branch it belongs to (SKIPPED_ON_BRANCH_SIGNUP).
+    // column added, no email sent. One that did has the column from the switch
+    // that turned it on; a project that turned it on before the switch added
+    // it gets it here, BEFORE this insert, as a governed change, because
+    // adding it grandfathers rows that exist at that moment and this new
+    // account must not be one. Never on a preview branch: the emailed link
+    // carries no key, so it could not say which branch it belongs to
+    // (SKIPPED_ON_BRANCH_SIGNUP).
     const requireVerification =
       !isInternalTest && !env.branch && (await getAuthEmailContext(projectId)).requireEmailVerification
-    if (requireVerification) await ensureEmailVerifiedColumn(projectId, schemaName)
+    if (requireVerification) await addEmailVerifiedColumn(projectId, schemaName)
 
     const hashedPassword = await hashPassword(password)
     const displayName = name || email.split('@')[0]
@@ -190,6 +192,11 @@ async function signUp(request: NextRequest, projectId: string, env: AuthEnvironm
       username: email.split('@')[0],
       password: hashedPassword,
       password_hash: hashedPassword,
+      // Where the table records verification: verified unless the project
+      // requires it, as Supabase records an address confirmed at sign-up while
+      // confirmation is off. Written false, a sign-up while verification was
+      // off was locked out the day the project turned it on.
+      email_verified: !requireVerification,
     })
 
     // INSERT under service-role so RLS policies (own_rows, public_read, etc.)

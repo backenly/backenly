@@ -20,7 +20,7 @@ import {
   forgotEndUserPassword,
   resetEndUserPassword,
   requestEmailVerification,
-  ensureEmailVerifiedColumn,
+  addEmailVerifiedColumn,
   verifyEndUserEmail,
   requestMagicLink,
   verifyMagicLink,
@@ -272,13 +272,14 @@ async function handleSignUp(req: Request, res: Response) {
     }
 
     // Email verification is the project's choice, exactly as on the Next
-    // signup route: off by default, and the column goes in BEFORE the insert
-    // when it is on (see ensureEmailVerifiedColumn on grandfathering). Never on
-    // a preview branch: the emailed link carries no key, so it could not say
-    // which branch it belongs to (SKIPPED_ON_BRANCH_SIGNUP).
+    // signup route: off by default, and where it is on and the column is still
+    // missing, the column goes in BEFORE the insert as a governed change (see
+    // addEmailVerifiedColumn). Never on a preview branch: the emailed link
+    // carries no key, so it could not say which branch it belongs to
+    // (SKIPPED_ON_BRANCH_SIGNUP).
     const requireVerification =
       !isInternalTest && !env.branch && (await getAuthEmailContext(projectId)).requireEmailVerification
-    if (requireVerification) await ensureEmailVerifiedColumn(projectId, schemaName)
+    if (requireVerification) await addEmailVerifiedColumn(projectId, schemaName)
 
     const hashedPassword = await hashPassword(password)
     const displayName = name || email.split('@')[0]
@@ -292,6 +293,8 @@ async function handleSignUp(req: Request, res: Response) {
       username: email.split('@')[0],
       password: hashedPassword,
       password_hash: hashedPassword,
+      // Verified unless the project requires it, as on the Next route.
+      email_verified: !requireVerification,
     })
 
     // Service-role INSERT — see comment on `existing` SELECT above.

@@ -62,7 +62,6 @@ import { getAuthEmailContext, sendEndUserEmailCode } from '@/lib/services/end-us
 import {
   afterAnswering,
   endUserExists,
-  ensureEmailVerifiedColumn,
   type AuthFlowResult,
 } from '@/lib/services/end-user-auth-flows'
 import { buildUserInsert, ensureAuthUsersTable, stampLastLogin } from '@/lib/services/end-user-auth-table'
@@ -444,7 +443,9 @@ async function signInByEmail(
 ): Promise<CodeFlowResult> {
   const { env } = ctx
   const usersSchema = await ensureAuthUsersTable(projectId, { email }, env.schemaName)
-  await ensureEmailVerifiedColumn(projectId, env.schemaName)
+  // Recorded only where the table records verification; without the column
+  // every account already counts as verified, and none is added here.
+  const tracksVerification = usersSchema.columns.has('email_verified')
   const cols = ['id', 'email']
   if (usersSchema.hasName) cols.push('name')
   if (usersSchema.hasRole) cols.push('role')
@@ -478,7 +479,7 @@ async function signInByEmail(
     if (!env.branch) {
       void emitEndUserCreated(projectId, { id: users[0]?.id, email, name: users[0]?.name ?? null, created_at: users[0]?.created_at })
     }
-  } else {
+  } else if (tracksVerification) {
     // Typing the emailed code proves the inbox, as clicking a link does.
     await executeWithUserContext(projectId, '', true, `UPDATE "${env.schemaName}"."users" SET "email_verified" = TRUE WHERE email = $1`, [
       email,

@@ -2824,3 +2824,7 @@ tests/integration/rpc-endpoint.spec.ts
 # project's storage_objects following upload, delete, restore and removal,
 # reconciled, lockable by a function. Needs a real Postgres.
 tests/integration/storage-objects.spec.ts
+# The email_verified column added only by the governed switch (and the admin
+# users API), never by resend, a link or a sign-up while verification is off.
+# Needs a real Postgres.
+tests/integration/email-verified-column-follows-the-setting.spec.ts
