@@ -2226,6 +2226,8 @@ async function installOrgMembersPolicy(
   // the self-reference.
   if (tableName === 'organization_members') {
     await execStatements(projectId, `
+      ALTER TABLE "${schemaName}"."${tableName}" FORCE ROW LEVEL SECURITY;
+
       CREATE POLICY backenly_org_members_select ON "${schemaName}"."${tableName}"
         FOR SELECT
         USING (
@@ -2252,6 +2254,8 @@ async function installOrgMembersPolicy(
   const orgColumn = planned ?? ((await detectOrgIdColumn(projectId, tableName, schemaName)) || 'organization_id')
 
   await execStatements(projectId, `
+    ALTER TABLE "${schemaName}"."${tableName}" FORCE ROW LEVEL SECURITY;
+
     CREATE POLICY backenly_org_members_select ON "${schemaName}"."${tableName}"
       FOR SELECT
       USING (
@@ -2671,6 +2675,14 @@ async function withdrawPreRuleInvitations(projectId: string, schema: string): Pr
  * Service-role keys bypass everything.
  *
  * The role is set per-request via set_config('app.user_role', ..., true) in executeWithUserContext.
+ *
+ * FORCE ROW LEVEL SECURITY, as every other template: Backenly's own code reads
+ * workspace tables as the app role, which owns them, with the end user's
+ * identity in the session (realtime's per-change check, the v1 table routes,
+ * functions' ctx.db), and PostgreSQL exempts a table's owner from rules that
+ * are not forced. The same holds for role_based, moderator_access and
+ * org_members below; tables given them before they forced it are brought in
+ * line by forceTemplateTables.
  */
 async function installAdminReadAllPolicy(
   projectId: string,
@@ -2680,6 +2692,8 @@ async function installAdminReadAllPolicy(
   schemaName: string
 ) {
   await execStatements(projectId, `
+    ALTER TABLE "${schemaName}"."${tableName}" FORCE ROW LEVEL SECURITY;
+
     CREATE POLICY backenly_admin_read_all_select ON "${schemaName}"."${tableName}"
       FOR SELECT
       USING (
@@ -2727,6 +2741,8 @@ async function installRoleBasedPolicy(
   schemaName: string
 ) {
   await execStatements(projectId, `
+    ALTER TABLE "${schemaName}"."${tableName}" FORCE ROW LEVEL SECURITY;
+
     CREATE POLICY backenly_role_based_select ON "${schemaName}"."${tableName}"
       FOR SELECT
       USING (
@@ -2776,6 +2792,8 @@ async function installModeratorAccessPolicy(
   schemaName: string
 ) {
   await execStatements(projectId, `
+    ALTER TABLE "${schemaName}"."${tableName}" FORCE ROW LEVEL SECURITY;
+
     CREATE POLICY backenly_moderator_access_select ON "${schemaName}"."${tableName}"
       FOR SELECT
       USING (
@@ -2871,10 +2889,21 @@ const namesForTitle = (tables: string[]) =>
   tables.length <= 3 ? tables.join(', ') : `${tables.slice(0, 3).join(', ')} and ${tables.length - 3} more`
 
 /**
- * Tables in `schemaName` whose rule is admin_only and whose owner is not held
- * to it (installed before admin_only forced row-level security).
+ * The policies of the templates that did not force row-level security until
+ * they were fixed: admin_only, then admin_read_all, role_based,
+ * moderator_access and org_members. Every other template forced it from the
+ * start, and the teams rules force it themselves.
  */
-export async function unforcedAdminOnlyTables(projectId: string, schemaName: string): Promise<string[]> {
+const ONCE_UNFORCED_TEMPLATE_POLICY = '^backenly_(admin_only|(admin_read_all|role_based|moderator_access|org_members)_(select|insert|update|delete))$'
+
+/**
+ * Tables in `schemaName` that carry one of those templates' rules with
+ * row-level security on but not forced (given the rule before its template
+ * forced it), so their owner, and Backenly's own reads as the owner, are not
+ * held to it. Backenly's own tables (`users`, and every `_`-prefixed one)
+ * keep the rules Backenly gives them and are never listed.
+ */
+export async function unforcedTemplateTables(projectId: string, schemaName: string): Promise<string[]> {
   const db = await workspaceRawClient(projectId)
   const rows = await db.$queryRawUnsafe<Array<{ table: string }>>(
     `SELECT DISTINCT c.relname AS "table"
@@ -2882,20 +2911,26 @@ export async function unforcedAdminOnlyTables(projectId: string, schemaName: str
        JOIN pg_namespace n ON n.nspname = p.schemaname
        JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = p.tablename
       WHERE p.schemaname = $1
-        AND p.policyname = 'backenly_admin_only'
+        AND p.policyname ~ $2
+        AND c.relkind IN ('r', 'p')
+        AND c.relrowsecurity
         AND NOT c.relforcerowsecurity
+        AND c.relname <> 'users'
+        AND left(c.relname, 1) <> '_'
       ORDER BY 1`,
     schemaName,
+    ONCE_UNFORCED_TEMPLATE_POLICY,
   )
   return rows.map((r) => r.table)
 }
 
 /**
- * Hold every admin_only table of a project to its rule: production as one
- * governed change attributed to Backenly, and each active preview branch.
- * `apply: false` only reports. Used by scripts/force-admin-only-tables.ts.
+ * Hold every such table of a project to its rule: production as one governed
+ * change attributed to Backenly, and each active preview branch. `apply:
+ * false` only reports. Run by the scheduler on its own (forceTemplateTablesEverywhere)
+ * and by scripts/force-admin-only-tables.ts.
  */
-export async function forceAdminOnlyTables(
+export async function forceTemplateTables(
   projectId: string,
   opts: { apply: boolean },
 ): Promise<Array<{ schema: string; tables: string[]; forced: boolean }>> {
@@ -2906,7 +2941,7 @@ export async function forceAdminOnlyTables(
   const branches = await prisma.workspaceBranch.findMany({ where: { projectId, status: 'active' }, select: { schemaName: true } })
   const out: Array<{ schema: string; tables: string[]; forced: boolean }> = []
   for (const schema of [main, ...branches.map((b) => b.schemaName)]) {
-    const tables = await unforcedAdminOnlyTables(projectId, schema)
+    const tables = await unforcedTemplateTables(projectId, schema)
     if (tables.length === 0) continue
     if (!opts.apply) {
       out.push({ schema, tables, forced: false })
@@ -2919,7 +2954,7 @@ export async function forceAdminOnlyTables(
       const { withGovernedChange } = await import('@/lib/changes/ledger')
       const { withChangeAttribution } = await import('@/lib/changes/attribution')
       await withChangeAttribution({ source: 'system' }, () =>
-        withGovernedChange({ projectId, title: `Enforced the service-role-only rule on ${namesForTitle(tables)}` }, force),
+        withGovernedChange({ projectId, title: `Held ${namesForTitle(tables)} to ${tables.length === 1 ? 'its' : 'their'} row-level security rules` }, force),
       )
     } else {
       await force()
@@ -2927,6 +2962,43 @@ export async function forceAdminOnlyTables(
     out.push({ schema, tables, forced: true })
   }
   return out
+}
+
+/** The name it had while it forced admin_only tables only (__tests__/database/admin-only-is-forced.test.ts). */
+export const forceAdminOnlyTables = forceTemplateTables
+
+/**
+ * forceTemplateTables for every project this process can reach, from the
+ * scheduler (instrumentation.ts): once soon after it starts, so a release that
+ * holds the owner-run paths to forced row-level security (the v1 table routes,
+ * realtime, functions' ctx.db) finds these tables forced within minutes, then
+ * hourly. Projects asked to be deleted are left alone; a project that fails is
+ * counted and tried again on the next pass.
+ */
+export async function forceTemplateTablesEverywhere(): Promise<{ projects: number; tables: number; failed: number }> {
+  const projects = await prisma.project.findMany({ where: { deletedAt: null }, select: { id: true } })
+  if (projects.length === 0) return { projects: 0, tables: 0, failed: 0 }
+  const { partitionReachable } = await import('@/lib/data-plane/regional')
+  const { reachable, unreachable } = await partitionReachable(projects)
+  if (unreachable.length > 0) {
+    console.warn(`[RLS] template tables pass: ${unreachable.length} project(s) are in a region this process cannot reach; left for the next pass`)
+  }
+  let tables = 0
+  const failed: string[] = []
+  for (const { id } of reachable) {
+    try {
+      for (const f of await forceTemplateTables(id, { apply: true })) {
+        tables += f.tables.length
+        console.log(`[RLS] forced row-level security on ${f.tables.join(', ')} in ${f.schema} (${id}), so their rules hold for the owner`)
+      }
+    } catch (err) {
+      failed.push(`${id} (${err instanceof Error ? err.message.slice(0, 120) : 'Error'})`)
+    }
+  }
+  if (failed.length > 0) {
+    console.warn(`[RLS] template tables pass: ${failed.length} project(s) not checked: ${failed.slice(0, 10).join(', ')}`)
+  }
+  return { projects: reachable.length, tables, failed: failed.length }
 }
 
 /**

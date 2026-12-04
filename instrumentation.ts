@@ -931,6 +931,24 @@ export async function register() {
         )
       })
 
+      // ── Row-level security: every template's rule holds for the owner too ──
+      // Backenly's own reads of a project's tables run as their owner (realtime's
+      // per-change check, the v1 table routes, functions' ctx.db), which only
+      // FORCE ROW LEVEL SECURITY holds to a table's rules. Every template forces
+      // it now; tables given admin_only, admin_read_all, role_based,
+      // moderator_access or org_members before theirs did are forced here, each
+      // project's as one governed change (lib/services/workspace-rls.ts): once
+      // within five minutes of the scheduler starting, then hourly at :50.
+      let templateTablesPassRan = false
+      cron.platform('*/5 * * * *', async () => {
+        if (templateTablesPassRan && new Date().getUTCMinutes() !== 50) return
+        templateTablesPassRan = true
+        const { forceTemplateTablesEverywhere } = await import('./lib/services/workspace-rls')
+        await forceTemplateTablesEverywhere().catch((err: any) =>
+          console.error('[RLS] template tables pass error:', err?.message)
+        )
+      })
+
       // ── Usage: monthly close + marker pruning — daily 00:05 UTC ────────────
       // Closes the previous UTC month. The first run of a month does the work;
       // every later run is a no-op (insert-only close), which also covers a day
