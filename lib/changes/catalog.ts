@@ -162,8 +162,9 @@ export const MARKED_PLATFORM_TABLES = [{ name: 'storage_objects', marker: 'backe
 
 export const PLATFORM_OBJECTS = {
   // End users' sessions and the helpers that read them (lib/auth/end-user-sessions.ts,
-  // ensureSessionsTable and ensureSessionHelpers) are made on a schema's first
-  // sign-in, outside any change, and kept by that code; so is the per-user time
+  // ensureSessionsTable and ensureSessionHelpers) are made outside any change and
+  // kept by that code: the helpers from the schema's creation (and by the grants
+  // sync and an hourly pass), the table on its first sign-in; so is the per-user time
   // a sign-out everywhere ended their tokens from before sessions (revokeUserSessions),
   // and emailed sign-in codes (lib/services/end-user-email-codes.ts), on a schema's
   // first request.
