@@ -6,6 +6,8 @@ export interface Project {
   description?: string | null
   userId: string
   projectStatus?: 'PRIVATE' | 'DEPLOYING' | 'LIVE' | 'FAILED'
+  /** Why the last publish failed; null once a publish succeeds. */
+  deploymentError?: string | null
   deployedAt?: Date | string | null
   environment: 'development' | 'staging' | 'production'
   apiUrlDev?: string | null
