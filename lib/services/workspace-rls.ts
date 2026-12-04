@@ -2952,12 +2952,15 @@ export interface TemplateTablesResult {
   busy?: string[]
 }
 
+/** A name read from the catalog, as a quoted identifier: a developer's table may hold any character. */
+const quotedName = (name: string) => `"${name.replace(/"/g, '""')}"`
+
 /** Whether the table's lock can be had now: the FORCE takes the strongest lock, and a busy table is never waited on. */
 async function lockableNow(projectId: string, schema: string, table: string): Promise<boolean> {
   const { withWorkspaceTransaction } = await import('./workspace-pool')
   try {
     await withWorkspaceTransaction(projectId, async (client) => {
-      await client.query(`LOCK TABLE "${schema}"."${table}" IN ACCESS EXCLUSIVE MODE NOWAIT`)
+      await client.query(`LOCK TABLE ${quotedName(schema)}.${quotedName(table)} IN ACCESS EXCLUSIVE MODE NOWAIT`)
     })
     return true
   } catch (err) {
@@ -3012,7 +3015,7 @@ export async function forceTemplateTables(projectId: string, opts: { apply: bool
       for (const t of tables) {
         await withWorkspaceTransaction(projectId, async (client) => {
           await client.query(`SET LOCAL lock_timeout = '2s'`)
-          await client.query(`ALTER TABLE "${schema}"."${t}" FORCE ROW LEVEL SECURITY`)
+          await client.query(`ALTER TABLE ${quotedName(schema)}.${quotedName(t)} FORCE ROW LEVEL SECURITY`)
         })
       }
     }
