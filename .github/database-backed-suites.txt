@@ -2824,3 +2824,9 @@ tests/integration/rpc-endpoint.spec.ts
 # project's storage_objects following upload, delete, restore and removal,
 # reconciled, lockable by a function. Needs a real Postgres.
 tests/integration/storage-objects.spec.ts
+# The buckets a video or asset table brings do what they are for: thumbnails
+# public_read, videos and source-assets private, all three taking uploads
+# only from the app's server, the video buckets taking video files; a bucket
+# of the same name that already exists is left as it was. Real provisioned
+# project, real executor; needs a real Postgres.
+tests/integration/media-buckets-follow-their-purpose.spec.ts

@@ -4809,18 +4809,25 @@ async function executeCreateTable(
       /^(videos?|assets?|media_files?|uploads?)$/.test(tableName))
 
     if (isVideoDomainTable) {
-      const VIDEO_BUCKETS = [
-        { name: 'videos', isPublic: false, reason: 'Auto-created for video output storage' },
-        { name: 'thumbnails', isPublic: true, reason: 'Auto-created for public thumbnail previews' },
-        { name: 'source-assets', isPublic: false, reason: 'Auto-created for private source asset uploads' },
-      ]
-      for (const bkt of VIDEO_BUCKETS) {
+      // Each with the access, uploads, types and size its purpose needs
+      // (lib/storage/media-buckets.ts). One that exists is left as it is.
+      const { MEDIA_BUCKETS } = await import('@/lib/storage/media-buckets')
+      for (const bkt of MEDIA_BUCKETS) {
         try {
           const existing = await prisma.storageBucket.findFirst({ where: { projectId, name: bkt.name } })
           if (!existing) {
             // history: GOVERNED_ACTIONS (CREATE_TABLE)
             await prisma.storageBucket.create({
-              data: { name: bkt.name, projectId, isPublic: bkt.isPublic },
+              data: {
+                name: bkt.name,
+                projectId,
+                isPublic: bkt.isPublic,
+                accessPolicy: bkt.accessPolicy,
+                uploadPolicy: bkt.uploadPolicy,
+                allowedExtensions: [...bkt.allowedExtensions],
+                allowedMimeTypes: [...bkt.allowedMimeTypes],
+                maxFileSizeBytes: bkt.maxFileSizeBytes,
+              },
             })
             console.log(`🪣 [AI Executor] Auto-created storage bucket "${bkt.name}" for video domain table "${tableName}"`)
           }
