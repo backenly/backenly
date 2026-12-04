@@ -47,6 +47,11 @@ done
 echo "  → function-roles.sql"
 db_admin_sql_file "$DIR/sql/function-roles.sql"
 
+# The role a project's own SQL functions run as (apply_migration CREATE
+# FUNCTION). After ddl-sync for backenly_app_role(); no event triggers.
+echo "  → sql-functions.sql"
+db_admin_sql_file "$DIR/sql/sql-functions.sql"
+
 echo
 echo "Verifying:"
 
@@ -66,7 +71,14 @@ for fn in \
   backenly_fn_role_name \
   backenly_fn_role_sync \
   backenly_fn_role_drop \
-  backenly_fn_role_retire
+  backenly_fn_role_retire \
+  backenly_sql_functions_version \
+  backenly_sqlfn_role_ensure \
+  backenly_sqlfn_role_sync \
+  backenly_sqlfn_adopt \
+  backenly_sqlfn_adopt_all \
+  backenly_sqlfn_set_execute \
+  backenly_sqlfn_role_drop
 do
   if [ "$(db_admin_psql -tAqc "SELECT count(*) FROM pg_proc WHERE proname = '$fn'" | tr -d '[:space:]')" = "0" ]; then
     echo "  MISSING function: $fn"

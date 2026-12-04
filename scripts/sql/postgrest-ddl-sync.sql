@@ -247,6 +247,13 @@ BEGIN
       -- Re-assert the exclusion: the blanket grant above covers `users` too if
       -- the project just created it.
       PERFORM public.backenly_pgrst_revoke_internal(sch);
+      -- The role a project's SQL functions run as gets the new table as
+      -- `authenticated` does, and never `users` or a `_` table
+      -- (scripts/sql/sql-functions.sql). Asked only once that helper exists,
+      -- for the reason prepare_schema gives above.
+      IF to_regprocedure('public.backenly_sqlfn_role_sync(text)') IS NOT NULL THEN
+        PERFORM public.backenly_sqlfn_role_sync(sch);
+      END IF;
     END IF;
 
     -- Soft-delete parity has to be re-applied on ALTER as well as CREATE: a

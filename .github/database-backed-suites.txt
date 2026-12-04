@@ -2824,3 +2824,11 @@ tests/integration/rpc-endpoint.spec.ts
 # project's storage_objects following upload, delete, restore and removal,
 # reconciled, lockable by a function. Needs a real Postgres.
 tests/integration/storage-objects.spec.ts
+# The role a project's own SQL functions run as (scripts/sql/sql-functions.sql),
+# in a database made for the suite with the installer's own files and the DDL
+# event trigger: NOLOGIN, a member of no role, its own project's schemas and
+# branch schemas only, never users or a `_` table, no CREATE; functions handed
+# to it only when written as Backenly runs them; EXECUTE to the REST roles by
+# name; the app keeps one random name per project and drops it with the
+# project's logins. Needs a real Postgres for roles, grants and event triggers.
+tests/integration/sql-function-role.spec.ts

@@ -40,7 +40,19 @@ type Tx = Prisma.TransactionClient
 export function projectLoginNames(projectId: string, credentialRoles: string[], schemas: string[]): string[] {
   const { ro, rw } = directAccessRoleNames(projectId)
   const fnRoles = [workspaceSchemaName(projectId), ...schemas].map((schema) => functionRoleName(schema))
-  return [...new Set([...credentialRoles, ro, rw, ...fnRoles])].filter((name) => /^bkn_(ro|rw|fn)_[0-9a-f]{12}$/.test(name))
+  return [...new Set([...credentialRoles, ro, rw, ...fnRoles])].filter(
+    (name) => /^bkn_(ro|rw|fn)_[0-9a-f]{12}$/.test(name) || isSqlFunctionRole(name),
+  )
+}
+
+/**
+ * The role a project's own SQL functions run as (scripts/sql/sql-functions.sql).
+ * Its name is random and kept on the project row, so a deletion reads it there.
+ * It cannot log in, so there is nothing to retire: it is dropped, with
+ * everything it owns, when its project's logins are.
+ */
+export function isSqlFunctionRole(name: string): boolean {
+  return /^bkn_sqlfn_[0-9a-f]{16}$/.test(name)
 }
 
 /**
@@ -69,9 +81,10 @@ export function projectLoginNames(projectId: string, credentialRoles: string[], 
 export async function dropLogins(tx: Tx, candidates: string[]): Promise<string[]> {
   if (candidates.length === 0) return []
 
-  const [helpers] = await tx.$queryRaw<{ direct: boolean; fn: boolean }[]>`
+  const [helpers] = await tx.$queryRaw<{ direct: boolean; fn: boolean; sqlfn: boolean }[]>`
     SELECT to_regprocedure('public.backenly_direct_drop_role(text)') IS NOT NULL AS direct,
-           to_regprocedure('public.backenly_fn_role_drop(text)') IS NOT NULL AS fn`
+           to_regprocedure('public.backenly_fn_role_drop(text)') IS NOT NULL AS fn,
+           to_regprocedure('public.backenly_sqlfn_role_drop(text)') IS NOT NULL AS sqlfn`
 
   const retired: string[] = []
   for (const role of candidates) {
@@ -86,6 +99,9 @@ export async function dropLogins(tx: Tx, candidates: string[]): Promise<string[]
       if (!gone) retired.push(role)
     } else if (helpers?.fn && /^bkn_fn_/.test(role)) {
       const [{ gone }] = await tx.$queryRaw<{ gone: boolean }[]>`SELECT public.backenly_fn_role_drop(${role}) AS gone`
+      if (!gone) retired.push(role)
+    } else if (helpers?.sqlfn && isSqlFunctionRole(role)) {
+      const [{ gone }] = await tx.$queryRaw<{ gone: boolean }[]>`SELECT public.backenly_sqlfn_role_drop(${role}) AS gone`
       if (!gone) retired.push(role)
     } else {
       // The schemas are already dropped in this transaction, so the role's
@@ -177,7 +193,7 @@ async function retireMeans(tx: Tx): Promise<{ direct: boolean; fn: boolean; supe
  */
 export async function loginsRetirable(tx: Tx, candidates: string[]): Promise<boolean> {
   const existing: string[] = []
-  for (const role of candidates) if (await loginExists(tx, role)) existing.push(role)
+  for (const role of candidates) if (!isSqlFunctionRole(role) && (await loginExists(tx, role))) existing.push(role)
   if (existing.length === 0) return true
   const means = await retireMeans(tx)
   if (means.superuser) return true
@@ -199,7 +215,8 @@ export async function retireLogins(tx: Tx, candidates: string[]): Promise<string
   const means = await retireMeans(tx)
   const retired: string[] = []
   for (const role of candidates) {
-    if (!(await loginExists(tx, role))) continue
+    // A function role cannot log in; it is dropped with its project's logins.
+    if (isSqlFunctionRole(role) || !(await loginExists(tx, role))) continue
     // Each helper validates its argument against its own role shape.
     if (means.direct && /^bkn_(ro|rw)_/.test(role)) {
       await tx.$queryRaw`SELECT public.backenly_direct_retire_role(${role}) AS retired`
