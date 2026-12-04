@@ -96,11 +96,15 @@ app.use(cors({
   // that is `Prefer: return=representation`. It died here.
   //
   // `Range` / `Range-Unit` are PostgREST's pagination pair, needed for the same
-  // reason.
+  // reason. `apikey` and `X-Client-Info` are what supabase-js sends on every
+  // request: /api/v2 reads `apikey` as the key (server/routes/v2.ts), and a
+  // preflight that did not allow it kept supabase-js out of every browser.
   allowedHeaders: [
     'Content-Type',
     'Authorization',
     'x-api-key',
+    'apikey',
+    'X-Client-Info',
     'X-User-Token',
     'Prefer',
     'Range',
