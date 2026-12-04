@@ -151,6 +151,49 @@ describe('the finding', () => {
   })
 })
 
+describe('monthly active users', () => {
+  // Each end user is counted once a month, on their first activity of the
+  // month, so the 1st carries everyone who comes back every month.
+  async function mau(userId: string, projectId: string, iso: string, users: number) {
+    await prisma.usageDaily.create({
+      data: { billingAccountId: userId, projectId, axis: 'mau', day: d(iso), source: 'auth', quantity: BigInt(users) },
+    })
+  }
+  /** November: 4,000 users back on the 1st, then 30 newcomers a day. */
+  async function steadyNovember(userId: string, projectId: string) {
+    await mau(userId, projectId, '2026-11-01', 4_000)
+    for (let day = 2; day <= 30; day++) await mau(userId, projectId, `2026-11-${String(day).padStart(2, '0')}`, 30)
+  }
+
+  it('does not call the 1st a spike when it carries the users who come back every month', async () => {
+    const p = await project()
+    await steadyNovember(p.userId, p.projectId)
+    await mau(p.userId, p.projectId, '2026-12-01', 4_100)
+
+    await evaluateUsageAnomalies(d('2026-12-01'))
+
+    expect(await findings(p.projectId)).toEqual([])
+  })
+
+  it('names a month that runs far past the last one, on the day it does', async () => {
+    const p = await project()
+    await steadyNovember(p.userId, p.projectId) // 4,870 in November
+    await mau(p.userId, p.projectId, '2026-12-01', 4_000)
+    await mau(p.userId, p.projectId, '2026-12-02', 21_000)
+
+    await evaluateUsageAnomalies(d('2026-12-01'))
+    expect(await findings(p.projectId)).toEqual([])
+
+    await evaluateUsageAnomalies(d('2026-12-02'))
+    const [f] = await findings(p.projectId)
+    expect(f.type).toBe('usage_anomaly_mau')
+    expect((f.details as any).title).toBe("monthly active users 5.1x last month's by 2026-12-02")
+    expect((f.details as any).description).toContain(
+      'This project has 25,000 monthly active users this month through 2026-12-02, against 4,870 in all of last month.',
+    )
+  })
+})
+
 describe('the finding type is registered like every other', () => {
   it('normalizes per axis, is notify-only, and has a manual hint', () => {
     expect(normalizeFindingType('usage_anomaly_egress_bytes', null)?.base).toBe('usage_anomaly')
