@@ -2824,3 +2824,9 @@ tests/integration/rpc-endpoint.spec.ts
 # project's storage_objects following upload, delete, restore and removal,
 # reconciled, lockable by a function. Needs a real Postgres.
 tests/integration/storage-objects.spec.ts
+# Access rules on a protected production are planned against the table by
+# PostgreSQL before a person is asked: a missing column, the one-word string
+# shorthand and a non-boolean predicate are refused in PostgreSQL's words and
+# nothing is parked; a rule it accepts is parked as before. Needs a real
+# Postgres for the table and the planner.
+tests/integration/rules-checked-against-the-table.spec.ts
