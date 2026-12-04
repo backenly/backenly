@@ -93,7 +93,7 @@ export function plansFor(published: boolean): Plan[] {
         { text: `${PRO_INCLUDED.fileGib} GB file storage`, note: then('file_bytes') },
         { text: '3,000 AI credits a month' },
         { text: `${PRO_INCLUDED.fnRuns / 1_000_000}M function runs a month`, note: then('fn_runs') },
-        { text: 'Event triggers, outbound webhooks and custom domains' },
+        { text: 'Event triggers and outbound webhooks' },
         { text: '5 team seats with project-level access' },
         { text: 'Restore points kept for 30 days' },
         { text: '30 days of logs and email support' },
@@ -199,7 +199,6 @@ export function comparisonGroups(published: boolean): MatrixGroup[] {
         { label: 'Function runs', cells: ['10,000 per month', metered('fn_runs'), 'Custom'] },
         { label: 'Event triggers', cells: [false, 'Unlimited', 'Unlimited'] },
         { label: 'Outbound webhooks', cells: [false, true, true] },
-        { label: 'Custom domains', cells: [false, true, true] },
       ],
     },
     {
