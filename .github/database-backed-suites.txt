@@ -2824,3 +2824,9 @@ tests/integration/rpc-endpoint.spec.ts
 # project's storage_objects following upload, delete, restore and removal,
 # reconciled, lockable by a function. Needs a real Postgres.
 tests/integration/storage-objects.spec.ts
+# A link's expiresAt says when the link stops working: null from
+# /storage/sign for a public file, the link's own end for a file flagged
+# public in a bucket made private, 10 seconds for a CDN link asked for 10,
+# and a presigned S3 link's end no later than the credentials that signed it.
+# Needs a real Postgres for the file rows.
+tests/integration/storage-link-expiry.spec.ts

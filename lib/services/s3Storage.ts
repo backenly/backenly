@@ -40,8 +40,20 @@ import { getS3Client, getS3Config, s3ConfigurationProblem, checkS3Configuration,
 import { projectRegion } from '@/lib/data-plane/regional'
 import { StorageUnavailableError } from '@/lib/storage/errors'
 import { projectRestriction } from '@/lib/usage/restrictions'
-import { signCdnUrl, signedCdnConfig } from '@/lib/storage/cdn'
+import { signCdnLink, signedCdnConfig } from '@/lib/storage/cdn'
 import { fileIdsNamed, forgetFileNames, keepFileNames, storedFileName, withFileName, withFileNames } from '@/lib/storage/file-names'
+
+/** When the credentials an S3 client signs with expire; null for credentials that do not. */
+async function credentialsExpiry(client: S3Client): Promise<Date | null> {
+  try {
+    const provider = (client.config as { credentials?: unknown }).credentials
+    if (typeof provider !== 'function') return null
+    const identity = (await provider()) as { expiration?: unknown } | undefined
+    return identity?.expiration instanceof Date ? identity.expiration : null
+  } catch {
+    return null
+  }
+}
 
 /** Bucket writes are governed changes (lib/changes/ledger.ts); one made inside another change joins it. */
 const governed = async <T>(projectId: string, title: string, fn: () => Promise<T>) => (await import('@/lib/changes/ledger')).governedChange(projectId, title, fn)
@@ -732,6 +744,16 @@ export class S3StorageService implements StorageService {
   }
 
   async getFileUrl(fileId: string, projectId: string, expiresIn?: number): Promise<string> {
+    return (await this.getFileLink(fileId, projectId, expiresIn)).url
+  }
+
+  /**
+   * A link to the file and when it stops working, decided by the code that
+   * makes it: null for a link that does not expire (a public file's address),
+   * otherwise the moment its signature ends. Answers that worked the time out
+   * on their own disagreed with the links (production audit, 2026-12-05, S13).
+   */
+  async getFileLink(fileId: string, projectId: string, expiresIn?: number): Promise<{ url: string; expiresAt: Date | null }> {
     if (!projectId) {
       throw new Error('Project ID is required for tenant isolation')
     }
@@ -770,14 +792,14 @@ export class S3StorageService implements StorageService {
       // is the app route, which mints a fresh signed URL on every request.
       const cdnBase = !at.local || signedCdnConfig() ? null : this.publicCdnBase()
       if (cdnBase) {
-        return `${cdnBase}/${file.path}`
+        return { url: `${cdnBase}/${file.path}`, expiresAt: null }
       }
       // No real CDN → serve through the app's stable public download route
       // (auth-free for public files, never expires — same shape the local
       // driver uses, so public URLs are identical across drivers).
       const appUrl = (process.env.NEXT_PUBLIC_APP_URL || '').replace(/\/$/, '')
       if (appUrl) {
-        return `${appUrl}/api/storage/files/${fileId}/download`
+        return { url: `${appUrl}/api/storage/files/${fileId}/download`, expiresAt: null }
       }
       // Last resort (no app URL configured): fall through to a presigned URL.
     }
@@ -788,14 +810,14 @@ export class S3StorageService implements StorageService {
     // everyone except the project's members (lib/usage/restrictions.ts).
     const appUrlForRestriction = (process.env.NEXT_PUBLIC_APP_URL || '').replace(/\/$/, '')
     if (appUrlForRestriction && (await projectRestriction(projectId, 'egress_bytes')).restricted) {
-      return `${appUrlForRestriction}/api/storage/files/${fileId}/download`
+      return { url: `${appUrlForRestriction}/api/storage/files/${fileId}/download`, expiresAt: null }
     }
 
     // Served from the edge when a signed CDN fronts the bucket (lib/storage/cdn.ts):
     // the same short-lived grant, without the bucket's egress price.
     const cdn = at.local ? signedCdnConfig() : null
     if (cdn) {
-      return signCdnUrl(file.path, generatePresignedUrlExpiry(expiresIn), cdn)
+      return signCdnLink(file.path, generatePresignedUrlExpiry(expiresIn), cdn)
     }
 
     // ============ PRESIGNED URLs ONLY (HARDENED) ============
@@ -808,11 +830,18 @@ export class S3StorageService implements StorageService {
       Key: file.path,
     })
 
+    const signedAt = Date.now()
     const url = await getSignedUrl(at.client, command, {
       expiresIn: safeExpiry,
     })
 
-    return url
+    // A presigned URL stops working when the credentials that signed it
+    // expire, whatever expiry it names. A task role's credentials are
+    // temporary (ECS rotates them every 1 to 6 hours), so a link can end
+    // before its X-Amz-Expires (https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html).
+    const named = signedAt + safeExpiry * 1000
+    const credentialsEnd = await credentialsExpiry(at.client)
+    return { url, expiresAt: new Date(credentialsEnd ? Math.min(named, credentialsEnd.getTime()) : named) }
   }
 
   /**
