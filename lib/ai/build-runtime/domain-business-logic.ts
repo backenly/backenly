@@ -1895,6 +1895,7 @@ export async function GET(req: Request) {
              FROM information_schema.check_constraints cc
              JOIN information_schema.constraint_column_usage ccu
                ON cc.constraint_name = ccu.constraint_name
+              AND cc.constraint_schema = ccu.constraint_schema
             WHERE ccu.table_schema = $1
               AND ccu.table_name   = $2
               AND ccu.column_name  = c.column_name) AS check_clause
