@@ -2824,3 +2824,8 @@ tests/integration/rpc-endpoint.spec.ts
 # project's storage_objects following upload, delete, restore and removal,
 # reconciled, lockable by a function. Needs a real Postgres.
 tests/integration/storage-objects.spec.ts
+# Two tables whose foreign keys share a name are read as one key each, and a
+# composite key as its column pairs: get_table_schema, the schema map, the
+# generated types, the SDK include and the change snapshot, from pg_constraint.
+# Real provisioned project and catalog.
+tests/integration/foreign-keys-with-the-same-name.spec.ts
