@@ -2348,6 +2348,11 @@ tests/integration/project-limit-before-the-form.spec.ts
 # failed request. Real session rows, checked by the function requireUser uses.
 tests/integration/signed-out-session-answers.spec.ts
 
+# Settings → Profile's "Projects" counts the projects the person can open, by
+# the access rule the Projects page lists with, without deleted ones. Real
+# project rows; the rule is given a team membership for the team case.
+tests/integration/profile-project-count.spec.ts
+
 # POST /api/projects/[id]/credentials/verify runs the checks storing a key
 # runs and stores nothing: a key the provider refuses (and a malformed webhook
 # secret) is said on the key's own step; a VIEWER may not ask. Real sessions,
