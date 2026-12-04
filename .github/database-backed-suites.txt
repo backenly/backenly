@@ -2824,3 +2824,9 @@ tests/integration/rpc-endpoint.spec.ts
 # project's storage_objects following upload, delete, restore and removal,
 # reconciled, lockable by a function. Needs a real Postgres.
 tests/integration/storage-objects.spec.ts
+
+# A failing webhook endpoint tells its owner once per outage: the first delivery
+# that gives up makes the notice, the email and the scan; later ones add
+# nothing; the next successful delivery resolves the notice without an email.
+# Real retry ladder, real receiver and real rows; mail and the scan are counted.
+tests/integration/webhook-failing-notice-once-per-outage.spec.ts

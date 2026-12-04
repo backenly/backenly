@@ -661,7 +661,9 @@ function webhookFailing(n: Note): PlatformMail {
     ]),
     actionsPart({ label: 'Open webhooks', href: projectUrl(n, 'webhooks') }),
   ]
-  const after = 'Check that the endpoint is reachable and answers with a 2xx status. New events are still sent to it.'
+  const after =
+    'Check that the endpoint is reachable and answers with a 2xx status. New events are still sent to it. ' +
+    'You won’t get another email about this endpoint until a delivery to it succeeds.'
   return mail(n, {
     subject: project ? `Webhook deliveries are failing in ${project}` : 'Webhook deliveries are failing',
     preheader: lede(project, target ?? 'its endpoint'),
