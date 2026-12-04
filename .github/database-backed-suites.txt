@@ -2824,3 +2824,8 @@ tests/integration/rpc-endpoint.spec.ts
 # project's storage_objects following upload, delete, restore and removal,
 # reconciled, lockable by a function. Needs a real Postgres.
 tests/integration/storage-objects.spec.ts
+# A new server key gets its plan's rate per minute (1,000 a minute with no
+# plan), a browser key keeps the default that gives it the burst brake, a named
+# rate is kept, and the release step moves only server keys still on 1,000 an
+# hour: real sessions, projects and keys.
+tests/integration/server-key-default-rate.spec.ts

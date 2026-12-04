@@ -155,7 +155,7 @@ export function comparisonGroups(published: boolean): MatrixGroup[] {
       title: 'Database',
       rows: [
         { label: 'Postgres database', hint: 'Shared by every project on your account', cells: ['512 MB', metered('db_bytes'), 'Custom'] },
-        { label: 'API requests', hint: 'No cap and no per-request fee on any plan', cells: ['Unlimited', 'Unlimited', 'Unlimited'] },
+        { label: 'API requests', hint: 'No per-request fee on any plan. Each key has a rate limit, listed in the docs under Settings', cells: ['Unlimited', 'Unlimited', 'Unlimited'] },
         { label: 'Daily backups', cells: ['7 days kept', '7 days kept', '7 days kept'] },
         { label: 'Direct Postgres access and pg_dump export', cells: [true, true, true] },
         // How long a change's restore point is kept follows log retention

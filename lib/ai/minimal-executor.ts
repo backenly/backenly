@@ -7832,6 +7832,12 @@ async function executeCreateKey(params: any, projectId: string): Promise<Executi
     const { key: keyValue } = mintKey({ serviceRole: Boolean(serviceRole), branchId })
     const keyPrefix = keyValue.substring(0, 12)
     const keyHash = crypto.createHash('sha256').update(keyValue).digest('hex')
+    // A service-role key is one caller's: it gets its plan's per-minute rate
+    // (lib/quota/kernel.ts defaultServerKeyRate). A browser key keeps the
+    // schema's default, its per-address burst brake.
+    const keyRate = serviceRole
+      ? await (await import('@/lib/quota/kernel')).defaultServerKeyRate(projectId, project.userId)
+      : {}
         
     // history: GOVERNED_ACTIONS (CREATE_KEY)
     const apiKey = await prisma.apiKey.create({
@@ -7847,6 +7853,7 @@ async function executeCreateKey(params: any, projectId: string): Promise<Executi
         serviceRole,
         branchId,
         role: serviceRole ? 'service' : 'custom',
+        ...keyRate,
         // No silent expiry. Dashboard keys default to never expiring; this
         // tool used to stamp a hidden 365-day expiry that no message, doc or
         // console column mentioned — the runtime then refused the key a year
