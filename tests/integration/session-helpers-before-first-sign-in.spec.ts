@@ -19,7 +19,9 @@
  *     run, installs them where they are missing and leaves present ones alone.
  *  4. The hourly pass installs them in every project with a login, says how
  *     many, and keeps going past one it cannot install in.
- *  5. Several installs at the same moment all succeed.
+ *  5. Several installs at the same moment all succeed, and exactly one of
+ *     them installs: they wait on one lock per schema. An install another
+ *     path started (the claim reader alone) is finished.
  *  6. A creation that fails still drops its new schema: the helpers go in only
  *     once the project exists, because that drop refuses a schema that is not
  *     empty.
@@ -27,9 +29,11 @@
 import { execFileSync } from 'child_process'
 import { randomBytes, randomUUID } from 'crypto'
 import { Client } from 'pg'
+import { PrismaClient } from '@prisma/client'
 import { prisma } from '@/lib/db/prisma'
 import { createProvisionedProject } from '@/lib/projects/provision'
 import { ensureSessionHelpers } from '@/lib/auth/end-user-sessions'
+import { jwtClaimFunctionSql } from '@/lib/postgrest/rls-translation'
 import { ensureSessionHelpersForLogins, syncDirectAccessGrants } from '@/lib/services/direct-access'
 
 const CONN = process.env.TEST_DATABASE_URL || process.env.DATABASE_URL || ''
@@ -215,11 +219,33 @@ describe('the hourly pass over projects with a login', () => {
 })
 
 describe('installing', () => {
-  it('succeeds for every caller when several install at the same moment', async () => {
+  it('succeeds for every caller when several install at the same moment, and exactly one installs', async () => {
     const project = await newProject('race')
+    // Four processes, as far as the database can tell: a client each, with its
+    // own connections, already open, so the installs really overlap.
+    const clients = Array.from({ length: 4 }, () => new PrismaClient({ datasources: { db: { url: CONN } } }))
+    try {
+      await Promise.all(clients.map((c) => c.$queryRawUnsafe('SELECT 1')))
+      for (let round = 0; round < 3; round++) {
+        await dropHelpers(project.schema)
+        const results = await Promise.allSettled(clients.map((c) => ensureSessionHelpers(c, project.schema)))
+        expect(results.map((r) => (r.status === 'rejected' ? String(r.reason) : r.status))).toEqual(['fulfilled', 'fulfilled', 'fulfilled', 'fulfilled'])
+        // Under the schema's lock the others wait, find them there and install nothing.
+        expect(results.filter((r) => r.status === 'fulfilled' && r.value === true)).toHaveLength(1)
+        expect(await helpersIn(project.schema)).toEqual(HELPERS)
+      }
+    } finally {
+      await Promise.all(clients.map((c) => c.$disconnect()))
+    }
+  })
+
+  it('finishes what another path started: the claim reader made elsewhere, the session helpers added', async () => {
+    const project = await newProject('partial')
     await dropHelpers(project.schema)
-    const results = await Promise.allSettled(Array.from({ length: 4 }, () => ensureSessionHelpers(prisma, project.schema)))
-    expect(results.map((r) => r.status)).toEqual(['fulfilled', 'fulfilled', 'fulfilled', 'fulfilled'])
+    // As a row-security change installs it, with its policies and without the lock.
+    await q(jwtClaimFunctionSql(project.schema))
+    expect(await helpersIn(project.schema)).toEqual(['backenly_jwt_claim(text)'])
+    expect(await ensureSessionHelpers(prisma, project.schema)).toBe(true)
     expect(await helpersIn(project.schema)).toEqual(HELPERS)
   })
 })

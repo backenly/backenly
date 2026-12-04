@@ -154,18 +154,30 @@ export async function ensureSessionsTable(db: WorkspaceRawClient, schemaName: st
   ensured.add(schemaName)
 }
 
-/** Which of the claim reader and the session helpers a schema has. */
-async function sessionHelpersIn(db: WorkspaceRawClient, schemaName: string): Promise<{ claim: boolean; helpers: boolean }> {
-  const s = `"${schemaName.replace(/"/g, '""')}"`
-  const [have] = await db.$queryRawUnsafe<Array<{ claim: boolean; helpers: boolean }>>(
-    `SELECT to_regprocedure($1) IS NOT NULL AS claim,
-            (to_regprocedure($2) IS NOT NULL AND to_regprocedure($3) IS NOT NULL AND to_regprocedure($4) IS NOT NULL) AS helpers`,
-    `${s}."${JWT_CLAIM_FN}"(text)`,
-    `${s}."${SESSION_HELPER_FUNCTIONS[0]}"()`,
-    `${s}."${SESSION_HELPER_FUNCTIONS[1]}"()`,
-    `${s}."${SESSION_HELPER_FUNCTIONS[2]}"()`,
+/**
+ * Which of the claim reader and the session helpers a schema has, read from
+ * pg_proc with the statement's own snapshot: backenly_jwt_claim(text), and the
+ * three helpers, which take no arguments.
+ *
+ * Not to_regprocedure, which reads the session's catalog cache: inside a
+ * transaction begun before another session committed the functions, it still
+ * answers "missing", so an installer that waited on the lock below found
+ * nothing there and installed them again.
+ */
+async function sessionHelpersIn(
+  db: Pick<WorkspaceRawClient, '$queryRawUnsafe'>,
+  schemaName: string,
+): Promise<{ claim: boolean; helpers: boolean }> {
+  const [have] = await db.$queryRawUnsafe<Array<{ claim: boolean; helpers: number }>>(
+    `SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+                     WHERE n.nspname = $1 AND p.proname = $2 AND p.proargtypes = '25'::pg_catalog.oidvector) AS claim,
+            (SELECT count(*)::int FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+              WHERE n.nspname = $1 AND p.proname = ANY($3::name[]) AND p.pronargs = 0) AS helpers`,
+    schemaName,
+    JWT_CLAIM_FN,
+    [...SESSION_HELPER_FUNCTIONS],
   )
-  return { claim: have?.claim === true, helpers: have?.helpers === true }
+  return { claim: have?.claim === true, helpers: have?.helpers === SESSION_HELPER_FUNCTIONS.length }
 }
 
 /**
@@ -183,20 +195,43 @@ async function sessionHelpersIn(db: WorkspaceRawClient, schemaName: string): Pro
  * schema changes both do (lib/services/direct-access.ts), and by the hourly
  * pass over every project with a login.
  *
- * Two processes installing at the same moment is fine: CREATE OR REPLACE of
- * one function then fails one of them, which finds them all there and stops.
+ * Installed in one transaction under a lock on the schema. Two installers at
+ * the same moment collided inside CREATE OR REPLACE (the loser failed 23505
+ * when the winner committed) and the loser then found the schema half done;
+ * under the lock the second waits, finds them all there and installs nothing,
+ * so exactly one caller answers true. The statements also commit together, so
+ * a schema never holds some helpers and not the others, and PostgREST is told
+ * to reload once. Another path can still create the claim reader without the
+ * lock (a row-security change installs it with its policies), so a failure is
+ * tried once more under the lock, which then adds only what is still missing.
  */
 export async function ensureSessionHelpers(db: WorkspaceRawClient, schemaName: string): Promise<boolean> {
   const have = await sessionHelpersIn(db, schemaName)
   if (have.claim && have.helpers) return false
   try {
-    if (!have.claim) await db.$executeRawUnsafe(jwtClaimFunctionSql(schemaName))
-    if (!have.helpers) for (const statement of sessionHelperStatements(schemaName)) await db.$executeRawUnsafe(statement)
-  } catch (err) {
-    const now = await sessionHelpersIn(db, schemaName).catch(() => null)
-    if (!(now?.claim && now.helpers)) throw err
+    return await installSessionHelpersLocked(db, schemaName)
+  } catch {
+    return installSessionHelpersLocked(db, schemaName)
   }
-  return true
+}
+
+/** Arbitrary and fixed: the advisory lock namespace for installing one schema's helpers ('shlp'). */
+const SESSION_HELPERS_LOCK_NAMESPACE = 0x73686c70
+
+/** One locked transaction: re-read what is there, then create only what is missing. */
+function installSessionHelpersLocked(db: WorkspaceRawClient, schemaName: string): Promise<boolean> {
+  return db.$transaction(
+    async (tx) => {
+      await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock($1::int4, hashtext($2))`, SESSION_HELPERS_LOCK_NAMESPACE, schemaName)
+      const now = await sessionHelpersIn(tx, schemaName)
+      if (now.claim && now.helpers) return false
+      if (!now.claim) await tx.$executeRawUnsafe(jwtClaimFunctionSql(schemaName))
+      if (!now.helpers) for (const statement of sessionHelperStatements(schemaName)) await tx.$executeRawUnsafe(statement)
+      return true
+    },
+    // Waiting for another installer's lock is part of the work, and short.
+    { maxWait: 10_000, timeout: 30_000 },
+  )
 }
 
 /**
