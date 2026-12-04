@@ -121,9 +121,13 @@ export async function isCustomerManagedForRequest(projectId: string): Promise<bo
 }
 
 const requestModeStates = new Map<string, { mode: SecurityMode; at: number }>()
-const requestModeReads = new Map<string, Promise<SecurityMode | 'unknown'>>()
-/** How long a definite answer stands in for a read that fails. */
-const REQUEST_MODE_FALLBACK_MS = 60_000
+const requestModeReads = new Map<string, Promise<SecurityMode>>()
+/** How long a request waits for the row before answering from what it last read. */
+const REQUEST_MODE_READ_TIMEOUT_MS = 2_000
+/** How long a definite answer stands in for a read that fails or does not answer in time. */
+const REQUEST_MODE_FALLBACK_MS = 10 * 60_000
+/** Bumped by every switch, so a read that began before it is not kept after it. */
+let requestModeGeneration = 0
 
 /**
  * securityModeOrUnknown for a check made on every request (the v1 table routes,
@@ -131,31 +135,52 @@ const REQUEST_MODE_FALLBACK_MS = 60_000
  * seconds, as isCustomerManagedForRequest's is, so the platform database, a
  * round trip away outside the home region, is read once per project in that
  * time rather than on every request, and requests that arrive together share
- * one read. When a read fails, the last definite answer stands for up to a
- * minute after it was read, as realtime's does (lib/realtime/visibility.ts), so
- * a moment the platform database does not answer is not an outage; after that
- * the answer is 'unknown'. A failed read is never kept.
+ * one read.
+ *
+ * A request waits for that read two seconds at most. When it fails or is late,
+ * the last definite answer stands for up to ten minutes after it was read, so
+ * a platform database that does not answer, or a failover, is not an outage of
+ * the project's table routes; after that, and in a process that has never read
+ * it, the answer is 'unknown' (503). Standing in is safe for that long because
+ * the mode changes only by a write to that same database, which cannot happen
+ * while it does not answer, and because a table these routes would leak is
+ * refused by its own row-level security (unforcedTableRefusal) in either mode.
+ * A failed read is never kept, and a read that began before a switch in this
+ * process is not kept after it.
  */
 export async function securityModeForRequest(projectId: string): Promise<SecurityMode | 'unknown'> {
   const hit = requestModeStates.get(projectId)
   if (hit && Date.now() - hit.at < REQUEST_MODE_CACHE_MS) return hit.mode
-  const pending = requestModeReads.get(projectId)
-  if (pending) return pending
-  const read = (async (): Promise<SecurityMode | 'unknown'> => {
-    try {
-      const mode = await getSecurityMode(projectId)
-      if (requestModeStates.size > 5_000) requestModeStates.clear()
-      requestModeStates.set(projectId, { mode, at: Date.now() })
+  let read = requestModeReads.get(projectId)
+  if (!read) {
+    const generation = requestModeGeneration
+    const started = getSecurityMode(projectId).then((mode) => {
+      if (generation === requestModeGeneration) {
+        if (requestModeStates.size > 5_000) requestModeStates.clear()
+        requestModeStates.set(projectId, { mode, at: Date.now() })
+      }
       return mode
-    } catch {
-      const last = requestModeStates.get(projectId)
-      return last && Date.now() - last.at < REQUEST_MODE_FALLBACK_MS ? last.mode : 'unknown'
-    } finally {
-      requestModeReads.delete(projectId)
-    }
-  })()
-  requestModeReads.set(projectId, read)
-  return read
+    })
+    // One read per project at a time, however late it is: it leaves the map when it settles.
+    read = started.finally(() => requestModeReads.delete(projectId))
+    read.catch(() => {})
+    requestModeReads.set(projectId, read)
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      read,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('the security mode read did not answer in time')), REQUEST_MODE_READ_TIMEOUT_MS)
+        timer.unref?.()
+      }),
+    ])
+  } catch {
+    const last = requestModeStates.get(projectId)
+    return last && Date.now() - last.at < REQUEST_MODE_FALLBACK_MS ? last.mode : 'unknown'
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
 }
 
 /**
@@ -363,6 +388,7 @@ export async function setSecurityMode(
     })
 
   // This process answers from the row at once; others within ten seconds.
+  requestModeGeneration += 1
   requestModeCache.delete(projectId)
   requestModeStates.delete(projectId)
   return { mode, changed: true }
@@ -370,6 +396,7 @@ export async function setSecurityMode(
 
 /** Forget the request-path answers, so the next request reads the row: for tests and tools that change the mode directly. */
 export function clearRequestModeCache(): void {
+  requestModeGeneration += 1
   requestModeCache.clear()
   requestModeStates.clear()
 }
