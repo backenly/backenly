@@ -2903,33 +2903,32 @@ const ONCE_UNFORCED_TEMPLATE_POLICY = '^backenly_(admin_only|(admin_read_all|rol
  * held to it. Backenly's own tables (`users`, and every `_`-prefixed one)
  * keep the rules Backenly gives them and are never listed.
  *
- * `readsItself`: one of the table's policies names the table itself, as
- * org_members did on organization_members before its recursion guard (a
- * subquery of the membership table in the membership table's own rule).
- * PostgreSQL expands a forced table's policies for its owner too, so forcing
- * such a table would fail every query on it and on every table whose rule
- * reads it with 42P17 (infinite recursion), the service role's included. It is
- * left as it is, reported, and repaired by applying its rule again, which
- * installs the guarded policy and forces it.
+ * `readsItself`: one of the table's policies reads the table itself in a
+ * subquery, as org_members did on organization_members before its recursion
+ * guard. PostgreSQL expands a forced table's policies for its owner too, so
+ * forcing such a table would fail every query on it and on every table whose
+ * rule reads it with 42P17 (infinite recursion), the service role's included.
+ * It is left as it is, reported, and repaired by applying its rule again, which
+ * installs the guarded policy and forces it. Read from each policy's stored
+ * expression, where a subquery names the relation it reads by OID (`:relid`),
+ * so neither a table's name appearing in a policy nor its case can mislead it.
  */
 async function templateTableStates(projectId: string, schemaName: string): Promise<Array<{ table: string; readsItself: boolean }>> {
   const db = await workspaceRawClient(projectId)
   return db.$queryRawUnsafe<Array<{ table: string; readsItself: boolean }>>(
     `SELECT c.relname AS "table",
-            bool_or(CASE WHEN c.relname ~ '^[a-z_][a-z0-9_]*$'
-                         THEN (coalesce(q.qual, '') || ' ' || coalesce(q.with_check, '')) ~ ('\\m' || c.relname || '\\M')
-                         ELSE true END) AS "readsItself"
+            bool_or((coalesce(p.polqual::text, '') || ' ' || coalesce(p.polwithcheck::text, '')) ~ (':relid ' || c.oid::text || '([^0-9]|$)')) AS "readsItself"
        FROM pg_class c
        JOIN pg_namespace n ON n.oid = c.relnamespace
-       JOIN pg_policies q ON q.schemaname = n.nspname AND q.tablename = c.relname
+       JOIN pg_policy p ON p.polrelid = c.oid
       WHERE n.nspname = $1
         AND c.relkind IN ('r', 'p')
         AND c.relrowsecurity
         AND NOT c.relforcerowsecurity
         AND c.relname <> 'users'
         AND left(c.relname, 1) <> '_'
-      GROUP BY c.relname
-     HAVING bool_or(q.policyname ~ $2)
+      GROUP BY c.relname, c.oid
+     HAVING bool_or(p.polname ~ $2)
       ORDER BY 1`,
     schemaName,
     ONCE_UNFORCED_TEMPLATE_POLICY,
@@ -2978,8 +2977,12 @@ async function lockableNow(projectId: string, schema: string, table: string): Pr
  * scripts/force-admin-only-tables.ts.
  */
 export async function forceTemplateTables(projectId: string, opts: { apply: boolean }): Promise<TemplateTablesResult[]> {
-  // A project whose migrations write its policies keeps them as written.
-  if (await isCustomerManaged(projectId)) return []
+  // A project whose migrations write its policies keeps them as written. One
+  // whose mode cannot be read is not checked, and says so, so a pass counts it
+  // as left for the next one rather than as done.
+  const mode = await securityModeOrUnknown(projectId)
+  if (mode === 'customer') return []
+  if (mode === 'unknown') throw new Error("the project's security setting could not be read; not checked")
   const { resolveWorkspaceSchema } = await import('./workspace-pool')
   const main = await resolveWorkspaceSchema(projectId)
   const branches = await prisma.workspaceBranch.findMany({ where: { projectId, status: 'active' }, select: { schemaName: true } })
@@ -3002,8 +3005,16 @@ export async function forceTemplateTables(projectId: string, opts: { apply: bool
       out.push({ schema, tables: [], forced: false, ...left })
       continue
     }
+    // Each under a lock timeout of its own, in case another session took the lock since lockableNow: the
+    // statement then fails in two seconds rather than holding the table's traffic behind it.
     const force = async () => {
-      for (const t of tables) await executeInWorkspaceSchema(projectId, `ALTER TABLE "${schema}"."${t}" FORCE ROW LEVEL SECURITY;`)
+      const { withWorkspaceTransaction } = await import('./workspace-pool')
+      for (const t of tables) {
+        await withWorkspaceTransaction(projectId, async (client) => {
+          await client.query(`SET LOCAL lock_timeout = '2s'`)
+          await client.query(`ALTER TABLE "${schema}"."${t}" FORCE ROW LEVEL SECURITY`)
+        })
+      }
     }
     if (schema === main) {
       const { withGovernedChange } = await import('@/lib/changes/ledger')

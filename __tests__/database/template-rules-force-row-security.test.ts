@@ -234,10 +234,19 @@ describe('a table forcing would break, or that is busy', () => {
          organization_id IN (SELECT organization_id FROM ${o}.organization_members WHERE user_id = ${claimExpr(schemaOf(other), 'sub')})
          OR ${serviceRoleClause(schemaOf(other))})`,
     )
-    expect(await unforcedTemplateTables(other, schemaOf(other))).toEqual(['invoices'])
+    // Neither a table named for a claim its rule reads nor one with an upper-case name reads itself.
+    await prisma.$executeRawUnsafe(`CREATE TABLE ${o}.role (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id text)`)
+    await prisma.$executeRawUnsafe(`ALTER TABLE ${o}.role ENABLE ROW LEVEL SECURITY`)
+    await prisma.$executeRawUnsafe(`CREATE POLICY backenly_role_based_select ON ${o}.role FOR SELECT USING (${claimExpr(schemaOf(other), 'role')} = 'admin' OR user_id = ${claimExpr(schemaOf(other), 'sub')})`)
+    await prisma.$executeRawUnsafe(`CREATE TABLE ${o}."Orders" (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id text)`)
+    await prisma.$executeRawUnsafe(`ALTER TABLE ${o}."Orders" ENABLE ROW LEVEL SECURITY`)
+    await prisma.$executeRawUnsafe(`CREATE POLICY backenly_admin_read_all_select ON ${o}."Orders" FOR SELECT USING (user_id = ${claimExpr(schemaOf(other), 'sub')})`)
+    expect(await unforcedTemplateTables(other, schemaOf(other))).toEqual(['Orders', 'invoices', 'role'])
     expect(await forceTemplateTables(other, { apply: true })).toEqual([
-      { schema: schemaOf(other), tables: ['invoices'], forced: true, readsItself: ['organization_members'] },
+      { schema: schemaOf(other), tables: ['Orders', 'invoices', 'role'], forced: true, readsItself: ['organization_members'] },
     ])
+    expect(await forced(other, 'role')).toBe(true)
+    expect(await forced(other, 'Orders')).toBe(true)
     expect(await forced(other, 'organization_members')).toBe(false)
     expect(await forced(other, 'invoices')).toBe(true)
     // The forced member table still answers its owner: its rule reads a membership table that is not forced.

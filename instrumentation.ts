@@ -940,22 +940,27 @@ export async function register() {
       // project's as one governed change (lib/services/workspace-rls.ts). The
       // pass runs within a minute of the scheduler starting and again every
       // minute until one leaves nothing to retry (a project it could not check,
-      // a table another session held), for at most an hour; then daily at 03:50.
-      // Never two at once.
-      let templatePass = { clean: false, tries: 0, running: false }
+      // a table another session held), for at most an hour; then daily at 04:20,
+      // and every minute again for up to an hour if that pass leaves something.
+      // Never two at once; a pass still running after half an hour is taken for hung.
+      const templatePass = { clean: false, tries: 0, startedAt: 0 }
       cron.platform('* * * * *', async () => {
-        const now = new Date()
-        const daily = now.getUTCHours() === 3 && now.getUTCMinutes() === 50
-        if (templatePass.running || !(daily || (!templatePass.clean && templatePass.tries < 60))) return
-        templatePass = { ...templatePass, running: true, tries: templatePass.tries + 1 }
+        const now = Date.now()
+        const date = new Date(now)
+        if (templatePass.startedAt && now - templatePass.startedAt < 30 * 60_000) return
+        if (date.getUTCHours() === 4 && date.getUTCMinutes() === 20) templatePass.tries = 0
+        else if (templatePass.clean || templatePass.tries >= 60) return
+        templatePass.startedAt = now
+        templatePass.tries += 1
         try {
           const { forceTemplateTablesEverywhere } = await import('./lib/services/workspace-rls')
           const result = await forceTemplateTablesEverywhere()
           templatePass.clean = result.retry === 0
         } catch (err: any) {
+          templatePass.clean = false
           console.error('[RLS] template tables pass error:', err?.message)
         } finally {
-          templatePass.running = false
+          templatePass.startedAt = 0
         }
       })
 
