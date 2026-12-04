@@ -55,6 +55,13 @@ export interface AutonomyStatus {
   rollbacks: number
   /** Share of autonomous fixes not later rolled back, 0..1 (null if none yet). */
   verifiedRate: number | null
+  /**
+   * Every fix applied in the report's window, on Backenly's own or after a
+   * person approved it, and how many of them were re-checked and confirmed.
+   * Null from a server that predates them (lib/autonomy/trust-report.ts).
+   */
+  appliedFixes: number | null
+  appliedFixesVerified: number | null
   /** Size of the declarative invariant catalogue the loop reconciles toward. */
   invariantCount: number | null
   lastAction: AutonomyLastAction | null
@@ -68,7 +75,7 @@ export interface AutonomyStatus {
   recentActivity: AutonomyLastAction[]
   /** Null from a server that predates the field: then nothing is claimed either way. */
   executionMode: AutonomyExecution | null
-  /** When Backenly last applied a fix of its own, from the report's applied changes. */
+  /** When Backenly last applied a fix, on its own or after approval, from the report's applied changes. */
   lastFixAt: string | null
   /** What Backenly holds for a person (repairs and architecture changes), uncapped. */
   pendingApprovals: AutonomyPendingApproval[]
@@ -170,6 +177,9 @@ export function useAutonomyStatus(
           typeof report?.scoreboard?.verifiedRate === 'number'
             ? report.scoreboard.verifiedRate
             : null,
+        appliedFixes: typeof report?.scoreboard?.appliedFixes === 'number' ? report.scoreboard.appliedFixes : null,
+        appliedFixesVerified:
+          typeof report?.scoreboard?.appliedFixesVerified === 'number' ? report.scoreboard.appliedFixesVerified : null,
         invariantCount:
           typeof report?.invariantCount === 'number' ? report.invariantCount : null,
         lastAction: recent,
