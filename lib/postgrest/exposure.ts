@@ -181,6 +181,45 @@ export async function tableHasSoftDelete(projectId: string, schema: string, tabl
   }
 }
 
+/**
+ * Does this table have an `id` column?
+ *
+ * A /db list with no sort is read in id order when it has one, which is the
+ * order a cursor continues (lib/postgrest/translate.ts). Cached like the
+ * soft-delete lookup. A failed lookup answers false, which reads the list
+ * without an order as before rather than failing it.
+ */
+const idColumnCache = new Map<string, { value: boolean; expiresAt: number }>()
+
+export async function tableHasIdColumn(projectId: string, schema: string, table: string): Promise<boolean> {
+  const cacheKey = `${schema}.${table}`
+  const hit = idColumnCache.get(cacheKey)
+  if (hit && hit.expiresAt > Date.now()) return hit.value
+
+  // Outside the catch, as above: an unreachable region fails the request.
+  const db = await workspaceRawClient(projectId)
+  try {
+    const rows = await db.$queryRawUnsafe<Array<{ n: bigint }>>(
+      `SELECT count(*)::bigint AS n FROM information_schema.columns
+        WHERE table_schema = $1 AND table_name = $2 AND column_name = $3`,
+      schema,
+      table,
+      'id',
+    )
+    const value = Number(rows[0]?.n ?? 0) > 0
+    idColumnCache.set(cacheKey, { value, expiresAt: Date.now() + SOFT_DELETE_TTL_MS })
+    return value
+  } catch (err) {
+    console.error(
+      `[postgrest/exposure] Could not tell whether ${cacheKey} has an id column; reading it without an order.`,
+      err instanceof Error ? err.message : err,
+    )
+    return false
+  }
+}
+
+/** Clears both catalog lookups above. */
 export function clearSoftDeleteCache(): void {
   softDeleteCache.clear()
+  idColumnCache.clear()
 }
