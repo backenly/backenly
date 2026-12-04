@@ -1755,6 +1755,8 @@ export const TOOL_TO_ACTION: Record<string, (args: any) => AIAction> = {
       column: a.column,
       // From SQL (lib/mcp/migration-parser.ts): nothing is inferred from the name.
       ...(a.asWritten === true ? { asWritten: true } : {}),
+      // ADD COLUMN IF NOT EXISTS: a column already there is left as it is.
+      ...(a.ifNotExists === true ? { ifNotExists: true } : {}),
     },
   }),
   // Every declared field is forwarded. A mapper that quietly drops one is the
