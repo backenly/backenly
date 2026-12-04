@@ -180,6 +180,56 @@ describe('delivery', () => {
   })
 })
 
+describe('every committed change is delivered and logged', () => {
+  // fireTriggers skipped an event for 5 seconds when the first 200 characters
+  // of its row's JSON matched one it had just sent, answered success for it and
+  // logged no delivery (production audit 2026-12-05, S11). Each call is one
+  // committed row change, so each one is sent, under its own delivery id.
+  const HOOK = 'https://example.com/hooks/notes'
+  let triggerId = ''
+  const sent = () => guardCalls.filter((c) => c.url === HOOK)
+  const logged = () => prisma.triggerDeliveryLog.count({ where: { triggerId } })
+
+  beforeAll(async () => {
+    const t = await createTrigger(projectId, {
+      name: 'notes-updated',
+      sourceTable: 'notes',
+      event: 'update',
+      actionType: 'webhook',
+      webhookUrl: HOOK,
+    })
+    triggerId = t.id
+  })
+
+  it('two updates of one row within seconds that differ after the 200th character are both sent', async () => {
+    guardCalls.length = 0
+    nextResponse = { ok: true, status: 200, text: '' }
+    const before = await logged()
+    const body = 'n'.repeat(250)
+    const first = await fireTriggers(projectId, { type: 'update', table: 'notes', data: { id: 'note-1', body, status: 'draft' } })
+    const second = await fireTriggers(projectId, { type: 'update', table: 'notes', data: { id: 'note-1', body, status: 'published' } })
+
+    expect(sent()).toHaveLength(2)
+    expect(JSON.parse(sent()[1].opts.body).data.status).toBe('published')
+    expect(await logged()).toBe(before + 2)
+    expect([...first, ...second].map((r) => r.action)).not.toContain('skipped (duplicate)')
+  })
+
+  it('a row changed back to what it was a moment ago is sent again', async () => {
+    guardCalls.length = 0
+    nextResponse = { ok: true, status: 200, text: '' }
+    const before = await logged()
+    for (const status of ['open', 'closed', 'open']) {
+      await fireTriggers(projectId, { type: 'update', table: 'notes', data: { id: 'note-2', status } })
+    }
+
+    expect(sent().map((c) => JSON.parse(c.opts.body).data.status)).toEqual(['open', 'closed', 'open'])
+    expect(await logged()).toBe(before + 3)
+    const ids = sent().map((c) => c.opts.headers['X-Backenly-Delivery'])
+    expect(new Set(ids).size).toBe(3)
+  })
+})
+
 describe('capture follows new tables', () => {
   it('CREATE_TABLE through the real executor calls the capture sync', async () => {
     captureCalls.length = 0
