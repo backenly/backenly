@@ -108,11 +108,25 @@ export async function GET(request: NextRequest) {
   }
 }
 
+/** A run's trigger in the Functions page's words (components/functions/model.ts triggerWords). */
+const RUN_TRIGGER_WORDS = `CASE l."triggerType"
+                 WHEN 'http' THEN 'HTTP request'
+                 WHEN 'manual' THEN 'run by hand'
+                 WHEN 'cron' THEN 'scheduled'
+                 WHEN 'on_signup' THEN 'on sign-up'
+                 WHEN 'on_db_insert' THEN 'on insert'
+                 WHEN 'on_db_update' THEN 'on update'
+                 WHEN 'on_db_delete' THEN 'on delete'
+                 WHEN 'on_webhook' THEN 'on webhook'
+                 WHEN 'creation_check' THEN 'creation check'
+                 ELSE l."triggerType" END`
+
 type Filters = Pick<z.infer<typeof querySchema>, 'type' | 'severity' | 'service' | 'search' | 'startDate' | 'endDate'>
 
 /**
  * The explorer's rows for one project, as one SQL union with its bound
- * values: legacy Log rows and runtime requests, each filtered by `f`.
+ * values: legacy Log rows, runtime requests and function runs, each filtered
+ * by `f`.
  */
 function unionOf(projectId: string, f: Filters): { sql: string; values: unknown[] } {
   const values: unknown[] = [projectId]
@@ -134,8 +148,17 @@ function unionOf(projectId: string, f: Filters): { sql: string; values: unknown[
   // Request-side conditions: runtime rows surface as type 'api', with
   // severity derived from the status code. Preview-branch traffic is kept
   // out, matching every production monitoring reader.
+  //
+  // Auth is a view of the same rows, not a second copy of them: the requests
+  // to the end-user auth API (/auth/signup, /auth/signin, /auth/refresh-token,
+  // …), shown as Auth when Auth is chosen. Under All and API they stay API
+  // rows, so API counts every request, as Monitoring does. No end-user auth
+  // event is recorded anywhere else: Log's auth rows are platform sign-ins,
+  // with no project.
+  const authView = f.type === 'auth'
   const reqConds: string[] = [`"projectId" = $1`, `"branchId" IS NULL`]
-  if (f.type && f.type !== 'all' && f.type !== 'api') reqConds.push('FALSE')
+  if (authView) reqConds.push(`"path" LIKE '/auth/%'`)
+  else if (f.type && f.type !== 'all' && f.type !== 'api') reqConds.push('FALSE')
   if (f.severity && f.severity !== 'all') {
     if (f.severity === 'error') reqConds.push(`"statusCode" >= 500`)
     else if (f.severity === 'warning') reqConds.push(`"statusCode" >= 400 AND "statusCode" < 500`)
@@ -151,6 +174,30 @@ function unionOf(projectId: string, f: Filters): { sql: string; values: unknown[
   if (f.startDate) { values.push(new Date(f.startDate).toISOString()); reqConds.push(`"timestamp" >= (${n()}::timestamptz AT TIME ZONE 'UTC')`) }
   if (f.endDate) { values.push(new Date(f.endDate).toISOString()); reqConds.push(`"timestamp" <= (${n()}::timestamptz AT TIME ZONE 'UTC')`) }
 
+  // Function runs: every run a project's functions make is recorded in
+  // ai_function_logs (lib/services/ai-functions/run-records.ts), the rows the
+  // Functions page lists. They surface as type 'function': info when the run
+  // succeeded, error when it failed, warning for a record that is not a run
+  // (a run the month's limit stopped, a notice; lib/services/ai-functions/record-kinds.ts).
+  // A failed run's message carries the first line of its error where the
+  // platform row holds it; a regional project's error text stays in its region.
+  const runConds: string[] = [`l."projectId" = $1`]
+  if (f.type && f.type !== 'all' && f.type !== 'function') runConds.push('FALSE')
+  if (f.severity && f.severity !== 'all') {
+    if (f.severity === 'error') runConds.push(`NOT l."success" AND l."triggerType" NOT IN ('not_run', 'notice')`)
+    else if (f.severity === 'warning') runConds.push(`l."triggerType" IN ('not_run', 'notice')`)
+    else if (f.severity === 'info') runConds.push(`l."success" AND l."triggerType" NOT IN ('not_run', 'notice')`)
+    else runConds.push('FALSE')
+  }
+  if (f.service && f.service !== 'function') runConds.push('FALSE')
+  if (f.search) {
+    values.push(`%${f.search}%`)
+    const i = n()
+    runConds.push(`(fn."name" ILIKE ${i} OR l."error" ILIKE ${i})`)
+  }
+  if (f.startDate) { values.push(new Date(f.startDate).toISOString()); runConds.push(`l."createdAt" >= (${n()}::timestamptz AT TIME ZONE 'UTC')`) }
+  if (f.endDate) { values.push(new Date(f.endDate).toISOString()); runConds.push(`l."createdAt" <= (${n()}::timestamptz AT TIME ZONE 'UTC')`) }
+
   const sql = `
         SELECT "id", "type", "severity", "message", "service", "endpoint",
                "method", "statusCode", "duration", "timestamp"
@@ -158,7 +205,7 @@ function unionOf(projectId: string, f: Filters): { sql: string; values: unknown[
          WHERE ${logConds.join(' AND ')}
         UNION ALL
         SELECT "id",
-               'api' AS "type",
+               ${authView ? `'auth'` : `'api'`} AS "type",
                CASE WHEN "statusCode" >= 500 THEN 'error'
                     WHEN "statusCode" >= 400 THEN 'warning'
                     ELSE 'info' END AS "severity",
@@ -170,6 +217,27 @@ function unionOf(projectId: string, f: Filters): { sql: string; values: unknown[
                "duration",
                "timestamp"
           FROM "api_request_logs"
-         WHERE ${reqConds.join(' AND ')}`
+         WHERE ${reqConds.join(' AND ')}
+        UNION ALL
+        SELECT l."id",
+               'function' AS "type",
+               CASE WHEN l."triggerType" IN ('not_run', 'notice') THEN 'warning'
+                    WHEN l."success" THEN 'info'
+                    ELSE 'error' END AS "severity",
+               CASE WHEN l."triggerType" = 'not_run' THEN fn."name" || ' did not run: this month''s function runs are used up'
+                    WHEN l."triggerType" = 'notice' THEN fn."name" || ': more runs were queued than this month has left'
+                    WHEN l."success" THEN fn."name" || ' ran (' || ${RUN_TRIGGER_WORDS} || ')'
+                    ELSE fn."name" || ' failed (' || ${RUN_TRIGGER_WORDS} || ')'
+                         || COALESCE(': ' || NULLIF(left(split_part(l."error", E'\\n', 1), 300), ''), '')
+               END AS "message",
+               'function' AS "service",
+               NULL::text AS "endpoint",
+               NULL::text AS "method",
+               NULL::int AS "statusCode",
+               l."durationMs" AS "duration",
+               l."createdAt" AS "timestamp"
+          FROM "ai_function_logs" l
+          JOIN "ai_functions" fn ON fn."id" = l."functionId"
+         WHERE ${runConds.join(' AND ')}`
   return { sql, values }
 }

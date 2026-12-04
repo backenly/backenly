@@ -7,6 +7,11 @@
  *
  *   - Choosing a level kept counting the other levels as 0: the counts beside
  *     each level in the Level menu were taken with the level applied.
+ *   - Of the five sources only API ever had rows: Auth, Functions, Database
+ *     and System read the Log table, where nothing writes a project's auth,
+ *     function, database or system events. Functions read the function runs
+ *     (ai_function_logs), Auth the requests to the end-user auth API, and
+ *     Database and System are no longer offered.
  */
 
 // The console's routes read the session through next/headers, which only a
@@ -24,6 +29,7 @@ import { randomUUID } from 'crypto'
 import { prisma } from '@/lib/db/prisma'
 import { createSession } from '@/lib/auth/session'
 import { GET } from '@/app/api/logs/route'
+import { LOG_SOURCES } from '@/components/monitoring/data'
 
 const DB_URL = process.env.TEST_DATABASE_URL
 
@@ -89,9 +95,39 @@ beforeAll(async () => {
   await request('/auth/signup', 200, 4, 'POST')
   await request('/auth/signin', 401, 3, 'POST')
   await request('/db/orders', 500, 2, 'POST')
+
+  // A row-update function that ran once and failed once.
+  const fn = await prisma.aiFunction.create({
+    data: {
+      projectId,
+      name: 'order-shipped',
+      description: 'Emails the customer when an order ships',
+      generatedCode: 'export default async () => {}',
+      triggerType: 'on_db_update',
+      triggerTable: 'orders',
+    },
+    select: { id: true },
+  })
+  await prisma.aiFunctionLog.create({
+    data: { functionId: fn.id, projectId, success: true, logs: [], durationMs: 12, triggerType: 'on_db_update', createdAt: ago(6) },
+  })
+  await prisma.aiFunctionLog.create({
+    data: {
+      functionId: fn.id,
+      projectId,
+      success: false,
+      logs: [],
+      error: 'Resend answered 422: the from address is not verified\n    at send (fn.js:3)',
+      durationMs: 30,
+      triggerType: 'on_db_update',
+      createdAt: ago(1),
+    },
+  })
 }, 60_000)
 
 afterAll(async () => {
+  await prisma.aiFunctionLog.deleteMany({ where: { projectId } }).catch(() => {})
+  await prisma.aiFunction.deleteMany({ where: { projectId } }).catch(() => {})
   await prisma.apiRequestLog.deleteMany({ where: { projectId } }).catch(() => {})
   await prisma.project.deleteMany({ where: { id: projectId } }).catch(() => {})
   await prisma.session.deleteMany({ where: { userId: ownerId } }).catch(() => {})
@@ -112,5 +148,40 @@ describe('the Level menu', () => {
     expect(errors.stats.info).toBe(all.stats.info)
     expect(errors.stats.warning).toBeGreaterThan(0)
     expect(errors.stats.info).toBeGreaterThan(0)
+  })
+})
+
+describe('the sources', () => {
+  it('Functions lists the function’s runs, and its name finds them, as the Functions page links it', async () => {
+    const runs = await logs({ type: 'function', search: 'order-shipped' })
+    expect(runs.pagination.total).toBe(2)
+    expect(runs.logs.map((l) => l.type)).toEqual(['function', 'function'])
+    // Newest first: the failure, with the first line of its error.
+    expect(runs.logs[0]).toMatchObject({
+      severity: 'error',
+      message: 'order-shipped failed (on update): Resend answered 422: the from address is not verified',
+    })
+    expect(runs.logs[1]).toMatchObject({ severity: 'info', message: 'order-shipped ran (on update)' })
+    expect(runs.stats).toMatchObject({ error: 1, info: 1, warning: 0 })
+  })
+
+  it('Auth lists the requests to the end-user auth API, and nothing else', async () => {
+    const auth = await logs({ type: 'auth' })
+    expect(auth.logs.map((l) => [l.type, l.endpoint, l.statusCode])).toEqual([
+      ['auth', '/auth/signin', 401],
+      ['auth', '/auth/signup', 200],
+    ])
+    expect(auth.stats).toMatchObject({ warning: 1, info: 1, error: 0 })
+  })
+
+  it('All has every request once, and the function runs', async () => {
+    const all = await logs()
+    expect(all.logs.filter((l) => l.type === 'api')).toHaveLength(4)
+    expect(all.logs.filter((l) => l.type === 'function')).toHaveLength(2)
+    expect(all.pagination.total).toBe(6)
+  })
+
+  it('offers only sources that have rows to show', () => {
+    expect(LOG_SOURCES.map((s) => s.value)).toEqual(['all', 'api', 'auth', 'function'])
   })
 })
