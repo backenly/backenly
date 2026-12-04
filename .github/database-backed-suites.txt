@@ -2824,3 +2824,10 @@ tests/integration/rpc-endpoint.spec.ts
 # project's storage_objects following upload, delete, restore and removal,
 # reconciled, lockable by a function. Needs a real Postgres.
 tests/integration/storage-objects.spec.ts
+# Emailed auth links open in the project's own region: verification, magic,
+# hosted reset and sign-in code links are built on the address the project's
+# API is served at, and a GET of one of those four pages on the home service
+# is redirected (307, no-store) to the project's region instead of answering
+# 421, while an app's API call there is still refused. Needs a real Postgres
+# for the project rows the region is read from.
+tests/integration/emailed-links-open-in-project-region.spec.ts
