@@ -42,6 +42,7 @@ import { StorageUnavailableError } from '@/lib/storage/errors'
 import { projectRestriction } from '@/lib/usage/restrictions'
 import { signCdnUrl, signedCdnConfig } from '@/lib/storage/cdn'
 import { fileIdsNamed, forgetFileNames, keepFileNames, storedFileName, withFileName, withFileNames } from '@/lib/storage/file-names'
+import { metadataName } from '@/lib/storage/name-headers'
 
 /** Bucket writes are governed changes (lib/changes/ledger.ts); one made inside another change joins it. */
 const governed = async <T>(projectId: string, title: string, fn: () => Promise<T>) => (await import('@/lib/changes/ledger')).governedChange(projectId, title, fn)
@@ -484,6 +485,7 @@ export class S3StorageService implements StorageService {
     const cacheControl = cacheControlFor(bucketPolicy, fileIsPublic)
 
     // Upload to S3, in the bucket of the project's own region.
+    const encodedName = metadataName(file.name)
     try {
       const at = await this.at(options.projectId)
       await at.client.send(
@@ -497,10 +499,13 @@ export class S3StorageService implements StorageService {
           // it as well. Not sent otherwise, since an S3-compatible store a
           // self-hoster runs may not take it.
           ...(options.checksumSha256 ? { ChecksumSHA256: checksumSha256 } : {}),
+          // Sent as headers, so ASCII only: the name percent-encoded
+          // (lib/storage/name-headers.ts). Sent as it was, a name with an
+          // accent or in another script failed every upload.
           Metadata: {
             projectId: options.projectId,
             bucketId: bucketId,
-            originalName: file.name,
+            ...(encodedName ? { originalName: encodedName } : {}),
             uploadedBy: options.uploadedBy || 'unknown',
           },
         })

@@ -2824,3 +2824,9 @@ tests/integration/rpc-endpoint.spec.ts
 # project's storage_objects following upload, delete, restore and removal,
 # reconciled, lockable by a function. Needs a real Postgres.
 tests/integration/storage-objects.spec.ts
+# A file's name may be in any script: the S3 driver stores `café.png`,
+# `✓.png` and `日本.png` (its metadata header carries the name
+# percent-encoded, measured on the wire at a stand-in for S3 on 127.0.0.1),
+# and a download is saved under its own name (RFC 6266 filename*). Needs a
+# real Postgres for the file rows.
+tests/integration/storage-non-ascii-names.spec.ts
