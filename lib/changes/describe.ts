@@ -190,7 +190,7 @@ export function asAttempt(summary: string): string {
   const parts = summary.split('. ').map((p) => p.trim()).filter(Boolean)
   if (parts.length === 0 || summary === 'Changed nothing') return summary
   const based = parts.map((part) => {
-    const m = /^([A-Za-z]+)\b(.*)$/s.exec(part)
+    const m = /^([A-Za-z]+)\b([\s\S]*)$/.exec(part)
     const base = m ? BASE_FORM[m[1].toLowerCase()] : undefined
     return base ? `${base}${m![2]}` : null
   })
