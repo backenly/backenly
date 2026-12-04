@@ -11,6 +11,7 @@ import { processImage, mimeToExtension } from '@/lib/storage/image-processor'
 import { assertQuotaAvailable, QuotaExceededError } from '@/lib/services/storageQuota'
 import { isUploadRejected, MAX_BUFFERED_UPLOAD_BYTES } from '@/lib/storage/upload-policy'
 import { exactObjectName } from '@/lib/storage/object-claims'
+import { objectName } from '@/lib/storage/object-name'
 import path from 'path'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
 import { apiUploader } from '@/lib/storage/uploader'
@@ -97,7 +98,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     }
     const file = formData.get('file') as File | null
     const bucketName = (formData.get('bucket') as string | null) || 'default'
-    const filePath = (formData.get('path') as string | null) || ''
+    const sentPath = (formData.get('path') as string | null) || ''
     // A file follows its bucket unless the upload says otherwise: absent, the
     // bucket's access policy decides (clampIsPublic). Reading absent as false
     // made every file uploaded into a Public bucket private, with expiring links.
@@ -107,15 +108,20 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     if (!file) {
       return createErrorResponse(ErrorCodes.BAD_REQUEST, 'Missing required field: file', 400)
     }
-    if (!filePath) {
+    if (!sentPath) {
       return createErrorResponse(ErrorCodes.BAD_REQUEST, 'Missing required field: path', 400)
     }
     // An exact name is checked, never rewritten: an app that names a file by
-    // its content finds it under exactly that name.
+    // its content finds it under exactly that name. Any other name is kept as
+    // sent, in any script, and refused when it cannot be read back as the
+    // folders and name it seems to be (lib/storage/object-name.ts).
     const exact = formData.get('exact') === 'true'
+    const checked = exact ? exactObjectName(sentPath) : objectName(sentPath)
+    if (typeof checked !== 'string') {
+      return createErrorResponse(ErrorCodes.BAD_REQUEST, checked.message, 400, { reason: checked.code })
+    }
+    const filePath = checked
     if (exact) {
-      const checked = exactObjectName(filePath)
-      if (typeof checked !== 'string') return createErrorResponse(ErrorCodes.BAD_REQUEST, checked.message, 400)
       const qs = request.nextUrl.searchParams
       if (qs.has('width') || qs.has('height') || qs.has('format') || qs.has('quality')) {
         return createErrorResponse(ErrorCodes.BAD_REQUEST, 'An exact upload is stored as sent: image processing would change its bytes and name.', 400)

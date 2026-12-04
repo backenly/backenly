@@ -17,6 +17,7 @@ import { apiUploader, uploaderOf } from '@/lib/storage/uploader'
 import { forgetFileNames, keepFileNames, storedFileName, withFileName } from '@/lib/storage/file-names'
 import { assertFileAllowed, isUploadRejected } from '@/lib/storage/upload-policy'
 import { confirmClaim, createClaimedRow, exactObjectName, fileExistsError, mustNotOverwrite, nameHeld } from '@/lib/storage/object-claims'
+import { objectName, storageKeyName } from '@/lib/storage/object-name'
 import { recordStorageObject } from '@/lib/storage/object-metadata'
 
 const CHUNK_UPLOAD_DIR = process.env.CHUNK_TEMP_DIR || path.join(os.tmpdir(), 'backenly-chunks')
@@ -101,15 +102,19 @@ async function handleInitiate(request: NextRequest, context: { projectId: string
   // now and refused (409 FILE_EXISTS) if another file holds it or is being
   // uploaded to it (lib/storage/object-claims.ts).
   const exact = body.exact === true
-  if (exact) {
-    const checked = exactObjectName(filename)
-    if (typeof checked !== 'string') return createErrorResponse(ErrorCodes.BAD_REQUEST, checked.message, 400)
-  }
   const requestedPublic = body.isPublic === undefined || body.isPublic === null ? undefined : body.isPublic === true || body.isPublic === 'true'
 
   if (!filename || !contentType || !contentLength) {
     return createErrorResponse(ErrorCodes.BAD_REQUEST, 'filename, contentType, and contentLength are required', 400)
   }
+  // The file's name in the bucket, kept as given (folders with "/"), as every
+  // upload path keeps it (lib/storage/object-name.ts). It used to be the name
+  // with every other character replaced by "_".
+  const checkedName = exact ? exactObjectName(filename) : objectName(filename)
+  if (typeof checkedName !== 'string') {
+    return createErrorResponse(ErrorCodes.BAD_REQUEST, checkedName.message, 400, { reason: checkedName.code })
+  }
+  const nameInBucket: string = checkedName
   if (contentLength > MAX_ASSEMBLED_BYTES) {
     const limitGB = (MAX_ASSEMBLED_BYTES / (1024 ** 3)).toFixed(1)
     return createErrorResponse(ErrorCodes.BAD_REQUEST, `File exceeds ${limitGB} GB limit`, 400)
@@ -170,16 +175,15 @@ async function handleInitiate(request: NextRequest, context: { projectId: string
   // Who is sending it, recorded on the tracking row and carried to the file
   // (lib/storage/uploader.ts): the signed-in end user, else the key.
   const uploader = apiUploader(context)
-  // The name in the bucket, and whether it must not be written over: then the
-  // tracking row claims it under its lock, so a second upload of it is refused now.
-  const objectName: string = exact ? String(filename).trim().replace(/^\/+/, '') : filename.replace(/[^a-zA-Z0-9._\-]/g, '_')
+  // Whether the name must not be written over: then the tracking row claims it
+  // under its lock, so a second upload of it is refused now.
   const noOverwrite = mustNotOverwrite(bucketRecord, exact)
   const claimed = <T>(storedName: string, create: (db: Pick<typeof prisma, 'storageFile'>) => Promise<T>): Promise<T> =>
-    noOverwrite ? createClaimedRow(bucketRecord!.id, storedName, objectName, (tx) => create(tx)) : create(prisma)
+    noOverwrite ? createClaimedRow(bucketRecord!.id, storedName, nameInBucket, (tx) => create(tx)) : create(prisma)
   // Asked before anything is opened, so a name already held costs nothing;
   // the claim under the lock below settles a race.
-  if (noOverwrite && (await nameHeld(prisma, bucketRecord.id, await storedFileName(context.projectId, objectName)))) {
-    return createErrorResponse(ErrorCodes.CONFLICT, fileExistsError(objectName).message, 409)
+  if (noOverwrite && (await nameHeld(prisma, bucketRecord.id, await storedFileName(context.projectId, nameInBucket)))) {
+    return createErrorResponse(ErrorCodes.CONFLICT, fileExistsError(nameInBucket).message, 409)
   }
 
   // S3 multipart initiation
@@ -188,13 +192,12 @@ async function handleInitiate(request: NextRequest, context: { projectId: string
       const { CreateMultipartUploadCommand } = await import('@aws-sdk/client-s3')
       const s3 = getS3Client()
       const { bucket: s3Bucket } = getS3Config()
-      const safeFilename = filename.replace(/[^a-zA-Z0-9._\-]/g, '_')
       const uploadId = crypto.randomUUID()
       // The key is recorded on the platform row (its path), so a regional
       // project's names only by their stand-in (lib/storage/file-names.ts).
       // Its last part is always the cleaned file name: the key is unique by
       // its upload id, whatever the file's name in the bucket.
-      const s3Key = `projects/${context.projectId}/buckets/${bucketName}/${uploadId}/${await storedFileName(context.projectId, safeFilename)}`
+      const s3Key = `projects/${context.projectId}/buckets/${bucketName}/${uploadId}/${await storedFileName(context.projectId, storageKeyName(nameInBucket))}`
       // A public object says how long it may be kept, as the S3 driver's
       // uploads do (lib/services/s3Storage.ts): set here, on the object the
       // parts assemble into.
@@ -213,7 +216,7 @@ async function handleInitiate(request: NextRequest, context: { projectId: string
       // it verbatim as the Key). Storing the shorter `{uploadId}/{filename}`
       // made completed multipart uploads undownloadable → NoSuchKey.
       const fileId = crypto.randomUUID()
-      const stored = await keepFileNames(context.projectId, fileId, { name: objectName, originalName: '' })
+      const stored = await keepFileNames(context.projectId, fileId, { name: nameInBucket, originalName: '' })
       const fileRecord = await claimed(stored.name, (db) => db.storageFile.create({
         data: {
           id: fileId,
@@ -283,12 +286,11 @@ async function handleInitiate(request: NextRequest, context: { projectId: string
   }
 
   const uploadId = crypto.randomUUID()
-  const safeFilename = filename.replace(/[^a-zA-Z0-9._\-]/g, '_')
   const chunkDir = path.join(CHUNK_UPLOAD_DIR, uploadId)
   await fs.mkdir(chunkDir, { recursive: true })
 
   const fileId = crypto.randomUUID()
-  const stored = await keepFileNames(context.projectId, fileId, { name: objectName, originalName: '' })
+  const stored = await keepFileNames(context.projectId, fileId, { name: nameInBucket, originalName: '' })
   try {
   await claimed(stored.name, (db) => db.storageFile.create({
     data: {

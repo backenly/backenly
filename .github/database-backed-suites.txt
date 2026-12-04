@@ -2824,3 +2824,10 @@ tests/integration/rpc-endpoint.spec.ts
 # project's storage_objects following upload, delete, restore and removal,
 # reconciled, lockable by a function. Needs a real Postgres.
 tests/integration/storage-objects.spec.ts
+# One rule for a file's name on every upload path: the form, signed and
+# multipart uploads keep the name as sent (path + "/" + filename on a signed
+# upload, any script, folders kept), refuse one with an empty, "." or ".."
+# part, a backslash or a control character, keep folders when a name is
+# renamed, and the S3 key carries only the extension of the name's last part.
+# Needs a real Postgres for the file rows.
+tests/integration/storage-upload-names.spec.ts

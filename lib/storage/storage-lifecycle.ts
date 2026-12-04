@@ -33,6 +33,7 @@ import { getProjectQuota } from '@/lib/services/storageQuota'
 import { MAX_BUFFERED_UPLOAD_BYTES } from '@/lib/storage/upload-policy'
 import { heldInRegionWhere, serviceRegion } from '@/lib/data-plane/serving'
 import type { CloudRegionId } from '@/lib/regions'
+import { storageKeyExtension } from '@/lib/storage/object-name'
 
 
 /**
@@ -102,10 +103,10 @@ export function generateUniqueStoragePath(
   const fileId = crypto.randomUUID()
   const randomHash = crypto.randomBytes(16).toString('hex')
   
-  // Extract extension
-  const ext = fileName.includes('.')
-    ? fileName.substring(fileName.lastIndexOf('.'))
-    : ''
+  // The extension, from the name's last part only, letters and digits
+  // (lib/storage/object-name.ts). Read from the whole name, a dot in a folder
+  // put the rest of the path into the key.
+  const ext = storageKeyExtension(fileName)
   
   // Build path: {projectId}/{bucketId}/{fileId}-{hash}.{ext}
   const path = `${projectId}/${bucketId}/${fileId}-${randomHash}${ext}`

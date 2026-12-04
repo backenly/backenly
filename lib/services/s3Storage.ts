@@ -24,7 +24,7 @@
  */
 
 import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3'
-import { UploadRejectedError, assertFileAllowed, assertFileSize, uploadExtension } from '@/lib/storage/upload-policy'
+import { UploadRejectedError, assertFileAllowed, assertFileSize } from '@/lib/storage/upload-policy'
 import { cacheControlFor, clampIsPublic, policyAllowsPublic } from '@/lib/storage/access-policy'
 import { uploaderOf, type UploaderRecord } from '@/lib/storage/uploader'
 import { NEW_BUCKET_UPLOADS, uploadRuleOf, type UploadRule } from '@/lib/storage/upload-access'
@@ -42,6 +42,7 @@ import { StorageUnavailableError } from '@/lib/storage/errors'
 import { projectRestriction } from '@/lib/usage/restrictions'
 import { signCdnUrl, signedCdnConfig } from '@/lib/storage/cdn'
 import { fileIdsNamed, forgetFileNames, keepFileNames, storedFileName, withFileName, withFileNames } from '@/lib/storage/file-names'
+import { nameWithSuffix } from '@/lib/storage/object-name'
 
 /** Bucket writes are governed changes (lib/changes/ledger.ts); one made inside another change joins it. */
 const governed = async <T>(projectId: string, title: string, fn: () => Promise<T>) => (await import('@/lib/changes/ledger')).governedChange(projectId, title, fn)
@@ -324,8 +325,7 @@ export class S3StorageService implements StorageService {
 
     // Type, extension and spoofing checks (lib/storage/upload-policy.ts, shared with the local driver)
     assertFileAllowed(bucket, file)
-    // Used below for versioned names and the stored object's Content-Type.
-    const fileExt = uploadExtension(file.name)
+    // The stored object's Content-Type.
     const detectedMimeType = file.mimeType || 'application/octet-stream'
 
     // Get project quotas
@@ -430,18 +430,17 @@ export class S3StorageService implements StorageService {
 
         case 'version':
           version = existingFile.version + 1
-          const ext = fileExt
-          const baseName = file.name.substring(0, file.name.length - ext.length)
-          finalFileName = `${baseName}_v${version}${ext}`
+          finalFileName = nameWithSuffix(file.name, `_v${version}`)
           break
 
         case 'auto_rename':
         default:
-          const baseNameAuto = file.name.substring(0, file.name.length - fileExt.length)
+          // The same name, numbered, its folders and extension kept as they
+          // were (lib/storage/object-name.ts), on both drivers.
           let counter = 1
           
           while (true) {
-            const candidateName = `${baseNameAuto}_${counter}${fileExt}`
+            const candidateName = nameWithSuffix(file.name, `_${counter}`)
             const exists = await prisma.storageFile.findFirst({
               where: {
                 bucketId,
