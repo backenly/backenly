@@ -60,6 +60,7 @@ import { dataAnswerType } from '@/lib/security/data-answers'
 import { enforceKeyRateLimit, enforceRateLimitByKeyId } from '../lib/auth'
 import { clientIpFromNodeRequest } from '@/lib/security/client-ip'
 import { asyncRoute } from '../lib/async-route'
+import { handleRpcViaPostgrest } from './rpc-handler'
 import { touchProjectActivity } from '@/lib/projects/activity'
 import {
   isGrowingWrite,
@@ -188,6 +189,26 @@ router.all('/:projectId/*', asyncRoute(async (req: Request, res: Response) => {
         details: restrictionDetails('db_bytes', restriction),
       })
     }
+  }
+
+  // /rpc/{function}: one of the project's own PostgreSQL functions, routed as
+  // PostgREST routes ["rpc", name] (v14.15 ApiRequest.hs); /rpc alone is still
+  // a table called rpc. It was read as table "rpc" with id {function} and
+  // answered 404 (production audit 2026-12-05, D12). The handler is the one
+  // /api/v1's /rpc uses (server/routes/rpc-handler.ts: the RPC switch, GET,
+  // HEAD and POST), after the same key, rate-limit, permission and read-only
+  // checks above; its refusals leave in PostgREST's shape through the v2 error
+  // middleware.
+  const segments = rest.split('/').filter(Boolean)
+  if (segments.length === 2 && segments[0] === 'rpc') {
+    await handleRpcViaPostgrest(req, res, segments[1], {
+      projectId,
+      endUserId: auth.endUserId,
+      endUser: auth.endUser ?? null,
+      isServiceRole: auth.isServiceRole,
+      branchSchema: auth.branchSchema,
+    })
+    return
   }
 
   const operation = operationFor(req.method, Boolean(maybeId))
