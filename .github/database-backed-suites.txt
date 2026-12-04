@@ -2824,3 +2824,7 @@ tests/integration/rpc-endpoint.spec.ts
 # project's storage_objects following upload, delete, restore and removal,
 # reconciled, lockable by a function. Needs a real Postgres.
 tests/integration/storage-objects.spec.ts
+# Deleting an account is refused while one of its plans is live or it holds
+# money paid in advance, before the confirmation is asked for, and the account
+# and its projects stay: real sessions and accounts.
+tests/integration/account-deletion-refuses-live-plan.spec.ts
