@@ -2824,3 +2824,8 @@ tests/integration/rpc-endpoint.spec.ts
 # project's storage_objects following upload, delete, restore and removal,
 # reconciled, lockable by a function. Needs a real Postgres.
 tests/integration/storage-objects.spec.ts
+# A chained backfill (one background job per 1,000-row batch) tells its owner
+# once, from the batch that finishes it, with its totals and without a batch's
+# cursor; a batch that stopped sends nothing; other jobs notify as before.
+# Needs a real Postgres for the owner, the job rows and the notices.
+tests/integration/backfill-sends-one-notice.spec.ts
