@@ -39,12 +39,14 @@
  *
  * ── At-least-once, and saying so ────────────────────────────────────────────
  *
- * Claim, deliver, delete. A crash between claiming and logging leaves a row
- * claimed, and the reclaim window puts it back. That means a receiver can see
- * the same event twice, so every delivery carries an `id` in its payload and
- * an `X-Webhook-Delivery` header for de-duplication. At-least-once is the
- * honest guarantee; pretending to exactly-once would be a lie with a retry
- * ladder attached.
+ * Claim, deliver, delete. A crash before the delete leaves a row claimed, and
+ * the reclaim window puts it back. Each endpoint's delivery of a row has one id,
+ * derived from the row and the endpoint (deliveryIdFor in ./index.ts), so a row
+ * taken again finds the log it already has and is not logged or sent twice; its
+ * retries carry that id in `X-Webhook-Delivery`. A receiver can still see the
+ * same delivery twice (an answer lost on the way back is retried), always
+ * under the same id. At-least-once is the honest guarantee; pretending to
+ * exactly-once would be a lie with a retry ladder attached.
  *
  * ── What is deliberately NOT captured ───────────────────────────────────────
  *
@@ -554,14 +556,23 @@ async function drainProject(projectId: string): Promise<number> {
     }
 
     try {
-      await triggerWebhooks(projectId, eventType, {
-        table: row.table_name,
-        record: row.row_data,
-        old: row.old_data,
-        truncated: row.truncated,
-        occurredAt: new Date(row.occurred_at).toISOString(),
-        outboxId: String(row.id),
-      })
+      const occurredAt = new Date(row.occurred_at).toISOString()
+      await triggerWebhooks(
+        projectId,
+        eventType,
+        {
+          table: row.table_name,
+          record: row.row_data,
+          old: row.old_data,
+          truncated: row.truncated,
+          occurredAt,
+          outboxId: String(row.id),
+        },
+        // The row's identity, so a row this drain takes again (a pass that
+        // stopped before removing it) keeps each endpoint's delivery id and is
+        // not logged or sent twice.
+        { eventKey: `outbox:${String(row.id)}:${occurredAt}` },
+      )
 
       // Row-event AI functions run from the same captured event, so they run
       // for EVERY writer — PostgREST, MCP, SQL inside functions — not only the
