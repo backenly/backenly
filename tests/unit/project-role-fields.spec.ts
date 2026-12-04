@@ -45,19 +45,14 @@ const ROW = {
   apiUrlDev: null,
   apiUrlStaging: null,
   apiUrlProd: null,
-  apiRequests: 0,
-  avgLatency: 0,
-  errorCount: 0,
   storageUsed: BigInt(0),
   maxFileSize: BigInt(52428800),
   maxFilesPerBucket: 1000,
-  activeUsers: 0,
-  lastMetricsUpdate: null,
   createdAt: new Date('2026-11-01T00:00:00Z'),
   updatedAt: new Date('2026-11-01T00:00:00Z'),
   pausedAt: null,
   region: null,
-  _count: { tables: 2, workspaces: 1 },
+  _count: { tables: 2, workspaces: 1, aiFunctions: 0 },
 }
 
 jest.mock('@/lib/db', () => ({ prisma: { project: { findUnique: jest.fn(async () => ROW) } } }))

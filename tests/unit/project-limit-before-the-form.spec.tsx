@@ -37,7 +37,7 @@ const LIMIT = 'Free includes 1 project across the organizations you own or admin
 const TODO = {
   id: 'p1', name: 'todo-list', description: null, userId: 'u1', projectStatus: 'PRIVATE', environment: 'production',
   region: 'ap-south-1', lastActivityAt: null, createdAt: '2026-11-16T00:00:00Z', updatedAt: '2026-11-16T00:00:00Z',
-  metrics: { totalFunctions: 0, totalTables: 0, totalWorkspaces: 1, apiRequests: 0, avgLatency: 0, errorCount: 0, storageUsed: '0', activeUsers: 0 },
+  metrics: { totalFunctions: 0, totalTables: 0, totalWorkspaces: 1, storageUsed: '0' },
 }
 
 function stub(

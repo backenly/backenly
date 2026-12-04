@@ -44,32 +44,22 @@ const PROJECT_RESPONSE_SELECT = {
   apiUrlDev: true,
   apiUrlStaging: true,
   apiUrlProd: true,
-  apiRequests: true,
-  avgLatency: true,
-  errorCount: true,
   storageUsed: true,
   maxFileSize: true,
   maxFilesPerBucket: true,
-  activeUsers: true,
-  lastMetricsUpdate: true,
   createdAt: true,
   updatedAt: true,
   pausedAt: true,
   // Where the project's data lives (lib/regions.ts); null is the home region.
   region: true,
-  _count: { select: { tables: true, workspaces: true } },
+  _count: { select: { tables: true, workspaces: true, aiFunctions: true } },
 } as const
 
 type ProjectResponseRow = {
   storageUsed: bigint
   maxFileSize: bigint
-  apiRequests: number
-  avgLatency: number
-  errorCount: number
-  activeUsers: number
-  lastMetricsUpdate: Date | null
   region: string | null
-  _count: { tables: number; workspaces: number }
+  _count: { tables: number; workspaces: number; aiFunctions: number }
 } & Record<string, unknown>
 
 /**
@@ -99,16 +89,13 @@ async function serializeProject(project: ProjectResponseRow, projectId: string, 
     // The plan's effective cap, not the unused Project.storageLimit column.
     storageLimit: Number((await getProjectQuota(projectId)).limit),
     maxFileSize: Number(project.maxFileSize),
+    // No request counts or latency: nothing measures them per project here, and
+    // the zeros this used to carry read as "no traffic". Monitoring has them.
     metrics: {
-      totalFunctions: 0, // Functions feature removed
+      totalFunctions: _count.aiFunctions,
       totalTables: _count.tables,
       totalWorkspaces: _count.workspaces,
-      apiRequests: project.apiRequests,
-      avgLatency: project.avgLatency,
-      errorCount: project.errorCount,
       storageUsed: Number(project.storageUsed),
-      activeUsers: project.activeUsers,
-      lastMetricsUpdate: project.lastMetricsUpdate,
     },
   }
 }
