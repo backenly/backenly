@@ -3,6 +3,7 @@ export const dynamic = 'force-dynamic'
 import { NextRequest } from 'next/server'
 import { v1ApiMiddleware, requirePermission, requireCapability } from '@/lib/api/v1/middleware'
 import { createErrorResponse, createSuccessResponse, handleValidationError, ErrorCodes, regionErrorResponse, dataRefusalResponse } from '@/lib/api/v1/errors'
+import { legacyDataRefusal } from '@/lib/api/v1/customer-managed-data'
 import { deleteSchema } from '@/lib/api/v1/schemas'
 import { typedParams } from '@/lib/api/v1/typed-params'
 import { whereConditions } from '@/lib/api/v1/where'
@@ -29,6 +30,9 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     }
 
     const { context } = middleware
+    // A project whose security its migrations manage: service-role keys only (lib/api/v1/customer-managed-data.ts).
+    const ownRules = await legacyDataRefusal(context.projectId, !!context.apiKey?.serviceRole)
+    if (ownRules) return createErrorResponse(ownRules.code, ownRules.message, ownRules.status)
 
     const permissionCheck = requirePermission(context, ['write', 'admin'])
     if (permissionCheck) {

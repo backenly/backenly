@@ -2831,3 +2831,10 @@ tests/integration/storage-objects.spec.ts
 # 421, while an app's API call there is still refused. Needs a real Postgres
 # for the project rows the region is read from.
 tests/integration/emailed-links-open-in-project-region.spec.ts
+# The v1 table routes (/database/query, insert, update, delete, vector search,
+# the cart) serve service-role keys only on a project whose own migrations
+# manage its security: they run a caller's query as the application's role,
+# which owns such a project's tables, so a signed-in user read another user's
+# rows. Every other key is refused 403 USE_REST_API, by both servers. Needs a
+# real Postgres for the project's own policies and sessions.
+tests/integration/legacy-data-routes-customer-managed.spec.ts

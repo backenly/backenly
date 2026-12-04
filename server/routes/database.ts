@@ -12,6 +12,7 @@ import { whereConditions } from '@/lib/api/v1/where'
 import type { QueryContext } from '@/lib/db/query-errors'
 import { columnTypes } from '@/lib/mcp/runtime-db'
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
+import { legacyDataRefusal } from '@/lib/api/v1/customer-managed-data'
 import { resolveEndUserFromToken } from '../lib/end-user-identity'
 import { applyIncludes, UnknownRelationError } from '@/lib/services/relational-include'
 import { workspaceTableExists } from '@/lib/mcp/schema-introspection'
@@ -172,6 +173,12 @@ function sendRefusal(res: Response, error: unknown, context: QueryContext | unde
 
 router.post('/:projectId/database/query', asyncRoute(v1AuthMiddleware), asyncRoute(async (req: Request, res: Response) => {
   const ctx = req.v1Context!
+  // A project whose security its migrations manage: service-role keys only (lib/api/v1/customer-managed-data.ts).
+  const ownRules = await legacyDataRefusal(ctx.projectId, !!ctx.apiKey?.serviceRole)
+  if (ownRules) {
+    res.status(ownRules.status).json({ success: false, error: ownRules.message, code: ownRules.code })
+    return
+  }
 
   if (!checkPermission(res, ctx, ['read', 'admin'])) return
   if (!checkCapability(res, ctx, '/database')) return
@@ -258,6 +265,12 @@ router.post('/:projectId/database/query', asyncRoute(v1AuthMiddleware), asyncRou
 
 router.post('/:projectId/database/insert', asyncRoute(v1AuthMiddleware), asyncRoute(async (req: Request, res: Response) => {
   const ctx = req.v1Context!
+  // A project whose security its migrations manage: service-role keys only (lib/api/v1/customer-managed-data.ts).
+  const ownRules = await legacyDataRefusal(ctx.projectId, !!ctx.apiKey?.serviceRole)
+  if (ownRules) {
+    res.status(ownRules.status).json({ success: false, error: ownRules.message, code: ownRules.code })
+    return
+  }
 
   if (!checkPermission(res, ctx, ['write', 'admin'])) return
   if (!checkCapability(res, ctx, '/database')) return
@@ -328,6 +341,12 @@ router.post('/:projectId/database/insert', asyncRoute(v1AuthMiddleware), asyncRo
 
 router.post('/:projectId/database/update', asyncRoute(v1AuthMiddleware), asyncRoute(async (req: Request, res: Response) => {
   const ctx = req.v1Context!
+  // A project whose security its migrations manage: service-role keys only (lib/api/v1/customer-managed-data.ts).
+  const ownRules = await legacyDataRefusal(ctx.projectId, !!ctx.apiKey?.serviceRole)
+  if (ownRules) {
+    res.status(ownRules.status).json({ success: false, error: ownRules.message, code: ownRules.code })
+    return
+  }
 
   if (!checkPermission(res, ctx, ['write', 'admin'])) return
   if (!checkCapability(res, ctx, '/database')) return
@@ -405,6 +424,12 @@ router.post('/:projectId/database/update', asyncRoute(v1AuthMiddleware), asyncRo
 
 router.post('/:projectId/database/delete', asyncRoute(v1AuthMiddleware), asyncRoute(async (req: Request, res: Response) => {
   const ctx = req.v1Context!
+  // A project whose security its migrations manage: service-role keys only (lib/api/v1/customer-managed-data.ts).
+  const ownRules = await legacyDataRefusal(ctx.projectId, !!ctx.apiKey?.serviceRole)
+  if (ownRules) {
+    res.status(ownRules.status).json({ success: false, error: ownRules.message, code: ownRules.code })
+    return
+  }
 
   if (!checkPermission(res, ctx, ['write', 'admin'])) return
   if (!checkCapability(res, ctx, '/database')) return
