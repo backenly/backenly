@@ -1137,7 +1137,7 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     {
       appName: { type: 'string', description: 'The name auth emails are branded with; empty falls back to the project name.' },
       appUrl: { type: 'string', description: 'The app\'s base URL; password reset links land on it. Empty falls back to the published URL.' },
-      requireEmailVerification: { type: 'boolean', description: 'Refuse sign-in until the address is verified.' },
+      requireEmailVerification: { type: 'boolean', description: 'Until the address is verified: a sign-up gets no session, and sign-in and token refresh are refused.' },
       magicLinksEnabled: { type: 'boolean', description: 'Offer passwordless sign-in by emailed link. Off until turned on, and turning it on needs appUrl: the link signs the user in by sending them to the app there.' },
       allowSignUps: { type: 'boolean', description: 'Whether anyone may create an account. Off, sign-up is refused and only the app\'s server creates accounts, with a service-role key on /auth/admin/users. On by default.' },
       // The range is in the words and checked by the save, not in the schema: an

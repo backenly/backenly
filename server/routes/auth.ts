@@ -24,6 +24,7 @@ import {
   verifyEndUserEmail,
   requestMagicLink,
   verifyMagicLink,
+  VERIFY_BEFORE_SIGN_IN_MESSAGE,
   type AuthFlowResult,
 } from '@/lib/services/end-user-auth-flows'
 import {
@@ -301,18 +302,22 @@ async function handleSignUp(req: Request, res: Response) {
     const created = await executeWithUserContext<any>(projectId, '', true, plan.sql, plan.values)
     const user = created[0]
 
-    // A session of its own, as every sign-in starts one (lib/auth/end-user-sessions.ts).
-    // A branch session is signed with the branch's own secret, so it cannot be
+    // A session of its own, as every sign-in starts one (lib/auth/end-user-sessions.ts),
+    // except while sign-in requires a verified email: then the person verifies
+    // from the emailed link and signs in, as on the Next route. A branch
+    // session is signed with the branch's own secret, so it cannot be
     // presented to production (lib/branches/auth-environment.ts).
-    const { token } = await startSessionFor({
-      projectId,
-      env,
-      projectSecret: signingSecret,
-      user: { id: user.id, email: user.email, role: user.role },
-      method: 'password',
-      userAgent: req.get('user-agent') ?? null,
-      ip: ipFrom(req),
-    })
+    const session = requireVerification
+      ? null
+      : await startSessionFor({
+          projectId,
+          env,
+          projectSecret: signingSecret,
+          user: { id: user.id, email: user.email, role: user.role },
+          method: 'password',
+          userAgent: req.get('user-agent') ?? null,
+          ip: ipFrom(req),
+        })
 
     // Production side effects. None of them runs for a preview branch, whose
     // response lists what it skipped: functions and webhooks are production
@@ -342,7 +347,9 @@ async function handleSignUp(req: Request, res: Response) {
     // An end user signing up is the backend being used.
     void touchProjectActivity(projectId)
     res.status(201).json({
-      data: { user, token, ...(env.branch ? { skippedOnBranch: SKIPPED_ON_BRANCH_SIGNUP } : {}) },
+      data: session
+        ? { user, token: session.token, ...(env.branch ? { skippedOnBranch: SKIPPED_ON_BRANCH_SIGNUP } : {}) }
+        : { user, token: null, emailVerificationRequired: true, message: VERIFY_BEFORE_SIGN_IN_MESSAGE },
     })
   } catch (error: any) {
     if (error instanceof AuthNotProvisionedError) {
