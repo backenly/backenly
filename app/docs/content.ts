@@ -168,7 +168,7 @@ export const DOC_SECTIONS: DocSection[] = [
       },
       {
         title: 'Every table gets an API',
-        body: '`/api/v1/{projectId}/db/{table}` lists, creates, reads, updates and deletes rows, with filters, sorting and pagination. There is no generate step and nothing to keep in sync.',
+        body: '`/api/v2/{projectId}/{table}` lists, creates, reads, updates and deletes rows in PostgREST’s grammar: filters with operators, ordering, `limit` and `offset`, a total with `Prefer: count=exact`, and related rows in the same request. There is no generate step and nothing to keep in sync. The older `/api/v1/{projectId}/db/{table}` is deprecated and kept for existing apps.',
       },
       {
         title: 'The rules run in the database',
@@ -191,7 +191,7 @@ await backend.tasks.create({ title: 'Ship onboarding', status: 'todo' })`,
     },
     notes: [
       'A request without a signed-in user’s token reads zero rows from a protected table instead of failing. If a list is unexpectedly empty, check the `X-User-Token` header before the data.',
-      'Every table Backenly creates gets `id`, `"createdAt"`, `"updatedAt"` and `deleted_at`. Rows with a `deleted_at` time are left out of API reads unless the request asks for `include_deleted=true`.',
+      'Every table Backenly creates gets `id`, `"createdAt"`, `"updatedAt"` and `deleted_at`. The SDK’s `delete()` sets `deleted_at` instead of removing the row. App users never see a row with a `deleted_at` time, through any API. With a server key, `/db` leaves those rows out unless the request asks for `include_deleted=true`, the SDK leaves them out unless its `where` names `deleted_at`, and `/api/v2` returns them: add `deleted_at=is.null` to leave them out.',
       'Dropping a table or a column never runs straight from your agent. It waits in the [Autonomy](/docs/autonomy) review queue until a person approves it.',
       'To write the access rules yourself, as on Supabase, choose "Security managed by your migrations" in [Settings](/docs/settings). Your SQL migrations, run over the project’s read-write database connection, then write the grants, policies and column defaults, and Backenly changes none of them: a new table gets no grants of Backenly’s, no policy comes from a template, no owner column gets a default, and its checks report what they find instead of repairing it. `apply_migration` does not run on such a project, because it adds Backenly’s own columns to every table it creates. Turning it on changes nothing that exists; Backenly’s own tables, `users` and the ones starting with `_`, stay closed to the REST API either way.',
       'Your own PostgreSQL functions can be called at `/rpc/{function}` (`backend.rpc()` in the SDK) once RPC is turned on in [Settings](/docs/settings), under Security. It is off by default. A function runs as the signed-in user who calls it, in one transaction, and its `EXECUTE` grants decide who may call it. Server-side logic that is not SQL runs as a [Function](/docs/functions).',
