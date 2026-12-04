@@ -7,6 +7,7 @@
  */
 
 import { projectPool } from '@/lib/data-plane/regional'
+import { foreignKeysSql, type ForeignKeyRow } from '@/lib/db/foreign-keys'
 import { isReservedWorkspaceTable } from '@/lib/security/workspace-schema'
 
 export interface ColumnInfo {
@@ -101,28 +102,10 @@ export async function readWorkspaceSchema(projectId: string): Promise<WorkspaceS
     )
 
     // ── Foreign keys ──────────────────────────────────────────────────────────
-    const fkResult = await client.query<{
-      table_name: string
-      column_name: string
-      foreign_table_name: string
-      foreign_column_name: string
-    }>(
-      `SELECT
-        kcu.table_name,
-        kcu.column_name,
-        ccu.table_name AS foreign_table_name,
-        ccu.column_name AS foreign_column_name
-      FROM information_schema.table_constraints tc
-      JOIN information_schema.key_column_usage kcu
-        ON tc.constraint_name = kcu.constraint_name
-        AND tc.table_schema = kcu.table_schema
-      JOIN information_schema.constraint_column_usage ccu
-        ON tc.constraint_name = ccu.constraint_name
-        AND tc.table_schema = ccu.table_schema
-      WHERE tc.table_schema = $1
-        AND tc.constraint_type = 'FOREIGN KEY'`,
-      [schemaName]
-    )
+    // One row per column pair, from pg_constraint (lib/db/foreign-keys.ts): a
+    // foreign key whose name another table's key also has pointed a column at
+    // the wrong table.
+    const fkResult = await client.query<ForeignKeyRow>(foreignKeysSql(), [schemaName])
 
     const fkMap = new Map<string, { referencedTable: string; referencedColumn: string }>()
     for (const fk of fkResult.rows) {
