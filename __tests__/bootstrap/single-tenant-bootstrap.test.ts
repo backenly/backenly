@@ -119,6 +119,20 @@ async function schemaExists(schema: string): Promise<boolean> {
   return rows[0]?.exists === true
 }
 
+/** Whether a schema has the SQL helpers a project's own migrations call (lib/auth/end-user-sessions.ts). */
+async function sessionHelpersIn(schema: string): Promise<boolean> {
+  const s = `"${schema}"`
+  const rows = await prisma!.$queryRawUnsafe<Array<{ ok: boolean }>>(
+    `SELECT to_regprocedure($1) IS NOT NULL AND to_regprocedure($2) IS NOT NULL
+        AND to_regprocedure($3) IS NOT NULL AND to_regprocedure($4) IS NOT NULL AS ok`,
+    `${s}.backenly_jwt_claim(text)`,
+    `${s}.backenly_jwt()`,
+    `${s}.backenly_auth_time()`,
+    `${s}.backenly_session_is_live()`,
+  )
+  return rows[0]?.ok === true
+}
+
 describe('bootstrap', () => {
   it('provisions a working project on a fresh database', async () => {
     const r = runBootstrap()
@@ -132,6 +146,8 @@ describe('bootstrap', () => {
     expect(p!.activeGraphId).toBeTruthy()
     expect(p!.jwtSecret).toBeTruthy()
     expect(await schemaExists(`workspace_${p!.id}`)).toBe(true)
+    // The SQL helpers its own migrations call, before anyone has signed in.
+    expect(await sessionHelpersIn(`workspace_${p!.id}`)).toBe(true)
     const workspace = await prisma!.workspace.findFirst({ where: { projectId: p!.id } })
     expect(workspace?.postgresSchema).toBe(`workspace_${p!.id}`)
 
@@ -169,6 +185,7 @@ describe('bootstrap', () => {
     expect(BOOTSTRAPPED).toContain(r.code)
 
     expect(await schemaExists(schema)).toBe(true)
+    expect(await sessionHelpersIn(schema)).toBe(true)
     expect(await projectCount()).toBe(1)
     const after = await theProject()
     expect(after!.id).toBe(before!.id)

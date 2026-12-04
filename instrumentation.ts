@@ -919,9 +919,15 @@ export async function register() {
       // it differs; reading a login's credentials applies it at once as well.
       // The logins are platform records, read here once for every region.
       cron.platform('35 * * * *', async () => {
-        const { reconcileDirectConnectionLimits } = await import('./lib/services/direct-access')
+        const { reconcileDirectConnectionLimits, ensureSessionHelpersForLogins } = await import('./lib/services/direct-access')
         await reconcileDirectConnectionLimits().catch((err: any) =>
           console.error('[DirectAccess] connection limit pass error:', err?.message)
+        )
+        // The same projects have the SQL helpers their own migrations call,
+        // which used to arrive only with a project's first sign-in
+        // (lib/auth/end-user-sessions.ts). Installs them where missing.
+        await ensureSessionHelpersForLogins().catch((err: any) =>
+          console.error('[DirectAccess] SQL helpers pass error:', err?.message)
         )
       })
 

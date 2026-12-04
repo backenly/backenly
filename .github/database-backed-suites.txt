@@ -2824,3 +2824,10 @@ tests/integration/rpc-endpoint.spec.ts
 # project's storage_objects following upload, delete, restore and removal,
 # reconciled, lockable by a function. Needs a real Postgres.
 tests/integration/storage-objects.spec.ts
+# The SQL helpers a project's own migrations call (backenly_jwt_claim,
+# backenly_jwt, backenly_auth_time, backenly_session_is_live) are there before
+# anyone signs in: from the project's creation, from the grants sync that
+# issuing a login and allowing schema changes run, and from the hourly pass
+# over projects with a login; the parity gate's fixture migration runs on a
+# fresh project's first try. Needs a real Postgres for the catalog.
+tests/integration/session-helpers-before-first-sign-in.spec.ts

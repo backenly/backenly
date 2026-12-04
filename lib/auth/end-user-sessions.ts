@@ -154,13 +154,8 @@ export async function ensureSessionsTable(db: WorkspaceRawClient, schemaName: st
   ensured.add(schemaName)
 }
 
-/**
- * Install the claim reader and the session helpers in a schema, where any is
- * missing (lib/postgrest/rls-translation.ts): backenly_jwt_claim, backenly_jwt,
- * backenly_auth_time and backenly_session_is_live, which a project's own
- * policies and functions call. Asked before anything is created, as above.
- */
-export async function ensureSessionHelpers(db: WorkspaceRawClient, schemaName: string): Promise<void> {
+/** Which of the claim reader and the session helpers a schema has. */
+async function sessionHelpersIn(db: WorkspaceRawClient, schemaName: string): Promise<{ claim: boolean; helpers: boolean }> {
   const s = `"${schemaName.replace(/"/g, '""')}"`
   const [have] = await db.$queryRawUnsafe<Array<{ claim: boolean; helpers: boolean }>>(
     `SELECT to_regprocedure($1) IS NOT NULL AS claim,
@@ -170,8 +165,59 @@ export async function ensureSessionHelpers(db: WorkspaceRawClient, schemaName: s
     `${s}."${SESSION_HELPER_FUNCTIONS[1]}"()`,
     `${s}."${SESSION_HELPER_FUNCTIONS[2]}"()`,
   )
-  if (!have?.claim) await db.$executeRawUnsafe(jwtClaimFunctionSql(schemaName))
-  if (!have?.helpers) for (const statement of sessionHelperStatements(schemaName)) await db.$executeRawUnsafe(statement)
+  return { claim: have?.claim === true, helpers: have?.helpers === true }
+}
+
+/**
+ * Install the claim reader and the session helpers in a schema, where any is
+ * missing (lib/postgrest/rls-translation.ts): backenly_jwt_claim, backenly_jwt,
+ * backenly_auth_time and backenly_session_is_live, which a project's own
+ * policies and functions call. Asked before anything is created, as above.
+ * Answers whether it installed anything.
+ *
+ * Not only at a schema's first sign-in: a developer's migrations run before
+ * anyone signs in, and a policy or a SQL function naming a helper that is not
+ * there fails with 42883 (production, 2026-12-03). So they are also installed
+ * when a project is created (lib/projects/provision.ts, scripts/bootstrap.ts),
+ * whenever its grants are synced, which issuing a direct login and allowing
+ * schema changes both do (lib/services/direct-access.ts), and by the hourly
+ * pass over every project with a login.
+ *
+ * Two processes installing at the same moment is fine: CREATE OR REPLACE of
+ * one function then fails one of them, which finds them all there and stops.
+ */
+export async function ensureSessionHelpers(db: WorkspaceRawClient, schemaName: string): Promise<boolean> {
+  const have = await sessionHelpersIn(db, schemaName)
+  if (have.claim && have.helpers) return false
+  try {
+    if (!have.claim) await db.$executeRawUnsafe(jwtClaimFunctionSql(schemaName))
+    if (!have.helpers) for (const statement of sessionHelperStatements(schemaName)) await db.$executeRawUnsafe(statement)
+  } catch (err) {
+    const now = await sessionHelpersIn(db, schemaName).catch(() => null)
+    if (!(now?.claim && now.helpers)) throw err
+  }
+  return true
+}
+
+/**
+ * ensureSessionHelpers for a caller that must not fail because of it: project
+ * creation, the grants sync after DDL, the hourly pass. A failure is logged,
+ * naming `where`, and answered 'failed'; the next of those, or the next
+ * sign-in, installs them.
+ */
+export async function ensureSessionHelpersOrWarn(
+  db: WorkspaceRawClient,
+  schemaName: string,
+  where: string,
+): Promise<'installed' | 'present' | 'failed'> {
+  try {
+    return (await ensureSessionHelpers(db, schemaName)) ? 'installed' : 'present'
+  } catch (err) {
+    console.warn(
+      `[sessions] ${where}: the SQL helpers were not installed in ${schemaName}: ${err instanceof Error ? err.message : String(err)}`,
+    )
+    return 'failed'
+  }
 }
 
 export interface StartedSession {
