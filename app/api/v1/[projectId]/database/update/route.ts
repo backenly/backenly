@@ -9,6 +9,7 @@ import { whereConditions } from '@/lib/api/v1/where'
 import { validateRequestBody } from '@/lib/validation/schemas'
 import { prisma } from '@/lib/db'
 import type { QueryContext } from '@/lib/db/query-errors'
+import type { DataCaller } from '@/lib/api/v1/data-errors'
 import { columnTypes } from '@/lib/mcp/runtime-db'
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
 import { validateUpdatePayload } from '@/lib/services/workspace-validator'
@@ -23,6 +24,8 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
   const params = await props.params;
   // What was bound, so a refusal can name its column (lib/api/v1/data-errors.ts).
   let refusal: QueryContext | undefined
+  // Who asked, so a write the table's rules refuse answers 401 or 403.
+  let caller: DataCaller | undefined
   try {
     const middleware = await v1ApiMiddleware(request, params)
     if (middleware.response) {
@@ -30,6 +33,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     }
 
     const { context } = middleware
+    caller = { anonymous: !context.apiKey.serviceRole && !context.endUserId }
 
     const permissionCheck = requirePermission(context, ['write', 'admin'])
     if (permissionCheck) {
@@ -139,7 +143,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
 
     return createSuccessResponse({ data: result.length === 1 ? result[0] : result, updated: result.length })
   } catch (error: any) {
-    const refused = dataRefusalResponse(error, refusal)
+    const refused = dataRefusalResponse(error, refusal, caller)
     if (refused) return refused
     console.error('Database update error:', error)
     return regionErrorResponse(error) ?? createErrorResponse(ErrorCodes.INTERNAL_ERROR, 'Failed to update data', 500)

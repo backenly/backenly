@@ -10,6 +10,7 @@ import { validateRequestBody } from '@/lib/validation/schemas'
 import { prisma } from '@/lib/db'
 import { workspaceRawClient } from '@/lib/data-plane/regional'
 import type { QueryContext } from '@/lib/db/query-errors'
+import type { DataCaller } from '@/lib/api/v1/data-errors'
 import { columnTypes } from '@/lib/mcp/runtime-db'
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
@@ -22,6 +23,8 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
   const params = await props.params;
   // What was bound, so a refusal can name its column (lib/api/v1/data-errors.ts).
   let refusal: QueryContext | undefined
+  // Who asked, so a write the table's rules refuse answers 401 or 403.
+  let caller: DataCaller | undefined
   try {
     const middleware = await v1ApiMiddleware(request, params)
     if (middleware.response) {
@@ -29,6 +32,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     }
 
     const { context } = middleware
+    caller = { anonymous: !context.apiKey.serviceRole && !context.endUserId }
 
     const permissionCheck = requirePermission(context, ['write', 'admin'])
     if (permissionCheck) {
@@ -130,7 +134,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
 
     return createSuccessResponse({ success: true, deleted: result.length })
   } catch (error: any) {
-    const refused = dataRefusalResponse(error, refusal)
+    const refused = dataRefusalResponse(error, refusal, caller)
     if (refused) return refused
     console.error('Database delete error:', error)
     return regionErrorResponse(error) ?? createErrorResponse(ErrorCodes.INTERNAL_ERROR, 'Failed to delete data', 500)
