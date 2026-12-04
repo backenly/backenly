@@ -512,6 +512,10 @@ __tests__/database/constraint-picker.test.ts
 # the ANSWERS were right, so this pins the answers AND the tenant scoping, with
 # a second project holding more rows of every severity.
 __tests__/database/logs-explorer-query.test.ts
+# GET /api/v1/{projectId}/logs on both servers: a limit, offset or time that
+# cannot be read answers 400 naming it (it answered 500), a limit above 1000 is
+# read as 1000. Needs a real Postgres for the project, its key and its logs.
+tests/integration/logs-query-parameters.spec.ts
 
 # The credential split. The application used to connect as POSTGRES_USER, which
 # initdb creates as a SUPERUSER - and superusers bypass RLS, including FORCE
