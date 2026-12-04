@@ -71,10 +71,15 @@ import {
 
 const router = Router()
 
-/** HTTP verb → the operation name the exposure gate speaks. */
+/**
+ * HTTP verb → the operation name the exposure gate speaks. HEAD is the GET's
+ * headers without its body, as PostgREST serves it (Content-Range with
+ * `Prefer: count=exact`), so it is gated as the read it stands for.
+ */
 function operationFor(method: string, hasId: boolean): Operation | null {
   switch (method) {
-    case 'GET':    return hasId ? 'get' : 'list'
+    case 'GET':
+    case 'HEAD':   return hasId ? 'get' : 'list'
     case 'POST':   return 'create'
     case 'PATCH':  return 'update'
     case 'PUT':    return 'update'
