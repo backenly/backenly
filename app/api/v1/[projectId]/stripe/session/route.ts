@@ -3,8 +3,8 @@ export const dynamic = 'force-dynamic'
 /**
  * POST /v1/{projectId}/stripe/session
  * ────────────────────────────────────
- * Creates a Stripe Checkout Session from an existing pending order (or an
- * in-flight cart) and returns the hosted checkout URL.
+ * Creates a Stripe Checkout Session from an existing pending order and returns
+ * the hosted checkout URL.
  *
  * Body:
  *   orderId?      string   — existing order to pay for (recommended)
@@ -195,7 +195,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     } else {
       return createErrorResponse(
         ErrorCodes.BAD_REQUEST,
-        'orderId is required. Create an order first via POST /v1/{projectId}/checkout, then call this endpoint with the returned order id.',
+        'orderId is required: the id of the row in this project\'s orders table that the session pays for.',
         400,
       )
     }
