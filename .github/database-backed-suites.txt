@@ -2824,3 +2824,8 @@ tests/integration/rpc-endpoint.spec.ts
 # project's storage_objects following upload, delete, restore and removal,
 # reconciled, lockable by a function. Needs a real Postgres.
 tests/integration/storage-objects.spec.ts
+# A rule approved on a protected production after the column it names was
+# dropped: the result carries PostgreSQL's reason and says the previous state
+# was restored, without "not known", and History records the change as an
+# attempt. Needs a real Postgres for the policies, the change and its recovery.
+tests/integration/approved-change-failure-says-why.spec.ts

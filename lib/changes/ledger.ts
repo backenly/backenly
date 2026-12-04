@@ -47,7 +47,7 @@ import { installSqlRecorder, withSqlCapture, type RecordedStatement } from '@/li
 import { pickTables, type CatalogSnapshot } from './catalog'
 import { currentAttribution, withChangeAttribution, type ChangeAttribution } from './attribution'
 import { openChangeContext, type ChangeContext } from './context'
-import { describeChange } from './describe'
+import { asAttempt, describeChange } from './describe'
 import { diffCatalogs, footprintObjects, footprintTables } from './diff'
 import { captureResources, describeOps, diffResources, pickItems, resourcesTouched, type ResourceOp } from './resources'
 import { refreshSchemaViews, tablesTouched } from './freshness'
@@ -523,10 +523,13 @@ export async function withGovernedChange<T>(
     }
     const preserved: ChangePreservation | null = change.preserved.length > 0 ? { vault: change.vault, entries: change.preserved } : null
     const touchedDatabase = keptFootprint.length > 0 || change.preserved.length > 0
+    // A change that failed is summarised as what it tried: its footprint is
+    // where it stopped, which a recovery then puts back (describe.ts asAttempt).
+    const described = [touchedDatabase ? describeChange(keptFootprint) : '', describeOps(resourceOps)].filter(Boolean).join('. ')
     const summary =
       input.summary ??
       (verdict.ok && input.summaryIfApplied ? input.summaryIfApplied : undefined) ??
-      [touchedDatabase ? describeChange(keptFootprint) : '', describeOps(resourceOps)].filter(Boolean).join('. ')
+      (verdict.ok ? described : asAttempt(described))
     const evidence = {
       steps: keptSteps(verdict.steps, quote) as unknown as Prisma.InputJsonValue,
       // For a project kept in another region the SQL stays there: it can carry values.
