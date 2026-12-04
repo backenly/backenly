@@ -937,16 +937,26 @@ export async function register() {
       // FORCE ROW LEVEL SECURITY holds to a table's rules. Every template forces
       // it now; tables given admin_only, admin_read_all, role_based,
       // moderator_access or org_members before theirs did are forced here, each
-      // project's as one governed change (lib/services/workspace-rls.ts): once
-      // within five minutes of the scheduler starting, then hourly at :50.
-      let templateTablesPassRan = false
-      cron.platform('*/5 * * * *', async () => {
-        if (templateTablesPassRan && new Date().getUTCMinutes() !== 50) return
-        templateTablesPassRan = true
-        const { forceTemplateTablesEverywhere } = await import('./lib/services/workspace-rls')
-        await forceTemplateTablesEverywhere().catch((err: any) =>
+      // project's as one governed change (lib/services/workspace-rls.ts). The
+      // pass runs within a minute of the scheduler starting and again every
+      // minute until one leaves nothing to retry (a project it could not check,
+      // a table another session held), for at most an hour; then daily at 03:50.
+      // Never two at once.
+      let templatePass = { clean: false, tries: 0, running: false }
+      cron.platform('* * * * *', async () => {
+        const now = new Date()
+        const daily = now.getUTCHours() === 3 && now.getUTCMinutes() === 50
+        if (templatePass.running || !(daily || (!templatePass.clean && templatePass.tries < 60))) return
+        templatePass = { ...templatePass, running: true, tries: templatePass.tries + 1 }
+        try {
+          const { forceTemplateTablesEverywhere } = await import('./lib/services/workspace-rls')
+          const result = await forceTemplateTablesEverywhere()
+          templatePass.clean = result.retry === 0
+        } catch (err: any) {
           console.error('[RLS] template tables pass error:', err?.message)
-        )
+        } finally {
+          templatePass.running = false
+        }
       })
 
       // ── Usage: monthly close + marker pruning — daily 00:05 UTC ────────────

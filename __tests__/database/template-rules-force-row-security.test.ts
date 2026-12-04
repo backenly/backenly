@@ -22,8 +22,12 @@
  *     found and forced, as one governed change; an end user who read every row
  *     as the owner before reads only their own after. Backenly's own tables
  *     and tables with rules of their own are left alone.
- *  3. A project whose migrations manage its security is left as it is.
- *  4. The scheduler's pass does the same for every project it can reach.
+ *  3. A table whose rule reads its own table (org_members on
+ *     organization_members before its recursion guard) is left as it is and
+ *     reported: forced, its rule would recurse (42P17) for the owner too. A
+ *     table another session holds is left for the next pass, never waited on.
+ *  4. A project whose migrations manage its security is left as it is.
+ *  5. The scheduler's pass does the same for every project it can reach.
  */
 
 import { randomUUID } from 'crypto'
@@ -61,6 +65,7 @@ import { ledgerEnabled } from '@/lib/changes/ledger'
 let ownerId = ''
 let managed = ''
 let customer = ''
+let other = ''
 const alice = randomUUID()
 const bob = randomUUID()
 const schemaOf = (projectId: string) => `workspace_${projectId}`
@@ -100,6 +105,7 @@ beforeAll(async () => {
   ownerId = (await prisma.user.create({ data: { email: `force-${randomUUID()}@test.invalid`, name: 'Force' }, select: { id: true } })).id
   managed = await makeProject('managed')
   customer = await makeProject('customer')
+  other = await makeProject('managed')
   const s = `"${schemaOf(managed)}"`
 
   // 1. Tables for the installers, row-level security off, as an adopted table has it.
@@ -141,7 +147,7 @@ beforeAll(async () => {
 }, 120_000)
 
 afterAll(async () => {
-  for (const id of [managed, customer].filter(Boolean)) {
+  for (const id of [managed, customer, other].filter(Boolean)) {
     await prisma.$executeRawUnsafe(`DROP SCHEMA IF EXISTS "${schemaOf(id)}" CASCADE`).catch(() => {})
     await prisma.permissionPolicy.deleteMany({ where: { projectId: id } }).catch(() => {})
     await prisma.table.deleteMany({ where: { projectId: id } }).catch(() => {})
@@ -209,6 +215,60 @@ describe('tables given one of these rules before it forced row-level security', 
   })
 })
 
+describe('a table forcing would break, or that is busy', () => {
+  it('leaves a rule that reads its own table unforced and reports it, and forces the tables that read it', async () => {
+    const o = `"${schemaOf(other)}"`
+    // org_members on the membership table as installed before its recursion guard: the rule subqueries its own table.
+    await prisma.$executeRawUnsafe(`CREATE TABLE ${o}.organization_members (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id text NOT NULL, organization_id text NOT NULL, role text NOT NULL DEFAULT 'member')`)
+    await prisma.$executeRawUnsafe(`ALTER TABLE ${o}.organization_members ENABLE ROW LEVEL SECURITY`)
+    await prisma.$executeRawUnsafe(
+      `CREATE POLICY backenly_org_members_select ON ${o}.organization_members FOR SELECT USING (
+         organization_id IN (SELECT m.organization_id FROM ${o}.organization_members m WHERE m.user_id = ${claimExpr(schemaOf(other), 'sub')})
+         OR ${serviceRoleClause(schemaOf(other))})`,
+    )
+    // A member table whose org_members rule reads the membership table.
+    await prisma.$executeRawUnsafe(`CREATE TABLE ${o}.invoices (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), organization_id text NOT NULL, amount int)`)
+    await prisma.$executeRawUnsafe(`ALTER TABLE ${o}.invoices ENABLE ROW LEVEL SECURITY`)
+    await prisma.$executeRawUnsafe(
+      `CREATE POLICY backenly_org_members_select ON ${o}.invoices FOR SELECT USING (
+         organization_id IN (SELECT organization_id FROM ${o}.organization_members WHERE user_id = ${claimExpr(schemaOf(other), 'sub')})
+         OR ${serviceRoleClause(schemaOf(other))})`,
+    )
+    expect(await unforcedTemplateTables(other, schemaOf(other))).toEqual(['invoices'])
+    expect(await forceTemplateTables(other, { apply: true })).toEqual([
+      { schema: schemaOf(other), tables: ['invoices'], forced: true, readsItself: ['organization_members'] },
+    ])
+    expect(await forced(other, 'organization_members')).toBe(false)
+    expect(await forced(other, 'invoices')).toBe(true)
+    // The forced member table still answers its owner: its rule reads a membership table that is not forced.
+    if (mockPremise.role) {
+      await expect(
+        executeWithUserContext(other, bob, false, `SELECT count(*)::int AS n FROM ${o}.invoices`, [], 'user'),
+      ).resolves.toEqual([{ n: 0 }])
+    }
+  })
+
+  it('leaves a table another session holds for the next pass, without waiting for it', async () => {
+    const o = `"${schemaOf(other)}"`
+    await prisma.$executeRawUnsafe(`CREATE TABLE ${o}.held (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), user_id text, body text)`)
+    await prisma.$executeRawUnsafe(`ALTER TABLE ${o}.held ENABLE ROW LEVEL SECURITY`)
+    await prisma.$executeRawUnsafe(`CREATE POLICY backenly_role_based_select ON ${o}.held FOR SELECT USING (${serviceRoleClause(schemaOf(other))})`)
+    const started = Date.now()
+    const whileHeld = await prisma.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe(`LOCK TABLE ${o}.held IN ACCESS SHARE MODE`)
+      return forceTemplateTables(other, { apply: true })
+    }, { timeout: 30_000 })
+    expect(Date.now() - started).toBeLessThan(5_000)
+    expect(whileHeld).toEqual([{ schema: schemaOf(other), tables: [], forced: false, readsItself: ['organization_members'], busy: ['held'] }])
+    expect(await forced(other, 'held')).toBe(false)
+    // Released, the next pass forces it.
+    expect(await forceTemplateTables(other, { apply: true })).toEqual([
+      { schema: schemaOf(other), tables: ['held'], forced: true, readsItself: ['organization_members'] },
+    ])
+    expect(await forced(other, 'held')).toBe(true)
+  })
+})
+
 describe("the scheduler's pass", () => {
   it('forces them in every project it can reach, and leaves a customer-managed project alone', async () => {
     const s = `"${schemaOf(managed)}"`
@@ -220,11 +280,13 @@ describe("the scheduler's pass", () => {
     try {
       const out = await forceTemplateTablesEverywhere()
       expect(out.tables).toBeGreaterThanOrEqual(1)
+      // The other project's self-reading membership table is reported, never forced.
+      expect(out.readsItself).toBeGreaterThanOrEqual(1)
     } finally {
       log.mockRestore()
       warn.mockRestore()
     }
     expect(await forced(managed, 'later')).toBe(true)
     expect(await forced(customer, 'notes')).toBe(false)
-  })
+  }, 180_000)
 })

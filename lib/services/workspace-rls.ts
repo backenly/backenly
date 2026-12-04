@@ -2902,49 +2902,104 @@ const ONCE_UNFORCED_TEMPLATE_POLICY = '^backenly_(admin_only|(admin_read_all|rol
  * forced it), so their owner, and Backenly's own reads as the owner, are not
  * held to it. Backenly's own tables (`users`, and every `_`-prefixed one)
  * keep the rules Backenly gives them and are never listed.
+ *
+ * `readsItself`: one of the table's policies names the table itself, as
+ * org_members did on organization_members before its recursion guard (a
+ * subquery of the membership table in the membership table's own rule).
+ * PostgreSQL expands a forced table's policies for its owner too, so forcing
+ * such a table would fail every query on it and on every table whose rule
+ * reads it with 42P17 (infinite recursion), the service role's included. It is
+ * left as it is, reported, and repaired by applying its rule again, which
+ * installs the guarded policy and forces it.
  */
-export async function unforcedTemplateTables(projectId: string, schemaName: string): Promise<string[]> {
+async function templateTableStates(projectId: string, schemaName: string): Promise<Array<{ table: string; readsItself: boolean }>> {
   const db = await workspaceRawClient(projectId)
-  const rows = await db.$queryRawUnsafe<Array<{ table: string }>>(
-    `SELECT DISTINCT c.relname AS "table"
-       FROM pg_policies p
-       JOIN pg_namespace n ON n.nspname = p.schemaname
-       JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = p.tablename
-      WHERE p.schemaname = $1
-        AND p.policyname ~ $2
+  return db.$queryRawUnsafe<Array<{ table: string; readsItself: boolean }>>(
+    `SELECT c.relname AS "table",
+            bool_or(CASE WHEN c.relname ~ '^[a-z_][a-z0-9_]*$'
+                         THEN (coalesce(q.qual, '') || ' ' || coalesce(q.with_check, '')) ~ ('\\m' || c.relname || '\\M')
+                         ELSE true END) AS "readsItself"
+       FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       JOIN pg_policies q ON q.schemaname = n.nspname AND q.tablename = c.relname
+      WHERE n.nspname = $1
         AND c.relkind IN ('r', 'p')
         AND c.relrowsecurity
         AND NOT c.relforcerowsecurity
         AND c.relname <> 'users'
         AND left(c.relname, 1) <> '_'
+      GROUP BY c.relname
+     HAVING bool_or(q.policyname ~ $2)
       ORDER BY 1`,
     schemaName,
     ONCE_UNFORCED_TEMPLATE_POLICY,
   )
-  return rows.map((r) => r.table)
+}
+
+/** The tables forceTemplateTables would force: unforced, with one of those templates' rules, and not reading themselves. */
+export async function unforcedTemplateTables(projectId: string, schemaName: string): Promise<string[]> {
+  return (await templateTableStates(projectId, schemaName)).filter((t) => !t.readsItself).map((t) => t.table)
+}
+
+/** What forceTemplateTables did, or would do, in one schema of a project. */
+export interface TemplateTablesResult {
+  schema: string
+  /** The tables forced (or, without `apply`, to be forced). */
+  tables: string[]
+  forced: boolean
+  /** Left as they are: a rule that reads its own table (see templateTableStates). */
+  readsItself?: string[]
+  /** Left for the next pass: another session held a lock on them. */
+  busy?: string[]
+}
+
+/** Whether the table's lock can be had now: the FORCE takes the strongest lock, and a busy table is never waited on. */
+async function lockableNow(projectId: string, schema: string, table: string): Promise<boolean> {
+  const { withWorkspaceTransaction } = await import('./workspace-pool')
+  try {
+    await withWorkspaceTransaction(projectId, async (client) => {
+      await client.query(`LOCK TABLE "${schema}"."${table}" IN ACCESS EXCLUSIVE MODE NOWAIT`)
+    })
+    return true
+  } catch (err) {
+    if ((err as { code?: string })?.code === '55P03') return false
+    throw err
+  }
 }
 
 /**
  * Hold every such table of a project to its rule: production as one governed
  * change attributed to Backenly, and each active preview branch. `apply:
- * false` only reports. Run by the scheduler on its own (forceTemplateTablesEverywhere)
- * and by scripts/force-admin-only-tables.ts.
+ * false` only reports. Each table's lock is tried first with NOWAIT, outside
+ * the change: a table another session holds is left for the next pass, so
+ * the change never waits behind a long transaction (and so never holds up the
+ * table's traffic) and is opened only for tables it can force at once. Run by
+ * the scheduler on its own (forceTemplateTablesEverywhere) and by
+ * scripts/force-admin-only-tables.ts.
  */
-export async function forceTemplateTables(
-  projectId: string,
-  opts: { apply: boolean },
-): Promise<Array<{ schema: string; tables: string[]; forced: boolean }>> {
+export async function forceTemplateTables(projectId: string, opts: { apply: boolean }): Promise<TemplateTablesResult[]> {
   // A project whose migrations write its policies keeps them as written.
   if (await isCustomerManaged(projectId)) return []
   const { resolveWorkspaceSchema } = await import('./workspace-pool')
   const main = await resolveWorkspaceSchema(projectId)
   const branches = await prisma.workspaceBranch.findMany({ where: { projectId, status: 'active' }, select: { schemaName: true } })
-  const out: Array<{ schema: string; tables: string[]; forced: boolean }> = []
+  const out: TemplateTablesResult[] = []
   for (const schema of [main, ...branches.map((b) => b.schemaName)]) {
-    const tables = await unforcedTemplateTables(projectId, schema)
-    if (tables.length === 0) continue
+    const states = await templateTableStates(projectId, schema)
+    if (states.length === 0) continue
+    const readsItself = states.filter((t) => t.readsItself).map((t) => t.table)
+    const candidates = states.filter((t) => !t.readsItself).map((t) => t.table)
+    const extra = readsItself.length > 0 ? { readsItself } : {}
     if (!opts.apply) {
-      out.push({ schema, tables, forced: false })
+      out.push({ schema, tables: candidates, forced: false, ...extra })
+      continue
+    }
+    const tables: string[] = []
+    const busy: string[] = []
+    for (const t of candidates) (await lockableNow(projectId, schema, t) ? tables : busy).push(t)
+    const left = { ...extra, ...(busy.length > 0 ? { busy } : {}) }
+    if (tables.length === 0) {
+      out.push({ schema, tables: [], forced: false, ...left })
       continue
     }
     const force = async () => {
@@ -2959,7 +3014,7 @@ export async function forceTemplateTables(
     } else {
       await force()
     }
-    out.push({ schema, tables, forced: true })
+    out.push({ schema, tables, forced: true, ...left })
   }
   return out
 }
@@ -2969,27 +3024,44 @@ export const forceAdminOnlyTables = forceTemplateTables
 
 /**
  * forceTemplateTables for every project this process can reach, from the
- * scheduler (instrumentation.ts): once soon after it starts, so a release that
- * holds the owner-run paths to forced row-level security (the v1 table routes,
- * realtime, functions' ctx.db) finds these tables forced within minutes, then
- * hourly. Projects asked to be deleted are left alone; a project that fails is
- * counted and tried again on the next pass.
+ * scheduler (instrumentation.ts), which runs it soon after it starts and again
+ * until a pass leaves nothing to retry, so a release that holds the owner-run
+ * paths to forced row-level security (the v1 table routes, realtime, functions'
+ * ctx.db) finds these tables forced within minutes; then daily. Projects asked
+ * to be deleted are left alone. `retry` counts what a later pass may still
+ * force: a project that could not be checked, and a table another session held.
+ * A table whose rule reads itself is reported every pass and never forced here.
  */
-export async function forceTemplateTablesEverywhere(): Promise<{ projects: number; tables: number; failed: number }> {
+export async function forceTemplateTablesEverywhere(): Promise<{ projects: number; tables: number; failed: number; retry: number; readsItself: number }> {
   const projects = await prisma.project.findMany({ where: { deletedAt: null }, select: { id: true } })
-  if (projects.length === 0) return { projects: 0, tables: 0, failed: 0 }
+  if (projects.length === 0) return { projects: 0, tables: 0, failed: 0, retry: 0, readsItself: 0 }
   const { partitionReachable } = await import('@/lib/data-plane/regional')
   const { reachable, unreachable } = await partitionReachable(projects)
   if (unreachable.length > 0) {
     console.warn(`[RLS] template tables pass: ${unreachable.length} project(s) are in a region this process cannot reach; left for the next pass`)
   }
   let tables = 0
+  let busy = 0
+  let readsItself = 0
   const failed: string[] = []
   for (const { id } of reachable) {
     try {
       for (const f of await forceTemplateTables(id, { apply: true })) {
         tables += f.tables.length
-        console.log(`[RLS] forced row-level security on ${f.tables.join(', ')} in ${f.schema} (${id}), so their rules hold for the owner`)
+        if (f.tables.length > 0) {
+          console.log(`[RLS] forced row-level security on ${f.tables.join(', ')} in ${f.schema} (${id}), so their rules hold for the owner`)
+        }
+        if (f.busy?.length) {
+          busy += f.busy.length
+          console.warn(`[RLS] template tables pass: ${f.busy.join(', ')} in ${f.schema} (${id}) held by another session; left for the next pass`)
+        }
+        if (f.readsItself?.length) {
+          readsItself += f.readsItself.length
+          console.warn(
+            `[RLS] template tables pass: ${f.readsItself.join(', ')} in ${f.schema} (${id}) not forced: a rule reads its own table, ` +
+              'which forcing would make recursive; apply the rule again to repair it',
+          )
+        }
       }
     } catch (err) {
       failed.push(`${id} (${err instanceof Error ? err.message.slice(0, 120) : 'Error'})`)
@@ -2998,7 +3070,7 @@ export async function forceTemplateTablesEverywhere(): Promise<{ projects: numbe
   if (failed.length > 0) {
     console.warn(`[RLS] template tables pass: ${failed.length} project(s) not checked: ${failed.slice(0, 10).join(', ')}`)
   }
-  return { projects: reachable.length, tables, failed: failed.length }
+  return { projects: reachable.length, tables, failed: failed.length, retry: failed.length + busy, readsItself }
 }
 
 /**
