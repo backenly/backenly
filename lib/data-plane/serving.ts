@@ -100,10 +100,59 @@ export function heldInRegionWhere(region: CloudRegionId): Prisma.ProjectWhereInp
 
 export const WRONG_REGION = 'WRONG_REGION'
 
-/** A refusal, as status and body, for whichever server answers it. */
+/**
+ * A refusal, as status and body, for whichever server answers it. With a
+ * `location` it is a redirect instead (307), and the body is informational.
+ */
 export interface Misdirection {
   status: number
   body: Record<string, unknown>
+  location?: string
+}
+
+/** The request a misdirection is decided for, as far as the redirect below needs it. */
+export interface MisdirectedRequest {
+  method: string
+  /** The request's path, from /api/v1/ on, with no query. */
+  pathname: string
+  /** Its query string with the leading "?", or "". */
+  search: string
+  /** The host it arrived on, when known: a redirect never points back at it. */
+  host?: string | null
+}
+
+/**
+ * The pages an emailed auth link opens, under /api/v1/{projectId}/: the email
+ * verification link, the magic link, the password reset page Backenly hosts
+ * and the sign-in code's link page (server/routes/auth.ts).
+ *
+ * Their links were built on the deployment's home address for every project
+ * (lib/services/end-user-auth-email.ts, hostedAuthUrl), so every email already
+ * sent for a project in another region links to a service that answers 421
+ * (production, 2026-12-03). A person opening one is sent on to the project's
+ * own region instead, so those emails keep working. Only these pages and only
+ * GET or HEAD: an API call from an app is still refused, because an app that
+ * holds a wrong address must learn it rather than be carried.
+ */
+export const EMAILED_LINK_PAGES: ReadonlySet<string> = new Set([
+  'auth/verify-email',
+  'auth/magic',
+  'auth/reset',
+  'auth/otp/link',
+])
+
+/** The emailed-link page a request opens, as "auth/…", or null when it opens none. */
+export function emailedLinkPage(projectId: string, request: MisdirectedRequest | undefined): string | null {
+  if (!request || (request.method !== 'GET' && request.method !== 'HEAD')) return null
+  const prefix = `/api/v1/${projectId}/`
+  if (!request.pathname.startsWith(prefix)) return null
+  const page = request.pathname.slice(prefix.length).replace(/\/+$/, '')
+  return EMAILED_LINK_PAGES.has(page) ? page : null
+}
+
+/** "?…" as given, or "" for anything that is not a query string. */
+function querySuffix(search: string): string {
+  return search.startsWith('?') ? search : ''
 }
 
 /**
@@ -111,6 +160,9 @@ export interface Misdirection {
  * null when the project is this region's:
  *   421 WRONG_REGION   another region's project; names the region and, when
  *                      this process knows it, the address to use instead
+ *   307                the same, for a person opening an emailed link
+ *                      (EMAILED_LINK_PAGES) when the address is known: sent
+ *                      on to the same page in the project's region
  *   500                BACKENLY_SERVICE_REGION names no known region
  *   503                the project's row names a region this build does not know
  */
@@ -118,6 +170,7 @@ export async function misdirection(
   projectId: string,
   homeOrigin: string,
   env: Env = process.env,
+  request?: MisdirectedRequest,
 ): Promise<Misdirection | null> {
   let here: CloudRegionId
   try {
@@ -151,16 +204,32 @@ export async function misdirection(
     (origin) => `${origin}/api/v1/${projectId}`,
     () => null,
   )
-  return {
-    status: 421,
-    body: {
-      success: false,
-      error: `This project's data is in ${region}, and it is served only there.`,
-      code: WRONG_REGION,
-      region,
-      apiUrl,
-    },
+  const body = {
+    success: false,
+    error: `This project's data is in ${region}, and it is served only there.`,
+    code: WRONG_REGION,
+    region,
+    apiUrl,
   }
+
+  const page = apiUrl ? emailedLinkPage(projectId, request) : null
+  if (page && request) {
+    const location = `${apiUrl}/${page}${querySuffix(request.search)}`
+    // Never back to the host the request came in on: with a region's address
+    // set to a service that does not serve the region, that would be a loop.
+    if (!request.host || new URL(location).host.toLowerCase() !== request.host.trim().toLowerCase()) {
+      return { status: 307, body, location }
+    }
+  }
+  return { status: 421, body }
+}
+
+/**
+ * A misdirection's redirect, for either server. The location carries the
+ * link's one-time token, so nothing on the way may keep it.
+ */
+export const MISDIRECTED_REDIRECT_HEADERS: Readonly<Record<string, string>> = {
+  'Cache-Control': 'no-store',
 }
 
 /** misdirection, as the response a Next route returns. */
@@ -168,7 +237,14 @@ export async function misdirectedResponse(
   projectId: string,
   homeOrigin: string,
   env: Env = process.env,
+  request?: MisdirectedRequest,
 ): Promise<NextResponse | null> {
-  const refusal = await misdirection(projectId, homeOrigin, env)
-  return refusal ? NextResponse.json(refusal.body, { status: refusal.status }) : null
+  const refusal = await misdirection(projectId, homeOrigin, env, request)
+  if (!refusal) return null
+  if (refusal.location) {
+    const response = NextResponse.redirect(refusal.location, refusal.status)
+    for (const [name, value] of Object.entries(MISDIRECTED_REDIRECT_HEADERS)) response.headers.set(name, value)
+    return response
+  }
+  return NextResponse.json(refusal.body, { status: refusal.status })
 }
