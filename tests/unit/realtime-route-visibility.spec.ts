@@ -165,23 +165,25 @@ describe('a project whose security its own migrations manage', () => {
   const CUSTOMER = '22222222-3333-4444-8555-666666666666'
   const UNREADABLE = '33333333-4444-4555-8666-777777777777'
 
-  it("refuses alice's stream with a code the SDK stops on, and sends her nothing", async () => {
+  it("refuses alice's stream before it subscribes, with a code the SDK stops on", async () => {
     mockModes[CUSTOMER] = 'customer'
     const s = await openStream(CUSTOMER)
     await s.readFor(150)
     expect(s.stream.text).toContain('"code":"REALTIME_NOT_AVAILABLE"')
     expect(s.stream.text).not.toContain('"type":"connected"')
-    emit(insert(ALICE_NOTE, 'alice private'))
-    await s.readFor(100)
-    expect(s.stream.text).not.toContain('alice private')
-    expect(mockDb.calls).toBe(0)
+    // Never subscribed: no handler took a slot or could receive a change.
+    expect(mockHub.handlers).toHaveLength(0)
   })
 
-  it('refuses it with a code the SDK tries again while the mode cannot be read', async () => {
+  it('opens a stream while the mode cannot be read, and reports its table changes as not delivered', async () => {
     mockModes[UNREADABLE] = 'unknown'
     const s = await openStream(UNREADABLE)
+    await s.readFor(100)
+    expect(s.stream.text).toContain('"type":"connected"')
+    emit(insert(ALICE_NOTE, 'alice private'))
     await s.readFor(150)
-    expect(s.stream.text).toContain('"code":"REALTIME_CHECK_UNAVAILABLE"')
-    expect(s.stream.text).not.toContain('"type":"connected"')
+    await s.close()
+    expect(s.stream.text).toContain('"code":"CHANGES_NOT_DELIVERED"')
+    expect(s.stream.text).not.toContain('alice private')
   })
 })

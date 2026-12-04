@@ -20,10 +20,46 @@
  *     service-role one, which still receives every change.
  *  2. A stream opened with a publishable key is refused with
  *     REALTIME_NOT_AVAILABLE, by the runtime and by the web service alike.
- *  3. A project whose security Backenly manages is not refused.
+ *  3. A project whose security Backenly manages is not refused, and the cause,
+ *     not the mode, decides there: a table with row-level security on but not
+ *     forced (as a project switched back from managing its own security keeps
+ *     it) sends any other key nothing, while a forced table is checked as
+ *     before, its owner receiving the row and nobody else.
  */
 
 import '@/tests/helpers/real-web-standard'
+
+// The production app role is NOSUPERUSER NOBYPASSRLS, and a member of the role
+// that owns a project's tables. CI's connection is a superuser, which no
+// row-level security filters, so each check runs under such a role here, as in
+// __tests__/database/realtime-row-visibility.test.ts: the check's SQL is the
+// real one, and the table's owner is what the policies see.
+const mockPremise = { role: '' }
+jest.mock('@/lib/services/workspace-rls', () => {
+  const actual = jest.requireActual('@/lib/services/workspace-rls')
+  return {
+    ...actual,
+    executeWithUserContext: async (
+      projectId: string,
+      userId: string,
+      isServiceRole: boolean,
+      sql: string,
+      values: unknown[] = [],
+      userRole = 'user',
+      endUser: Record<string, unknown> | null = null,
+    ) => {
+      if (!mockPremise.role) return actual.executeWithUserContext(projectId, userId, isServiceRole, sql, values, userRole, endUser)
+      const { prisma: db } = jest.requireActual('@/lib/db/prisma')
+      const { rlsSessionSql, rlsSessionParams } = jest.requireActual('@/lib/services/rls-session')
+      return db.$transaction(async (tx: any) => {
+        await tx.$executeRawUnsafe(`SET LOCAL ROLE ${mockPremise.role}`)
+        await tx.$executeRawUnsafe(rlsSessionSql(), ...rlsSessionParams({ userId, isServiceRole, userRole, ...(endUser ?? {}) }))
+        return tx.$queryRawUnsafe(sql, ...values)
+      })
+    },
+  }
+})
+
 import http from 'http'
 import type { AddressInfo } from 'net'
 import { randomBytes, randomUUID } from 'crypto'
@@ -101,6 +137,18 @@ beforeAll(async () => {
   managedProject = (
     await prisma.project.create({ data: { name: `rt-open-${randomUUID().slice(0, 8)}`, userId: ownerId }, select: { id: true } })
   ).id
+  // A managed project with one table left unforced, as a switch back from
+  // customer-managed security leaves it, and one as Backenly makes them.
+  const m = `"${schemaOf(managedProject)}"`
+  await prisma.$executeRawUnsafe(`CREATE SCHEMA ${m}`)
+  await ensureSessionHelpers(prisma, schemaOf(managedProject))
+  await prisma.$executeRawUnsafe(`CREATE TABLE ${m}.loose (id uuid PRIMARY KEY, owner text NOT NULL, body text)`)
+  await prisma.$executeRawUnsafe(`ALTER TABLE ${m}.loose ENABLE ROW LEVEL SECURITY`)
+  await prisma.$executeRawUnsafe(`CREATE POLICY own_read ON ${m}.loose FOR SELECT TO authenticated USING (owner = ${m}.backenly_jwt_claim('sub'))`)
+  await prisma.$executeRawUnsafe(`CREATE TABLE ${m}.strict (id uuid PRIMARY KEY, owner text NOT NULL, body text)`)
+  await prisma.$executeRawUnsafe(`ALTER TABLE ${m}.strict ENABLE ROW LEVEL SECURITY`)
+  await prisma.$executeRawUnsafe(`ALTER TABLE ${m}.strict FORCE ROW LEVEL SECURITY`)
+  await prisma.$executeRawUnsafe(`CREATE POLICY own_rows ON ${m}.strict FOR ALL USING (owner = ${m}.backenly_jwt_claim('sub'))`)
   customerKey = await publishableKey(customerProject)
   managedKey = await publishableKey(managedProject)
 
@@ -119,6 +167,19 @@ beforeAll(async () => {
   await prisma.$executeRawUnsafe(`GRANT USAGE ON SCHEMA ${s} TO authenticated`)
   await prisma.$executeRawUnsafe(`GRANT SELECT ON ${s}.notes TO authenticated`)
 
+  const [who] = await prisma.$queryRawUnsafe<Array<{ rolsuper: boolean; user: string }>>(
+    `SELECT rolsuper, current_user AS "user" FROM pg_roles WHERE rolname = current_user`,
+  )
+  if (who.rolsuper) {
+    await prisma.$executeRawUnsafe(`DO $$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'backenly_rls_premise') THEN
+        CREATE ROLE backenly_rls_premise NOSUPERUSER NOBYPASSRLS;
+      END IF;
+    END $$`)
+    await prisma.$executeRawUnsafe(`GRANT "${who.user}" TO backenly_rls_premise`)
+    mockPremise.role = 'backenly_rls_premise'
+  }
+
   // Streams are opened for real; the hub only stands in for the LISTEN connection.
   jest.spyOn(listenerHub, 'subscribe').mockImplementation(async () => ({ ok: true as const, channel: 'test-channel', unsubscribe: () => {} }))
   const { default: app } = await import('@/server/app')
@@ -134,6 +195,7 @@ afterAll(async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()))
   }
   await prisma.$executeRawUnsafe(`DROP SCHEMA IF EXISTS "${schemaOf(customerProject)}" CASCADE`).catch(() => {})
+  await prisma.$executeRawUnsafe(`DROP SCHEMA IF EXISTS "${schemaOf(managedProject)}" CASCADE`).catch(() => {})
   await prisma.apiKey.deleteMany({ where: { projectId: { in: [customerProject, managedProject] } } }).catch(() => {})
   await prisma.project.deleteMany({ where: { id: { in: [customerProject, managedProject] } } }).catch(() => {})
   await prisma.user.deleteMany({ where: { id: ownerId } }).catch(() => {})
@@ -154,6 +216,30 @@ describe('a change on a customer-managed project', () => {
   it('refuses a stream opened with any key but a service-role one', async () => {
     expect(await realtimeRefusal(as(customerProject, 'user-b'))).toMatchObject({ type: 'error', code: REALTIME_NOT_AVAILABLE })
     expect(await realtimeRefusal(as(customerProject, null, true))).toBeNull()
+  })
+})
+
+describe('a change on a managed project', () => {
+  const change = (table: string, id: string) => ({ type: 'insert', table, data: { id, owner: 'user-a', body: 'a secret' }, old: null })
+
+  it('from a table whose row-level security is not forced reaches no key but a service-role one', async () => {
+    const id = randomUUID()
+    await prisma.$executeRawUnsafe(`INSERT INTO "${schemaOf(managedProject)}".loose (id, owner, body) VALUES ($1::uuid, 'user-a', 'a secret')`, id)
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      expect(await visibleChange(as(managedProject, 'user-b'), change('loose', id))).toBeNull()
+      expect(await visibleChange(as(managedProject, 'user-a'), change('loose', id))).toBeNull()
+      expect(await visibleChange(as(managedProject, null, true), change('loose', id))).toMatchObject({ data: { id } })
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('from a forced table is checked as before: its owner receives it, nobody else', async () => {
+    const id = randomUUID()
+    await prisma.$executeRawUnsafe(`INSERT INTO "${schemaOf(managedProject)}".strict (id, owner, body) VALUES ($1::uuid, 'user-a', 'a secret')`, id)
+    expect(await visibleChange(as(managedProject, 'user-a'), change('strict', id))).toMatchObject({ data: { id } })
+    expect(await visibleChange(as(managedProject, 'user-b'), change('strict', id))).toBeNull()
   })
 })
 

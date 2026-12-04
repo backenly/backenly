@@ -129,6 +129,20 @@ it('keeps a stream whose project still serves, or whose state cannot be read', a
   await stream.cancel()
 })
 
+it('keeps a stream open at its re-check while the mode cannot be read', async () => {
+  const UNREADABLE = '55555555-6666-4777-8888-999999999999'
+  const stream = await open(UNREADABLE)
+  expect((await stream.drain()).text).toContain('"type":"connected"')
+
+  mockModes[UNREADABLE] = 'unknown'
+  jest.advanceTimersByTime(25_000)
+  const after = await stream.drain()
+  expect(after.text).not.toContain('"type":"error"')
+  expect(after.done).toBe(false)
+  expect(mockUnsubscribe).not.toHaveBeenCalled()
+  await stream.cancel()
+})
+
 it('ends a stream whose project was switched to manage its own security after it opened', async () => {
   // A project of its own: the shared checker keeps a project's mode for a few seconds.
   const SWITCHED = '44444444-5555-4666-8777-888888888888'
