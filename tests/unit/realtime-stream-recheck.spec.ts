@@ -129,16 +129,21 @@ it('keeps a stream whose project still serves, or whose state cannot be read', a
   await stream.cancel()
 })
 
-it('keeps a stream open at its re-check while the mode cannot be read', async () => {
+it('opens a stream, and keeps it open at its re-checks, while the mode cannot be read', async () => {
+  // Unreadable from the start, so no earlier answer stands in for it, and past
+  // the minute any definite answer would: only a definite customer-managed
+  // mode refuses, at the opening or at a re-check.
   const UNREADABLE = '55555555-6666-4777-8888-999999999999'
+  mockModes[UNREADABLE] = 'unknown'
   const stream = await open(UNREADABLE)
   expect((await stream.drain()).text).toContain('"type":"connected"')
 
-  mockModes[UNREADABLE] = 'unknown'
-  jest.advanceTimersByTime(25_000)
-  const after = await stream.drain()
-  expect(after.text).not.toContain('"type":"error"')
-  expect(after.done).toBe(false)
+  for (let recheck = 0; recheck < 3; recheck++) {
+    jest.advanceTimersByTime(25_000)
+    const after = await stream.drain()
+    expect(after.text).not.toContain('"type":"error"')
+    expect(after.done).toBe(false)
+  }
   expect(mockUnsubscribe).not.toHaveBeenCalled()
   await stream.cancel()
 })
