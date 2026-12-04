@@ -147,7 +147,7 @@ export const CLAUDE_CODE: ClaudeCodePage = {
       title: 'In this conversation',
       body: 'A server added mid-conversation is not in this conversation’s tool list, and retrying will not change that. Claude Code can call every Backenly tool from the shell instead, with the same key and the same approval rules.',
       code: CLI_FALLBACK,
-      note: '`link` checks the key belongs to the project, stores it in `.backenly/config.json`, and adds `.backenly/` to `.gitignore` when the repository has one.',
+      note: '`link` checks the key belongs to the project, stores it in `.backenly/config.json`, and adds `.backenly/` to `.gitignore`, creating the file when the repository has none.',
     },
     next: {
       title: 'In the next one',
@@ -328,7 +328,7 @@ export const CURSOR: CursorPage = {
     title: 'Before the tools load',
     body: 'Cursor reads mcp.json when a session starts. Until the Backenly tools appear, the agent can run every one of them from the terminal, with the same key and the same approval rules.',
     code: CLI_FALLBACK,
-    note: '`link` keeps the key in `.backenly/config.json` and, if the repository has a `.gitignore`, adds `.backenly/` to it.',
+    note: '`link` keeps the key in `.backenly/config.json` and adds `.backenly/` to `.gitignore`, creating the file when the repository has none.',
   },
 
   faq: [
@@ -409,7 +409,7 @@ const fallbackFor = (name: string): ConfigAgentPage['fallback'] => ({
   title: 'Before the tools load',
   body: `${name} reads its MCP servers when a session starts. Until the Backenly tools appear, the agent can run every one of them from the terminal, with the same key and the same approval rules.`,
   code: CLI_FALLBACK,
-  note: '`link` keeps the key in `.backenly/config.json` and, if the repository has a `.gitignore`, adds `.backenly/` to it.',
+  note: '`link` keeps the key in `.backenly/config.json` and adds `.backenly/` to `.gitignore`, creating the file when the repository has none.',
 })
 
 /** The answers that hold for every host, as the Cursor page words them. */
