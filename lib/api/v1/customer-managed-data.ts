@@ -25,8 +25,9 @@
  *
  * Both checks sit on the hot path of the SDK's table calls, so each answer is
  * reused briefly: the mode for ten seconds, with the last definite answer
- * standing in for up to a minute while the platform database does not answer
- * (securityModeForRequest), and a table's row-level security for five seconds.
+ * standing in while the platform database does not answer (a refusal for ten
+ * minutes, a managed answer for one; securityModeForRequest), and a table's
+ * row-level security for five seconds.
  */
 
 import { securityModeForRequest } from '@/lib/security/security-mode'

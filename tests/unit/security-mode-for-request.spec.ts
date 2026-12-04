@@ -2,10 +2,11 @@
  * The project's security mode as the v1 table routes read it on every request
  * (securityModeForRequest, lib/security/security-mode.ts): read once per
  * project in ten seconds, one read shared by requests that arrive together, a
- * request waiting two seconds at most, the last definite answer standing in for
- * up to ten minutes while the platform database fails or does not answer, and
- * 'unknown' after that. A failed read is never kept, nor one that began before
- * a switch.
+ * request waiting two seconds at most, the last definite answer standing in
+ * while the platform database fails or does not answer (a customer-managed one
+ * for ten minutes, a managed one for one), and 'unknown' after that. A failed
+ * read is never kept, nor one that began before a switch; a read still out
+ * after ten seconds is replaced.
  */
 
 const mockRow: { mode: string | null; fail: boolean; reads: number; hold: boolean; release: null | (() => void) } = {
@@ -75,20 +76,31 @@ it('answers a switch within ten seconds', async () => {
   expect(await securityModeForRequest(PROJECT)).toBe('customer')
 })
 
-it('keeps the last definite answer for ten minutes while the platform database fails, then says unknown', async () => {
+it('keeps a customer-managed answer for ten minutes while the platform database fails, then says unknown', async () => {
   jest.useFakeTimers({ now: T0 })
-  expect(await securityModeForRequest(PROJECT)).toBe('managed')
+  mockRow.mode = 'customer'
+  expect(await securityModeForRequest(PROJECT)).toBe('customer')
   mockRow.fail = true
   jest.setSystemTime(T0 + 30_000)
-  expect(await securityModeForRequest(PROJECT)).toBe('managed')
+  expect(await securityModeForRequest(PROJECT)).toBe('customer')
   jest.setSystemTime(T0 + 9 * 60_000)
-  expect(await securityModeForRequest(PROJECT)).toBe('managed')
+  expect(await securityModeForRequest(PROJECT)).toBe('customer')
   jest.setSystemTime(T0 + 10 * 60_000 + 1_000)
   expect(await securityModeForRequest(PROJECT)).toBe('unknown')
   // A failed read is not kept: the next one that succeeds answers at once.
   mockRow.fail = false
   mockRow.mode = 'customer'
   expect(await securityModeForRequest(PROJECT)).toBe('customer')
+})
+
+it('keeps a managed answer for a minute only, since a switch it cannot see would leave the routes running as the owner', async () => {
+  jest.useFakeTimers({ now: T0 })
+  expect(await securityModeForRequest(PROJECT)).toBe('managed')
+  mockRow.fail = true
+  jest.setSystemTime(T0 + 50_000)
+  expect(await securityModeForRequest(PROJECT)).toBe('managed')
+  jest.setSystemTime(T0 + 61_000)
+  expect(await securityModeForRequest(PROJECT)).toBe('unknown')
 })
 
 it('answers from the last definite answer when a read does not answer in two seconds, with no second read', async () => {
@@ -125,4 +137,22 @@ it('does not keep a read that began before a switch', async () => {
   mockRow.mode = 'customer'
   expect(await securityModeForRequest(PROJECT)).toBe('customer')
   expect(mockRow.reads).toBe(2)
+})
+
+it('replaces a read still out after ten seconds, so a hung connection is not waited on for good', async () => {
+  jest.useFakeTimers({ now: T0 })
+  mockRow.mode = 'customer'
+  expect(await securityModeForRequest(PROJECT)).toBe('customer')
+  jest.setSystemTime(T0 + 11_000)
+  mockRow.hold = true
+  const hung = securityModeForRequest(PROJECT)
+  await jest.advanceTimersByTimeAsync(2_001)
+  expect(await hung).toBe('customer')
+  expect(mockRow.reads).toBe(2)
+  // Ten seconds on, the next request starts a read of its own, which answers.
+  jest.setSystemTime(T0 + 11_000 + 10_001)
+  mockRow.hold = false
+  mockRow.release = null
+  expect(await securityModeForRequest(PROJECT)).toBe('customer')
+  expect(mockRow.reads).toBe(3)
 })
