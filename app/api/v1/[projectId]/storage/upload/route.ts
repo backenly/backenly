@@ -257,6 +257,11 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     return createSuccessResponse({
       id: fileRecord.id,
       bucket: bucketRecord.name,
+      // The name the file got in its bucket: what /storage/sign's `paths`
+      // and a listing's `prefix` take. Without `exact`, a name another file
+      // holds gets a number (photo_1.png), and this says which. `path` is the
+      // storage key, kept as it was.
+      name: fileRecord.name,
       path: fileRecord.path,
       url: fileRecord.url,
       size: Number(fileRecord.size),

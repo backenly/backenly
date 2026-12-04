@@ -472,11 +472,12 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
     }
     // Its record in the project's own database, for a customer-managed
     // project, before the upload reports success (lib/storage/object-metadata.ts).
+    const name = (await withFileName(projectId, fileRecord)).name
     await recordStorageObject(projectId, {
       id: fileRecord.id,
       bucketId: fileRecord.bucketId,
       bucketName: fileRecord.bucket.name,
-      path: (await withFileName(projectId, fileRecord)).name,
+      path: name,
       size: fileRecord.size,
       mimeType: fileRecord.mimeType,
       etag: completed.ETag ?? null,
@@ -490,7 +491,7 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
         (err: any) => console.warn('[Storage] Failed to increment storage usage:', err?.message)
       )
     }
-    return createSuccessResponse({ id: fileRecord.id, url, path: fileRecord.path })
+    return createSuccessResponse({ id: fileRecord.id, name, url, path: fileRecord.path })
   }
 
   // Local: assemble chunks into final file. We re-derive the chunk dir from
@@ -626,7 +627,7 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
   )
   await forgetFileNames(projectId, [fileRecord.id]).catch(() => {})
 
-  return createSuccessResponse({ id: storedFile.id, url: storedFile.url, path: storedFile.path, size: Number(realTotalBytes) })
+  return createSuccessResponse({ id: storedFile.id, name: storedFile.name, url: storedFile.url, path: storedFile.path, size: Number(realTotalBytes) })
 }
 
 // ── Route dispatcher ───────────────────────────────────────────────────────────
