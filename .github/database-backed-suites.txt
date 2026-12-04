@@ -2831,6 +2831,13 @@ tests/integration/storage-objects.spec.ts
 # 421, while an app's API call there is still refused. Needs a real Postgres
 # for the project rows the region is read from.
 tests/integration/emailed-links-open-in-project-region.spec.ts
+# The SQL helpers a project's own migrations call (backenly_jwt_claim,
+# backenly_jwt, backenly_auth_time, backenly_session_is_live) are there before
+# anyone signs in: from the project's creation, from the grants sync that
+# issuing a login and allowing schema changes run, and from the hourly pass
+# over projects with a login; the parity gate's fixture migration runs on a
+# fresh project's first try. Needs a real Postgres for the catalog.
+tests/integration/session-helpers-before-first-sign-in.spec.ts
 # Realtime fails closed for a project whose security its own migrations manage:
 # the check that a subscriber may read a changed row runs as the application's
 # role, which a table that does not force row-level security does not filter,
