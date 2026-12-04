@@ -2831,3 +2831,10 @@ tests/integration/storage-objects.spec.ts
 # 421, while an app's API call there is still refused. Needs a real Postgres
 # for the project rows the region is read from.
 tests/integration/emailed-links-open-in-project-region.spec.ts
+# Realtime fails closed for a project whose security its own migrations manage:
+# the check that a subscriber may read a changed row runs as the application's
+# role, which a table that does not force row-level security does not filter,
+# so another user's row reached every subscriber. Such a project's changes go
+# to service-role subscribers only, and both SSE routes refuse any other key
+# with REALTIME_NOT_AVAILABLE. Needs a real Postgres for the row checks.
+tests/integration/realtime-customer-managed-fail-closed.spec.ts

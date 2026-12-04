@@ -15,6 +15,12 @@ import {
   changesNotDelivered,
   createVisibilityChecker,
   createVisibleEventQueue,
+  liveDeps,
+  realtimeRefusal,
+  REALTIME_CHECK_UNAVAILABLE,
+  REALTIME_NOT_AVAILABLE,
+  REALTIME_NOT_AVAILABLE_MESSAGE,
+  type RealtimeSecurityMode,
   visibleChange,
   VisibilityCheckFailed,
   type PrimaryKeyColumn,
@@ -22,6 +28,7 @@ import {
   type RealtimeSubscriber,
   type VisibilityDeps,
 } from '@/lib/realtime/visibility'
+import { securityModeOrUnknown } from '@/lib/security/security-mode'
 
 const PROJECT = '11111111-2222-4333-8444-555555555555'
 const alice: RealtimeSubscriber = { projectId: PROJECT, endUserId: 'alice', endUserRole: 'user', serviceRole: false }
@@ -308,5 +315,86 @@ describe('what a failed check logs', () => {
     } finally {
       error.mockRestore()
     }
+  })
+})
+
+describe('a project whose security is managed by its own migrations', () => {
+  // Its tables carry the project's own policies, which the check cannot apply
+  // yet: its changes reach service-role subscribers only (lib/realtime/visibility.ts).
+  const inMode = (d: { deps: VisibilityDeps }, mode: RealtimeSecurityMode | (() => Promise<RealtimeSecurityMode>)) =>
+    createVisibilityChecker(
+      { ...d.deps, securityMode: typeof mode === 'function' ? mode : async () => mode },
+      { retryDelaysMs: [0, 0] },
+    )
+  const changes: RealtimeChange[] = [
+    insert('n1'),
+    { type: 'update', table: 'notes', data: { id: 'n1', body: 'new' }, old: { id: 'n1' } },
+    { type: 'delete', table: 'notes', data: { id: 'n1', body: 'secret' } },
+    { type: 'update', table: 'notes', data: null, truncated: true },
+  ]
+
+  it('sends nothing to any other key, not even that a row changed', async () => {
+    const d = deps(true)
+    const checker = inMode(d, 'customer')
+    for (const change of changes) {
+      expect(await visibleChange(alice, change, checker)).toBeNull()
+      expect(await visibleChange(anonymous, change, checker)).toBeNull()
+    }
+    expect(d.visibleRows).not.toHaveBeenCalled()
+  })
+
+  it('still sends a service-role subscriber every change as sent', async () => {
+    const change = insert('n1')
+    expect(await visibleChange(service, change, inMode(deps(false), 'customer'))).toBe(change)
+  })
+
+  it('refuses a stream for any key but a server key, with a code the SDK stops on', async () => {
+    const checker = inMode(deps(true), 'customer')
+    expect(await realtimeRefusal(alice, checker)).toEqual({
+      type: 'error',
+      code: REALTIME_NOT_AVAILABLE,
+      message: REALTIME_NOT_AVAILABLE_MESSAGE,
+    })
+    expect(await realtimeRefusal(anonymous, checker)).toMatchObject({ code: 'REALTIME_NOT_AVAILABLE' })
+    expect(await realtimeRefusal(service, checker)).toBeNull()
+    // SDKs from before the code stop on a refusal that names the API key.
+    expect(REALTIME_NOT_AVAILABLE_MESSAGE).toMatch(/api key/i)
+  })
+
+  it('leaves a project whose security Backenly manages as it was', async () => {
+    const checker = inMode(deps(true), 'managed')
+    expect(await realtimeRefusal(alice, checker)).toBeNull()
+    expect(await visibleChange(alice, insert('n1'), checker)).toMatchObject({ data: { id: 'n1' } })
+    // A checker built without the mode, as tests build them: a managed project.
+    expect(await realtimeRefusal(alice, checkerOver(deps(true)))).toBeNull()
+  })
+
+  it('sends nothing while the mode cannot be read, and refuses with a code the SDK tries again', async () => {
+    const d = deps(true)
+    const checker = inMode(d, 'unknown')
+    expect(await visibleChange(alice, insert('n1'), checker)).toBeNull()
+    const refusal = await realtimeRefusal(alice, checker)
+    expect(refusal).toMatchObject({ type: 'error', code: REALTIME_CHECK_UNAVAILABLE })
+    // Nothing in it that an SDK reads as final.
+    expect(refusal!.message).not.toMatch(/reached its limit|api key|unauthor/i)
+  })
+
+  it('asks for the mode once in a while, not for every change, and never keeps an unknown answer', async () => {
+    const asked = jest.fn(async (): Promise<RealtimeSecurityMode> => 'managed')
+    const checker = inMode(deps(true), asked)
+    for (let i = 0; i < 5; i++) await visibleChange(alice, insert(`n${i}`), checker)
+    expect(asked).toHaveBeenCalledTimes(1)
+
+    let answer: RealtimeSecurityMode = 'unknown'
+    const flaky = jest.fn(async () => answer)
+    const retrying = inMode(deps(true), flaky)
+    expect(await visibleChange(alice, insert('u1'), retrying)).toBeNull()
+    answer = 'managed'
+    expect(await visibleChange(alice, insert('u2'), retrying)).toMatchObject({ data: { id: 'u2' } })
+    expect(flaky).toHaveBeenCalledTimes(2)
+  })
+
+  it('is asked by the live checks every stream shares', () => {
+    expect(liveDeps.securityMode).toBe(securityModeOrUnknown)
   })
 })

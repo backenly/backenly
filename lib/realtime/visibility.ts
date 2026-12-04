@@ -24,6 +24,22 @@
  * (createVisibleEventQueue): a check that answers late never lets a later change
  * overtake an earlier one.
  *
+ * ── A project whose security is managed by its own migrations ──────────────
+ *
+ * Its tables carry the project's own policies, usually written TO
+ * authenticated, and the check below runs as the application's role, a member
+ * of the role that owns those tables. A table that does not force row-level
+ * security is not filtered for its owner at all, so every subscriber received
+ * every row (found before the mode could be switched on, 2026-12-05). Until a
+ * check runs under the subscriber's own database role, such a project's
+ * changes reach service-role subscribers only: a stream opened with any other
+ * key is refused (realtimeRefusal, REALTIME_NOT_AVAILABLE), and one opened
+ * before the switch receives nothing more (visibleChange). The mode is read
+ * through securityModeOrUnknown and kept for MODE_TTL_MS. While it cannot be
+ * read, nothing is delivered, and a stream is refused with a code the SDK
+ * retries (REALTIME_CHECK_UNAVAILABLE), never one it gives up on: a moment the
+ * platform database does not answer is not a decision about the project.
+ *
  * ── How the checks reach the database ───────────────────────────────────────
  *
  * Each check used to be its own transaction, started the moment the event
@@ -47,6 +63,7 @@ import { executeWithUserContext } from '@/lib/services/workspace-rls'
 import type { EndUserSqlClaims } from '@/lib/services/rls-session'
 import { workspaceRawClient } from '@/lib/data-plane/regional'
 import { quoteIdent, workspaceSchemaName } from '@/lib/security/workspace-schema'
+import { securityModeOrUnknown } from '@/lib/security/security-mode'
 
 export interface RealtimeSubscriber {
   projectId: string
@@ -82,12 +99,26 @@ export interface VisibilityDeps {
    * the subscriber can select now, as positions in `rows`. One query for all.
    */
   visibleRows(subscriber: RealtimeSubscriber, table: string, key: PrimaryKeyColumn[], rows: unknown[][]): Promise<Set<number>>
+  /**
+   * The project's security mode: 'customer' when its own migrations manage it,
+   * whose changes reach service-role subscribers only (see the header), and
+   * 'unknown' when it cannot be read. The live deps always answer it; a test
+   * that leaves it out gets a managed project.
+   */
+  securityMode?(projectId: string): Promise<RealtimeSecurityMode>
 }
+
+/** A project's security mode as realtime reads it (lib/security/security-mode.ts securityModeOrUnknown). */
+export type RealtimeSecurityMode = 'managed' | 'customer' | 'unknown'
 
 /** What visibleChange asks; one shared instance batches and bounds the asking. */
 export interface VisibilityChecker {
   primaryKey(projectId: string, table: string): Promise<PrimaryKeyColumn[] | null>
   canSelect(subscriber: RealtimeSubscriber, table: string, key: PrimaryKeyColumn[], values: unknown[]): Promise<boolean>
+  /** As VisibilityDeps.securityMode, kept for MODE_TTL_MS. Absent on a checker a test builds by hand: a managed project. */
+  securityMode?(projectId: string): Promise<RealtimeSecurityMode>
+  /** The mode when it is known now without asking, so a change is not held up for it; null when it must be asked. */
+  securityModeNow?(projectId: string): RealtimeSecurityMode | null
 }
 
 /** The database could not answer a check, even after retrying. */
@@ -117,6 +148,12 @@ export async function visibleChange(
   checker: VisibilityChecker = liveChecker(),
 ): Promise<RealtimeChange | null> {
   if (subscriber.serviceRole) return change
+  // Not even that a row changed, from a project whose own rules this check
+  // cannot apply, or whose mode cannot be read now (see the header).
+  if (checker.securityMode) {
+    const mode = checker.securityModeNow?.(subscriber.projectId) ?? (await checker.securityMode(subscriber.projectId))
+    if (mode !== 'managed') return null
+  }
   // No row data (a payload too large to send): it says a row changed, not which.
   if (!change.data) return change
 
@@ -129,6 +166,42 @@ export async function visibleChange(
 
   if (!(await checker.canSelect(subscriber, change.table, key, values))) return null
   return { ...change, old: change.old ? pick(change.old, key) : (change.old ?? null) }
+}
+
+/**
+ * A stream refused because its project's changes reach service-role
+ * subscribers only (see the header). Final: the SDK stops reconnecting. The
+ * message says "API key", which SDKs from before this code also read as final.
+ */
+export const REALTIME_NOT_AVAILABLE = 'REALTIME_NOT_AVAILABLE'
+
+export const REALTIME_NOT_AVAILABLE_MESSAGE =
+  "Realtime is not available to this API key: this project's security is managed by its own migrations, and " +
+  "realtime cannot yet apply the project's own row rules to each subscriber, so it would send rows they may not " +
+  "read. A server's service-role key still receives every change."
+
+/** A stream refused because the project's mode could not be read just now. Not final: the SDK tries again. */
+export const REALTIME_CHECK_UNAVAILABLE = 'REALTIME_CHECK_UNAVAILABLE'
+
+export const REALTIME_CHECK_UNAVAILABLE_MESSAGE =
+  "Realtime could not read this project's security setting just now, so it sends nothing until it can. " +
+  'The connection is tried again.'
+
+/**
+ * The error frame that refuses a stream for `subscriber`, or null when it may
+ * be opened. Asked when a stream opens and at each of its periodic checks, so
+ * one opened before its project was switched is closed.
+ */
+export async function realtimeRefusal(
+  subscriber: RealtimeSubscriber,
+  checker: VisibilityChecker = liveChecker(),
+): Promise<{ type: 'error'; code: string; message: string } | null> {
+  if (subscriber.serviceRole || !checker.securityMode) return null
+  const mode = await checker.securityMode(subscriber.projectId)
+  if (mode === 'managed') return null
+  return mode === 'customer'
+    ? { type: 'error', code: REALTIME_NOT_AVAILABLE, message: REALTIME_NOT_AVAILABLE_MESSAGE }
+    : { type: 'error', code: REALTIME_CHECK_UNAVAILABLE, message: REALTIME_CHECK_UNAVAILABLE_MESSAGE }
 }
 
 /** The SDK passes an error frame to subscribers, and closes the stream only for codes it knows are fatal. */
@@ -201,6 +274,9 @@ const MAX_ROWS_PER_QUERY = 200
 const RETRY_DELAYS_MS = [250, 1_000]
 
 const PRIMARY_KEY_TTL_MS = 60_000
+
+/** How long a project's security mode is kept: a switch reaches open streams within this, and their periodic check. */
+const MODE_TTL_MS = 5_000
 
 export interface VisibilityCheckerOptions {
   concurrency?: number
@@ -359,7 +435,26 @@ export function createVisibilityChecker(deps: VisibilityDeps, options: Visibilit
     }
   }
 
-  return { primaryKey, canSelect }
+  // A project's mode, kept for MODE_TTL_MS so the changes of a busy table are
+  // not each held up for it. Only a definite answer is kept.
+  const modes = new Map<string, { mode: 'managed' | 'customer'; at: number }>()
+  const securityModeNow = (projectId: string): RealtimeSecurityMode | null => {
+    if (!deps.securityMode) return 'managed'
+    const hit = modes.get(projectId)
+    return hit && Date.now() - hit.at < MODE_TTL_MS ? hit.mode : null
+  }
+  const securityMode = async (projectId: string): Promise<RealtimeSecurityMode> => {
+    const known = securityModeNow(projectId)
+    if (known) return known
+    const mode = await deps.securityMode!(projectId)
+    if (mode !== 'unknown') {
+      if (modes.size > 5_000) modes.clear()
+      modes.set(projectId, { mode, at: Date.now() })
+    }
+    return mode
+  }
+
+  return { primaryKey, canSelect, securityMode, securityModeNow }
 }
 
 // ── The live checks ─────────────────────────────────────────────────────────
@@ -416,7 +511,11 @@ async function liveVisibleRows(
   return new Set(found.map((r) => Number(r.i) - 1))
 }
 
-export const liveDeps: VisibilityDeps = { primaryKey: livePrimaryKey, visibleRows: liveVisibleRows }
+export const liveDeps: VisibilityDeps = {
+  primaryKey: livePrimaryKey,
+  visibleRows: liveVisibleRows,
+  securityMode: securityModeOrUnknown,
+}
 
 let shared: VisibilityChecker | null = null
 
