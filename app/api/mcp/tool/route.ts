@@ -41,7 +41,6 @@ import {
 import { prisma } from '@/lib/db/prisma'
 import { workspaceSchemaName } from '@/lib/security/workspace-schema'
 import { createTokenScope, runInTokenScope } from '@/lib/ai/token-meter'
-import { createHash } from 'crypto'
 import { DOCS_MAX_CHARS } from '@/lib/mcp/docs-limit'
 import { AGENT_DOCS_URL, AGENT_DOC_TOPICS, agentDocPublicPath, resolveDocTopic } from '@/lib/mcp/agent-docs'
 import { readPublicDoc as readPublicFile } from '@/lib/mcp/public-docs'
@@ -348,10 +347,12 @@ async function handleCall(request: NextRequest, auth: McpGuardAuth, startedAt: n
       filename = 'backenly.openapi.json'
     }
 
-    // A content hash, so "regenerate and diff" is one comparison rather than a
-    // read of the whole file. This is what makes drift DETECTABLE instead of
-    // merely fixable.
-    const schemaHash = createHash('sha256').update(source).digest('hex').slice(0, 16)
+    // A hash of the schema itself (lib/typegen/schema-hash.ts), so "has the
+    // schema changed since I generated?" is one comparison. It was taken over
+    // the generated text, which carries the time it was generated, and changed
+    // on every call.
+    const { schemaHash: hashOfSchema } = await import('@/lib/typegen/schema-hash')
+    const schemaHash = hashOfSchema(schema)
 
     const summary = schema.tables.length
       ? `Generated ${format === 'openapi' ? 'an OpenAPI 3.1 spec' : 'TypeScript types'} for ` +

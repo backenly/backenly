@@ -2824,3 +2824,8 @@ tests/integration/rpc-endpoint.spec.ts
 # project's storage_objects following upload, delete, restore and removal,
 # reconciled, lockable by a function. Needs a real Postgres.
 tests/integration/storage-objects.spec.ts
+# generate_types' schemaHash and the CLI's X-Backenly-Schema-Hash are a hash
+# of the schema: the same twice in a row and in every format, new once the
+# schema changes; the tool's description names only types it generates.
+# Real provisioned project, through both routes.
+tests/integration/generate-types-schema-hash.spec.ts
