@@ -3,31 +3,43 @@ export const dynamic = 'force-dynamic'
 import { NextRequest } from 'next/server'
 import { v1ApiMiddleware, requirePermission } from '@/lib/api/v1/middleware'
 import { createErrorResponse, createSuccessResponse, ErrorCodes, regionErrorResponse } from '@/lib/api/v1/errors'
-import { prisma } from '@/lib/db'
 import { workspaceRawClient } from '@/lib/data-plane/regional'
+import { executeWithUserContext } from '@/lib/services/workspace-rls'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
 
 /**
  * GET /v1/{projectId}/stats/summary
  * ───────────────────────────────────
- * Returns aggregated backend statistics for the project dashboard.
- * All fields are auto-discovered from the actual workspace schema —
- * no hardcoded table names required.
+ * Returns aggregated backend statistics for the project dashboard, from the
+ * project's `products` and `orders` tables when they exist.
  *
- * Response shape (all fields optional, present only if relevant table exists):
+ * Response shape (null when the table, or the column a figure needs, is missing):
  * {
  *   totalProducts:     number | null,
  *   totalOrders:       number | null,
- *   totalRevenue:      number | null,   // SUM of total/total_amount on orders
- *   pendingOrders:     number | null,
+ *   totalRevenue:      number | null,   // SUM of total/total_amount/amount on orders
+ *   pendingOrders:     number | null,   // status = 'pending'
  *   lowStockProducts:  number | null,   // stock/stock_quantity < lowStockThreshold
- *   recentOrders:      object[],        // last 5 orders newest-first
+ *   recentOrders:      object[],        // newest first by "createdAt" or created_at; empty without either
  * }
+ *
+ * Every figure is read as the caller, the way /database/query reads: a
+ * service-role key counts every row, a signed-in user what the table's rules
+ * let them see, and the publishable key alone what those rules give anyone.
+ * It read with no identity at all, so rules that give each user their own
+ * orders counted none, even for a service-role key; it sorted by created_at,
+ * which tables Backenly creates do not have ("createdAt"); and it turned every
+ * failure into a zero (production audit 2026-12-05, D14). The columns are now
+ * read from the catalog first, so nothing is queried that is not there.
  *
  * Query params:
  *   ?lowStockThreshold=10   (default: 10)
  *   ?recentLimit=5          (default: 5, max 20)
  */
+
+/** PostgreSQL types a total or a stock count can be summed or compared as numbers in. */
+const NUMERIC_TYPES = new Set(['smallint', 'integer', 'bigint', 'numeric', 'real', 'double precision'])
+
 async function handleGET(request: NextRequest, props: { params: Promise<{ projectId: string }> }) {
   const params = await props.params;
   try {
@@ -43,89 +55,79 @@ async function handleGET(request: NextRequest, props: { params: Promise<{ projec
     const lowStockThreshold = Math.max(1, parseInt(sp.get('lowStockThreshold') ?? '10', 10) || 10)
     const recentLimit = Math.min(20, Math.max(1, parseInt(sp.get('recentLimit') ?? '5', 10) || 5))
 
-    // Discover which tables exist for this project
-    const tables = await prisma.table.findMany({
-      where: { projectId: context.projectId },
-      select: { name: true },
-    })
-    const tableNames = new Set(tables.map(t => t.name))
+    // The project's database, in its region. An unreachable region is a 503
+    // (regionErrorResponse), never "no products, orders or revenue".
+    const db = await workspaceRawClient(context.projectId)
+
+    // Which of the two tables exist, and the type of each column, from the catalog.
+    const columnRows = await db.$queryRawUnsafe<Array<{ table_name: string; column_name: string; data_type: string }>>(
+      `SELECT table_name, column_name, data_type FROM information_schema.columns
+       WHERE table_schema = $1 AND table_name IN ('products', 'orders')`,
+      schemaName,
+    )
+    const columns = new Map<string, Map<string, string>>()
+    for (const row of columnRows) {
+      if (!columns.has(row.table_name)) columns.set(row.table_name, new Map())
+      columns.get(row.table_name)!.set(row.column_name, row.data_type)
+    }
+    const numeric = (table: Map<string, string>, names: string[]) =>
+      names.find((name) => NUMERIC_TYPES.has(table.get(name) ?? '')) ?? null
+
+    const read = <T>(sql: string) =>
+      executeWithUserContext<T>(
+        context.projectId,
+        context.endUserId ?? '',
+        context.apiKey.serviceRole,
+        sql,
+        [],
+        context.endUserRole ?? 'user',
+        context.endUserClaims ?? null,
+      )
 
     const stats: Record<string, any> = {}
 
-    // The project's database, in its region. Resolved before the fail-soft
-    // reads below, which answer zero for anything they cannot read: an
-    // unreachable region would otherwise report no products, orders or revenue.
-    const db = await workspaceRawClient(context.projectId)
-
     // ── Products ────────────────────────────────────────────────────────────────
-    if (tableNames.has('products')) {
-      // Detect the stock column name
-      const stockColRows = await db.$queryRawUnsafe<Array<{ column_name: string }>>(
-        `SELECT column_name FROM information_schema.columns
-         WHERE table_schema = $1 AND table_name = 'products'
-           AND column_name IN ('stock', 'stock_quantity')
-         LIMIT 1`,
-        schemaName
-      ).catch(() => [])
-      const stockCol = stockColRows[0]?.column_name ?? null
-
-      const productRows = await db.$queryRawUnsafe<Array<{ total: string; low_stock: string }>>(
+    const products = columns.get('products')
+    if (products) {
+      const stockCol = numeric(products, ['stock', 'stock_quantity'])
+      const [row] = await read<{ total: number; low_stock: number | null }>(
         stockCol
           ? `SELECT COUNT(*)::int AS total,
                     COUNT(*) FILTER (WHERE "${stockCol}" < ${lowStockThreshold})::int AS low_stock
              FROM "${schemaName}"."products"`
-          : `SELECT COUNT(*)::int AS total, 0::int AS low_stock FROM "${schemaName}"."products"`,
-      ).catch(() => [])
-
-      stats.totalProducts = parseInt(String(productRows[0]?.total ?? 0), 10)
-      stats.lowStockProducts = parseInt(String(productRows[0]?.low_stock ?? 0), 10)
+          : `SELECT COUNT(*)::int AS total, NULL::int AS low_stock FROM "${schemaName}"."products"`,
+      )
+      stats.totalProducts = row.total
+      stats.lowStockProducts = row.low_stock
     } else {
       stats.totalProducts = null
       stats.lowStockProducts = null
     }
 
     // ── Orders ──────────────────────────────────────────────────────────────────
-    if (tableNames.has('orders')) {
-      // Detect total column name
-      const totalColRows = await db.$queryRawUnsafe<Array<{ column_name: string }>>(
-        `SELECT column_name FROM information_schema.columns
-         WHERE table_schema = $1 AND table_name = 'orders'
-           AND column_name IN ('total', 'total_amount', 'amount')
-         ORDER BY CASE column_name WHEN 'total' THEN 1 WHEN 'total_amount' THEN 2 ELSE 3 END
-         LIMIT 1`,
-        schemaName
-      ).catch(() => [])
-      const totalCol = totalColRows[0]?.column_name ?? null
+    const orders = columns.get('orders')
+    if (orders) {
+      const totalCol = numeric(orders, ['total', 'total_amount', 'amount'])
+      const hasStatus = orders.has('status')
+      const timeCol = orders.has('createdAt') ? 'createdAt' : orders.has('created_at') ? 'created_at' : null
 
-      const orderSummaryRows = await db.$queryRawUnsafe<Array<{
-        total_count: string
-        pending_count: string
-        revenue: string
-      }>>(
-        totalCol
-          ? `SELECT
-               COUNT(*)::int AS total_count,
-               COUNT(*) FILTER (WHERE status = 'pending')::int AS pending_count,
-               COALESCE(SUM("${totalCol}"), 0)::numeric AS revenue
-             FROM "${schemaName}"."orders"`
-          : `SELECT
-               COUNT(*)::int AS total_count,
-               COUNT(*) FILTER (WHERE status = 'pending')::int AS pending_count,
-               0::numeric AS revenue
-             FROM "${schemaName}"."orders"`,
-      ).catch(() => [])
-
-      stats.totalOrders = parseInt(String(orderSummaryRows[0]?.total_count ?? 0), 10)
-      stats.pendingOrders = parseInt(String(orderSummaryRows[0]?.pending_count ?? 0), 10)
-      stats.totalRevenue = parseFloat(String(orderSummaryRows[0]?.revenue ?? 0))
-
-      // Recent orders
-      const recentRows = await db.$queryRawUnsafe<any[]>(
-        `SELECT * FROM "${schemaName}"."orders"
-         ORDER BY created_at DESC NULLS LAST
-         LIMIT ${recentLimit}`,
-      ).catch(() => [])
-      stats.recentOrders = recentRows
+      const [row] = await read<{ total_count: number; pending_count: number | null; revenue: string | null }>(
+        `SELECT
+           COUNT(*)::int AS total_count,
+           ${hasStatus ? `COUNT(*) FILTER (WHERE "status"::text = 'pending')::int` : 'NULL::int'} AS pending_count,
+           ${totalCol ? `COALESCE(SUM("${totalCol}"), 0)::numeric` : 'NULL::numeric'} AS revenue
+         FROM "${schemaName}"."orders"`,
+      )
+      stats.totalOrders = row.total_count
+      stats.pendingOrders = row.pending_count
+      stats.totalRevenue = row.revenue === null ? null : parseFloat(String(row.revenue))
+      stats.recentOrders = timeCol
+        ? await read<any>(
+            `SELECT * FROM "${schemaName}"."orders"
+             ORDER BY "${timeCol}" DESC NULLS LAST
+             LIMIT ${recentLimit}`,
+          )
+        : []
     } else {
       stats.totalOrders = null
       stats.pendingOrders = null
