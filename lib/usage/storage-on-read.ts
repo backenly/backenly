@@ -10,7 +10,7 @@
  * sweep covers stays the scheduler's.
  */
 import { prisma } from '@/lib/db/prisma'
-import { accountProjectsWhere } from '@/lib/usage/account'
+import { liveAccountProjectsWhere } from '@/lib/usage/account'
 import { snapshotProjectDbStorage } from '@/lib/usage/db-storage'
 
 function thisMonth(): string {
@@ -41,7 +41,8 @@ const STORAGE_READ_MEASURE_LIMIT = 20
 export async function measureAccountDbStorage(billingAccountId: string, now: Date = new Date()): Promise<Date | null> {
   try {
     const projects = await prisma.project.findMany({
-      where: accountProjectsWhere(billingAccountId),
+      // A deleted project is not measured: its storage no longer counts or bills.
+      where: liveAccountProjectsWhere(billingAccountId),
       select: { id: true },
     })
     if (projects.length === 0) return null

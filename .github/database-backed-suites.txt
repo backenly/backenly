@@ -2824,3 +2824,7 @@ tests/integration/rpc-endpoint.spec.ts
 # project's storage_objects following upload, delete, restore and removal,
 # reconciled, lockable by a function. Needs a real Postgres.
 tests/integration/storage-objects.spec.ts
+# A deleted project stops counting toward its account's quotas the moment it is
+# deleted (users, database, files), a usage read does not measure it again, and
+# a restored one counts again: real projects, readings and active users.
+tests/integration/usage-deleted-projects-not-counted.spec.ts
