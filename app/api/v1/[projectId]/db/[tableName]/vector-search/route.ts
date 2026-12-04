@@ -20,7 +20,7 @@ export const maxDuration = 30
  * Auth: same modern v1 middleware path as table CRUD, including project match,
  * publish gating, quota checks, and end-user context for RLS. */
 
-import { legacyDataRefusal } from '@/lib/api/v1/customer-managed-data'
+import { legacyDataRefusal, unforcedTableRefusal } from '@/lib/api/v1/customer-managed-data'
 import { NextRequest, NextResponse } from 'next/server'
 import { v1ApiMiddleware } from '@/lib/api/v1/middleware'
 import { prisma } from '@/lib/db'
@@ -83,6 +83,9 @@ async function handleGET(
         { status: 404 },
       )
     }
+    // Row-level security on but not forced: its policies would not apply here (lib/api/v1/customer-managed-data.ts).
+    const unforced = await unforcedTableRefusal(params.projectId, !!middleware.context?.apiKey?.serviceRole, params.tableName)
+    if (unforced) return NextResponse.json({ error: unforced.message, code: unforced.code }, { status: unforced.status })
     const vs = (table.apiDefinition?.config as any)?.vectorSearch
     if (!vs?.enabled) {
       return NextResponse.json(

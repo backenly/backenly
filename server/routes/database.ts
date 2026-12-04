@@ -12,7 +12,7 @@ import { whereConditions } from '@/lib/api/v1/where'
 import type { QueryContext } from '@/lib/db/query-errors'
 import { columnTypes } from '@/lib/mcp/runtime-db'
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
-import { legacyDataRefusal } from '@/lib/api/v1/customer-managed-data'
+import { legacyDataRefusal, unforcedTableRefusal } from '@/lib/api/v1/customer-managed-data'
 import { resolveEndUserFromToken } from '../lib/end-user-identity'
 import { applyIncludes, UnknownRelationError } from '@/lib/services/relational-include'
 import { workspaceTableExists } from '@/lib/mcp/schema-introspection'
@@ -214,6 +214,12 @@ router.post('/:projectId/database/query', asyncRoute(v1AuthMiddleware), asyncRou
       sendError(res, ErrorCodes.NOT_FOUND, `Table '${table}' not found in this project`, 404)
       return
     }
+    // Row-level security on but not forced: its policies would not apply here (lib/api/v1/customer-managed-data.ts).
+    const unforced = await unforcedTableRefusal(ctx.projectId, !!ctx.apiKey?.serviceRole, tableName)
+    if (unforced) {
+      res.status(unforced.status).json({ success: false, error: unforced.message, code: unforced.code })
+      return
+    }
 
     // A blocked end-user is answered 403 before anything in the request is read.
     const rls = await resolveRlsIdentity(req, ctx.projectId, ctx.apiKey.serviceRole)
@@ -299,6 +305,12 @@ router.post('/:projectId/database/insert', asyncRoute(v1AuthMiddleware), asyncRo
       sendError(res, ErrorCodes.NOT_FOUND, `Table '${table}' not found in this project`, 404)
       return
     }
+    // Row-level security on but not forced: its policies would not apply here (lib/api/v1/customer-managed-data.ts).
+    const unforced = await unforcedTableRefusal(ctx.projectId, !!ctx.apiKey?.serviceRole, tableName)
+    if (unforced) {
+      res.status(unforced.status).json({ success: false, error: unforced.message, code: unforced.code })
+      return
+    }
 
     const rows = Array.isArray(data) ? data : [data]
     const inserted: any[] = []
@@ -373,6 +385,12 @@ router.post('/:projectId/database/update', asyncRoute(v1AuthMiddleware), asyncRo
     // stops instantly. Was: prisma.table.findFirst (a metadata copy that drifts).
     if (!(await workspaceTableExists(ctx.projectId, tableName))) {
       sendError(res, ErrorCodes.NOT_FOUND, `Table '${table}' not found in this project`, 404)
+      return
+    }
+    // Row-level security on but not forced: its policies would not apply here (lib/api/v1/customer-managed-data.ts).
+    const unforced = await unforcedTableRefusal(ctx.projectId, !!ctx.apiKey?.serviceRole, tableName)
+    if (unforced) {
+      res.status(unforced.status).json({ success: false, error: unforced.message, code: unforced.code })
       return
     }
 
@@ -456,6 +474,12 @@ router.post('/:projectId/database/delete', asyncRoute(v1AuthMiddleware), asyncRo
     // stops instantly. Was: prisma.table.findFirst (a metadata copy that drifts).
     if (!(await workspaceTableExists(ctx.projectId, tableName))) {
       sendError(res, ErrorCodes.NOT_FOUND, `Table '${table}' not found in this project`, 404)
+      return
+    }
+    // Row-level security on but not forced: its policies would not apply here (lib/api/v1/customer-managed-data.ts).
+    const unforced = await unforcedTableRefusal(ctx.projectId, !!ctx.apiKey?.serviceRole, tableName)
+    if (unforced) {
+      res.status(unforced.status).json({ success: false, error: unforced.message, code: unforced.code })
       return
     }
 

@@ -19,7 +19,12 @@
  *  1. A signed-in user's publishable-key request to each of these routes, on
  *     such a project, is refused 403 USE_REST_API, and no row comes back.
  *  2. A service-role key, from a server, still reads every row.
- *  3. A project whose security Backenly manages is served as before.
+ *  3. A project whose security Backenly manages is served as before on a table
+ *     that forces row-level security, as every table Backenly makes does.
+ *  4. The cause, not the mode, decides on the generic table routes: a table
+ *     whose row-level security is on but not forced (as a project switched
+ *     back from managing its own security keeps it) is refused to every key
+ *     but a service-role one, 403 ROW_SECURITY_NOT_FORCED, in either mode.
  */
 
 import '@/tests/helpers/real-web-standard'
@@ -83,10 +88,23 @@ async function project(mode: 'customer' | 'managed'): Promise<Fixture> {
   )
   await prisma.$executeRawUnsafe(`INSERT INTO ${s}.users (id, email) VALUES ($1::uuid, 'a@example.test'), ($2::uuid, 'b@example.test')`, userA, userB)
   await ensureSessionsTable(prisma, schema)
-  // The developer's own migration: row-level security on, not forced, and a policy for authenticated users.
+  // A customer-managed project's notes: its own migration, row-level security
+  // on and not forced, a policy for authenticated users. A managed project's:
+  // forced, with a policy for every role, as Backenly makes tables; and beside
+  // it a table left unforced, as a switch back from customer-managed keeps it.
   await prisma.$executeRawUnsafe(`CREATE TABLE ${s}.notes (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), owner text NOT NULL, body text)`)
   await prisma.$executeRawUnsafe(`ALTER TABLE ${s}.notes ENABLE ROW LEVEL SECURITY`)
-  await prisma.$executeRawUnsafe(`CREATE POLICY own_read ON ${s}.notes FOR SELECT TO authenticated USING (owner = ${s}.backenly_jwt_claim('sub'))`)
+  if (mode === 'customer') {
+    await prisma.$executeRawUnsafe(`CREATE POLICY own_read ON ${s}.notes FOR SELECT TO authenticated USING (owner = ${s}.backenly_jwt_claim('sub'))`)
+  } else {
+    await prisma.$executeRawUnsafe(`ALTER TABLE ${s}.notes FORCE ROW LEVEL SECURITY`)
+    await prisma.$executeRawUnsafe(`CREATE POLICY own_rows ON ${s}.notes FOR ALL USING (owner = ${s}.backenly_jwt_claim('sub'))`)
+    await prisma.$executeRawUnsafe(`CREATE TABLE ${s}.loose (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), owner text NOT NULL, body text)`)
+    await prisma.$executeRawUnsafe(`ALTER TABLE ${s}.loose ENABLE ROW LEVEL SECURITY`)
+    await prisma.$executeRawUnsafe(`CREATE POLICY own_read ON ${s}.loose FOR SELECT TO authenticated USING (owner = ${s}.backenly_jwt_claim('sub'))`)
+    await prisma.$executeRawUnsafe(`INSERT INTO ${s}.loose (owner, body) VALUES ($1, 'a secret of A')`, userA)
+    await prisma.table.create({ data: { projectId, name: 'loose' } })
+  }
   await prisma.$executeRawUnsafe(`GRANT USAGE ON SCHEMA ${s} TO authenticated`)
   await prisma.$executeRawUnsafe(`GRANT SELECT ON ${s}.notes TO authenticated`)
   await prisma.$executeRawUnsafe(`INSERT INTO ${s}.notes (owner, body) VALUES ($1, 'a secret of A')`, userA)
@@ -98,16 +116,23 @@ async function project(mode: 'customer' | 'managed'): Promise<Fixture> {
   return { projectId, publishable: await makeKey(projectId, false), service: await makeKey(projectId, true), userToken: session.token }
 }
 
-const query = (f: Fixture) => `table=notes`
+const query = (_f: Fixture, table = 'notes') => `table=${table}`
 
-async function nextRoute(path: string, method: 'GET' | 'POST', f: Fixture, key: string, body?: unknown): Promise<{ status: number; text: string }> {
+async function nextRoute(
+  path: string,
+  method: 'GET' | 'POST',
+  f: Fixture,
+  key: string,
+  body?: unknown,
+  table = 'notes',
+): Promise<{ status: number; text: string }> {
   const route = await import(`@/app/api/v1/[projectId]/${path}/route`)
-  const url = `https://backenly.test/api/v1/${f.projectId}/${path}${method === 'GET' ? `?${query(f)}` : ''}`
+  const url = `https://backenly.test/api/v1/${f.projectId}/${path}${method === 'GET' ? `?${query(f, table)}` : ''}`
   const headers: Record<string, string> = { 'x-api-key': key, 'x-user-token': f.userToken }
   if (body !== undefined) headers['content-type'] = 'application/json'
   const res: Response = await route[method](
     new NextRequest(url, { method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) }),
-    { params: Promise.resolve({ projectId: f.projectId, tableName: 'notes' }) },
+    { params: Promise.resolve({ projectId: f.projectId, tableName: table }) },
   )
   return { status: res.status, text: await res.text() }
 }
@@ -200,5 +225,39 @@ describe('a project whose security Backenly manages', () => {
     const out = await nextRoute('database/query', 'GET', managed, managed.publishable)
     expect(out.status).toBe(200)
     expect(out.text).not.toContain('USE_REST_API')
+  })
+})
+
+describe('a table whose row-level security is on but not forced, in a managed project', () => {
+  it('is refused 403 ROW_SECURITY_NOT_FORCED by the generic table routes of both servers, with no row', async () => {
+    for (const [path, method, body] of [
+      ['database/query', 'GET'],
+      ['database/query', 'POST', { table: 'loose' }],
+      ['database/insert', 'POST', { table: 'loose', data: { owner: 'x', body: 'y' } }],
+      ['database/update', 'POST', { table: 'loose', data: { body: 'z' }, where: { owner: 'x' } }],
+      ['database/delete', 'POST', { table: 'loose', where: { owner: 'x' } }],
+    ] as Array<[string, 'GET' | 'POST', unknown?]>) {
+      const out = await nextRoute(path, method, managed, managed.publishable, body, 'loose')
+      expect({ path, method, status: out.status }).toEqual({ path, method, status: 403 })
+      expect(out.text).toContain('ROW_SECURITY_NOT_FORCED')
+      expect(out.text).not.toContain('a secret of A')
+    }
+    for (const [path, body] of [
+      ['database/query', { table: 'loose' }],
+      ['database/insert', { table: 'loose', data: { owner: 'x', body: 'y' } }],
+      ['database/update', { table: 'loose', data: { body: 'z' }, where: { owner: 'x' } }],
+      ['database/delete', { table: 'loose', where: { owner: 'x' } }],
+    ] as const) {
+      const out = await runtimeRoute(path, managed, managed.publishable, body)
+      expect({ path, status: out.status }).toEqual({ path, status: 403 })
+      expect(out.text).toContain('ROW_SECURITY_NOT_FORCED')
+      expect(out.text).not.toContain('a secret of A')
+    }
+  })
+
+  it('is still served to a service-role key, from a server', async () => {
+    const out = await nextRoute('database/query', 'GET', managed, managed.service, undefined, 'loose')
+    expect(out.status).toBe(200)
+    expect(out.text).toContain('a secret of A')
   })
 })

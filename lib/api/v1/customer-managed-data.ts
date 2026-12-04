@@ -24,9 +24,13 @@
  */
 
 import { securityModeOrUnknown } from '@/lib/security/security-mode'
+import { workspaceRawClient } from '@/lib/data-plane/regional'
+import { quoteIdent, workspaceSchemaName } from '@/lib/security/workspace-schema'
 
 export const USE_REST_API = 'USE_REST_API'
 export const SECURITY_MODE_UNREADABLE = 'SECURITY_MODE_UNREADABLE'
+export const ROW_SECURITY_NOT_FORCED = 'ROW_SECURITY_NOT_FORCED'
+export const TABLE_SECURITY_UNREADABLE = 'TABLE_SECURITY_UNREADABLE'
 
 export interface LegacyDataRefusal {
   status: number
@@ -53,5 +57,42 @@ export async function legacyDataRefusal(projectId: string, isServiceRole: boolea
     status: 503,
     code: SECURITY_MODE_UNREADABLE,
     message: "This project's security setting could not be read just now, so nothing was read or written. Try again.",
+  }
+}
+
+/**
+ * Why a route that runs a caller's query on `table` as its owner must not, or
+ * null when it may: the table's row-level security is on but not forced, in a
+ * project of either mode. PostgreSQL does not filter a table's owner unless the
+ * table forces row-level security, so its policies would not apply here. A
+ * project switched back from managing its own security keeps such tables, and
+ * older ones may have been made so; every table Backenly makes forces it. Read
+ * from the catalog of the database holding the table; a read that fails
+ * answers 503, never the data.
+ */
+export async function unforcedTableRefusal(projectId: string, isServiceRole: boolean, table: string): Promise<LegacyDataRefusal | null> {
+  if (isServiceRole) return null
+  let row: { on: boolean; forced: boolean } | undefined
+  try {
+    const db = await workspaceRawClient(projectId)
+    const qualified = `${quoteIdent(workspaceSchemaName(projectId))}.${quoteIdent(table)}`
+    ;[row] = await db.$queryRaw<Array<{ on: boolean; forced: boolean }>>`
+      SELECT c.relrowsecurity AS on, c.relforcerowsecurity AS forced FROM pg_class c WHERE c.oid = to_regclass(${qualified})
+    `
+  } catch {
+    return {
+      status: 503,
+      code: TABLE_SECURITY_UNREADABLE,
+      message: `The row-level security of "${table}" could not be read just now, so nothing was read or written. Try again.`,
+    }
+  }
+  if (!row?.on || row.forced) return null
+  return {
+    status: 403,
+    code: ROW_SECURITY_NOT_FORCED,
+    message:
+      `Row-level security on "${table}" is on but not forced, so this route, which runs as the table's owner, cannot ` +
+      `apply its policies and serves service-role keys only for it. Use the REST API, /api/v2/${projectId}/${table}, ` +
+      `which applies them, or force it: ALTER TABLE "${table}" FORCE ROW LEVEL SECURITY.`,
   }
 }
