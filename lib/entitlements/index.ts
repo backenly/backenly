@@ -32,6 +32,7 @@ import {
   overagePolicy as cloudOveragePolicy,
 } from '@cloud/entitlements'
 import { selfHostedEntitlements } from './self-hosted'
+import { applyLimitOverrides, limitOverridesOf } from './overrides'
 import type { OveragePolicy, UserEntitlements } from './types'
 
 export type { UserEntitlements, CloudEntitlementsProvider, OveragePolicy } from './types'
@@ -46,10 +47,16 @@ export { selfHostedEntitlements } from './self-hosted'
  *
  * The edition is read per call rather than captured at module load, so a test
  * that changes it does not end up holding a stale provider.
+ *
+ * A limit an agreement gives the account in place of its plan's (a larger
+ * database, say) is applied here, once, so every reader of the entitlements
+ * uses the account's number (lib/entitlements/overrides.ts).
  */
 export async function getAccountEntitlements(billingAccountId: string): Promise<UserEntitlements | null> {
   if (currentEdition() === 'single-tenant') return selfHostedEntitlements()
-  return cloudEntitlements(billingAccountId)
+  const ent = await cloudEntitlements(billingAccountId)
+  // An account with no plan has nothing to override, so nothing more is read.
+  return ent ? applyLimitOverrides(ent, await limitOverridesOf(billingAccountId)) : null
 }
 
 /**
