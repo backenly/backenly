@@ -30,7 +30,7 @@ import { z } from 'zod'
 import { prisma } from '@/lib/db'
 import { getSmtpConfigView } from '@/lib/email/project-smtp'
 import { workspaceSchemaName } from '@/lib/security/workspace-schema'
-import { ensureEmailVerifiedColumn } from '@/lib/services/end-user-auth-flows'
+import { verifyExistingUsers } from '@/lib/services/end-user-auth-flows'
 import {
   MAX_EMAIL_CODE_MINUTES,
   MIN_EMAIL_CODE_MINUTES,
@@ -182,8 +182,9 @@ async function writeAuthEmailPolicy(projectId: string, raw: unknown): Promise<Sa
     const smtp = await getSmtpConfigView(projectId)
     if (smtp.activeSource === 'none') return { ok: false, code: 'NO_EMAIL_SENDER', message: NO_SENDER_MESSAGE }
     // Accounts that exist now are recorded as verified, so the switch itself
-    // cannot lock out the users the app already has.
-    await ensureEmailVerifiedColumn(projectId, workspaceSchemaName(projectId))
+    // cannot lock out the users the app already has, also where the column
+    // was already there with some of them recorded unverified.
+    await verifyExistingUsers(projectId, workspaceSchemaName(projectId))
   }
 
   // The App URL as this save leaves it, and with it whether magic links can

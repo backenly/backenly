@@ -1005,6 +1005,59 @@ export async function ensureEmailVerifiedColumn(projectId: string, schemaName: s
   ]).catch(() => {})
 }
 
+/**
+ * Whether the users table records verification at all. A table without the
+ * column has never been asked to, so every account in it counts as verified.
+ */
+export async function hasEmailVerifiedColumn(projectId: string, schemaName: string): Promise<boolean> {
+  const db = await workspaceRawClient(projectId)
+  const rows = await db.$queryRawUnsafe<unknown[]>(
+    `SELECT 1 FROM information_schema.columns
+      WHERE table_schema = $1 AND table_name = 'users' AND column_name = 'email_verified'`,
+    schemaName,
+  )
+  return rows.length > 0
+}
+
+/**
+ * Add the column for a request that needs it: a sign-up while verification is
+ * required on a project that turned it on before the switch added the column,
+ * or the admin users API setting `emailVerified`. As one governed change
+ * (lib/changes/ledger.ts), so it is in the project's history and the schema
+ * baseline moves with it. Added any other way, Backenly's own drift check
+ * reported it as a change made outside the governed pipeline.
+ *
+ * A preview branch's schema is not in production's history: it gets the
+ * column directly, as everything else on a branch does.
+ */
+export async function addEmailVerifiedColumn(projectId: string, schemaName: string): Promise<void> {
+  if (await hasEmailVerifiedColumn(projectId, schemaName)) return
+  if (schemaName !== workspaceSchemaName(projectId)) return ensureEmailVerifiedColumn(projectId, schemaName)
+  const { governedChange } = await import('@/lib/changes/ledger')
+  await governedChange(projectId, 'Record whether each user’s email is verified', () =>
+    ensureEmailVerifiedColumn(projectId, schemaName),
+  )
+}
+
+/**
+ * Turning "Require a verified email" on: every account that exists at that
+ * moment counts as verified, as the Auth page says ("People who signed up
+ * earlier count as verified"). The column is added with them recorded as
+ * verified or, where it is already there, set for them: a row written false
+ * before this (by a sign-up while verification was off) would otherwise be
+ * locked out by the switch. Runs inside the governed change that saves the
+ * setting (lib/services/auth-email-policy.ts).
+ */
+export async function verifyExistingUsers(projectId: string, schemaName: string): Promise<void> {
+  if (!(await hasEmailVerifiedColumn(projectId, schemaName))) return ensureEmailVerifiedColumn(projectId, schemaName)
+  await executeWithUserContext(
+    projectId,
+    '',
+    true,
+    `UPDATE "${schemaName}"."users" SET "email_verified" = TRUE WHERE "email_verified" IS DISTINCT FROM TRUE`,
+  )
+}
+
 /** Look up a single-use token row and validate expiry/reuse. */
 async function consumeToken(
   db: WorkspaceRawClient,
@@ -1029,12 +1082,26 @@ async function consumeToken(
   return { email: row.email }
 }
 
+/** The resend answer while sign-in requires a verified email, the same for every address. */
+export const VERIFICATION_LINK_SENT_MESSAGE = 'If an account with that email exists, a verification link has been sent.'
+/** The resend answer while it does not: nothing is sent to anyone, so it says so. */
+export const VERIFICATION_OFF_MESSAGE = 'Email verification is off for this project, so no link was sent.'
+
 /**
  * POST /auth/resend-verification (also fired non-blocking on signup)
- * Generates a 24h verification token and emails it. Always 200 — never leaks
- * whether the email exists or is already verified.
+ * Generates a 24h verification token and emails it. Always 200, and the same
+ * answer for every address: it never says whether the email exists or is
+ * already verified. While the project does not require verification nothing
+ * is sent, and the answer says that instead of claiming a link went out.
+ *
+ * `throttled`: the route's per-address budget ran out. The answer is the one
+ * any address gets, and nothing is sent.
  */
-export async function requestEmailVerification(projectId: string, emailRaw: unknown): Promise<AuthFlowResult> {
+export async function requestEmailVerification(
+  projectId: string,
+  emailRaw: unknown,
+  opts: { throttled?: boolean } = {},
+): Promise<AuthFlowResult> {
   try {
     const project = await authorizingProject(projectId)
     if (!project) return err('NOT_FOUND', 'Project not found', 404)
@@ -1042,21 +1109,29 @@ export async function requestEmailVerification(projectId: string, emailRaw: unkn
     const email = typeof emailRaw === 'string' ? emailRaw.toLowerCase().trim() : undefined
     if (!email) return err('BAD_REQUEST', 'email is required', 400)
 
+    const { getAuthEmailContext } = await import('@/lib/services/end-user-auth-email')
+    if (!(await getAuthEmailContext(projectId)).requireEmailVerification) return ok({ message: VERIFICATION_OFF_MESSAGE })
+
     // After the answer, as for a reset: whether a link goes out depends on the
     // account existing and being unverified, and the time must not say which.
-    afterAnswering('EmailVerification', () => issueEmailVerification(projectId, email))
-    return ok({ message: 'If an account with that email exists, a verification link has been sent.' })
+    if (!opts.throttled) afterAnswering('EmailVerification', () => issueEmailVerification(projectId, email))
+    return ok({ message: VERIFICATION_LINK_SENT_MESSAGE })
   } catch (error: any) {
     console.error('Request email verification error:', error?.message ?? error)
     return err('INTERNAL_ERROR', 'Failed to send verification email', 500)
   }
 }
 
-/** Store a verification token for an unverified account and email it. Nothing for any other address. */
+/**
+ * Store a verification token for an unverified account and email it. Nothing
+ * for any other address, and nothing where the users table does not record
+ * verification: nobody there is waiting for a link. It never adds the column
+ * itself; only the governed switch does (verifyExistingUsers).
+ */
 async function issueEmailVerification(projectId: string, email: string): Promise<void> {
   const schemaName = `workspace_${projectId}`
+  if (!(await hasEmailVerifiedColumn(projectId, schemaName))) return
   const db = await workspaceRawClient(projectId)
-  await ensureEmailVerifiedColumn(projectId, schemaName)
   await ensureTokenTable(db, schemaName, '_email_verifications')
 
   const users = await executeWithUserContext<{ id: string; email_verified: boolean }>(
@@ -1101,9 +1176,8 @@ export async function verifyEndUserEmail(projectId: string, tokenRaw: unknown): 
 
     const schemaName = `workspace_${projectId}`
     const db = await workspaceRawClient(projectId)
-    await ensureEmailVerifiedColumn(projectId, schemaName)
-    await ensureTokenTable(db, schemaName, '_email_verifications')
-
+    // No table, no column added: a link exists only where a sign-up was asked
+    // to verify, which needed both, and a made-up token finds no row either way.
     const consumed = await consumeToken(db, schemaName, '_email_verifications', token)
     if ('error' in consumed) return err('BAD_REQUEST', consumed.error, 400)
 
@@ -1213,7 +1287,9 @@ export async function verifyMagicLink(projectId: string, tokenRaw: unknown): Pro
     const email = consumed.email
 
     const usersSchema = await ensureAuthUsersTable(projectId, { email })
-    await ensureEmailVerifiedColumn(projectId, schemaName)
+    // Recorded only where the table records verification; without the column
+    // every account already counts as verified, and none is added here.
+    const tracksVerification = usersSchema.columns.has('email_verified')
 
     let users = await executeWithUserContext<any>(
       projectId,
@@ -1254,7 +1330,7 @@ export async function verifyMagicLink(projectId: string, tokenRaw: unknown): Pro
         name: users[0]?.name ?? null,
         created_at: users[0]?.created_at,
       })
-    } else {
+    } else if (tracksVerification) {
       // Clicking the emailed link proves inbox ownership.
       await executeWithUserContext(
         projectId,
