@@ -37,7 +37,7 @@ The host LLM hands the request to Backenly's brain. Brain plans, executes, and r
 
 ### Write
 
-- `apply_migration` — ordinary PostgreSQL DDL (`CREATE TABLE`, `ALTER TABLE`, `CREATE INDEX`), translated statement by statement into governed actions. All-or-nothing; anything it cannot govern is refused with the tool to use instead. Not raw SQL execution.
+- `apply_migration` — ordinary PostgreSQL DDL (`CREATE TABLE`, `ALTER TABLE`, `CREATE INDEX`), translated statement by statement into governed actions. Every statement is checked before any runs; one that fails while running stops the migration, and the answer lists what applied and what remains (on production, Backenly undoes what ran when that loses nothing). Anything it cannot govern is refused with the tool to use instead. Not raw SQL execution.
 - `db_insert` / `db_update` / `db_delete` — row writes. Owner-level: validates shapes but bypasses end-user RLS and triggers, so treat them as maintenance tools.
 - `set_rls` — a row-level security predicate installed verbatim and read back from `pg_policies`.
 
@@ -137,7 +137,7 @@ What this package serves (tools, instructions, resources, result shapes) is what
 ## Security
 
 - MCP keys (`mcp_live_…`) are **scope-gated** — `/api/mcp/*` rejects `runtime` SDK keys. A leaked SDK key cannot be replayed against MCP to drop tables.
-- **Destructive tools are not exposed.** `drop_table`, `delete_bucket`, `truncate_table`, etc. are never executed from MCP. Ask for one via `backend_chat` and it parks in the project's **Review Queue** and returns an approval id; a human decides in the dashboard and you poll `check_approval` until it is executed or rejected. The agent cannot self-approve.
+- **Destructive operations wait for a person.** Nothing destructive runs from MCP on an agent's word. A section tool's destructive action (`storage { action: "delete_bucket" }`, `deploy { action: "rollback" }`, …) and a lone `DROP TABLE` sent to `apply_migration` park in the project's **Review Queue** and return an approval id; anything else destructive, such as truncating a table, can be asked of `backend_chat`, which parks it the same way. A human decides in the dashboard and you poll `check_approval` until it is executed or rejected. The agent cannot self-approve.
 - **Per-key rate limit** — sliding-window using `ApiKey.rateLimit` / `rateLimitWindow`. 429 includes `Retry-After` + `X-RateLimit-*` headers.
 - **Audit log** — every mutation through MCP writes an `AuditLog` row on your project timeline.
 - **Local config** is written with `0600` permissions (user-only readable).
@@ -169,7 +169,7 @@ npx @backenly/mcp-server help
 
 **Host shows "MCP server crashed"** — run `npx @backenly/mcp-server health` to verify the key. Check `~/.backenly/mcp.json` exists and has mode 0600.
 
-**Rate-limited (429)** — your MCP key hit its per-minute cap. Default is 600/min; raise it from the dashboard or wait until `X-RateLimit-Reset`.
+**Rate-limited (429)** — your MCP key or connection used its 600 calls for the hour. The answer's `Retry-After` and `X-RateLimit-Reset` say when the hour resets; no dashboard setting raises the limit.
 
 ## License
 

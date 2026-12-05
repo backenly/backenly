@@ -22,7 +22,7 @@
       "environmentVariables": [
         {
           "name": "BACKENLY_API_KEY",
-          "description": "Scoped Backenly MCP key (mcp_live_...). Create one at backenly.com/app under your project, Connect, MCP. Read-only keys are supported.",
+          "description": "Scoped Backenly MCP key (mcp_live_...). Create one at backenly.com/app under your project, Connect → Agents. Read-only keys are supported.",
           "isRequired": true,
           "isSecret": true
         },

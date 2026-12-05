@@ -60,7 +60,7 @@ Stripe events arrive at `/api/v1/{projectId}/webhooks/stripe`, which verifies th
 
 Two headers: `x-api-key: <project key>` on every request, and `X-User-Token: <end-user JWT>` for anything RLS protects. Never send the project key as `Authorization: Bearer`; the runtime parses that header as a JWT and answers 401.
 
-**The project key is never your MCP key.** Create the app's own with `connect { action: "create_api_key", description: "web app" }`: publishable by default, safe in a browser and bound by RLS; `serviceRole: true` only for a key that stays on a server. The runtime refuses an MCP key from anywhere (`MCP_KEY_IN_APP`) and a service-role key from a browser (`SERVICE_ROLE_IN_BROWSER`). An app with no end-user sign-in that must write does it in a Backenly function or its own server, never with a service-role key in the browser.
+**The project key is never your MCP key.** Create the app's own with `connect { action: "create_api_key", description: "web app" }`: publishable by default, safe in a browser and bound by RLS. A service-role key, for a server only, is created by a person in Settings → API keys; an agent's `serviceRole: true` is refused (`SERVICE_KEY_REQUIRES_HUMAN`). The runtime refuses an MCP key from anywhere (`MCP_KEY_IN_APP`) and a service-role key from a browser (`SERVICE_ROLE_IN_BROWSER`). An app with no end-user sign-in that must write does it in a Backenly function or its own server, never with a service-role key in the browser.
 
 - `/api/v1/{projectId}/db/{table}`: `GET` (list), `POST`, `GET /{id}`, `PATCH /{id}` (`PUT` is accepted as the same update), `DELETE /{id}`.
 - `/api/v2/{projectId}/{table}`: PostgREST grammar: `?price=gte.100`, `?order=createdAt.desc`, `?select=*,author(*)`.
