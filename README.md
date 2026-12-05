@@ -95,16 +95,17 @@ are one command away.
 
 ## What your agent can actually do
 
-The MCP server advertises **20 tools**. The catalog is capped deliberately, because
-tool-selection accuracy degrades as it grows, while the dispatcher stays wider so an
-agent pinned to an older manifest never gets a 404.
+The MCP server advertises **23 tools** (16 to a read-only connection). The catalog is
+capped deliberately, because tool-selection accuracy degrades as it grows, while the
+dispatcher stays wider so an agent pinned to an older manifest never gets a 404.
 
 | Group | Tools |
 |---|---|
-| **Understand** | `read_backend_state` · `get_table_schema` · `run_query` · `fetch_docs` |
-| **Build** | `apply_migration` · `enable_auth` · `set_rls` · `create_bucket` · `generate_function` · `enable_realtime` |
+| **Understand** | `read_backend_state` · `get_table_schema` · `run_query` · `fetch_docs` · `generate_types` |
+| **Build** | `apply_migration` · `set_rls` · `branch` |
 | **Data** | `db_insert` · `db_update` · `db_delete` |
-| **Operate** | `branch` · `create_api_key` · `set_env_var` · `get_database_credentials` · `check_approval` · `generate_types` |
+| **Sections** | one tool per dashboard section, each with an `action`: `auth` · `storage` · `functions` · `realtime` · `integrations` · `monitoring` · `autonomy` · `webhooks` · `deploy` · `connect` |
+| **Approvals** | `check_approval`, for an action that waits for a person |
 | **Natural language** | `backend_chat`, the fall-through for anything not named above |
 
 Agents can also browse live project state as MCP **resources** (`backenly://state`,

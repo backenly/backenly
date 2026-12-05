@@ -10,7 +10,7 @@ startCommand:
         title: Backenly API key
         description: >-
           Scoped Backenly MCP key (mcp_live_...). Create one at backenly.com/app
-          under your project, then Connect, then MCP. Read-only keys are supported
+          under your project, then Connect → Agents. Read-only keys are supported
           and serve a reduced tool set.
       backenlyProject:
         type: string
