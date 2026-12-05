@@ -46,6 +46,7 @@ import { prisma } from '@/lib/db'
 import { workspaceSchemaName } from '@/lib/security/workspace-schema'
 import { ensureSchemaRegistered, postgrestRegistryInstalled } from '@/lib/postgrest/registration'
 import { JWTSecretManager } from '@/lib/services/jwtSecretManager'
+import { ensureSessionHelpersOrWarn } from '@/lib/auth/end-user-sessions'
 import { directAccessHelpersInstalled, getDirectAccessStatus, provisionDirectAccess } from '@/lib/services/direct-access'
 import { functionRoleHelperInstalled, provisionFunctionRole } from '@/lib/services/ai-functions/function-db-role'
 import { createEmptyGraph } from '@/lib/orchestration/backend-state-graph'
@@ -289,6 +290,18 @@ async function ensureWorkspaceSchema(projectId: string, ownerId: string | null):
   const schemaExisted = before[0]?.exists === true
   await prisma.$executeRawUnsafe(`CREATE SCHEMA IF NOT EXISTS "${schema.replace(/"/g, '""')}"`)
   step(`postgres schema ${schema}`, schemaExisted ? 'already present' : 'created')
+
+  // The SQL helpers the project's own policies and functions call, from the
+  // schema's first moment rather than its first sign-in: migrations run first
+  // (lib/auth/end-user-sessions.ts).
+  const helpers = await ensureSessionHelpersOrWarn(prisma, schema, 'bootstrap')
+  if (helpers === 'failed') {
+    advisory(
+      `The SQL helpers your migrations call (backenly_jwt_claim and the session helpers) are not in ${schema} yet`,
+      'Run npm run bootstrap again. The first sign-in to your app also installs them.',
+    )
+  }
+  step('SQL session helpers', helpers === 'installed' ? 'created' : helpers === 'present' ? 'already present' : 'skipped (see warning)')
 
   const row = await prisma.workspace.findFirst({ where: { projectId }, select: { id: true, postgresSchema: true } })
   if (!row) {
