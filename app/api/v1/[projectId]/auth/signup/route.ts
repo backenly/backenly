@@ -260,10 +260,17 @@ async function signUp(request: NextRequest, projectId: string, env: AuthEnvironm
 
     // 201, as the runtime's signup answers and the contract probe expects: the
     // two implementations of one endpoint must not disagree on success (#147).
+    // The account exists either way; without a session, the person is told to
+    // verify the address and then sign in.
+    if (!session) {
+      return createSuccessResponse(
+        { user, token: null, emailVerificationRequired: true, message: VERIFY_BEFORE_SIGN_IN_MESSAGE },
+        undefined,
+        201,
+      )
+    }
     return createSuccessResponse(
-      session
-        ? { user, token: session.token, ...(env.branch ? { skippedOnBranch: SKIPPED_ON_BRANCH_SIGNUP } : {}) }
-        : { user, token: null, emailVerificationRequired: true, message: VERIFY_BEFORE_SIGN_IN_MESSAGE },
+      { user, token: session.token, ...(env.branch ? { skippedOnBranch: SKIPPED_ON_BRANCH_SIGNUP } : {}) },
       undefined,
       201,
     )

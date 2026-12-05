@@ -346,10 +346,14 @@ async function handleSignUp(req: Request, res: Response) {
 
     // An end user signing up is the backend being used.
     void touchProjectActivity(projectId)
+    // The account exists either way; without a session, the person is told to
+    // verify the address and then sign in, as on the Next route.
+    if (!session) {
+      res.status(201).json({ data: { user, token: null, emailVerificationRequired: true, message: VERIFY_BEFORE_SIGN_IN_MESSAGE } })
+      return
+    }
     res.status(201).json({
-      data: session
-        ? { user, token: session.token, ...(env.branch ? { skippedOnBranch: SKIPPED_ON_BRANCH_SIGNUP } : {}) }
-        : { user, token: null, emailVerificationRequired: true, message: VERIFY_BEFORE_SIGN_IN_MESSAGE },
+      data: { user, token: session.token, ...(env.branch ? { skippedOnBranch: SKIPPED_ON_BRANCH_SIGNUP } : {}) },
     })
   } catch (error: any) {
     if (error instanceof AuthNotProvisionedError) {
