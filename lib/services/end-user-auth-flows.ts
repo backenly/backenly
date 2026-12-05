@@ -314,6 +314,10 @@ export async function refreshEndUserToken(
 const SIGN_OUT_FAILED_MESSAGE =
   'The session could not be signed out: its revocation was not recorded, so it still works. Try again.'
 
+const NO_SESSION_TOKEN_MESSAGE =
+  'No session token was sent, so nothing was signed out. Send the token sign-in returned as X-User-Token, ' +
+  'as Authorization: Bearer <token>, or as { "token": "<token>" } in the body.'
+
 /**
  * POST /auth/logout
  * Server-side token invalidation: stores the session's JWT ID (jti) in a
@@ -363,8 +367,11 @@ export async function logoutEndUser(
   try {
     const project = await authorizingProject(projectId)
     if (!project) return err('NOT_FOUND', 'Project not found', 404)
-    // No token, or a project that signs none: nothing to sign out.
-    if (!rawToken || !project.jwtSecret) return signedOut()
+    // No token at all: nothing was signed out, and saying it was hid a client
+    // that sent its token where this route did not look.
+    if (!rawToken) return err('UNAUTHORIZED', NO_SESSION_TOKEN_MESSAGE, 401)
+    // A project that signs no tokens has no session to sign out.
+    if (!project.jwtSecret) return signedOut()
 
     // Read outside the verify below: a secret this server cannot read is its
     // own failure, not a token that is not this project's.
@@ -488,7 +495,7 @@ export async function logoutEndUser(
     }
     // Nor was one whose project, secret or database could not be read. With
     // no token there was nothing to sign out.
-    return rawToken ? err('SIGN_OUT_FAILED', SIGN_OUT_FAILED_MESSAGE, 503) : signedOut()
+    return rawToken ? err('SIGN_OUT_FAILED', SIGN_OUT_FAILED_MESSAGE, 503) : err('UNAUTHORIZED', NO_SESSION_TOKEN_MESSAGE, 401)
   }
 }
 

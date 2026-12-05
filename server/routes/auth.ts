@@ -50,6 +50,7 @@ import { signInSchema, signUpSchema } from '@/lib/api/v1/schemas'
 import { describeIssues, plainErrorMap } from '@/lib/validation/plain-issues'
 import { JWTSecretManager, resolveJwtSecret } from '@/lib/services/jwtSecretManager'
 import { asyncRoute } from '../lib/async-route'
+import { sentEndUserToken } from '@/lib/security/end-user-bearer'
 import { touchProjectActivity } from '@/lib/projects/activity'
 import { emitEndUserCreated } from '@/lib/services/end-user-auth-events'
 import { canAcceptNewEndUser, trackEndUserActive } from '@/lib/quota/kernel'
@@ -575,7 +576,8 @@ async function handleLogout(req: Request, res: Response) {
   }
   const result = await logoutEndUser(
     req.params.projectId,
-    tokenFrom(req),
+    // Wherever the client put it, as on the Next route (sentEndUserToken).
+    sentEndUserToken({ authorization: req.get('authorization'), bodyToken: req.body?.token, userTokenHeader: req.get('x-user-token') }),
     env,
     { carriesProbeToken: carriesInternalToken({ headers: { get: (name: string) => req.get(name) ?? null } }) },
     scope,
