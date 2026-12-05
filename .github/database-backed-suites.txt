@@ -2104,6 +2104,11 @@ tests/integration/database-refusals-by-row-rules.spec.ts
 # to build instead to a valid key, and 401 without one. Needs a real Postgres
 # for the project and its key.
 tests/integration/retired-cart-checkout.spec.ts
+# GET /stats/summary counts as the caller (a service-role key every order, the
+# publishable key alone only what the rules give anyone), sorts recent orders by
+# "createdAt", and answers null for a figure whose column is missing. Needs a real
+# Postgres and a NOSUPERUSER login, which row-level security does not exempt.
+tests/integration/stats-summary-counts.spec.ts
 
 # presence.join() rejects with the server's code when a presence route refuses
 # it: PRESENCE_TOKEN_REQUIRED before sign-in, PRESENCE_IDENTITY_MISMATCH for a
