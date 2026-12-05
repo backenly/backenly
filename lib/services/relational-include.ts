@@ -28,6 +28,7 @@
 
 import { LegacyDataRefusedError, unforcedTableRefusal } from '@/lib/api/v1/customer-managed-data'
 import { workspaceRawClient } from '@/lib/data-plane/regional'
+import { foreignKeysSql, type ForeignKeyRow } from '@/lib/db/foreign-keys'
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
 
 export interface RlsIdentity {
@@ -76,28 +77,10 @@ async function loadSchemaMeta(projectId: string): Promise<SchemaMeta> {
   // The catalog of the database holding the project's data, in its region.
   const db = await workspaceRawClient(projectId)
 
-  const fkRows = await db.$queryRawUnsafe<Array<{
-    table_name: string
-    column_name: string
-    foreign_table: string
-    foreign_column: string
-  }>>(
-    `SELECT
-       tc.table_name       AS table_name,
-       kcu.column_name     AS column_name,
-       ccu.table_name      AS foreign_table,
-       ccu.column_name     AS foreign_column
-     FROM information_schema.table_constraints tc
-     JOIN information_schema.key_column_usage kcu
-       ON tc.constraint_name = kcu.constraint_name
-      AND tc.table_schema   = kcu.table_schema
-     JOIN information_schema.constraint_column_usage ccu
-       ON tc.constraint_name = ccu.constraint_name
-      AND tc.table_schema   = ccu.table_schema
-     WHERE tc.constraint_type = 'FOREIGN KEY'
-       AND tc.table_schema = $1`,
-    schemaName,
-  )
+  // One row per column pair, from pg_constraint (lib/db/foreign-keys.ts): a
+  // name another table's foreign key also had joined both tables' keys.
+  const fkRows = (await db.$queryRawUnsafe<ForeignKeyRow[]>(foreignKeysSql(), schemaName))
+    .map((r) => ({ table_name: r.table_name, column_name: r.column_name, foreign_table: r.foreign_table_name, foreign_column: r.foreign_column_name }))
 
   const colRows = await db.$queryRawUnsafe<Array<{
     table_name: string

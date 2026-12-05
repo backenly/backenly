@@ -2957,3 +2957,8 @@ tests/integration/storage-bucket-file-rules.spec.ts
 # the table whose rules go, the frontend's origin, and why a function's delete
 # waits. Real rows for every lookup.
 tests/integration/approval-cards-name-what-runs.spec.ts
+# Two tables whose foreign keys share a name are read as one key each, and a
+# composite key as its column pairs: get_table_schema, the schema map, the
+# generated types, the SDK include and the change snapshot, from pg_constraint.
+# Real provisioned project and catalog.
+tests/integration/foreign-keys-with-the-same-name.spec.ts

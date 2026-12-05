@@ -1121,24 +1121,15 @@ export async function inferAndSaveRelationships(projectId: string): Promise<void
     if (tableNames.size === 0) return
 
     // ── Layer 1: Real FK constraints (authoritative) ───────────────────────────
+    // One row per column pair, from pg_constraint (lib/db/foreign-keys.ts).
+    const { foreignKeysSql } = await import('@/lib/db/foreign-keys')
     const realFKRows = await db.$queryRawUnsafe<{
       child_table: string; child_col: string
       parent_table: string; parent_col: string
     }[]>(
-      `SELECT
-         kcu.table_name  AS child_table,
-         kcu.column_name AS child_col,
-         ccu.table_name  AS parent_table,
-         ccu.column_name AS parent_col
-       FROM information_schema.table_constraints tc
-       JOIN information_schema.key_column_usage kcu
-         ON tc.constraint_name = kcu.constraint_name
-        AND tc.table_schema    = kcu.table_schema
-       JOIN information_schema.constraint_column_usage ccu
-         ON tc.constraint_name = ccu.constraint_name
-        AND tc.table_schema    = ccu.table_schema
-       WHERE tc.constraint_type = 'FOREIGN KEY'
-         AND tc.table_schema = $1`,
+      `SELECT table_name AS child_table, column_name AS child_col,
+              foreign_table_name AS parent_table, foreign_column_name AS parent_col
+         FROM (${foreignKeysSql()}) fk`,
       postgresSchema
     ).catch((err: any) => { console.error('[MinimalExecutor] FK query failed:', err); return [] as any[] })
 
@@ -1410,20 +1401,10 @@ export async function introspectSchema(projectId: string): Promise<string> {
     // Pre-fetch all FK relationships for the schema in one query
     let fkMap: Map<string, Map<string, string>> = new Map()
     try {
+      // One row per column pair, from pg_constraint (lib/db/foreign-keys.ts).
+      const { foreignKeysSql } = await import('@/lib/db/foreign-keys')
       const fkRows = await db.$queryRawUnsafe<any[]>(
-        `SELECT
-           kcu.table_name,
-           kcu.column_name,
-           ccu.table_name AS referenced_table
-         FROM information_schema.table_constraints tc
-         JOIN information_schema.key_column_usage kcu
-           ON tc.constraint_name = kcu.constraint_name
-           AND tc.table_schema = kcu.table_schema
-         JOIN information_schema.constraint_column_usage ccu
-           ON tc.constraint_name = ccu.constraint_name
-           AND tc.table_schema = ccu.table_schema
-         WHERE tc.constraint_type = 'FOREIGN KEY'
-           AND tc.table_schema = $1`,
+        `SELECT table_name, column_name, foreign_table_name AS referenced_table FROM (${foreignKeysSql()}) fk`,
         postgresSchema
       )
       for (const row of fkRows) {
@@ -4884,7 +4865,7 @@ async function executeCreateTable(
             const fkExists = await db.$queryRawUnsafe<{ count: string }[]>(
               `SELECT COUNT(*) AS count FROM information_schema.table_constraints tc
                JOIN information_schema.key_column_usage kcu
-                 ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+                 ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema AND tc.table_name = kcu.table_name
                WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = $1
                  AND kcu.table_name = $2 AND kcu.column_name = $3`,
               postgresSchema, tableName, col.name
@@ -4940,7 +4921,7 @@ async function executeCreateTable(
         const alreadyHasFk = await db.$queryRawUnsafe<{ count: string }[]>(
           `SELECT COUNT(*) AS count FROM information_schema.table_constraints tc
              JOIN information_schema.key_column_usage kcu
-               ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+               ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema AND tc.table_name = kcu.table_name
             WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = $1
               AND kcu.table_name = $2 AND kcu.column_name = $3`,
           postgresSchema, tableName, col.name,
@@ -5310,7 +5291,7 @@ async function executeCreateJunctionTable(
         const rows = await db.$queryRawUnsafe<{ data_type: string }[]>(
           `SELECT c.data_type FROM information_schema.columns c
            JOIN information_schema.table_constraints tc ON tc.table_schema = c.table_schema AND tc.table_name = c.table_name
-           JOIN information_schema.key_column_usage kcu ON kcu.constraint_name = tc.constraint_name AND kcu.column_name = c.column_name
+           JOIN information_schema.key_column_usage kcu ON kcu.constraint_name = tc.constraint_name AND kcu.table_schema = tc.table_schema AND kcu.table_name = tc.table_name AND kcu.column_name = c.column_name
            WHERE tc.constraint_type = 'PRIMARY KEY' AND c.table_schema = $1 AND c.table_name = $2
            LIMIT 1`,
           schema, tableName

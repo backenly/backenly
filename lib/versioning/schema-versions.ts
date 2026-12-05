@@ -13,6 +13,7 @@
 
 import { prisma } from '@/lib/db/prisma'
 import { workspaceRawClient } from '@/lib/data-plane/regional'
+import { foreignKeysSql } from '@/lib/db/foreign-keys'
 
 export interface ColumnSnapshot {
   name: string
@@ -231,16 +232,9 @@ async function captureLiveSchema(projectId: string): Promise<TableSnapshot[]> {
     foreign_table: string
     foreign_column: string
   }>>(
-    `SELECT tc.table_name,
-            kcu.column_name,
-            ccu.table_name  AS foreign_table,
-            ccu.column_name AS foreign_column
-       FROM information_schema.table_constraints tc
-       JOIN information_schema.key_column_usage kcu
-         ON kcu.constraint_name = tc.constraint_name AND kcu.constraint_schema = tc.constraint_schema
-       JOIN information_schema.constraint_column_usage ccu
-         ON ccu.constraint_name = tc.constraint_name AND ccu.constraint_schema = tc.constraint_schema
-      WHERE tc.table_schema = $1 AND tc.constraint_type = 'FOREIGN KEY'`,
+    // One row per column pair, from pg_constraint (lib/db/foreign-keys.ts).
+    `SELECT table_name, column_name, foreign_table_name AS foreign_table, foreign_column_name AS foreign_column
+       FROM (${foreignKeysSql()}) fk`,
     schemaName
   )
 

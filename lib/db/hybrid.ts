@@ -484,28 +484,20 @@ export class PostgresService {
    */
   static async getTableRelationships(projectId: string, schema: string, tableName: string): Promise<RelationshipInfo[]> {
     const db = await workspaceRawClient(projectId)
-    const result = await db.$queryRaw<Array<{
+    // One row per column pair, from pg_constraint (lib/db/foreign-keys.ts).
+    const { foreignKeysSql } = await import('@/lib/db/foreign-keys')
+    const result = await db.$queryRawUnsafe<Array<{
       constraint_name: string
       from_column: string
       to_schema: string
       to_table: string
       to_column: string
-    }>>`
-      SELECT
-        tc.constraint_name,
-        kcu.column_name as from_column,
-        ccu.table_schema as to_schema,
-        ccu.table_name as to_table,
-        ccu.column_name as to_column
-      FROM information_schema.table_constraints tc
-      JOIN information_schema.key_column_usage kcu
-        ON tc.constraint_name = kcu.constraint_name
-      JOIN information_schema.constraint_column_usage ccu
-        ON ccu.constraint_name = tc.constraint_name
-      WHERE tc.table_schema = ${schema}
-        AND tc.table_name = ${tableName}
-        AND tc.constraint_type = 'FOREIGN KEY'
-    `
+    }>>(
+      `SELECT constraint_name, column_name AS from_column, foreign_table_schema AS to_schema,
+              foreign_table_name AS to_table, foreign_column_name AS to_column
+         FROM (${foreignKeysSql('table')}) fk`,
+      schema, tableName,
+    )
     return result.map((r) => ({
       name: r.constraint_name,
       type: 'foreign_key' as const,

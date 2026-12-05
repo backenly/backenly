@@ -21,6 +21,7 @@
  */
 
 import { prisma } from '@/lib/db/prisma'
+import { foreignKeysSql, type ForeignKeyRow } from '@/lib/db/foreign-keys'
 import { isRegionError, workspaceRawClient, type WorkspaceRawClient } from '@/lib/data-plane/regional'
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
 import { profileForBranchSchema } from '@/lib/postgrest/gateway'
@@ -377,21 +378,9 @@ export async function getTableSchema(
           WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = $1 AND tc.table_name = $2`,
         schema, table,
       ),
-      db.$queryRawUnsafe<Array<any>>(
-        `SELECT kcu.column_name AS from_col,
-                ccu.table_name  AS to_table,
-                ccu.column_name AS to_col,
-                rc.delete_rule  AS on_delete
-           FROM information_schema.table_constraints tc
-           JOIN information_schema.key_column_usage kcu
-             ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
-           JOIN information_schema.constraint_column_usage ccu
-             ON tc.constraint_name = ccu.constraint_name AND tc.table_schema = ccu.table_schema
-           JOIN information_schema.referential_constraints rc
-             ON tc.constraint_name = rc.constraint_name AND tc.table_schema = rc.constraint_schema
-          WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = $1 AND tc.table_name = $2`,
-        schema, table,
-      ),
+      // From pg_constraint, one row per column pair (lib/db/foreign-keys.ts):
+      // a name another table's foreign key also has listed both tables' keys.
+      db.$queryRawUnsafe<ForeignKeyRow[]>(foreignKeysSql('table'), schema, table),
       db.$queryRawUnsafe<Array<{ indexname: string; indexdef: string }>>(
         `SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = $1 AND tablename = $2`,
         schema, table,
@@ -461,9 +450,9 @@ export async function getTableSchema(
     },
     primaryKey: Array.from(pkCols),
     foreignKeys: fksRaw.map((f) => ({
-      column: f.from_col,
-      references: `${f.to_table}.${f.to_col}`,
-      onDelete: f.on_delete,
+      column: f.column_name,
+      references: `${f.foreign_table_name}.${f.foreign_column_name}`,
+      onDelete: f.delete_rule,
     })),
     indexes: idxRaw.map((i) => ({
       name: i.indexname,
@@ -588,17 +577,8 @@ export async function getBackendMetadata(projectId: string, scope: Introspection
         WHERE relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = $1) AND relkind = 'r'`,
       schema,
     ),
-    db.$queryRawUnsafe<Array<any>>(
-      `SELECT tc.table_name AS from_table, kcu.column_name AS from_col,
-              ccu.table_name AS to_table, ccu.column_name AS to_col
-         FROM information_schema.table_constraints tc
-         JOIN information_schema.key_column_usage kcu
-           ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
-         JOIN information_schema.constraint_column_usage ccu
-           ON tc.constraint_name = ccu.constraint_name AND tc.table_schema = ccu.table_schema
-        WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = $1`,
-      schema,
-    ),
+    // One row per column pair, from pg_constraint (lib/db/foreign-keys.ts).
+    db.$queryRawUnsafe<ForeignKeyRow[]>(foreignKeysSql(), schema),
   ])
 
   const colMap = new Map(colCounts.map((r) => [r.table_name, Number(r.c)]))
@@ -630,10 +610,10 @@ export async function getBackendMetadata(projectId: string, scope: Introspection
     projectId,
     tables,
     relationships: fkRows.map((f) => ({
-      from: f.from_table,
-      column: f.from_col,
-      to: f.to_table,
-      toColumn: f.to_col,
+      from: f.table_name,
+      column: f.column_name,
+      to: f.foreign_table_name,
+      toColumn: f.foreign_column_name,
     })),
     auth: {
       enabled: proof?.authEnabled ?? false,
