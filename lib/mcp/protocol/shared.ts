@@ -35,7 +35,7 @@ export const MCP_RESOURCES: McpResourceDescriptor[] = [
   { uri: 'backenly://rls', name: 'RLS policies', description: 'Row-level security policies on every table.', mimeType: 'application/json', tool: 'list_permissions' },
   { uri: 'backenly://functions', name: 'Functions', description: 'Server-side functions: triggers, schedules, on/off state.', mimeType: 'application/json', tool: 'list_ai_functions' },
   { uri: 'backenly://deploy', name: 'Deploy status', description: 'The live version, when it shipped and its state.', mimeType: 'application/json', tool: 'get_deploy_status' },
-  { uri: 'backenly://metrics', name: 'Performance metrics', description: 'Request rate, p50/p95 latency and error rate over the last hour.', mimeType: 'application/json', tool: 'get_metrics' },
+  { uri: 'backenly://metrics', name: 'Performance metrics', description: 'Request rate, p50/p95 latency and error rate over the last 24 hours.', mimeType: 'application/json', tool: 'get_metrics' },
   { uri: 'backenly://errors', name: 'Recent errors', description: 'Recent 5xx errors grouped by endpoint, with status, message and count.', mimeType: 'application/json', tool: 'get_errors' },
   { uri: 'backenly://usage', name: 'Plan usage', description: 'Account usage this month across all projects, against plan limits, with the month-end projection, estimated overage and spend limit. Read-only.', mimeType: 'application/json', tool: 'get_usage' },
 ]
