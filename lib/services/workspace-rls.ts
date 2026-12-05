@@ -2517,6 +2517,17 @@ async function installTeamsPolicy(projectId: string, tableName: TeamsTable, sche
   }
   const hashing = await hashesInvitationTokens(projectId, schemaName)
   await execStatements(projectId, teamsPoliciesSql(schemaName, tableName))
+  // The two uniques an invitation has: one pending invitation per address in
+  // an organization, and a token used once in it. enable_teams makes them too;
+  // here, the rules a preview branch stages for its merge bring them
+  // (lib/branches/teams-branch.ts). Each on its own and never fatal, as there:
+  // a table made before, whose rows may not satisfy one, keeps its rules.
+  for (const sql of [
+    `CREATE UNIQUE INDEX IF NOT EXISTS organization_invitations_pending_email_key ON "${schemaName}"."organization_invitations" (organization_id, lower(email)) WHERE accepted_at IS NULL`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS organization_invitations_org_token_key ON "${schemaName}"."organization_invitations" (organization_id, token)`,
+  ]) {
+    await executeInWorkspaceSchema(projectId, sql).catch(() => {})
+  }
   const withdrawn = hashing ? [] : await withdrawPreRuleInvitations(projectId, schemaName)
   try {
     await execStatements(projectId, teamsTriggerSql(schemaName, tableName))
