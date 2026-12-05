@@ -35,6 +35,36 @@ function normalizeInclude(include: IncludeInput | undefined): Record<string, any
   return Object.keys(include).length > 0 ? include : undefined
 }
 
+/** What list() and get() read from their options. */
+const LIST_OPTIONS = ['where', 'limit', 'offset', 'orderBy', 'order', 'include']
+const GET_OPTIONS = ['include']
+
+/**
+ * Throw for an option the method does not read.
+ *
+ * list() read the options it names and dropped the rest, so
+ * `list({ filter: { published: true } })`, which the docs once showed,
+ * returned every row unfiltered (production audit 2026-12-05). The server
+ * refuses an unknown query field for the same reason
+ * (lib/api/v1/schemas.ts unknownQueryFields), but the SDK dropped this one
+ * before the server could see it. A key whose value is undefined is left
+ * alone: callers spread optional settings, and JSON leaves them out anyway.
+ */
+function refuseUnknownOptions(method: string, options: unknown, known: string[]): void {
+  if (!options || typeof options !== 'object') return
+  const unknown = Object.keys(options).filter(
+    (key) => !known.includes(key) && (options as Record<string, unknown>)[key] !== undefined,
+  )
+  if (unknown.length === 0) return
+  const named = unknown.slice(0, 5).map((key) => `"${key.slice(0, 40)}"`).join(', ')
+  const takes = known.length === 1 ? known[0] : `${known.slice(0, -1).join(', ')} and ${known[known.length - 1]}`
+  throw new BackenlyError(
+    `${method} does not take ${named}, so nothing was read. It takes ${takes}` +
+      (known.includes('where') ? '; filter rows with where.' : '.'),
+    'VALIDATION_ERROR',
+  )
+}
+
 /**
  * TableClient — the simple, agent-friendly API
  *
@@ -62,6 +92,7 @@ export class TableClient<T = any> {
    * arrays, belongs-to relations (e.g. author_id) attach as a single object.
    */
   async list(options?: { where?: Record<string, any>; limit?: number; offset?: number; orderBy?: string; order?: 'asc' | 'desc'; include?: IncludeInput }): Promise<T[]> {
+    refuseUnknownOptions('list()', options, LIST_OPTIONS)
     try {
       const projectId = this.client.getProjectId()
       const response = await this.client.request(`/api/v1/${projectId}/database/query`, {
@@ -97,6 +128,7 @@ export class TableClient<T = any> {
 
   /** Returns a single record by id. Pass { include } to attach related rows. */
   async get(id: string, options?: { include?: IncludeInput }): Promise<T | null> {
+    refuseUnknownOptions('get()', options, GET_OPTIONS)
     try {
       const projectId = this.client.getProjectId()
       const response = await this.client.request(`/api/v1/${projectId}/database/query`, {
