@@ -99,6 +99,25 @@ export function AuthFooterNote() {
   return null
 }
 
+/**
+ * A page's card while its form waits to render in the browser. A form that
+ * reads the query string (useSearchParams) is rendered in the browser on a
+ * prerendered route, and the closest Suspense fallback is all the first HTML
+ * holds, so the fallback carries the page's own heading rather than a bare
+ * loading screen.
+ */
+export function AuthCardLoading({ title, subtitle }: { title: string; subtitle: string }) {
+  return (
+    <AuthChrome>
+      <AuthCard title={title} subtitle={subtitle}>
+        <div role="status" aria-label="Loading" className="flex h-24 items-center justify-center">
+          <div className="h-6 w-6 animate-spin rounded-full border-2 border-white/20 border-t-white" />
+        </div>
+      </AuthCard>
+    </AuthChrome>
+  )
+}
+
 /* Shared control geometry — kept identical across every button so the
    stack reads as one system (matches the landing page CTAs). */
 const CONTROL_BASE =

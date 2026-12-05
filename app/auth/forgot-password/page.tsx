@@ -5,13 +5,13 @@ import Link from 'next/link'
 import { useSearchParams } from 'next/navigation'
 import { Icon } from '@iconify/react'
 import { registerSiteIcons } from '@/lib/icons/registry'
-import { GlobalLoading } from '@/components/ui/GlobalLoading'
 import { PASSWORD_MIN_LENGTH, PASSWORD_POLICY_HINT, validatePasswordStrength } from '@/lib/auth/password-policy'
 import { AuthRequestError, requestPasswordResetCode, resetPasswordWithCode } from '@/lib/api/auth'
 import { CODE_LENGTH, CodeField, ResendCodeButton, useCooldown } from '@/components/site/EmailCodeFields'
 import {
   AuthChrome,
   AuthCard,
+  AuthCardLoading,
   AuthFooterNote,
   FieldLabel,
   FieldInput,
@@ -314,7 +314,7 @@ function ForgotPasswordForm() {
 
 export default function ForgotPasswordPage() {
   return (
-    <Suspense fallback={<GlobalLoading />}>
+    <Suspense fallback={<AuthCardLoading title="Reset your password" subtitle="Enter your account's email and we'll send you a code to choose a new password." />}>
       <ForgotPasswordForm />
     </Suspense>
   )
