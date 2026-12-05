@@ -2859,3 +2859,6 @@ tests/integration/legacy-data-routes-customer-managed.spec.ts
 # Backenly's own tables and customer-managed projects alone. Needs a real
 # Postgres for the catalog and the premise role.
 __tests__/database/template-rules-force-row-security.test.ts
+# End-user auth limits answer RATE_LIMITED with the same budgets on both runtimes,
+# and using a reset link has its own budget. Needs a real Postgres.
+tests/integration/auth-throttles-answer-rate-limited.spec.ts
