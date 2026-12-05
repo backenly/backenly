@@ -263,6 +263,10 @@ export interface RpcSettingState {
   customerManaged: boolean
   /** On when switched on, and always for a customer-managed project. */
   effective: boolean
+  /** Whether this project's database can hold functions; the switch cannot be turned on where it cannot. */
+  available?: boolean
+  /** Why it cannot, in words for the page. */
+  unavailableReason?: string
 }
 
 export async function getRpcSetting(id: string): Promise<RpcSettingState> {

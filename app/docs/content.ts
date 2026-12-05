@@ -194,7 +194,7 @@ await backend.tasks.create({ title: 'Ship onboarding', status: 'todo' })`,
       'Every table Backenly creates gets `id`, `"createdAt"`, `"updatedAt"` and `deleted_at`. Rows with a `deleted_at` time are left out of API reads unless the request asks for `include_deleted=true`.',
       'Dropping a table or a column never runs straight from your agent. It waits in the [Autonomy](/docs/autonomy) review queue until a person approves it.',
       'To write the access rules yourself, as on Supabase, choose "Security managed by your migrations" in [Settings](/docs/settings). Your SQL migrations, run over the project’s read-write database connection, then write the grants, policies and column defaults, and Backenly changes none of them: a new table gets no grants of Backenly’s, no policy comes from a template, no owner column gets a default, and its checks report what they find instead of repairing it. `apply_migration` does not run on such a project, because it adds Backenly’s own columns to every table it creates. Turning it on changes nothing that exists; Backenly’s own tables, `users` and the ones starting with `_`, stay closed to the REST API either way.',
-      'Your own PostgreSQL functions can be called at `/rpc/{function}` (`backend.rpc()` in the SDK) once RPC is turned on in [Settings](/docs/settings), under Security. It is off by default. A function runs as the signed-in user who calls it, in one transaction, and its `EXECUTE` grants decide who may call it. Server-side logic that is not SQL runs as a [Function](/docs/functions).',
+      'Your agent creates your own PostgreSQL functions with `apply_migration` (`CREATE FUNCTION`), and the app calls them at `/rpc/{function}` (`backend.rpc()` in the SDK) once RPC is turned on in [Settings](/docs/settings), under Security. It is off by default. Each call is one transaction. A function runs as your project\'s function role, so it reaches only this project\'s tables, and the caller\'s row rules apply to what it reads and writes. Signed-in users may call it, and signed-out callers once a `GRANT EXECUTE … TO anon` names them. Keep secrets out of a function\'s body. Server-side logic that is not SQL runs as a [Function](/docs/functions).',
     ],
   },
   {
@@ -357,7 +357,7 @@ await backend.auth.signIn({ email, password })
     notes: [
       'Runs are counted per month, and the allowance depends on your plan. See [Pricing](/pricing).',
       'Turning a function off stops its trigger without deleting it. Deleting one from your agent waits for a person to approve it.',
-      'There are no SQL functions (`rpc()`). Logic that would live in a stored procedure runs here instead.',
+      'SQL functions are created with `apply_migration` and called with `rpc()`; see [Database](/docs/database). Logic that calls other services or uses secrets runs here instead.',
     ],
   },
   {

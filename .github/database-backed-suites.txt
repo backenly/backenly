@@ -2853,3 +2853,9 @@ tests/integration/ledger-function-owners-and-grants.spec.ts
 # merge is refused while production's function changed since the cut. Needs a
 # real Postgres.
 tests/integration/branches-carry-sql-functions.spec.ts
+# The /rpc switch follows whether the project's database can hold its own SQL
+# functions: where it cannot, the setting says why, refuses to turn on (409
+# SQL_FUNCTIONS_UNAVAILABLE) and still turns off; a customer-managed project
+# keeps it; apply_migration says functions are not available there yet.
+# Needs a real Postgres for the project row.
+tests/integration/rpc-switch-follows-sql-function-support.spec.ts
