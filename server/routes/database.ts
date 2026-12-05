@@ -13,6 +13,7 @@ import type { QueryContext } from '@/lib/db/query-errors'
 import { columnTypes } from '@/lib/mcp/runtime-db'
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
 import { resolveEndUserFromToken } from '../lib/end-user-identity'
+import { invalidTokenChallenge, presentedUserToken, type UserTokenRejection } from '@/lib/security/user-token-rejection'
 import { applyIncludes, UnknownRelationError } from '@/lib/services/relational-include'
 import { workspaceTableExists } from '@/lib/mcp/schema-introspection'
 import { asyncRoute } from '../lib/async-route'
@@ -29,6 +30,8 @@ interface RlsIdentity {
   blocked?: boolean
   /** The token's session was signed out, ended or replaced — the request must 401, saying this. */
   sessionRefused?: string
+  /** A token was sent and is not a session of this project (expired, badly signed, another project's) — 401. */
+  tokenRejected?: UserTokenRejection
 }
 
 /**
@@ -41,13 +44,16 @@ interface RlsIdentity {
 async function resolveRlsIdentity(req: Request, projectId: string, serviceRole: boolean): Promise<RlsIdentity> {
   if (serviceRole) return { userId: '', isServiceRole: true, role: 'user' }
   const sessionRefusal: { message: string | null } = { message: null }
+  const tokenRefusal: { rejection: UserTokenRejection | null } = { rejection: null }
   const endUser = await resolveEndUserFromToken(
     projectId,
-    req.headers['x-user-token'] as string | undefined,
+    // An empty X-User-Token, or "null" or "undefined", is no token at all.
+    presentedUserToken(req.headers['x-user-token'] as string | undefined),
     null,
     {
       carriesProbeToken: carriesInternalToken({ headers: { get: (name: string) => headerValue(req.headers[name.toLowerCase()]) } }),
       onSessionRefused: (message) => { sessionRefusal.message = message },
+      onTokenRejected: (rejection) => { tokenRefusal.rejection = rejection },
     },
   )
   // The project's own token for a session that was signed out, ended or
@@ -58,11 +64,19 @@ async function resolveRlsIdentity(req: Request, projectId: string, serviceRole: 
   // anonymous identity — public-readable tables would still serve them.
   if (endUser === 'blocked') return { userId: '', isServiceRole: false, role: 'user', blocked: true }
   if (endUser) return { userId: endUser.userId, isServiceRole: false, role: endUser.role }
+  // A token was sent and is not a session of this project: 401, as on every
+  // data door (lib/security/user-token-rejection.ts), never the anonymous identity.
+  if (tokenRefusal.rejection) return { userId: '', isServiceRole: false, role: 'user', tokenRejected: tokenRefusal.rejection }
   return { userId: '', isServiceRole: false, role: 'user' }
 }
 
-/** Answer the promised 403 for a blocked end-user; true when the request is done. */
+/** Answer a refused end-user token (401) or a blocked end-user (403); true when the request is done. */
 function refuseIfBlocked(res: Response, rls: RlsIdentity): boolean {
+  if (rls.tokenRejected) {
+    res.setHeader('WWW-Authenticate', invalidTokenChallenge(rls.tokenRejected.error))
+    sendError(res, rls.tokenRejected.code, rls.tokenRejected.error, 401, { hint: rls.tokenRejected.hint })
+    return true
+  }
   if (rls.sessionRefused) {
     sendError(res, ErrorCodes.UNAUTHORIZED, rls.sessionRefused, 401)
     return true
