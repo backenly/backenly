@@ -25,7 +25,9 @@
  *   job.completed         — a background job completed successfully
  *   job.failed            — a background job failed (may retry or be dead_letter)
  *   job.timeout           — a background job exceeded its timeout and was killed
- *   webhook.dead_letter   — a webhook endpoint has exhausted all retry attempts
+ *   webhook.dead_letter   — a webhook delivery has exhausted all retry attempts;
+ *                           payload.firstOfOutage is false while its endpoint
+ *                           is already known to be failing
  */
 
 import { prisma } from '@/lib/db/prisma'
@@ -225,6 +227,10 @@ on('webhook.dead_letter', async (e) => {
     `[EventBus] 💀 webhook.dead_letter | project=${e.projectId} | webhookId=${e.payload.webhookId} | url=${e.payload.targetUrl}`
   )
 
+  // Told once per outage: a later dead letter while the endpoint is still
+  // failing adds nothing, until a delivery to it succeeds (lib/webhooks/outage.ts).
+  if (e.payload.firstOfOutage === false) return
+
   if (e.projectId) {
     const userId = await getProjectOwner(e.projectId)
     if (userId) {
@@ -235,7 +241,8 @@ on('webhook.dead_letter', async (e) => {
         body:
           `Webhook to ${e.payload.targetUrl} has failed ${e.payload.attempts} time(s) and been moved to dead-letter. ` +
           `Last error: ${String(e.payload.error).slice(0, 200)}. ` +
-          `Check that your endpoint is reachable and returns a 2xx status.`,
+          `Check that your endpoint is reachable and returns a 2xx status. ` +
+          `You won’t get another notice about this endpoint until a delivery to it succeeds.`,
         metadata: {
           notice: 'webhook_failing',
           webhookId: e.payload.webhookId,
@@ -312,8 +319,10 @@ on('deploy.failed', (e) => {
   }
 })
 
-// webhook.dead_letter → re-scan so the broken_webhook finding is written
+// webhook.dead_letter → re-scan so the broken_webhook finding is written, once
+// per outage: later dead letters while it lasts find nothing new.
 on('webhook.dead_letter', (e) => {
+  if (e.payload.firstOfOutage === false) return
   if (e.projectId) {
     triggerObserverForProject(e.projectId, 'webhook.dead_letter')
   }
