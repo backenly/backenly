@@ -210,14 +210,23 @@ export class AuthModule {
   }
 
   /**
-   * Initiate the forgot-password flow.  An email is sent if SMTP is
-   * configured on the server; otherwise the reset token is returned in the
-   * response so you can deliver it through your own email provider.
+   * Initiate the forgot-password flow: the person gets an email with a reset
+   * link, sent with the project's email settings. The answer is the same
+   * whether or not the address has an account, and never carries the reset
+   * token: the link reaches only the inbox. The link opens your app with
+   * `?backenly_reset_token=…` when the project has an App URL (pass it to
+   * resetPassword()), and otherwise a reset page Backenly hosts.
    *
    * @example
    * await backend.auth.forgotPassword({ email: 'user@example.com' })
    */
-  async forgotPassword(opts: { email: string }): Promise<{ message: string; resetToken?: string; resetUrl?: string }> {
+  async forgotPassword(opts: { email: string }): Promise<{
+    message: string
+    /** @deprecated Never returned: the reset token is only emailed. */
+    resetToken?: string
+    /** @deprecated Never returned: the reset link is only emailed. */
+    resetUrl?: string
+  }> {
     try {
       const response = await this.client.request(`${this.baseUrl}/forgot-password`, {
         method: 'POST',
@@ -230,9 +239,9 @@ export class AuthModule {
   }
 
   /**
-   * Complete the password-reset flow.  Pass the token from the reset email
-   * (or from the forgotPassword response if SMTP is not configured) plus the
-   * new password.  Returns a fresh JWT so the user is automatically signed in.
+   * Complete the password-reset flow: pass the token from the reset link
+   * (`backenly_reset_token` in your app's address) and the new password.
+   * Returns a fresh JWT so the user is signed in at once.
    *
    * @example
    * const { token, user } = await backend.auth.resetPassword({ token, password: newPassword })
