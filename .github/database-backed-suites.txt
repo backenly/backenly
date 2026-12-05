@@ -2989,3 +2989,8 @@ tests/integration/account-deletion-refuses-live-plan.spec.ts
 # rate is kept, and the release step moves only server keys still on 1,000 an
 # hour: real sessions, projects and keys.
 tests/integration/server-key-default-rate.spec.ts
+# "AI credits running low" goes out once a month and "your agent is waiting for
+# your approval" once per burst of parked calls, whether or not the owner keeps
+# in-app notices on for them, and deleting the in-app notice re-arms nothing.
+# Needs a real Postgres for the preferences, approvals, ledger and notices.
+tests/integration/notices-without-the-inbox.spec.ts
