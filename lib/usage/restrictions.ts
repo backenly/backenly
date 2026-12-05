@@ -8,7 +8,11 @@
  *             (lib/quota/kernel.ts enforceDbStorage). After GRACE_DAYS still
  *             over, the project's data API refuses writes that add or change
  *             rows (POST, PUT, PATCH). Reads and DELETE keep working, so the
- *             owner can always get back under, and no data is ever deleted.
+ *             app still answers and no data is ever deleted. Deleting rows
+ *             rarely brings usage back under: the size measured is the size on
+ *             disk (lib/usage/db-storage.ts), and PostgreSQL keeps the space
+ *             of deleted rows for the table to reuse rather than giving it
+ *             back.
  *   egress    nothing is cut during the grace period. After GRACE_DAYS still
  *             over, files stop being served to end users and the public (the
  *             project's own members and export links still work). API
@@ -18,8 +22,7 @@
  * included quota, raised only by the owner's spend limit), as the usage-alert
  * sweep last saw it (usage_limit_states, lib/usage/alerts.ts). The sweep
  * clears the state as soon as usage is back under, so the restriction lifts
- * within minutes of the owner deleting data, raising the limit or a new month
- * resetting egress.
+ * within minutes of the owner raising the limit, or for egress a new month.
  *
  * Fail open: a lookup error is never a restriction. A billing fault must not
  * take down a customer's API.
@@ -93,7 +96,7 @@ export const RESTRICTED_CODE = 'PLAN_LIMIT_EXCEEDED'
 export function restrictionMessage(axis: RestrictedAxis, r: Restriction): string {
   const since = r.overSince ? r.overSince.toISOString().slice(0, 10) : 'recently'
   return axis === 'db_bytes'
-    ? `The account this project bills to has been over its database storage limit since ${since}, past the ${GRACE_DAYS}-day grace period, so the data API is read-only. Reads and deletes still work. It becomes writable again once usage is back under the limit or the limit is raised.`
+    ? `The account this project bills to has been over its database storage limit since ${since}, past the ${GRACE_DAYS}-day grace period, so the data API is read-only. Reads and deletes still work, but deleting rows usually does not lower the measured size, because PostgreSQL keeps that space for the table to reuse. It becomes writable again within minutes of the limit being raised.`
     : `The account this project bills to has been over its egress limit since ${since}, past the ${GRACE_DAYS}-day grace period, so files are not being served. Downloads resume when the limit is raised or the month resets.`
 }
 
