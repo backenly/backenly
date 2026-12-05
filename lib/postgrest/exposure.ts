@@ -34,7 +34,10 @@ export interface ExposureDecision {
 /** Method + shape → the operation the old executor would have named. */
 export function operationFor(method: string, hasRecordId: boolean): Operation | null {
   switch (method.toUpperCase()) {
-    case 'GET':    return hasRecordId ? 'get' : 'list'
+    // HEAD reads what GET reads; the runtime sends it upstream as the GET and
+    // Express leaves the body out (server/routes/postgrest-handler.ts).
+    case 'GET':
+    case 'HEAD':   return hasRecordId ? 'get' : 'list'
     case 'POST':   return 'create'
     case 'PUT':
     case 'PATCH':  return hasRecordId ? 'update' : null
