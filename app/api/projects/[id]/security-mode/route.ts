@@ -1,7 +1,7 @@
 /**
  * Who writes a project's access rules (lib/security/security-mode.ts).
  *
- *   GET /api/projects/[id]/security-mode   { mode, databaseAgrees }
+ *   GET /api/projects/[id]/security-mode   { mode, databaseAgrees, available }
  *   PUT /api/projects/[id]/security-mode   { mode: "managed" | "customer", confirm? }
  *
  * "customer": the project's own migrations write its grants, policies and
@@ -24,6 +24,7 @@ import { withProjectValidation } from '@/lib/middleware/projectValidation'
 import {
   getSecurityMode,
   isSecurityMode,
+  securityModeAvailable,
   securityModeMirrorAgrees,
   SecurityModeUnavailableError,
   setSecurityMode,
@@ -32,10 +33,16 @@ import {
 export async function GET(request: NextRequest) {
   return withProjectValidation<any>(request, async (validated) => {
     const mode = await getSecurityMode(validated.projectId)
-    // Null when the database cannot say (it has not taken the release that
-    // knows the setting, or cannot be reached right now).
-    const databaseAgrees = await securityModeMirrorAgrees(validated.projectId)
-    return NextResponse.json({ mode, databaseAgrees })
+    // databaseAgrees is null when the database cannot say (it has not taken the
+    // release that knows the setting, or cannot be reached right now).
+    // available tells those apart: false when it has not taken that release,
+    // so the console shows customer-managed security as not available yet
+    // instead of offering a switch that is refused; null when it cannot be asked.
+    const [databaseAgrees, available] = await Promise.all([
+      securityModeMirrorAgrees(validated.projectId),
+      securityModeAvailable(validated.projectId),
+    ])
+    return NextResponse.json({ mode, databaseAgrees, available })
   })
 }
 

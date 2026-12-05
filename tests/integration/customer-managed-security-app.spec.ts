@@ -398,7 +398,7 @@ describe('choosing who manages a project\'s security', () => {
   it('asks twice before handing security back to Backenly', async () => {
     Object.assign(session, { projectId: own, userId: ownerId })
     const read = await GET_MODE(request(own, 'GET'))
-    expect(await read.json()).toEqual({ mode: 'customer', databaseAgrees: true })
+    expect(await read.json()).toEqual({ mode: 'customer', databaseAgrees: true, available: true })
 
     const unconfirmed = await PUT_MODE(request(own, 'PUT', { mode: 'managed' }))
     expect(unconfirmed.status).toBe(409)
@@ -443,5 +443,11 @@ describe('choosing who manages a project\'s security', () => {
     const res = await PUT_MODE(request(bare, 'PUT', { mode: 'customer' }))
     expect(res.status).toBe(503)
     expect(await getSecurityMode(bare)).toBe('managed')
+  })
+
+  it('says so before anyone tries: the setting reads as not available on such a database', async () => {
+    Object.assign(session, { projectId: bare, userId: ownerId })
+    const read = await GET_MODE(request(bare, 'GET'))
+    expect(await read.json()).toEqual({ mode: 'managed', databaseAgrees: null, available: false })
   })
 })

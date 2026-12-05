@@ -240,6 +240,11 @@ export interface SecurityModeState {
   mode: SecurityMode
   /** Whether the project's database says the same; null when it cannot say. */
   databaseAgrees: boolean | null
+  /**
+   * Whether the project's database can take customer-managed security; false
+   * until it has taken the release that adds it, null when it cannot be asked.
+   */
+  available?: boolean | null
 }
 
 export async function getSecurityModeSetting(id: string): Promise<SecurityModeState> {
