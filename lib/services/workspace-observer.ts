@@ -60,7 +60,8 @@ import { isDataPlaneOutage } from '@/lib/core/fix-actions'
 import { reportPlatformFault, type PlatformFaultReport } from '@/lib/autonomy/platform-faults'
 import { reapUnattributableFindings, withdrawFindings } from '@/lib/core/finding-reaper'
 import { readContractLiveness, recordContractSweepResult } from '@/lib/autonomy/data-plane-liveness'
-import { writeFixHistory, checkEscalation, buildResolutionText } from '@/lib/memory/fix-history'
+import { writeFixHistory, findPreviousFix, buildResolutionText } from '@/lib/memory/fix-history'
+import { isPersonDismissal, worseThanDismissed } from '@/lib/core/finding-decisions'
 import { generateFixPlansFromRawFindings, type FixPlan } from '@/lib/core/fix-plan-generator'
 import { runBuiltInVerification, type VerificationExecutionResult } from '@/lib/verification/verification-executor'
 import { FLAGS } from '@/lib/config/flags'
@@ -518,17 +519,25 @@ async function observeProject(projectId: string, result: ObserverResult): Promis
 
   // Record each finding: the repair loop repairs the safe ones, a person the rest
   for (const finding of allFindings) {
+    // A person dismissed this finding: it stays dismissed, and nothing about
+    // it is counted, filed or emailed, unless it is now worse than when they
+    // dismissed it (lib/core/finding-decisions.ts).
+    if (await heldDismissed(projectId, finding).catch(() => false)) continue
+
     // Pillar 5.3: If this finding type was previously fixed and has re-appeared,
-    // escalate severity rather than repeating the same auto-fix loop.
-    const shouldEscalate = await checkEscalation(projectId, finding.type, finding.details).catch(() => false)
-    if (shouldEscalate && finding.severity !== 'critical') {
+    // escalate severity rather than repeating the same auto-fix loop. A fix a
+    // person undid does not count: the problem is back because they chose so.
+    const previousFix = await findPreviousFix(projectId, finding.type, finding.details).catch(() => null)
+    if (previousFix && finding.severity !== 'critical') {
       finding.severity = 'critical'
       finding.autoFixable = false
       finding.details = {
         ...finding.details,
         escalated: true,
         // Said to the owner in the critical-issue email (lib/autonomy/critical-alert.ts).
-        escalationReason: 'Backenly fixed this before and it came back, so it is waiting for you rather than being fixed again.',
+        escalationReason: previousFix.automatic
+          ? 'Backenly fixed this before and it came back, so it is waiting for you rather than being fixed again.'
+          : 'This was fixed before, with your approval, and it came back, so it is waiting for you rather than being fixed again.',
       }
     }
 
@@ -566,7 +575,7 @@ async function observeProject(projectId: string, result: ObserverResult): Promis
     }
 
     const written = await writeFinding(projectId, finding, status, false)
-    if (finding.severity === 'critical') {
+    if (finding.severity === 'critical' && !written.held) {
       outstandingCritical.push({ finding, firstDetectedAt: written.firstDetectedAt })
     }
   }
@@ -670,19 +679,16 @@ async function observeProject(projectId: string, result: ObserverResult): Promis
       },
       select: { id: true, details: true },
     })
-    const staleIds = staleApiFindings
-      .filter((f) => {
+    // Withdrawn as retired detections, so they are never read as a person's
+    // dismissal (lib/core/finding-decisions.ts).
+    await withdrawFindings(
+      staleApiFindings.filter((f) => {
         const name = (f.details as { tableName?: unknown } | null)?.tableName
         return typeof name === 'string'
           && (name.toLowerCase() === 'users' || isReservedWorkspaceTable(name))
-      })
-      .map((f) => f.id)
-    if (staleIds.length > 0) {
-      await prisma.healthFinding.updateMany({
-        where: { id: { in: staleIds } },
-        data: { status: 'dismissed' },
-      })
-    }
+      }),
+      'detector_retired',
+    )
   } catch { /* best-effort — a failed cleanup must never fail the scan */ }
 
   // Self-heal AI functions stuck in status='error'. lastError only clears on
@@ -918,14 +924,114 @@ async function observeProject(projectId: string, result: ObserverResult): Promis
 
 // ─── Finding Writer ───────────────────────────────────────────────────────────
 
+/**
+ * Some finding types carry several INDEPENDENT instances at once, and keying a
+ * finding on `type` alone silently collapses them into one row (see
+ * writeFinding): this names, per type, the details that tell its instances
+ * apart. Every other type is identified as the repair loop identifies its gaps
+ * (gapIdentity, lib/autonomy/desired-state.ts).
+ */
+const FINDING_DISCRIMINATOR: Record<string, string | string[]> = {
+  verification_failed: 'scenarioId',
+  contract_surface_broken: 'surface',
+  // One row per SUBSYSTEM, keyed on the membership snapshot rather than the
+  // fingerprint. Two things follow from that choice, and both are wanted:
+  // a backend with two failing areas keeps two independent rows, and a
+  // component whose membership changes gets a NEW row while the old one is
+  // reaped — which is exactly the continuity reset the fingerprint cannot
+  // provide, since a table joining the component can move it.
+  subsystem_repeat_failure: 'membershipHash',
+  // One row per drifted column (`table.column`): two missing columns are two
+  // repairs, and each one's proposal is bound to its own finding.
+  intent_drift: 'location',
+  // One row per function: two failing functions are two fixes.
+  function_failing: 'functionId',
+  function_integration_missing: 'functionId',
+  // The gaps the repair loop repairs: one row per gap, keyed as the loop keys
+  // its own (gapIdentity, lib/autonomy/desired-state.ts), so the row the
+  // observer records is the one the loop acts on. Keyed by type alone, one
+  // gap's details were written over another gap's row.
+  missing_fk_index: ['tableName', 'columnName'],
+  missing_rls: 'tableName',
+  // One row per rule: two rules refusing writes are two decisions.
+  unrequested_unique_refusing_writes: ['tableName', 'columnName'],
+  // One row per rule: keeping one and removing another are two decisions.
+  guessed_constraint: ['tableName', 'constraintName'],
+  rls_denies_everything: 'tableName',
+  // One row per table: a policy open to everyone on two tables is two
+  // decisions, and so is a table of sensitive columns anyone can read.
+  rls_expression_invalid: 'tableName',
+  sensitive_columns_exposed: 'tableName',
+}
+
+/**
+ * The most recent finding with this one's identity in one of `statuses`, as
+ * writeFinding matches the live row: by the type's discriminator, or by
+ * gapIdentity. Newest first.
+ */
+async function sameFindings(
+  projectId: string,
+  finding: RawFinding,
+  statuses: string[],
+): Promise<Array<{ id: string; status: string; severity: string; details: unknown }>> {
+  const details = (finding.details ?? {}) as Record<string, unknown>
+  const discriminator = ([] as string[])
+    .concat(FINDING_DISCRIMINATOR[finding.type] ?? [])
+    .map((key) => ({ key, value: details[key] as string | undefined }))
+  const keyed = discriminator.length > 0 && discriminator.every((d) => d.value !== undefined)
+  const select = { id: true, status: true, severity: true, details: true } as const
+  const where = { projectId, type: finding.type, status: { in: statuses } }
+  if (keyed || FINDING_DISCRIMINATOR[finding.type]) {
+    return prisma.healthFinding.findMany({
+      where: {
+        ...where,
+        ...(keyed ? { AND: discriminator.map((d) => ({ details: { path: [d.key], equals: d.value as string } })) } : {}),
+      },
+      select,
+      orderBy: { detectedAt: 'desc' },
+      take: 20,
+    })
+  }
+  const { gapIdentity } = await import('@/lib/autonomy/desired-state')
+  const gap = gapIdentity(finding.type, details)
+  const rows = await prisma.healthFinding.findMany({ where, select, orderBy: { detectedAt: 'desc' }, take: 100 })
+  return rows.filter((r) => gapIdentity(finding.type, (r.details ?? {}) as Record<string, unknown>) === gap)
+}
+
+/**
+ * Whether a person's dismissal holds this finding back: they dismissed the
+ * same finding, it has no live row, and it is no worse than when they did.
+ * Something worse is filed again, carrying when it was dismissed.
+ */
+async function heldDismissed(projectId: string, finding: RawFinding): Promise<boolean> {
+  const rows = await sameFindings(projectId, finding, ['open', 'pending_approval', 'dismissed'])
+  if (rows.some((r) => r.status !== 'dismissed')) return false
+  const dismissed = rows.find((r) => isPersonDismissal(r.details))
+  if (!dismissed) return false
+  if (!worseThanDismissed(finding.severity, dismissed.severity)) return true
+  finding.details = {
+    ...finding.details,
+    previouslyDismissedAt: (dismissed.details as Record<string, unknown>).dismissedAt,
+  }
+  return false
+}
+
 async function writeFinding(
   projectId: string,
   finding: RawFinding,
   status: FindingStatus,
   autoFixed: boolean,
   fixAppliedAt?: Date
-): Promise<{ firstDetectedAt: Date }> {
+): Promise<{ firstDetectedAt: Date; held?: boolean }> {
   finding.details = await findingDetailsKeptHere(projectId, finding.type, finding.details as Record<string, unknown>)
+
+  // A finding a person dismissed is not filed again unless it got worse; the
+  // observer's own loop holds it back before counting it, and this holds it
+  // back for every other writer (the contract sweep, verification). A repair
+  // that ran is still recorded.
+  if (status !== 'auto_fixed' && (await heldDismissed(projectId, finding).catch(() => false))) {
+    return { firstDetectedAt: new Date(), held: true }
+  }
 
   // Upsert: if an open finding of the same type already exists, update it.
   //
@@ -937,43 +1043,11 @@ async function writeFinding(
   // contract-verifier already auto-resolves per-surface (details.surface), so
   // without the matching discriminator here a healthz failure and a storage
   // failure would fight over a single row and recovery would clear the wrong
-  // one. Add a type to this map whenever a detector can emit concurrent,
-  // separately-resolvable instances.
-  const DISCRIMINATOR: Record<string, string | string[]> = {
-    verification_failed: 'scenarioId',
-    contract_surface_broken: 'surface',
-    // One row per SUBSYSTEM, keyed on the membership snapshot rather than the
-    // fingerprint. Two things follow from that choice, and both are wanted:
-    // a backend with two failing areas keeps two independent rows, and a
-    // component whose membership changes gets a NEW row while the old one is
-    // reaped — which is exactly the continuity reset the fingerprint cannot
-    // provide, since a table joining the component can move it.
-    subsystem_repeat_failure: 'membershipHash',
-    // One row per drifted column (`table.column`): two missing columns are two
-    // repairs, and each one's proposal is bound to its own finding.
-    intent_drift: 'location',
-    // One row per function: two failing functions are two fixes.
-    function_failing: 'functionId',
-    function_integration_missing: 'functionId',
-    // The gaps the repair loop repairs: one row per gap, keyed as the loop keys
-    // its own (gapIdentity, lib/autonomy/desired-state.ts), so the row the
-    // observer records is the one the loop acts on. Keyed by type alone, one
-    // gap's details were written over another gap's row.
-    missing_fk_index: ['tableName', 'columnName'],
-    missing_rls: 'tableName',
-    // One row per rule: two rules refusing writes are two decisions.
-    unrequested_unique_refusing_writes: ['tableName', 'columnName'],
-    // One row per rule: keeping one and removing another are two decisions.
-    guessed_constraint: ['tableName', 'constraintName'],
-    rls_denies_everything: 'tableName',
-    // One row per table: a policy open to everyone on two tables is two
-    // decisions, and so is a table of sensitive columns anyone can read.
-    rls_expression_invalid: 'tableName',
-    sensitive_columns_exposed: 'tableName',
-  }
+  // one. Add a type to FINDING_DISCRIMINATOR whenever a detector can emit
+  // concurrent, separately-resolvable instances.
 
   const discriminator = ([] as string[])
-    .concat(DISCRIMINATOR[finding.type] ?? [])
+    .concat(FINDING_DISCRIMINATOR[finding.type] ?? [])
     .map((key) => ({ key, value: (finding.details as Record<string, unknown>)[key] as string | undefined }))
   const keyed = discriminator.length > 0 && discriminator.every((d) => d.value !== undefined)
 
@@ -987,7 +1061,7 @@ async function writeFinding(
   // has a relation with no foreign key constraint" kept the explanation written
   // about reviews.user_id (production QA, 2026-11-16). Imported lazily:
   // desired-state imports this module.
-  const existing = keyed || DISCRIMINATOR[finding.type]
+  const existing = keyed || FINDING_DISCRIMINATOR[finding.type]
     ? await prisma.healthFinding.findFirst({
         where: {
           ...live,
@@ -1030,19 +1104,21 @@ async function writeFinding(
         detectedAt: new Date(),
       },
     })
-  } else {
-    await prisma.healthFinding.create({
-      data: {
-        projectId,
-        type: finding.type,
-        severity: finding.severity,
-        details: finding.details as any,
-        status,
-        autoFixed,
-        fixAppliedAt: fixAppliedAt ?? null,
-      },
-    })
   }
+  const findingId = existing
+    ? existing.id
+    : (await prisma.healthFinding.create({
+        data: {
+          projectId,
+          type: finding.type,
+          severity: finding.severity,
+          details: finding.details as any,
+          status,
+          autoFixed,
+          fixAppliedAt: fixAppliedAt ?? null,
+        },
+        select: { id: true },
+      })).id
 
   // Pillar 5.3: Write fix history — ONLY for findings that were actually
   // auto-fixed. A pending_approval finding is merely queued: writing history
@@ -1067,6 +1143,7 @@ async function writeFinding(
       details: finding.details as Record<string, unknown>,
       resolution,
       automatic: true,
+      findingId,
     })
   }
 

@@ -263,6 +263,7 @@ export const POST = withProjectAccess(async (req: NextRequest, { user, project, 
       details: quote || finding.type !== 'ai_action_pending' ? details : heldActionRecord(details),
       resolution: buildResolutionText(finding.type as any, details, false),
       automatic: false,
+      findingId,
     })
   } catch { /* non-fatal — the audit log above is the durable record */ }
 
