@@ -513,6 +513,10 @@ __tests__/database/constraint-picker.test.ts
 # a second project holding more rows of every severity.
 __tests__/database/logs-explorer-query.test.ts
 
+# What Monitoring → Logs answers, through the real route and a real session:
+# the count beside each level while one is chosen.
+tests/integration/logs-explorer-sources.spec.ts
+
 # The credential split. The application used to connect as POSTGRES_USER, which
 # initdb creates as a SUPERUSER - and superusers bypass RLS, including FORCE
 # ROW LEVEL SECURITY, so every policy the platform wrote was advisory for the
