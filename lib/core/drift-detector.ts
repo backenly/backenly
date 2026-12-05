@@ -778,7 +778,31 @@ export async function checkAuthIntegrity(
     (r: any) => r.tablename,
   )
 
-  const protectedTables = new Set(policies.map((p) => p.tableName))
+  // Protected is what PostgreSQL enforces, read from its catalog: row-level
+  // security on, with at least one permissive policy, the rule the
+  // verification reaper and detectMissingRls apply. Backenly's own rule records
+  // (permission_policies) are not that. Policies a project writes itself, as
+  // customer-managed security does, have no record, so a table they protected
+  // was reported unprotected on every pass and never cleared; and a record
+  // outlives the policy it describes when that policy is dropped.
+  const protectedRows = userDataTables.length
+    ? await queryWorkspaceSchema(
+        projectId,
+        `
+        SELECT c.relname
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = $1
+          AND c.relkind IN ('r', 'p')
+          AND c.relrowsecurity
+          AND EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = c.oid AND p.polpermissive)
+        `,
+        schema,
+      ).catch(probeQueryFailed('checkAuthIntegrity'))
+    : []
+  const protectedTables = new Set<string>(
+    ((protectedRows as any)?.rows ?? protectedRows ?? []).map((r: any) => r.relname),
+  )
 
   for (const tableName of userDataTables) {
     if (!protectedTables.has(tableName)) {
@@ -787,7 +811,7 @@ export async function checkAuthIntegrity(
         severity: 'critical',
         details: {
           tableName,
-          reason: `Table "${tableName}" stores user data (has user_id column) but has no RLS permission policy`,
+          reason: `Table "${tableName}" stores user data (has a user_id column) but row-level security is off or no policy admits anyone`,
         },
         autoFixable: false,
       })
