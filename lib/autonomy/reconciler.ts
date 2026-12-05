@@ -35,6 +35,7 @@ import {
 } from './autonomy-level'
 import { checkBreaker } from './circuit-breaker'
 import { classifyFix } from '@/lib/core/fix-classifier'
+import { isPersonDismissal, worseThanDismissed } from '@/lib/core/finding-decisions'
 import { buildFixAction, runsOutsideChangeLedger } from '@/lib/core/fix-actions'
 import { heldForIncident } from './change-freeze'
 import { LOOP_TICK_ACTIONS } from './loop-tick'
@@ -512,6 +513,8 @@ async function reopenIfRetryable(
 export type GapSkipReason =
   /** Policy escalation — a human owns this decision. Correct, and not a stall. */
   | 'awaiting_human'
+  /** A person dismissed this gap's finding, and it is no worse. Their decision; not a stall. */
+  | 'dismissed_by_person'
   /** A failed fix inside its retry backoff. Self-clears when the rung elapses. */
   | 'retry_backoff'
   /** Retry ladder exhausted — left with the human permanently. */
@@ -594,6 +597,23 @@ export async function ensureFinding(
         return reopenIfRetryable(matchOpen.id, projectId, gap, matchOpen.details)
       }
       return { findingId: matchOpen.id, skip: null }
+    }
+
+    // ── 1b) A person dismissed it ───────────────────────────────────────────
+    // Their decision holds until the gap is worse than when they dismissed it
+    // (lib/core/finding-decisions.ts). Minting it again here, and repairing it,
+    // undid the decision a minute later.
+    const dismissed = await prisma.healthFinding.findMany({
+      where: { projectId, type: gap.type, status: 'dismissed' },
+      select: { severity: true, details: true },
+      orderBy: { detectedAt: 'desc' },
+      take: 50,
+    })
+    const decided = dismissed.find(
+      f => isPersonDismissal(f.details) && gapIdentity(gap.type, (f.details ?? {}) as Record<string, unknown>) === key,
+    )
+    if (decided && !worseThanDismissed(gap.severity, decided.severity)) {
+      return { findingId: null, skip: 'dismissed_by_person' }
     }
 
     // ── 2) Recurrence suppression ────────────────────────────────────────────
@@ -1009,7 +1029,7 @@ export async function runReconcilerLive(projectId: string): Promise<LiveReconcil
     // loop is parked on work nobody is waiting on.
     if (attempted === 0 && toApply.length > 0) {
       const stalled = (Object.keys(skips) as GapSkipReason[]).filter(
-        r => !SELF_CLEARING_SKIPS.has(r) && r !== 'awaiting_human',
+        r => !SELF_CLEARING_SKIPS.has(r) && r !== 'awaiting_human' && r !== 'dismissed_by_person',
       )
       if (stalled.length > 0) {
         console.warn(

@@ -70,7 +70,7 @@ export async function DELETE(
 ) {
   const params = await props.params;
   return withProjectValidation<any>(request, async (validated) => {
-    await dismissFinding(validated.projectId, params.findingId)
+    await dismissFinding(validated.projectId, params.findingId, validated.userId)
     return NextResponse.json({ ok: true, findingId: params.findingId, status: 'dismissed' })
   }, { floor: 'write' })
 }

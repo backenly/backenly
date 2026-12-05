@@ -416,8 +416,11 @@ export async function POST(request: NextRequest, props: { params: Promise<{ id: 
 
     const details = (finding.details ?? {}) as Record<string, unknown>
     // The time is recorded so the closure can be told apart from a repair
-    // (lib/autonomy/resolution.ts) and placed on a timeline.
-    const dismissed = { status: 'dismissed', details: { ...details, dismissedAt: new Date().toISOString() } as any }
+    // (lib/autonomy/resolution.ts) and placed on a timeline; who and when
+    // mark it a person's decision, which later scans keep
+    // (lib/core/finding-decisions.ts).
+    const { dismissalStamp } = await import('@/lib/core/finding-decisions')
+    const dismissed = { status: 'dismissed', details: { ...details, ...dismissalStamp(validated.userId) } as any }
     await prisma.healthFinding.update({ where: { id: findingId }, data: dismissed })
 
     // Keep the Memory timeline in step with the Review-Queue decision so a
