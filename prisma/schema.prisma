@@ -3903,6 +3903,12 @@ model SupportTicket {
   // keeps the correspondence.
   projectId  String?
   project    Project? @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  // The billing account the case was filed under: its project's organization,
+  // or the organization it was filed from. Its plan sets the severities the
+  // case may take and the team's reply target (lib/support/service.ts). Null on
+  // cases filed before it was recorded. A plain string, as every account key is
+  // (lib/usage/account.ts): organization and user ids share one space.
+  billingAccountId String?
   subject    String
   message    String
   category   String   @default("other") // database | api | auth | storage | functions | realtime | deploy | agent | billing | account | security | other

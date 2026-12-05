@@ -665,6 +665,10 @@ tests/integration/fixed-claims-from-verified-state.spec.ts
 # replied/unavailable/failed truthfully, and 404 CLOUD_ONLY_FEATURE off Cloud.
 # Case rows, thread rows and the in-app notification are the property.
 tests/integration/support-center.spec.ts
+
+# A support case takes the plan of the organization it is about: its project's,
+# or the one it is filed from when the person belongs to it. Real orgs and members.
+tests/integration/support-plan-of-the-case.spec.ts
 # Filing a case, replying and asking the AI first responder again each stop
 # at the person's hourly budget: the next call is 429 and files, saves or
 # dispatches nothing, and another person's budget is untouched.
