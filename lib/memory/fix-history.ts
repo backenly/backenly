@@ -30,6 +30,8 @@ export interface FixHistoryEntry {
   resolution: string
   /** Was the fix applied automatically (true) or by user action (false)? */
   automatic: boolean
+  /** The finding the fix closed, so a later Undo of it can be recognised. */
+  findingId?: string
 }
 
 // ─── Public API ───────────────────────────────────────────────────────────────
@@ -74,6 +76,28 @@ export async function checkEscalation(
   findingType: FindingType,
   details?: Record<string, unknown> | null,
 ): Promise<boolean> {
+  return (await findPreviousFix(projectId, findingType, details)) !== null
+}
+
+/**
+ * The previous fix of this finding that is still a fix: one a person did not
+ * take back. Null when there is none. `automatic` says whether Backenly applied
+ * it on its own (AI_SELF_CORRECT) or a person approved it (POST_EXEC_FIX), so
+ * the escalation can say which.
+ *
+ * A fix a person undid is their decision, not a fix that failed to hold: the
+ * problem it fixed is back because they chose so. It used to count all the
+ * same, and the finding came back as a critical saying "Backenly fixed this
+ * before and it came back", emailed to the person who had just undone it.
+ * Undone means Undo on the fix (the finding then carries `rolledBackAt`), or
+ * History restoring the state before the change the fix made (that change is
+ * then `restored`).
+ */
+export async function findPreviousFix(
+  projectId: string,
+  findingType: FindingType,
+  details?: Record<string, unknown> | null,
+): Promise<{ automatic: boolean } | null> {
   try {
     const tableName = details?.tableName as string | undefined
     const columnName = details?.columnName as string | undefined
@@ -86,7 +110,7 @@ export async function checkEscalation(
       targetFilters.push({ correctionDetail: { path: ['details', 'columnName'], equals: columnName } })
     }
 
-    const previousFix = await prisma.correctionEvent.findFirst({
+    const fixes = await prisma.correctionEvent.findMany({
       where: {
         projectId,
         correctionType: { in: ['AI_SELF_CORRECT', 'POST_EXEC_FIX'] },
@@ -97,14 +121,57 @@ export async function checkEscalation(
         // Only treat as a regression when the same concrete target re-appears.
         ...(targetFilters.length > 0 ? { AND: targetFilters } : {}),
       },
-      select: { id: true, createdAt: true },
+      select: { id: true, createdAt: true, correctionType: true, correctionDetail: true },
       orderBy: { createdAt: 'desc' },
+      take: 10,
     })
 
-    return previousFix !== null
+    for (const fix of fixes) {
+      if (await undoneByPerson(projectId, findingType, fix, tableName, columnName)) continue
+      return { automatic: fix.correctionType === 'AI_SELF_CORRECT' }
+    }
+    return null
   } catch {
-    return false
+    return null
   }
+}
+
+/** Whether a person took this fix back: Undo on it, or History restoring what it changed. */
+async function undoneByPerson(
+  projectId: string,
+  findingType: string,
+  fix: { createdAt: Date; correctionDetail: unknown },
+  tableName: string | undefined,
+  columnName: string | undefined,
+): Promise<boolean> {
+  const recorded = (fix.correctionDetail ?? {}) as Record<string, unknown>
+  const findingId = typeof recorded.findingId === 'string' ? recorded.findingId : null
+  // A fix recorded before it named its finding: the finding of the same type
+  // and target, undone after this fix was recorded, is the one it closed.
+  const finding = findingId
+    ? await prisma.healthFinding.findFirst({ where: { id: findingId, projectId }, select: { details: true } })
+    : (await prisma.healthFinding.findMany({
+        where: { projectId, type: findingType, status: { in: ['open', 'pending_approval', 'auto_fixed', 'dismissed'] } },
+        select: { details: true },
+        orderBy: { detectedAt: 'desc' },
+        take: 20,
+      })).find((f) => {
+        const d = (f.details ?? {}) as Record<string, unknown>
+        return (
+          (!tableName || d.tableName === tableName) &&
+          (!columnName || d.columnName === columnName) &&
+          typeof d.rolledBackAt === 'string' &&
+          Date.parse(d.rolledBackAt) >= fix.createdAt.getTime()
+        )
+      }) ?? null
+  if (!finding) return false
+  const d = (finding.details ?? {}) as Record<string, unknown>
+  if (typeof d.rolledBackAt === 'string') return true
+  const rollbackData = (d.rollbackData ?? {}) as Record<string, unknown>
+  const changeIds = Array.isArray(rollbackData.changeIds) ? rollbackData.changeIds.filter((id): id is string => typeof id === 'string') : []
+  if (changeIds.length === 0) return false
+  const restored = await prisma.backendChange.count({ where: { projectId, id: { in: changeIds }, status: 'restored' } })
+  return restored > 0
 }
 
 /**
@@ -183,6 +250,7 @@ async function _writeCorrectionEvent(
         details: entry.details,
         resolution: entry.resolution,
         automatic: entry.automatic,
+        ...(entry.findingId ? { findingId: entry.findingId } : {}),
       } as any,
       domain: _inferDomain(entry.findingType),
     },
