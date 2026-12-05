@@ -48,8 +48,9 @@
  * 64 handed to the model, nothing on a read-only one (2026-12-05).
  * Then auth's delete_user action (an agent deletes the test
  * accounts it made, once a person approves; the auth docs say the rest): its
- * name and its "userId or email", 50 bytes on a read-write key's list and 57
- * handed to the model, nothing on a read-only one (2026-12-05).
+ * name in the action list and its line in the description, "delete_user
+ * (userId or email) [waits for approval]", 68 bytes on a read-write key's list
+ * and 68 handed to the model, nothing on a read-only one (2026-12-05).
  */
 import { mcpTools } from '@/lib/mcp/protocol/remote-server'
 
@@ -63,16 +64,16 @@ const wire = (readOnly: boolean) => bytes({ tools: tools(readOnly) })
 const model = (readOnly: boolean) =>
   bytes({ tools: tools(readOnly).map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) })
 
-it('fits a read-write key’s tools/list in 31.64 KB', () => {
-  expect(wire(false)).toBeLessThanOrEqual(31_635)
+it('fits a read-write key’s tools/list in 31.65 KB', () => {
+  expect(wire(false)).toBeLessThanOrEqual(31_653)
 })
 
 it('fits a read-only key’s tools/list in 12.62 KB', () => {
   expect(wire(true)).toBeLessThanOrEqual(12_619)
 })
 
-it('hands the model at most 28.04 KB of tool definitions on a read-write key, and 10.22 KB on a read-only one', () => {
-  expect(model(false)).toBeLessThanOrEqual(28_042)
+it('hands the model at most 28.05 KB of tool definitions on a read-write key, and 10.22 KB on a read-only one', () => {
+  expect(model(false)).toBeLessThanOrEqual(28_053)
   expect(model(true)).toBeLessThanOrEqual(10_219)
 })
 
