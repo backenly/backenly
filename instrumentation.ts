@@ -931,6 +931,39 @@ export async function register() {
         )
       })
 
+      // ── Row-level security: every template's rule holds for the owner too ──
+      // Backenly's own reads of a project's tables run as their owner (realtime's
+      // per-change check, the v1 table routes, functions' ctx.db), which only
+      // FORCE ROW LEVEL SECURITY holds to a table's rules. Every template forces
+      // it now; tables given admin_only, admin_read_all, role_based,
+      // moderator_access or org_members before theirs did are forced here, each
+      // project's as one governed change (lib/services/workspace-rls.ts). The
+      // pass runs within a minute of the scheduler starting and again every
+      // minute until one leaves nothing to retry (a project it could not check,
+      // a table another session held), for at most an hour; then daily at 04:20,
+      // and every minute again for up to an hour if that pass leaves something.
+      // Never two at once; a pass still running after half an hour is taken for hung.
+      const templatePass = { clean: false, tries: 0, startedAt: 0 }
+      cron.platform('* * * * *', async () => {
+        const now = Date.now()
+        const date = new Date(now)
+        if (templatePass.startedAt && now - templatePass.startedAt < 30 * 60_000) return
+        if (date.getUTCHours() === 4 && date.getUTCMinutes() === 20) templatePass.tries = 0
+        else if (templatePass.clean || templatePass.tries >= 60) return
+        templatePass.startedAt = now
+        templatePass.tries += 1
+        try {
+          const { forceTemplateTablesEverywhere } = await import('./lib/services/workspace-rls')
+          const result = await forceTemplateTablesEverywhere()
+          templatePass.clean = result.retry === 0
+        } catch (err: any) {
+          templatePass.clean = false
+          console.error('[RLS] template tables pass error:', err?.message)
+        } finally {
+          templatePass.startedAt = 0
+        }
+      })
+
       // ── Usage: monthly close + marker pruning — daily 00:05 UTC ────────────
       // Closes the previous UTC month. The first run of a month does the work;
       // every later run is a no-op (insert-only close), which also covers a day

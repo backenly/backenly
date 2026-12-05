@@ -2852,3 +2852,10 @@ tests/integration/realtime-customer-managed-fail-closed.spec.ts
 # rows. Every other key is refused 403 USE_REST_API, by both servers. Needs a
 # real Postgres for the project's own policies and sessions.
 tests/integration/legacy-data-routes-customer-managed.spec.ts
+# admin_read_all, role_based, moderator_access and org_members force row-level
+# security as every other template does, so their rules hold for the owner
+# that realtime, the v1 table routes and ctx.db read as; tables they gave rules
+# before are forced by forceTemplateTables and the scheduler's pass, leaving
+# Backenly's own tables and customer-managed projects alone. Needs a real
+# Postgres for the catalog and the premise role.
+__tests__/database/template-rules-force-row-security.test.ts
