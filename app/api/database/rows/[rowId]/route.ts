@@ -4,6 +4,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { HybridDatabase, type DatabaseType } from '@/lib/db/hybrid'
 import { withProjectAccess } from '@/lib/auth/route-protection'
 import { invalidateTableStats } from '@/lib/services/workspace-table-stats'
+import { refusalForRowWrite, rowWriteRefusalBody } from '@/lib/db/row-write-errors'
 
 /**
  * Per-row update / delete for the inspector data browser.
@@ -81,7 +82,15 @@ export const PUT = withProjectAccess(async (
     const ownershipError = assertOwnRows(type, schema, projectId)
     if (ownershipError) return ownershipError
 
-    const result = await HybridDatabase.updateRow(projectId, type, schema, table, rowId, body.data)
+    let result: any
+    try {
+      result = await HybridDatabase.updateRow(projectId, type, schema, table, rowId, body.data)
+    } catch (error) {
+      // A value the table cannot take is the caller's to correct: 400 or 409 with the reason.
+      const refusal = await refusalForRowWrite(error, { op: 'update', table, data: body.data }, projectId, schema as string)
+      if (refusal) return NextResponse.json(rowWriteRefusalBody(refusal), { status: refusal.status })
+      throw error
+    }
 
     if (!result) {
       return NextResponse.json(
@@ -127,7 +136,15 @@ export const DELETE = withProjectAccess(async (
     const ownershipError = assertOwnRows(type, schema, projectId)
     if (ownershipError) return ownershipError
 
-    const success = await HybridDatabase.deleteRow(projectId, type, schema, table, rowId)
+    let success: boolean
+    try {
+      success = await HybridDatabase.deleteRow(projectId, type, schema, table, rowId)
+    } catch (error) {
+      // Most often other rows still refer to this one: 409 with which table.
+      const refusal = await refusalForRowWrite(error, { op: 'delete', table }, projectId, schema as string)
+      if (refusal) return NextResponse.json(rowWriteRefusalBody(refusal), { status: refusal.status })
+      throw error
+    }
 
     if (!success) {
       return NextResponse.json(

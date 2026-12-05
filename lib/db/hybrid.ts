@@ -681,9 +681,28 @@ export class PostgresService {
     
     // Every name is quoted with its own quotes doubled, as getTableRows does: a
     // table or column name is caller input and must stay one identifier.
-    const columnList = Object.keys(dataWithDefaults).map((col) => quoteIdent(col))
-    const values = Object.values(dataWithDefaults)
-    const placeholders = values.map((_, i) => `$${i + 1}`).join(', ')
+    //
+    // Each value is bound by its column's type, through the one cast table the
+    // MCP and function paths use (lib/mcp/runtime-db.ts castTarget/coerceValue):
+    // Prisma binds a JS string as text, and PostgreSQL will not take text into
+    // a uuid, date, time or numeric column ("column is of type uuid but
+    // expression is of type text", 42804). The console sends a reference to
+    // another row, a date and a time as strings, so none of them could be saved.
+    // The types are columnTypes', as for updateRow: it names an enum column's
+    // own type, where the structure above says only USER-DEFINED.
+    const { castTarget, coerceValue, columnTypes } = await import('@/lib/mcp/runtime-db')
+    const typeOf = await columnTypes(projectId, schema, tableName).catch(
+      () => new Map(columns.map((c: ColumnInfo) => [c.name, c.type])),
+    )
+    const keys = Object.keys(dataWithDefaults)
+    const columnList = keys.map((col) => quoteIdent(col))
+    const values = keys.map((col) => coerceValue(typeOf.get(col), dataWithDefaults[col]))
+    const placeholders = keys
+      .map((col, i) => {
+        const cast = castTarget(typeOf.get(col))
+        return cast ? `$${i + 1}::${cast}` : `$${i + 1}`
+      })
+      .join(', ')
 
     const escapedSchema = quoteIdent(schema)
     const escapedTable = quoteIdent(tableName)
@@ -719,8 +738,18 @@ export class PostgresService {
     id: any,
     data: Record<string, any>
   ): Promise<any> {
-    const updates = Object.keys(data).map((key, i) => `${quoteIdent(key)} = $${i + 1}`).join(', ')
-    const values = Object.values(data)
+    // Bound by column type, as insertRow binds them (lib/mcp/runtime-db.ts).
+    // Types that cannot be read leave the values bound as they come, as before.
+    const { castTarget, coerceValue, columnTypes } = await import('@/lib/mcp/runtime-db')
+    const types = await columnTypes(projectId, schema, tableName).catch(() => new Map<string, string>())
+    const keys = Object.keys(data)
+    const updates = keys
+      .map((key, i) => {
+        const cast = castTarget(types.get(key))
+        return `${quoteIdent(key)} = $${i + 1}${cast ? `::${cast}` : ''}`
+      })
+      .join(', ')
+    const values = keys.map((key) => coerceValue(types.get(key), data[key]))
     const idValue = values.length + 1
 
     const escapedSchema = quoteIdent(schema)
