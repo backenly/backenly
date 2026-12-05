@@ -3004,3 +3004,9 @@ tests/integration/backfill-sends-one-notice.spec.ts
 # and a plan that cannot be read purges nothing and refuses no restore for its
 # age. Needs a real Postgres for the project, its change records and vaults.
 tests/integration/change-window-reads-project-plan.spec.ts
+# Database size leaves out the space PostgreSQL has marked free: a 99% delete
+# on an account over its limit lowers the measured size once VACUUM runs and
+# lifts the read-only data API on the usage sweep's next pass; without the
+# pg_freespacemap extension size is the size on disk and the capability says
+# so. Needs a real Postgres for the rows, VACUUM and the free space map.
+tests/integration/db-size-leaves-out-reusable-space.spec.ts

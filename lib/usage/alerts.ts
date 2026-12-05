@@ -26,7 +26,8 @@ import { accountOwner } from '@/lib/entitlements'
 import { formatPeriod } from '@/lib/email/layout'
 import { OVERAGE_AXES, formatUnitPrice, overagePrice, type OverageAxis } from '@/lib/pricing/catalog'
 import { accountLimits, type AccountLimits } from './overage'
-import { GRACE_DAYS } from './restrictions'
+import { DB_WAY_BACK, GRACE_DAYS } from './restrictions'
+import type { DbSizeBasis } from './db-storage'
 
 export const INCLUDED_LEVELS = [50, 80, 100] as const
 export const SPEND_LEVELS = [50, 80, 100] as const
@@ -53,12 +54,12 @@ function formatQuantity(axis: OverageAxis | 'spend', n: number): string {
 }
 
 /** What happens at 100% of an axis when nothing past the quota is allowed. */
-function atQuotaBehaviour(axis: OverageAxis): string {
+function atQuotaBehaviour(axis: OverageAxis, dbBasis: DbSizeBasis = 'on_disk'): string {
   switch (axis) {
     case 'mau':
       return 'New end users cannot sign up until the 1st; existing users keep working.'
     case 'db_bytes':
-      return `Schema changes and bulk writes that grow the database are paused. If usage is still over in ${GRACE_DAYS} days, the data API becomes read-only (reads and deletes keep working) until the limit is raised. Deleting rows usually does not lower the measured size, because PostgreSQL keeps that space for the table to reuse.`
+      return `Schema changes and bulk writes that grow the database are paused. If usage is still over in ${GRACE_DAYS} days, the data API becomes read-only. ${DB_WAY_BACK[dbBasis]}`
     case 'file_bytes':
       return 'New uploads are refused; existing files stay available.'
     case 'fn_runs':
@@ -69,7 +70,7 @@ function atQuotaBehaviour(axis: OverageAxis): string {
 }
 
 /** What reaching an axis's quota would do, as the next sentence of a warning. */
-function atQuotaSentence(axis: OverageAxis, limits: AccountLimits): string {
+function atQuotaSentence(axis: OverageAxis, limits: AccountLimits, dbBasis: DbSizeBasis = 'on_disk'): string {
   if (limits.overageActive && limits.axes[axis].billable) {
     const price = formatUnitPrice(overagePrice(axis, limits.terms))
     return `Past what your plan includes, usage is billed at ${price}, within your $${(limits.spendLimitCents / 100).toFixed(0)} spend limit.`
@@ -77,7 +78,7 @@ function atQuotaSentence(axis: OverageAxis, limits: AccountLimits): string {
   if (axis === 'egress_bytes') {
     return `Reaching it cuts nothing off at first. If usage stays over for ${GRACE_DAYS} days, files stop being served to end users until the month resets or the limit is raised. API responses are never cut.`
   }
-  const behaviour = atQuotaBehaviour(axis)
+  const behaviour = atQuotaBehaviour(axis, dbBasis)
   return `When you reach it, ${behaviour.charAt(0).toLowerCase()}${behaviour.slice(1)}`
 }
 
@@ -113,6 +114,11 @@ async function notify(
   const resource = RESOURCE[axis]
   const usedLabel = formatQuantity(axis, used)
   const limitLabel = formatQuantity(axis, limit)
+  // Whether deleting rows can bring database storage back under.
+  const dbBasis: DbSizeBasis =
+    axis === 'db_bytes'
+      ? await import('./storage-on-read').then((m) => m.accountDbSizeBasis(billingAccountId)).catch(() => 'on_disk' as const)
+      : 'on_disk'
   let title: string
   let body: string
 
@@ -124,13 +130,13 @@ async function notify(
         : `Estimated usage beyond your plan this month is ${usedLabel} of your ${limitLabel} spend limit.`
   } else if (level === 'cap') {
     title = `Your ${resource} reached what your spend limit allows`
-    body = `You've used ${usedLabel} of ${resource} this month, the most your spend limit allows. ${atQuotaBehaviour(axis)} Raise the spend limit to continue.`
+    body = `You've used ${usedLabel} of ${resource} this month, the most your spend limit allows. ${atQuotaBehaviour(axis, dbBasis)} Raise the spend limit to continue.`
   } else if (level === '100') {
     const price = formatUnitPrice(overagePrice(axis, limits.terms))
     title = `You've used all of your included ${resource}`
     body = limits.overageActive && limits.axes[axis].billable
       ? `You've used ${usedLabel} of the ${limitLabel} included this month. Usage past it is billed at ${price}, within your $${(limits.spendLimitCents / 100).toFixed(0)} spend limit.`
-      : `You've used ${usedLabel} of the ${limitLabel} included this month. ${atQuotaBehaviour(axis)}`
+      : `You've used ${usedLabel} of the ${limitLabel} included this month. ${atQuotaBehaviour(axis, dbBasis)}`
   } else {
     title = `You've used ${level}% of your included ${resource}`
     body = `You've used ${usedLabel} of the ${limitLabel} included in ${formatPeriod(limits.period)}.`
@@ -149,7 +155,7 @@ async function notify(
       limitLabel,
       period: limits.period,
       // A warning's email says what reaching the quota would do.
-      ...(axis !== 'spend' && (level === '50' || level === '80') ? { next: atQuotaSentence(axis, limits) } : {}),
+      ...(axis !== 'spend' && (level === '50' || level === '80') ? { next: atQuotaSentence(axis, limits, dbBasis) } : {}),
     },
   })
 }
@@ -193,6 +199,9 @@ export interface AlertEvaluation {
 
 /** Evaluate one account now: record crossed levels, send new ones, keep grace state. */
 export async function evaluateAccountAlerts(billingAccountId: string, now: Date = new Date()): Promise<AlertEvaluation> {
+  await remeasureOverDatabaseLimit(billingAccountId).catch((err: any) =>
+    console.warn(`[usage-alerts] ${billingAccountId}: database size not re-measured: ${err?.message}`),
+  )
   const limits = await accountLimits(billingAccountId, { fresh: true })
   const result: AlertEvaluation = { recorded: 0, sent: 0 }
   if (!limits) return result
@@ -243,6 +252,32 @@ export async function evaluateAccountAlerts(billingAccountId: string, now: Date 
   }
 
   return result
+}
+
+/**
+ * For an account over its database limit, before it is judged: mark the space
+ * of its projects' deleted rows free and measure them again
+ * (lib/usage/db-storage.ts), so rows the owner deleted stop counting within
+ * minutes and the restriction lifts on this pass rather than whenever a
+ * measurement next happens to run.
+ */
+async function remeasureOverDatabaseLimit(billingAccountId: string): Promise<void> {
+  const state = await prisma.usageLimitState.findUnique({
+    where: { billingAccountId_axis: { billingAccountId, axis: 'db_bytes' } },
+    select: { overSince: true },
+  })
+  if (!state?.overSince) return
+  const [{ accountProjectsWhere }, { reclaimReusableSpace, snapshotProjectDbStorage }, { measureAccountDbStorage }] =
+    await Promise.all([import('./account'), import('./db-storage'), import('./storage-on-read')])
+  const projects = await prisma.project.findMany({ where: accountProjectsWhere(billingAccountId), select: { id: true } })
+  for (const p of projects) {
+    const vacuumed = await reclaimReusableSpace(p.id).catch(() => [])
+    if (vacuumed.length > 0) await snapshotProjectDbStorage(p.id, billingAccountId)
+  }
+  // Any other reading older than five minutes is taken again too: autovacuum
+  // marks a large delete free by itself, and the hourly sweep may not have
+  // measured it since.
+  await measureAccountDbStorage(billingAccountId)
 }
 
 async function setOverState(billingAccountId: string, axis: OverageAxis, over: boolean, now: Date): Promise<void> {

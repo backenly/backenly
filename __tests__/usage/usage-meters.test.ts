@@ -26,7 +26,7 @@ import { meterResponseBody, meterNodeResponse } from '@/lib/usage/egress'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
 import { internalTrafficHeaders } from '@/lib/traffic/request-recorder'
 import { trackEndUserActive, noteEndUserActivity } from '@/lib/quota/kernel'
-import { measureProjectDbBytes, snapshotProjectDbStorage } from '@/lib/usage/db-storage'
+import { measureProjectDbBytes, measureProjectDbSize, snapshotProjectDbStorage } from '@/lib/usage/db-storage'
 import { reconcileFileStorage } from '@/lib/usage/file-storage'
 import { executeAiFunction, executeTriggeredRun } from '@/lib/services/ai-functions/executor'
 import { BUSY_REFUSAL, START_FAILURE, startStandInSupervisor } from '../../tests/helpers/stand-in-function-supervisor'
@@ -182,10 +182,15 @@ describe('db_bytes', () => {
     const branch = await schemaWithRows(`workspace_${projectId}_br_feature_x`, 100)
     await schemaWithRows(`workspace_${neighbour}`, 300)
 
-    expect(await measureProjectDbBytes(projectId)).toBe(main + branch)
+    // On disk, exactly the project's own schemas. What counts leaves out the
+    // space PostgreSQL has marked free for reuse (lib/usage/db-storage.ts).
+    const reading = await measureProjectDbSize(projectId)
+    expect(reading.onDiskBytes).toBe(main + branch)
+    expect(reading.bytes).toBe(reading.onDiskBytes - reading.reusableBytes)
+    expect(await measureProjectDbBytes(projectId)).toBe(reading.bytes)
 
     await snapshotProjectDbStorage(projectId, userId)
-    expect(await quantity(projectId, 'db_bytes', 'pg')).toBe(main + branch)
+    expect(await quantity(projectId, 'db_bytes', 'pg')).toBe(reading.bytes)
   })
 })
 
