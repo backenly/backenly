@@ -59,6 +59,25 @@ export interface QueryFilter {
   value: any
 }
 
+/** One page of a table, from TableClient.page(). */
+export interface TablePage<T = any> {
+  /** This page's rows. */
+  data: T[]
+  /** How many rows match, on every page. */
+  total: number
+  /** Whether more rows follow this page. */
+  hasMore: boolean
+  /** The most rows a page carries. */
+  limit: number
+  /** This page's number, counting from 1; absent for a page read by cursor. */
+  page?: number
+  /**
+   * Where the next page starts: pass it as `cursor`. Null on the last page, and
+   * when the rows were not read in the cursor column's order.
+   */
+  nextCursor: string | null
+}
+
 export interface CountResponse {
   count: number
 }

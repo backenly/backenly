@@ -2090,6 +2090,11 @@ tests/integration/project-creation-order.spec.ts
 # runtime's. Each server's insert answer is pinned. Real tables behind both
 # servers are the property, so it needs a real Postgres.
 tests/integration/sdk-data-routes.spec.ts
+# /database/query pages the same through Next GET, Next POST and the runtime:
+# 100 rows by default and up to 1,000, page counted from 1, a cursor that walks
+# every row once (a timestamp to the microsecond), and the SDK's page() and
+# listAll(). Needs a real Postgres for the tables, indexes and rows.
+tests/integration/database-query-paging.spec.ts
 
 # presence.join() rejects with the server's code when a presence route refuses
 # it: PRESENCE_TOKEN_REQUIRED before sign-in, PRESENCE_IDENTITY_MISMATCH for a

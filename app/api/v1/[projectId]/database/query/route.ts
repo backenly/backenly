@@ -4,7 +4,8 @@ import { NextRequest } from 'next/server'
 import { v1ApiMiddleware, requirePermission, requireCapability } from '@/lib/api/v1/middleware'
 import { createErrorResponse, createSuccessResponse, handleValidationError, ErrorCodes, regionErrorResponse, dataRefusalResponse } from '@/lib/api/v1/errors'
 import { legacyDataRefusal, unforcedTableRefusal } from '@/lib/api/v1/customer-managed-data'
-import { querySchema, PAGINATION_DEFAULT_LIMIT, PAGINATION_MAX_LIMIT, unknownQueryFields, unknownQueryFieldsMessage } from '@/lib/api/v1/schemas'
+import { querySchema, unknownQueryFields, unknownQueryFieldsMessage } from '@/lib/api/v1/schemas'
+import { finishPage, planPage, QUERY_DEFAULT_LIMIT, QUERY_MAX_LIMIT, type Direction } from '@/lib/api/v1/query-paging'
 import { typedParams } from '@/lib/api/v1/typed-params'
 import { whereConditions } from '@/lib/api/v1/where'
 import { validateRequestBody } from '@/lib/validation/schemas'
@@ -61,19 +62,24 @@ async function handleGET(request: NextRequest, props: { params: Promise<{ projec
     // Parse limit safely — parseInt('abc') returns NaN which must be caught
     const rawLimit = parseInt(searchParams.get('limit') ?? '', 10)
     const limit = Math.min(
-      Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : PAGINATION_DEFAULT_LIMIT,
-      PAGINATION_MAX_LIMIT
+      Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : QUERY_DEFAULT_LIMIT,
+      QUERY_MAX_LIMIT
     )
-    // Support both ?offset= and ?page= (page is 0-indexed)
+    // ?page= is 1-based and takes precedence over ?offset= (lib/api/v1/query-paging.ts).
     const pageParam = searchParams.get('page')
     const offsetParam = searchParams.get('offset')
-    const rawPage   = parseInt(pageParam   ?? '', 10)
+    if (pageParam !== null && !/^[1-9][0-9]{0,8}$/.test(pageParam)) {
+      return createErrorResponse(ErrorCodes.VALIDATION_ERROR, 'page must be a whole number, 1 or more.', 400)
+    }
     const rawOffset = parseInt(offsetParam ?? '', 10)
     const offset = pageParam !== null
-      ? Math.max(0, Number.isFinite(rawPage) ? rawPage : 0) * limit
+      ? (Number(pageParam) - 1) * limit
       : Math.max(0, Number.isFinite(rawOffset) ? rawOffset : 0)
-    const sort   = searchParams.get('sort')  || 'id'
-    const order  = (searchParams.get('order') || 'asc').toUpperCase() === 'DESC' ? 'DESC' : 'ASC'
+    // Rows come in the cursor column's order unless ?sort= names another.
+    const cursorParam = searchParams.get('cursor')
+    const cursorColumnParam = searchParams.get('cursorColumn')
+    const sort   = searchParams.get('sort')  || cursorColumnParam || 'id'
+    const order: Direction = (searchParams.get('order') || 'asc').toUpperCase() === 'DESC' ? 'DESC' : 'ASC'
 
     // Sanitize sort column
     let safeSort = /^[a-z_][a-z0-9_]*$/i.test(sort) ? sort : 'id'
@@ -90,7 +96,7 @@ async function handleGET(request: NextRequest, props: { params: Promise<{ projec
 
     // Support simple GET filters: ?status=active, ?type=video, etc.
     // Any query param not in the reserved set is treated as a column=value filter.
-    const RESERVED_PARAMS = new Set(['table', 'limit', 'offset', 'page', 'sort', 'order'])
+    const RESERVED_PARAMS = new Set(['table', 'limit', 'offset', 'page', 'sort', 'order', 'cursor', 'cursorColumn'])
     const filterParts: string[] = []
     const bound = typedParams(types)
     refusal = bound.context(tableName)
@@ -118,53 +124,37 @@ async function handleGET(request: NextRequest, props: { params: Promise<{ projec
       filterParts.push('deleted_at IS NULL')
     }
 
-    // Cursor-based pagination: ?cursor=<lastId>&cursorColumn=id
-    // When cursor is present, offset-based pagination is ignored and we use
-    // WHERE cursorColumn > cursor (or < for DESC), which is O(log n) on indexed columns.
-    const cursorValue  = searchParams.get('cursor')
-    const cursorColumn = searchParams.get('cursorColumn')
-    let safeCursorCol = (cursorColumn && /^[a-z_][a-z0-9_]*$/i.test(cursorColumn))
-      ? cursorColumn
-      : (safeSort || 'id')
-    if (!columnSet.has(safeCursorCol)) safeCursorCol = ''
-
-    if (cursorValue && safeCursorCol) {
-      const cursorOp = order === 'DESC' ? '<' : '>'
-      filterParts.push(`"${safeCursorCol}" ${cursorOp} ${bound.bind(safeCursorCol, cursorValue)}`)
-    }
+    // Offset or cursor paging, the same rules as POST and the runtime
+    // (lib/api/v1/query-paging.ts). ?cursor= was read as a column here, so the
+    // nextCursor this route answered could not be sent back.
+    const paging = await planPage({
+      projectId: context.projectId, schemaName, tableName, types, bound, limit, offset,
+      positioned: pageParam !== null || offset > 0,
+      cursor: cursorParam, cursorColumn: cursorColumnParam,
+      orderBy: safeSort ? [[safeSort, order]] : [],
+    })
+    if (paging.refusal) return createErrorResponse(ErrorCodes.VALIDATION_ERROR, paging.refusal, 400)
+    const plan = paging.plan
 
     const whereClause = filterParts.length > 0 ? `WHERE ${filterParts.join(' AND ')}` : ''
+    const pageParts = plan.cursorCondition ? [...filterParts, plan.cursorCondition] : filterParts
+    const pageWhere = pageParts.length > 0 ? `WHERE ${pageParts.join(' AND ')}` : ''
 
+    // The count leaves the cursor out, so total counts every matching row.
     const countSql = `SELECT COUNT(*)::int AS count FROM "${schemaName}"."${tableName}" ${whereClause}`
-    // When using cursor pagination, OFFSET is 0 (we already encoded position in WHERE)
-    const effectiveOffset = cursorValue ? 0 : offset
-    const orderByClause = safeSort ? `ORDER BY "${safeSort}" ${order}` : ''
-    const dataSql  = `SELECT * FROM "${schemaName}"."${tableName}" ${whereClause} ${orderByClause} LIMIT ${limit} OFFSET ${effectiveOffset}`
+    const dataSql  = `SELECT *${plan.cursorSelect ? `, ${plan.cursorSelect}` : ''} FROM "${schemaName}"."${tableName}" ${pageWhere} ${plan.orderByClause} LIMIT ${plan.fetch} OFFSET ${plan.offset}`
 
-    const [countResult, rows] = await Promise.all([
-      executeWithUserContext<{ count: number }>(context.projectId, context.endUserId ?? '', context.apiKey.serviceRole, countSql, bound.values, context.endUserRole ?? 'user', context.endUserClaims ?? null),
+    const [countResult, read] = await Promise.all([
+      executeWithUserContext<{ count: number }>(context.projectId, context.endUserId ?? '', context.apiKey.serviceRole, countSql, bound.values.slice(0, plan.countValues), context.endUserRole ?? 'user', context.endUserClaims ?? null),
       executeWithUserContext<any>(context.projectId, context.endUserId ?? '', context.apiKey.serviceRole, dataSql, bound.values, context.endUserRole ?? 'user', context.endUserClaims ?? null),
     ])
 
     const total = countResult[0]?.count ?? 0
-    const hasMore = cursorValue
-      ? rows.length === limit  // cursor mode: more exists if full page returned
-      : effectiveOffset + rows.length < total
-
-    // Provide nextCursor for efficient cursor-based pagination on large tables
-    const nextCursor = (hasMore && rows.length > 0)
-      ? String((rows[rows.length - 1] as any)?.[safeCursorCol] ?? '')
-      : null
+    const { rows, hasMore, nextCursor } = finishPage(read, plan, limit)
 
     return createSuccessResponse(
       { data: rows, count: total },
-      {
-        limit,
-        page: cursorValue ? undefined : Math.floor(effectiveOffset / limit),
-        total,
-        hasMore,
-        nextCursor,
-      }
+      { limit, page: plan.page, total, hasMore, nextCursor },
     )
   } catch (error: any) {
     const refused = dataRefusalResponse(error, refusal)
@@ -214,8 +204,9 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       return handleValidationError((validation as { success: false; error: string; status: number }).error as any)
     }
 
-    const { table, select, where, orderBy, limit = 100, page } = validation.data
-    const offset = page !== undefined ? page * (limit ?? 100) : (validation.data.offset ?? 0)
+    const { table, select, where, orderBy, limit, page, cursor, cursorColumn } = validation.data
+    // page is 1-based and takes precedence over offset (lib/api/v1/query-paging.ts).
+    const offset = page !== undefined ? (page - 1) * limit : (validation.data.offset ?? 0)
     const tableName = table.toLowerCase()
 
     if (!/^[a-z_][a-z0-9_]{0,62}$/.test(tableName)) {
@@ -259,33 +250,44 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
 
     const whereClause = whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : ''
 
-    // Build ORDER BY
-    let orderByClause = ''
-    if (orderBy && typeof orderBy === 'object') {
-      const parts = Object.entries(orderBy)
-        .filter(([col]) => /^[a-z_][a-z0-9_]*$/i.test(col))
-        .map(([col, dir]) => `"${col}" ${String(dir).toUpperCase() === 'DESC' ? 'DESC' : 'ASC'}`)
-      if (parts.length > 0) orderByClause = `ORDER BY ${parts.join(', ')}`
-    }
+    // The order asked for, column by column.
+    const requestedOrder: Array<[string, Direction]> = Object.entries(orderBy ?? {})
+      .filter(([col]) => /^[a-z_][a-z0-9_]*$/i.test(col))
+      .map(([col, dir]) => [col, String(dir).toUpperCase() === 'DESC' ? 'DESC' : 'ASC'])
+
+    // Offset or cursor paging, the same rules as GET and the runtime
+    // (lib/api/v1/query-paging.ts). `cursor` was taken here and ignored.
+    const paging = await planPage({
+      projectId: context.projectId, schemaName, tableName, types, bound, limit, offset,
+      positioned: page !== undefined || offset > 0,
+      cursor, cursorColumn,
+      orderBy: requestedOrder,
+    })
+    if (paging.refusal) return createErrorResponse(ErrorCodes.VALIDATION_ERROR, paging.refusal, 400)
+    const plan = paging.plan
+    const pageParts = plan.cursorCondition ? [...whereParts, plan.cursorCondition] : whereParts
+    const pageWhere = pageParts.length > 0 ? `WHERE ${pageParts.join(' AND ')}` : ''
 
     // Build SELECT clause — validate each column name to prevent injection
     const selectClause = (select && select.length > 0)
       ? select.filter(c => /^[a-z_][a-z0-9_]*$/i.test(c)).map(c => `"${c}"`).join(', ') || '*'
       : '*'
 
+    // The count leaves the cursor out, so total counts every matching row.
     const countSql = `SELECT COUNT(*)::int AS count FROM "${schemaName}"."${tableName}" ${whereClause}`
-    const dataSql  = `SELECT ${selectClause} FROM "${schemaName}"."${tableName}" ${whereClause} ${orderByClause} LIMIT ${Number(limit)} OFFSET ${Number(offset)}`
+    const dataSql  = `SELECT ${selectClause}${plan.cursorSelect ? `, ${plan.cursorSelect}` : ''} FROM "${schemaName}"."${tableName}" ${pageWhere} ${plan.orderByClause} LIMIT ${plan.fetch} OFFSET ${plan.offset}`
 
-    const [countResult, rows] = await Promise.all([
-      executeWithUserContext<{ count: number }>(context.projectId, context.endUserId ?? '', context.apiKey.serviceRole, countSql, bound.values, context.endUserRole ?? 'user', context.endUserClaims ?? null),
+    const [countResult, read] = await Promise.all([
+      executeWithUserContext<{ count: number }>(context.projectId, context.endUserId ?? '', context.apiKey.serviceRole, countSql, bound.values.slice(0, plan.countValues), context.endUserRole ?? 'user', context.endUserClaims ?? null),
       executeWithUserContext<any>(context.projectId, context.endUserId ?? '', context.apiKey.serviceRole, dataSql, bound.values, context.endUserRole ?? 'user', context.endUserClaims ?? null),
     ])
 
     const total = countResult[0]?.count ?? 0
+    const { rows, hasMore, nextCursor } = finishPage(read, plan, limit)
 
     return createSuccessResponse(
       { data: rows, count: total },
-      { limit, page: Math.floor(offset / limit), total, hasMore: offset + rows.length < total }
+      { limit, page: plan.page, total, hasMore, nextCursor },
     )
   } catch (error: any) {
     const refused = dataRefusalResponse(error, refusal)
