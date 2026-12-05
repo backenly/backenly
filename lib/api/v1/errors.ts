@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server'
 import { ZodError } from 'zod'
 import type { QueryContext } from '@/lib/db/query-errors'
-import { refusedDataRequest } from './data-errors'
+import { refusedDataRequest, type DataCaller } from './data-errors'
 
 /**
  * Standard API error response format
@@ -126,11 +126,11 @@ export function regionErrorResponse(error: unknown): NextResponse<ApiError> | nu
 
 /**
  * The answer for a data request refused for what it asked
- * (lib/api/v1/data-errors.ts): 400 or 409 naming the column; null for any
- * other error.
+ * (lib/api/v1/data-errors.ts): 400 or 409 naming the column, 401 or 403 for a
+ * write the table's rules refuse; null for any other error.
  */
-export function dataRefusalResponse(error: unknown, context?: QueryContext): NextResponse<ApiError> | null {
-  const refused = refusedDataRequest(error, context)
+export function dataRefusalResponse(error: unknown, context?: QueryContext, caller?: DataCaller): NextResponse<ApiError> | null {
+  const refused = refusedDataRequest(error, context, caller)
   return refused ? createErrorResponse(refused.code, refused.message, refused.status, refused.details) : null
 }
 

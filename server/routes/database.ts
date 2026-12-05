@@ -5,7 +5,7 @@ import { prisma } from '@/lib/db'
 import { v1AuthMiddleware, checkPermission, checkCapability } from '../lib/auth'
 import { sendError, sendSuccess, ErrorCodes } from '../lib/response'
 import { z } from 'zod'
-import { refusedDataRequest } from '@/lib/api/v1/data-errors'
+import { refusedDataRequest, type DataCaller } from '@/lib/api/v1/data-errors'
 import { unknownQueryFields, unknownQueryFieldsMessage } from '@/lib/api/v1/schemas'
 import { typedParams, type TypedParams } from '@/lib/api/v1/typed-params'
 import { whereConditions } from '@/lib/api/v1/where'
@@ -159,11 +159,12 @@ function whereSql(where: Record<string, unknown> | undefined, bound: TypedParams
 }
 
 /**
- * Answer a request refused for what it asked, 400 or 409 naming the column
- * (lib/api/v1/data-errors.ts); true when the request is done.
+ * Answer a request refused for what it asked, 400 or 409 naming the column,
+ * 401 or 403 for a write the table's rules refuse (lib/api/v1/data-errors.ts);
+ * true when the request is done.
  */
-function sendRefusal(res: Response, error: unknown, context: QueryContext | undefined): boolean {
-  const refused = refusedDataRequest(error, context)
+function sendRefusal(res: Response, error: unknown, context: QueryContext | undefined, caller?: DataCaller): boolean {
+  const refused = refusedDataRequest(error, context, caller)
   if (!refused) return false
   sendError(res, refused.code, refused.message, refused.status, refused.details)
   return true
@@ -204,6 +205,8 @@ router.post('/:projectId/database/query', asyncRoute(v1AuthMiddleware), asyncRou
   const schemaName = `workspace_${ctx.projectId}`
   // What was bound, so a refusal can name its column.
   let refusal: QueryContext | undefined
+  // Who asked, so a write the table's rules refuse answers 401 or 403.
+  let caller: DataCaller | undefined
 
   try {
     // Catalog-truth existence gate (single source of truth). Servable iff the
@@ -223,6 +226,7 @@ router.post('/:projectId/database/query', asyncRoute(v1AuthMiddleware), asyncRou
 
     // A blocked end-user is answered 403 before anything in the request is read.
     const rls = await resolveRlsIdentity(req, ctx.projectId, ctx.apiKey.serviceRole)
+    caller = { anonymous: !rls.isServiceRole && !rls.userId }
     if (refuseIfBlocked(res, rls)) return
 
     const types = await columnTypes(ctx.projectId, schemaName, tableName)
@@ -266,7 +270,7 @@ router.post('/:projectId/database/query', asyncRoute(v1AuthMiddleware), asyncRou
       })
       return
     }
-    if (sendRefusal(res, error, refusal)) return
+    if (sendRefusal(res, error, refusal, caller)) return
     console.error('Database query error:', error)
     sendError(res, ErrorCodes.INTERNAL_ERROR, 'Failed to execute database query', 500)
   }
@@ -300,6 +304,8 @@ router.post('/:projectId/database/insert', asyncRoute(v1AuthMiddleware), asyncRo
   const schemaName = `workspace_${ctx.projectId}`
   // What was bound, so a refusal can name its column.
   let refusal: QueryContext | undefined
+  // Who asked, so a write the table's rules refuse answers 401 or 403.
+  let caller: DataCaller | undefined
 
   try {
     // Catalog-truth existence gate (single source of truth). Servable iff the
@@ -321,6 +327,7 @@ router.post('/:projectId/database/insert', asyncRoute(v1AuthMiddleware), asyncRo
     const inserted: any[] = []
 
     const rls = await resolveRlsIdentity(req, ctx.projectId, ctx.apiKey.serviceRole)
+    caller = { anonymous: !rls.isServiceRole && !rls.userId }
     if (refuseIfBlocked(res, rls)) return
     // Each value is cast to its column's type (lib/api/v1/typed-params.ts).
     const types = await columnTypes(ctx.projectId, schemaName, tableName)
@@ -348,7 +355,7 @@ router.post('/:projectId/database/insert', asyncRoute(v1AuthMiddleware), asyncRo
 
     sendSuccess(res, { data: inserted.length === 1 ? inserted[0] : inserted })
   } catch (error: any) {
-    if (sendRefusal(res, error, refusal)) return
+    if (sendRefusal(res, error, refusal, caller)) return
     console.error('Database insert error:', error)
     sendError(res, ErrorCodes.INTERNAL_ERROR, 'Failed to insert data', 500)
   }
@@ -382,6 +389,8 @@ router.post('/:projectId/database/update', asyncRoute(v1AuthMiddleware), asyncRo
   const schemaName = `workspace_${ctx.projectId}`
   // What was bound, so a refusal can name its column.
   let refusal: QueryContext | undefined
+  // Who asked, so a write the table's rules refuse answers 401 or 403.
+  let caller: DataCaller | undefined
 
   try {
     // Catalog-truth existence gate (single source of truth). Servable iff the
@@ -401,6 +410,7 @@ router.post('/:projectId/database/update', asyncRoute(v1AuthMiddleware), asyncRo
 
     // A blocked end-user is answered 403 before anything in the request is read.
     const rls = await resolveRlsIdentity(req, ctx.projectId, ctx.apiKey.serviceRole)
+    caller = { anonymous: !rls.isServiceRole && !rls.userId }
     if (refuseIfBlocked(res, rls)) return
 
     const setCols = Object.keys(data).filter(c => /^[a-z_][a-z0-9_]*$/i.test(c))
@@ -437,7 +447,7 @@ router.post('/:projectId/database/update', asyncRoute(v1AuthMiddleware), asyncRo
 
     sendSuccess(res, { data: result.length === 1 ? result[0] : result, updated: result.length })
   } catch (error: any) {
-    if (sendRefusal(res, error, refusal)) return
+    if (sendRefusal(res, error, refusal, caller)) return
     console.error('Database update error:', error)
     sendError(res, ErrorCodes.INTERNAL_ERROR, 'Failed to update data', 500)
   }
@@ -471,6 +481,8 @@ router.post('/:projectId/database/delete', asyncRoute(v1AuthMiddleware), asyncRo
   const schemaName = `workspace_${ctx.projectId}`
   // What was bound, so a refusal can name its column.
   let refusal: QueryContext | undefined
+  // Who asked, so a write the table's rules refuse answers 401 or 403.
+  let caller: DataCaller | undefined
 
   try {
     // Catalog-truth existence gate (single source of truth). Servable iff the
@@ -490,6 +502,7 @@ router.post('/:projectId/database/delete', asyncRoute(v1AuthMiddleware), asyncRo
 
     // A blocked end-user is answered 403 before anything in the request is read.
     const rls = await resolveRlsIdentity(req, ctx.projectId, ctx.apiKey.serviceRole)
+    caller = { anonymous: !rls.isServiceRole && !rls.userId }
     if (refuseIfBlocked(res, rls)) return
 
     const types = await columnTypes(ctx.projectId, schemaName, tableName)
@@ -516,7 +529,7 @@ router.post('/:projectId/database/delete', asyncRoute(v1AuthMiddleware), asyncRo
 
     sendSuccess(res, { success: true, deleted: result.length })
   } catch (error: any) {
-    if (sendRefusal(res, error, refusal)) return
+    if (sendRefusal(res, error, refusal, caller)) return
     console.error('Database delete error:', error)
     sendError(res, ErrorCodes.INTERNAL_ERROR, 'Failed to delete data', 500)
   }
