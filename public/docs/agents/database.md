@@ -34,7 +34,7 @@ With `branchId`, `set_rls` installs the rules on that preview branch only, where
 
 ## Types
 
-`generate_types { format }`: `dts`, `client` or `openapi`, from the live catalog. The result carries `schemaHash`, so you can tell whether a regeneration changed anything. From the shell, `backenly types --client`; `backenly diff` fails in CI when committed types drift.
+`generate_types { format }`: `dts`, `client` or `openapi`, from the live catalog. The result carries `schemaHash`, a hash of the schema itself, so you can tell whether the schema changed since you last generated. From the shell, `backenly types --client`; `backenly diff` fails in CI when committed types drift.
 
 ## REST
 

@@ -573,8 +573,8 @@ export function buildDispatchable(): McpToolDescriptor[] {
     name: 'generate_types',
     tier: 'read',
     description:
-      'TypeScript types for every table, from the live catalog: Database, Row<T>, Insert<T>, Update<T>, ' +
-      'TableName. Use them instead of hand-written row types. Side-effect free. ' +
+      'TypeScript types from the live catalog: Database, TableName, and Row, Insert and Update types per table ' +
+      '(PostsRow). Use them, not hand-written types. Side-effect free. ' +
       docsPointer('database'),
     inputSchema: {
       type: 'object',
