@@ -270,8 +270,11 @@ async function issueEmailCode(
   const key = codeKey(a.secret, a.env)
   const code = generateEmailCode()
   // A preview branch's code carries no link: the page a link opens serves
-  // production, and a branch is reached only with its own key.
-  const linkToken = a.env.branch ? null : randomBytes(32).toString('hex')
+  // production, and a branch is reached only with its own key. Nor does a code
+  // for an app with no App URL: signing in on that page takes nobody back to
+  // the app, and pressing it used the code up, so the code typed in the app was
+  // refused. Magic links stay off without an App URL for the same reason.
+  const linkToken = a.env.branch || !a.emailCtx.appUrl ? null : randomBytes(32).toString('hex')
   const table = qs(a.env.schemaName)
 
   const write = () =>

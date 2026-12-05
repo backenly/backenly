@@ -159,7 +159,9 @@ export function builtInAuthEmail(kind: TemplateKind, v: AuthEmailValues): BuiltI
           v.appName,
           code,
           `Type this code in ${esc(v.appName)} to sign in as ${strong(v.email)}. It works once and expires in ${strong(v.expiry)}.`,
-          `On your phone? Go back to the ${esc(v.appName)} app and type the code there. The button below signs you in in this browser instead.`,
+          v.ctaUrl
+            ? `On your phone? Go back to the ${esc(v.appName)} app and type the code there. The button below signs you in in this browser instead.`
+            : `On your phone? Go back to the ${esc(v.appName)} app and type the code there.`,
           v.ctaUrl,
           `If you didn’t ask for this code, you can ignore this email. Nobody can sign in without it.`,
         ),
