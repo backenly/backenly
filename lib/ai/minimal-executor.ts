@@ -8658,6 +8658,26 @@ async function executeListUsers(projectId: string, params?: any): Promise<Execut
 }
 
 /**
+ * The users table's is_blocked column, added where it is missing as one
+ * governed change (lib/services/end-user-auth-table.ts changeUsersTable).
+ * BLOCK_USER is not a governed action (a block is a row's value, not the
+ * backend's shape), and its ALTER on every block, outside the change history,
+ * was reported by Backenly's own drift check as a change made outside the
+ * governed pipeline whenever it added the column.
+ */
+async function ensureIsBlockedColumn(db: Awaited<ReturnType<typeof projectDb>>, projectId: string, schemaName: string): Promise<void> {
+  const present = await db.$queryRawUnsafe<unknown[]>(
+    `SELECT 1 FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'users' AND column_name = 'is_blocked'`,
+    schemaName,
+  )
+  if (present.length > 0) return
+  const { changeUsersTable } = await import('@/lib/services/end-user-auth-table')
+  await changeUsersTable(projectId, schemaName, 'Add is_blocked to users', () =>
+    db.$executeRawUnsafe(`ALTER TABLE "${schemaName}"."users" ADD COLUMN IF NOT EXISTS is_blocked BOOLEAN DEFAULT FALSE`),
+  )
+}
+
+/**
  * The id of the end-user account an address names, whatever its capitals
  * (lib/services/end-user-auth-table.ts resolveEndUserByEmail); null for none,
  * or for two accounts that differ only in capitals.
@@ -8681,10 +8701,8 @@ async function executeBlockUser(params: any, projectId: string): Promise<Executi
   try {
     const schemaName = `workspace_${projectId}`
 
-    // Ensure is_blocked column exists (idempotent)
-    await db.$executeRawUnsafe(
-      `ALTER TABLE "${schemaName}"."users" ADD COLUMN IF NOT EXISTS is_blocked BOOLEAN DEFAULT FALSE`
-    )
+    // Ensure is_blocked column exists, as one governed change when it does not.
+    await ensureIsBlockedColumn(db, projectId, schemaName)
 
     let identifier: string
     let paramValue: string | number
@@ -8838,9 +8856,7 @@ async function executeUnblockUser(params: any, projectId: string): Promise<Execu
     // is_blocked must exist before we can unblock — BLOCK_USER adds it on
     // first block, but a user might be calling unblock on a never-blocked
     // project.
-    await db.$executeRawUnsafe(
-      `ALTER TABLE "${schemaName}"."users" ADD COLUMN IF NOT EXISTS is_blocked BOOLEAN DEFAULT FALSE`
-    )
+    await ensureIsBlockedColumn(db, projectId, schemaName)
 
     const identifier = email ? 'email' : 'id'
     const paramValue = email || userId
