@@ -3052,3 +3052,9 @@ tests/integration/change-window-reads-project-plan.spec.ts
 # pg_freespacemap extension size is the size on disk and the capability says
 # so. Needs a real Postgres for the rows, VACUUM and the free space map.
 tests/integration/db-size-leaves-out-reusable-space.spec.ts
+# Access rules on a protected production are planned against the table by
+# PostgreSQL before a person is asked: a missing column, the one-word string
+# shorthand and a non-boolean predicate are refused in PostgreSQL's words and
+# nothing is parked; a rule it accepts is parked as before. Needs a real
+# Postgres for the table and the planner.
+tests/integration/rules-checked-against-the-table.spec.ts
