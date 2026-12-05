@@ -24,6 +24,7 @@ import { prisma } from '@/lib/db'
 import { quoteIdent, workspaceSchemaName } from '@/lib/security/workspace-schema'
 import { ensureSchemaRegistered } from '@/lib/postgrest/registration'
 import { JWTSecretManager } from '@/lib/services/jwtSecretManager'
+import { ensureSessionHelpersOrWarn } from '@/lib/auth/end-user-sessions'
 import { createEmptyGraph } from '@/lib/orchestration/backend-state-graph'
 import { currentEdition } from '@/lib/edition'
 import { generateUniqueSlug } from '@/lib/utils/slug'
@@ -254,6 +255,16 @@ export async function createProvisionedProject(input: ProvisionInput): Promise<P
     })
     throw err
   }
+
+  // The SQL helpers a project's own policies and functions call
+  // (backenly_jwt_claim, backenly_jwt, backenly_auth_time,
+  // backenly_session_is_live), from the schema's first moment: a developer
+  // runs their migrations before anyone signs in, and a migration naming a
+  // helper that is not there fails with 42883. Only once the project exists:
+  // a failed creation above drops the schema without CASCADE, which must find
+  // it empty. Not fatal: the grants sync, the hourly pass and the first
+  // sign-in install them too (lib/auth/end-user-sessions.ts).
+  await ensureSessionHelpersOrWarn(db as WorkspaceRawClient, postgresSchema, `provision ${id}`)
 
   // Without this the project's entire /db/* plane answers PGRST106 on every
   // table, forever. An event trigger covers CREATE SCHEMA, but `IF NOT EXISTS`
