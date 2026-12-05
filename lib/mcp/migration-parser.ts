@@ -1971,7 +1971,8 @@ function translateStatement(stmt: string): PlannedAction[] {
     `Statement not supported: "${s.slice(0, 60)}".`,
     'UNSUPPORTED_STATEMENT',
     `apply_migration supports CREATE TABLE, ALTER TABLE (ADD COLUMN / RENAME COLUMN / ADD CONSTRAINT / ` +
-    `ALTER COLUMN SET|DROP NOT NULL / SET|DROP DEFAULT) and CREATE [UNIQUE] INDEX. ` +
+    `ALTER COLUMN SET|DROP NOT NULL / SET|DROP DEFAULT), CREATE [UNIQUE] INDEX, CREATE [OR REPLACE] FUNCTION ` +
+    `(LANGUAGE sql or plpgsql) and GRANT/REVOKE EXECUTE ON FUNCTION. ` +
     `For auth, storage, realtime, functions, RLS or anything else, call backend_chat and describe what you want.`,
     s,
   )

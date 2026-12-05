@@ -453,8 +453,10 @@ function Security({ projectId, role }: { projectId: string; role: ProjectRoleSta
 /**
  * Whether the app may call the project's own PostgreSQL functions at
  * /rpc/{name} (lib/postgrest/rpc.ts). On, each function's EXECUTE grants
- * decide who may call it, the publishable key included. Turned on with
- * customer-managed security; the owner may turn it off again.
+ * decide who may call it: signed-in users and server keys by default,
+ * signed-out callers once a GRANT names anon. Turned on with customer-managed
+ * security; the owner may turn it off again. Where the project's database
+ * cannot hold functions yet, it cannot be turned on, and the line says why.
  */
 function RpcSetting({ projectId, role, customerManaged }: { projectId: string; role: ProjectRoleState; customerManaged: boolean }) {
   const [state, setState] = useState<RpcSettingState | null>(null)
@@ -481,7 +483,9 @@ function RpcSetting({ projectId, role, customerManaged }: { projectId: string; r
           <span className="block text-[12.5px] leading-[18px] text-zinc-400">
             {state?.customerManaged
               ? 'Turned on with migration-managed security: the app calls your PostgreSQL functions at /rpc/{name}, as each one’s EXECUTE grants allow.'
-              : 'Lets the app call your PostgreSQL functions at /rpc/{name}. Each function’s EXECUTE grants decide who may call it, the publishable key included.'}
+              : state?.available === false && !state.effective
+                ? state.unavailableReason ?? 'SQL functions are not available on this project’s database yet, so there is nothing to call.'
+                : 'Lets the app call the functions your agent created with apply_migration at /rpc/{name}. Signed-in users may call them; signed-out callers only those a GRANT opens to anon.'}
           </span>
           {error && <RefusedLine className="mt-[6px]">{error}</RefusedLine>}
         </span>
@@ -489,7 +493,7 @@ function RpcSetting({ projectId, role, customerManaged }: { projectId: string; r
           <KitSwitch
             checked={state.effective}
             label="Database functions over HTTP"
-            disabled={!role.canAdminister || saving}
+            disabled={!role.canAdminister || saving || (state.available === false && !state.effective)}
             onChange={async (next) => {
               setSaving(true)
               setError(null)

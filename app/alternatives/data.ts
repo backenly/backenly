@@ -121,8 +121,8 @@ export const NOT_FOR: { title: string; body: string }[] = [
     body: 'There is no offline storage or sync. Firebase is built for that.',
   },
   {
-    title: 'Stored procedures over the API',
-    body: 'There is no SQL-function endpoint, so rpc() calls move into functions.',
+    title: 'SQL functions that bypass row rules',
+    body: 'Your functions run as the project\'s own role with the caller\'s row rules applied, so one written as SECURITY DEFINER to get around them is rewritten.',
   },
   {
     title: 'A preview environment per pull request',
@@ -168,7 +168,7 @@ export const SWITCHING_COSTS: SwitchingCost[] = [
   },
   {
     item: 'Moving SQL functions',
-    detail: 'rpc() calls become event, HTTP or scheduled functions. That is code to write, not a setting.',
+    detail: 'Your agent recreates them with apply_migration, and rpc() calls them once RPC is on. One that relied on SECURITY DEFINER or a parameter default is rewritten first.',
   },
   {
     item: 'Checking auth and storage calls',
