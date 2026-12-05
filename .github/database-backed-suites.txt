@@ -2782,6 +2782,10 @@ tests/integration/customer-managed-security-app.spec.ts
 # rows and the checks every data door makes are the property, so it needs a
 # real Postgres.
 tests/integration/end-user-sessions.spec.ts
+
+# The Auth user drawer's read of one end user's live sessions: how and when each
+# started, its end, the browser, never the address. Real route, real sessions.
+tests/integration/auth-user-sessions-route.spec.ts
 # The caller's session, in SQL: backenly_jwt(), backenly_auth_time() and
 # backenly_session_is_live() read the claims as the authenticated role sees
 # them; the live check turns false on revocation and past the session's limit,
