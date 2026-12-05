@@ -252,7 +252,7 @@ await backend.auth.signIn({ email, password })
       'Verification, password reset, magic link and sign-in code emails can go out through your own SMTP server with your own templates. A test send in the console confirms the settings actually deliver.',
       'For an app people use on their phones, turn on email codes: the email carries a six-digit code to type into the app (`/auth/otp`, then `/auth/otp/verify`), so signing in never leaves it.',
       'For an app whose team creates the accounts, turn off “Allow new sign-ups” in the console. Sign-up is then refused for everyone, and your server creates, changes, blocks and deletes accounts at `/auth/admin/users` with a service-role key.',
-      'Each sign-in is a session your app can list and end: `backend.auth.listSessions()` shows the user’s devices, `revokeSession(id)` signs one out, and `logout({ scope: "others" })` signs out every other device. Blocking a user ends all of theirs. A session lasts 30 days unless the console sets another lifetime.',
+      'Each sign-in is a session your app can list and end: `backend.auth.listSessions()` shows the user’s devices, `revokeSession(id)` signs one out, and `logout({ scope: "others" })` signs out every other device. Blocking a user ends all of theirs. A session has no time limit unless you set one in the console (1 to 365 days); each token lasts 7 days, and refreshing renews it.',
       'In SQL, `backenly_jwt_claim(\'sub\')` is the signed-in user, and `backenly_session_is_live()` is true only while that user’s session is still signed in, so a policy or a function can refuse a write from a device that has signed out.',
       'The `users` table is managed here and is never served at `/db/users`, because it holds password hashes.',
     ],

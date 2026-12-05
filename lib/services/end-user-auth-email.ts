@@ -151,6 +151,19 @@ export async function hostedAuthUrl(projectId: string, path: string): Promise<st
   return `${origin}/api/v1/${projectId}/auth/${path}`
 }
 
+/**
+ * A link with one query parameter set, built with the URL parser: an App URL
+ * that already has a query keeps it (`…/reset?lang=en&backenly_reset_token=…`),
+ * and one with a fragment keeps that after the query (`…/?backenly_reset_token=…#/reset`).
+ * Appending `?name=…` to the text made `…?lang=en?backenly_reset_token=…`,
+ * where the app finds no token at all.
+ */
+export function withQueryParameter(link: string, name: string, value: string): string {
+  const url = new URL(link)
+  url.searchParams.set(name, value)
+  return url.href
+}
+
 async function deliver(
   projectId: string,
   to: string,
@@ -227,8 +240,13 @@ export async function sendEndUserMagicLinkEmail(
   email: string,
   token: string,
   ctx: AuthEmailContext,
+  /** Where the page sends the person once signed in, already allowed (allowedSignInRedirect); the App URL when null. */
+  redirectTo: string | null = null,
 ): Promise<boolean> {
-  const magicUrl = await hostedAuthUrl(projectId, `magic?token=${encodeURIComponent(token)}`)
+  const magicUrl = await hostedAuthUrl(
+    projectId,
+    `magic?token=${encodeURIComponent(token)}${redirectTo ? `&redirect_to=${encodeURIComponent(redirectTo)}` : ''}`,
+  )
   const values: AuthEmailValues = { appName: ctx.appName, email, ctaUrl: magicUrl, expiry: BUILT_IN_EXPIRY.magic_link }
   return sendAuthEmail(
     projectId,
@@ -250,7 +268,7 @@ export async function sendEndUserPasswordResetEmail(
   // configured (?backenly_reset_token=…); the app calls auth.resetPassword().
   // Otherwise to the reset page Backenly hosts for the project.
   const resetUrl = ctx.appUrl
-    ? `${ctx.appUrl}?backenly_reset_token=${encodeURIComponent(token)}`
+    ? withQueryParameter(ctx.appUrl, 'backenly_reset_token', token)
     : await hostedAuthUrl(projectId, `reset?token=${encodeURIComponent(token)}`)
   const values: AuthEmailValues = { appName: ctx.appName, email, ctaUrl: resetUrl, expiry: BUILT_IN_EXPIRY.password_reset }
   return sendAuthEmail(

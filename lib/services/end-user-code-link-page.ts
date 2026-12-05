@@ -84,6 +84,20 @@ const unknownProject = (): CodeLinkPage => ({
   headers: headersFor(null),
 })
 
+/** The page for an app with no App URL: type the code in the app; nothing here signs in. */
+function typeTheCode(appName: string): CodeLinkPage {
+  return {
+    status: 200,
+    html: page(
+      appName,
+      'Type the code in the app',
+      `<p>Go back to <strong>${esc(appName)}</strong> and type the six-digit code from the email. ` +
+        'This app has no App URL yet, so this page cannot sign you in to it.</p>',
+    ),
+    headers: headersFor(null),
+  }
+}
+
 /** GET: what to do with the link, and the choice to sign in here. Uses nothing up. */
 export async function codeLinkPage(projectIdRaw: string, tokenRaw: unknown): Promise<CodeLinkPage> {
   const project = await storedProject(projectIdRaw)
@@ -96,6 +110,10 @@ export async function codeLinkPage(projectIdRaw: string, tokenRaw: unknown): Pro
       headers: headersFor(project.appUrl),
     }
   }
+  // No App URL: signing in here would take nobody back to the app and would
+  // use up the code the person can still type there. A link sent before the
+  // App URL was taken away says so, with nothing to press.
+  if (!project.appUrl) return typeTheCode(project.appName)
   const action = `/api/v1/${encodeURIComponent(project.id)}/auth/otp/link`
   return {
     status: 200,
@@ -120,6 +138,8 @@ export async function submitCodeLink(
 ): Promise<CodeLinkPage> {
   const project = await storedProject(projectIdRaw)
   if (!project) return unknownProject()
+  // Refused before the code is touched, so it still works in the app.
+  if (!project.appUrl) return { ...typeTheCode(project.appName), status: 409 }
   const result = await consumeEmailCodeLink(project.id, fields.token, ctx)
   if (result.status !== 200) {
     return {

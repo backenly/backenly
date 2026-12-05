@@ -38,6 +38,7 @@
 import { prisma } from '@/lib/db'
 import { isCheckAccountAddress } from '@/lib/services/check-accounts'
 import { workspaceRawClient, type WorkspaceRawClient } from '@/lib/data-plane/regional'
+import { sqlStateOf } from '@/lib/db/existing-rows'
 
 /** One row of `information_schema.columns` for the users table. */
 export interface AuthUsersColumn {
@@ -238,6 +239,75 @@ export async function purgeSyntheticAuthArtifacts(
   return results
 }
 
+/**
+ * An address as an account stores it: trimmed and lowercased, so `Ana@…` and
+ * `ana@…` are one account, as Supabase lowercases every address it takes
+ * (supabase/auth `validateEmail`).
+ */
+export function normalizeEndUserEmail(address: string): string {
+  return address.trim().toLowerCase()
+}
+
+/** The unique index that holds each address once whatever its capitals. */
+export const EMAIL_LOWER_INDEX = 'users_email_lower_unique'
+
+/**
+ * The account an address names, read as the service role: `columns` of it.
+ *
+ * The address stored exactly as given wins; otherwise the one account whose
+ * address differs from it only in capitals. Two or more of those, which only
+ * accounts made before addresses were stored lowercased can be, name no
+ * account (`ambiguous`), and the caller answers as it answers an address with
+ * none: a sign-in refuses, a reset sends nothing.
+ */
+export async function resolveEndUserByEmail<T extends Record<string, any> = Record<string, any>>(
+  projectId: string,
+  schemaName: string,
+  address: string,
+  columns = '*',
+): Promise<{ user: T | null; ambiguous: boolean }> {
+  const { executeWithUserContext } = await import('./workspace-rls')
+  const rows = await executeWithUserContext<T & { backenly_exact_match: boolean }>(
+    projectId,
+    '',
+    true,
+    `SELECT ${columns}, ("email" = $1) AS "backenly_exact_match"
+       FROM "${schemaName}"."users"
+      WHERE lower("email") = lower($1)
+      ORDER BY ("email" = $1) DESC
+      LIMIT 2`,
+    [address],
+  )
+  const first = rows[0]
+  if (!first) return { user: null, ambiguous: false }
+  if (!first.backenly_exact_match && rows.length > 1) return { user: null, ambiguous: true }
+  const { backenly_exact_match: _exact, ...user } = first
+  return { user: user as unknown as T, ambiguous: false }
+}
+
+/**
+ * Whether an account already has this address, whatever its capitals; `exceptId`
+ * leaves one account out (the one an update is changing).
+ */
+export async function endUserEmailTaken(
+  projectId: string,
+  schemaName: string,
+  address: string,
+  exceptId?: string,
+): Promise<boolean> {
+  const { executeWithUserContext } = await import('./workspace-rls')
+  const rows = await executeWithUserContext<{ taken: number }>(
+    projectId,
+    '',
+    true,
+    `SELECT 1 AS taken FROM "${schemaName}"."users"
+      WHERE lower("email") = lower($1)${exceptId !== undefined ? ` AND "id"::text <> $2` : ''}
+      LIMIT 1`,
+    exceptId !== undefined ? [address, exceptId] : [address],
+  )
+  return rows.length > 0
+}
+
 /** Read the current column list of `workspace_{projectId}.users`. */
 async function introspectColumns(db: WorkspaceRawClient, schemaName: string): Promise<AuthUsersColumn[]> {
   return db.$queryRawUnsafe<AuthUsersColumn[]>(
@@ -360,71 +430,144 @@ export async function ensureAuthUsersTable(
   // project's own, so it is reached the same way.
   const db = await workspaceRawClient(projectId)
 
-  if (isReservedTestEmail(requestedBy.email)) {
-    const existing = await introspectColumns(db, schemaName)
-    if (existing.length === 0) throw new AuthNotProvisionedError()
-  }
-
-  // 1. Schema + canonical table. Both IF NOT EXISTS — no-ops when present.
-  if (!onBranch) await db.$executeRawUnsafe(`CREATE SCHEMA IF NOT EXISTS "${schemaName}"`)
-  await db.$executeRawUnsafe(`
-    CREATE TABLE IF NOT EXISTS "${schemaName}"."users" (
-      "id"           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-      "email"        TEXT UNIQUE NOT NULL,
-      "password"     TEXT,
-      "name"         TEXT,
-      "role"         TEXT NOT NULL DEFAULT 'user',
-      "is_blocked"   BOOLEAN NOT NULL DEFAULT FALSE,
-      "last_login"   TIMESTAMP WITH TIME ZONE,
-      "createdAt"    TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
-      "updatedAt"    TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
-    )
-  `)
-
-  // 2. Introspect the live table.
+  // 1. The table as it is. Healthy, which is nearly always, it is read and
+  //    nothing more: no DDL, and no change opened.
   let cols = await introspectColumns(db, schemaName)
-  const have = new Set(cols.map((c) => c.column_name))
+  const creating = cols.length === 0
+  if (creating && isReservedTestEmail(requestedBy.email)) throw new AuthNotProvisionedError()
 
-  // 3. Self-heal: add any missing canonical auth column. Each ADD is nullable
-  //    or has a constant default → metadata-only on PG 11+, existing rows are
-  //    never rewritten. Password / timestamp columns are added only when
-  //    NEITHER naming variant is present, so a developer's `password_hash` /
-  //    `created_at` table is left exactly as it is.
-  const heal: string[] = []
-  if (!have.has('password') && !have.has('password_hash'))
-    heal.push(`ADD COLUMN IF NOT EXISTS "password" TEXT`)
-  if (!have.has('name'))
-    heal.push(`ADD COLUMN IF NOT EXISTS "name" TEXT`)
-  if (!have.has('role'))
-    heal.push(`ADD COLUMN IF NOT EXISTS "role" TEXT NOT NULL DEFAULT 'user'`)
-  if (!have.has('is_blocked'))
-    heal.push(`ADD COLUMN IF NOT EXISTS "is_blocked" BOOLEAN NOT NULL DEFAULT FALSE`)
-  if (!have.has('last_login') && !have.has('lastLogin'))
-    heal.push(`ADD COLUMN IF NOT EXISTS "last_login" TIMESTAMP WITH TIME ZONE`)
-  if (!have.has('createdAt') && !have.has('created_at'))
-    heal.push(`ADD COLUMN IF NOT EXISTS "createdAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()`)
-  if (!have.has('updatedAt') && !have.has('updated_at'))
-    heal.push(`ADD COLUMN IF NOT EXISTS "updatedAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()`)
+  // 2. What the auth contract still needs: the table itself, any missing
+  //    canonical auth column, and the row-level security that keeps each user
+  //    to their own row. Each column is nullable or has a constant default, so
+  //    adding it is metadata-only on PG 11+ and no row is rewritten. Password
+  //    and timestamp columns are added only when NEITHER naming variant is
+  //    present, so a developer's `password_hash` / `created_at` table is left
+  //    exactly as it is.
+  const heal = creating ? [] : missingContractColumns(new Set(cols.map((c) => c.column_name)))
+  const policyMissing = await usersRlsPolicyMissing(db, projectId, onBranch ? schemaName : null)
+  if (!creating && heal.length === 0 && !policyMissing) return describe(projectId, schemaName, cols)
 
-  if (heal.length > 0) {
-    await db.$executeRawUnsafe(
-      `ALTER TABLE "${schemaName}"."users" ${heal.join(', ')}`,
-    )
-    cols = await introspectColumns(db, schemaName) // re-read post-heal
-  }
-
-  // 4. Guarantee the users table is protected by RLS. A user must only be able
-  //    to read/update their OWN record (id = current_user_id). Without this the
-  //    autonomy loop forever flags "User Auth Flow incomplete: missing
-  //    rls_on_users" — so we close the gap at the single point that owns the
-  //    table. Idempotent + guarded (one indexed lookup once a policy exists).
-  //    Auth routes (signup/signin/reset) read users under SERVICE-ROLE, which
-  //    bypasses this policy, so credential flows are unaffected. Non-fatal.
-  await ensureUsersRlsPolicy(db, projectId, onBranch ? schemaName : null).catch((e) => {
-    console.warn(`[AuthUsersTable] users RLS ensure failed (non-fatal): ${e?.message}`)
+  // 3. Whatever is missing, as one governed change (changeUsersTable): this
+  //    runs on a sign-up, a sign-in by link or code, a reset or the admin API,
+  //    and an addition made outside the change history was reported by
+  //    Backenly's own drift check as a change made outside the governed
+  //    pipeline. On a preview branch it runs directly.
+  const title = creating
+    ? 'Create the users table for sign-in'
+    : heal.length > 0
+      ? `Add ${namesInWords(heal.map((h) => h.name))} to users for sign-in`
+      : 'Keep each user to their own row in users'
+  await changeUsersTable(projectId, schemaName, title, async () => {
+    if (creating) {
+      if (!onBranch) await db.$executeRawUnsafe(`CREATE SCHEMA IF NOT EXISTS "${schemaName}"`)
+      await db.$executeRawUnsafe(`
+        CREATE TABLE IF NOT EXISTS "${schemaName}"."users" (
+          "id"           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          "email"        TEXT UNIQUE NOT NULL,
+          "password"     TEXT,
+          "name"         TEXT,
+          "role"         TEXT NOT NULL DEFAULT 'user',
+          "is_blocked"   BOOLEAN NOT NULL DEFAULT FALSE,
+          "last_login"   TIMESTAMP WITH TIME ZONE,
+          "createdAt"    TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+          "updatedAt"    TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+        )
+      `)
+      // A table made here holds each address once, whatever its capitals. A
+      // table that already existed gets the index from
+      // scripts/end-user-email-uniqueness.ts, which adds it only where no two
+      // addresses differ only in capitals.
+      await db
+        .$executeRawUnsafe(`CREATE UNIQUE INDEX IF NOT EXISTS "${EMAIL_LOWER_INDEX}" ON "${schemaName}"."users" (lower("email"))`)
+        .catch((e: any) => {
+          // Created at the same moment by another first sign-up.
+          if (!['42P07', '23505'].includes(sqlStateOf(e) ?? '')) throw e
+        })
+    }
+    if (heal.length > 0) {
+      await db.$executeRawUnsafe(`ALTER TABLE "${schemaName}"."users" ${heal.map((h) => h.add).join(', ')}`)
+    }
+    // A user must only be able to read and update their OWN record (id =
+    // current_user_id). Without this the autonomy loop forever flags "User
+    // Auth Flow incomplete: missing rls_on_users", so the gap is closed at the
+    // single point that owns the table. Auth routes (signup/signin/reset) read
+    // users under SERVICE-ROLE, which bypasses this policy, so credential flows
+    // are unaffected. Non-fatal.
+    await ensureUsersRlsPolicy(db, projectId, onBranch ? schemaName : null).catch((e) => {
+      console.warn(`[AuthUsersTable] users RLS ensure failed (non-fatal): ${e?.message}`)
+    })
   })
 
+  cols = await introspectColumns(db, schemaName)
   return describe(projectId, schemaName, cols)
+}
+
+/** One canonical auth column the table lacks: its name, and the ADD that brings it. */
+interface MissingColumn {
+  name: string
+  add: string
+}
+
+/** The canonical auth columns a users table lacks. */
+function missingContractColumns(have: Set<string>): MissingColumn[] {
+  const missing: MissingColumn[] = []
+  if (!have.has('password') && !have.has('password_hash')) missing.push({ name: 'password', add: `ADD COLUMN IF NOT EXISTS "password" TEXT` })
+  if (!have.has('name')) missing.push({ name: 'name', add: `ADD COLUMN IF NOT EXISTS "name" TEXT` })
+  if (!have.has('role')) missing.push({ name: 'role', add: `ADD COLUMN IF NOT EXISTS "role" TEXT NOT NULL DEFAULT 'user'` })
+  if (!have.has('is_blocked')) missing.push({ name: 'is_blocked', add: `ADD COLUMN IF NOT EXISTS "is_blocked" BOOLEAN NOT NULL DEFAULT FALSE` })
+  if (!have.has('last_login') && !have.has('lastLogin')) {
+    missing.push({ name: 'last_login', add: `ADD COLUMN IF NOT EXISTS "last_login" TIMESTAMP WITH TIME ZONE` })
+  }
+  if (!have.has('createdAt') && !have.has('created_at')) {
+    missing.push({ name: 'createdAt', add: `ADD COLUMN IF NOT EXISTS "createdAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()` })
+  }
+  if (!have.has('updatedAt') && !have.has('updated_at')) {
+    missing.push({ name: 'updatedAt', add: `ADD COLUMN IF NOT EXISTS "updatedAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()` })
+  }
+  return missing
+}
+
+/** "role", "role and name", "role, name and is_blocked". */
+function namesInWords(names: string[]): string {
+  return names.length <= 1 ? (names[0] ?? '') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`
+}
+
+/**
+ * Change the users table as one governed change (lib/changes/ledger.ts), so
+ * the change is in the project's history and its schema baseline moves with
+ * it. Auth code changes this table from requests: a sign-up, a sign-in, a
+ * link, the admin users API, an agent's block. Made any other way, Backenly's
+ * own drift check reported each addition as a change made outside the
+ * governed pipeline and asked the owner to approve it. Inside a change already
+ * open it joins that change.
+ *
+ * A preview branch's schema is not in production's history: there `work` runs
+ * directly.
+ */
+export async function changeUsersTable(
+  projectId: string,
+  schemaName: string,
+  title: string,
+  work: () => Promise<unknown>,
+): Promise<void> {
+  if (schemaName !== `workspace_${projectId}`) {
+    await work()
+    return
+  }
+  const { governedChange } = await import('@/lib/changes/ledger')
+  await governedChange(projectId, title, work)
+}
+
+/** Whether the users table still needs the row-level security ensureUsersRlsPolicy installs. */
+async function usersRlsPolicyMissing(db: WorkspaceRawClient, projectId: string, branchSchema: string | null): Promise<boolean> {
+  if (branchSchema) {
+    const policies = await db.$queryRawUnsafe<unknown[]>(
+      `SELECT 1 FROM pg_policies WHERE schemaname = $1 AND tablename = 'users' LIMIT 1`,
+      branchSchema,
+    )
+    return policies.length === 0
+  }
+  return !(await prisma.permissionPolicy.findFirst({ where: { projectId, tableName: 'users' }, select: { id: true } }))
 }
 
 /**
@@ -696,29 +839,37 @@ export async function stampLastLogin(
   schemaName: string = `workspace_${projectId}`,
 ): Promise<void> {
   const { executeWithUserContext } = await import('./workspace-rls')
-  // Add the column if a legacy table predates the contract. IF NOT EXISTS keeps
-  // this idempotent and cheap; it is a no-op once the column is present.
-  await executeWithUserContext(
+  // The id's type and whether last_login is there, in one read.
+  const cols = await executeWithUserContext<{ column_name: string; data_type: string }>(
     projectId,
     '',
     true,
-    `ALTER TABLE "${schemaName}"."users" ADD COLUMN IF NOT EXISTS "last_login" TIMESTAMP WITH TIME ZONE`,
+    `SELECT column_name, data_type FROM information_schema.columns
+      WHERE table_schema = $1 AND table_name = 'users' AND column_name IN ('id', 'last_login')`,
+    [schemaName],
   )
+  const id = cols.find((c) => c.column_name === 'id')
+  if (!id) return // No users table, or none with an id: nobody to stamp.
+  // Add the column if a legacy table predates the contract, as one governed
+  // change (changeUsersTable). It used to be an ALTER on every sign-in, and
+  // the column it added was reported as a change outside the governed pipeline.
+  if (!cols.some((c) => c.column_name === 'last_login')) {
+    await changeUsersTable(projectId, schemaName, 'Add last_login to users', () =>
+      executeWithUserContext(
+        projectId,
+        '',
+        true,
+        `ALTER TABLE "${schemaName}"."users" ADD COLUMN IF NOT EXISTS "last_login" TIMESTAMP WITH TIME ZONE`,
+      ),
+    )
+  }
   // Bind the id as the column's own type. A bare $1 arrives as text, and
   // uuid = text has no operator, so on every workspace whose users.id is uuid
   // this stamp failed (quietly: the callers catch it) and "active · 30d" never
   // counted anyone. Casting by the id's shape instead, as buildUserInsert does
   // for its VALUES, would break a text id that happens to hold a uuid. Matching
   // the column's type also keeps its primary-key index usable.
-  const idType = await executeWithUserContext<{ data_type: string }>(
-    projectId,
-    '',
-    true,
-    `SELECT data_type FROM information_schema.columns
-      WHERE table_schema = $1 AND table_name = 'users' AND column_name = 'id'`,
-    [schemaName],
-  )
-  const dataType = idType[0]?.data_type ?? ''
+  const dataType = id.data_type
   const cast = dataType === 'uuid'
     ? '::uuid'
     : ['smallint', 'integer', 'bigint'].includes(dataType) ? '::bigint' : ''

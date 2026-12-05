@@ -156,6 +156,11 @@ export const AUTH_LIMITS = {
     // existence oracle stays exactly as tight as it was.
     ipConflicts: { limit: 10, windowMs: 60 * 60_000 },
   },
+  // Asking for a reset link, a verification link or a magic link, per address
+  // of origin and per project; each has its own budget with these numbers. Using
+  // a reset link (POST /auth/reset-password and the hosted reset form) has its
+  // own too (endUserResetKey), so asking for links never uses up the tries to
+  // use one.
   endUserRecover: { ip: { limit: 5,  windowMs: 15 * 60_000 } },
   // Emailed sign-in for an app's own users (lib/services/end-user-email-codes.ts):
   // the six-digit code request, and the per-address limit the email-link
@@ -181,6 +186,11 @@ export const AUTH_LIMITS = {
   // behind one address, so the budget is a ceiling on hammering, not on use.
   endUserMe: { ip: { limit: 300, windowMs: 60_000 } },
 } as const
+
+/** The budget for using a reset link from one address, per project: both runtimes count it under this key. */
+export function endUserResetKey(projectId: string, ip: string): string {
+  return `v1:endUserReset:${projectId}:${ip}`
+}
 
 /**
  * Convenience: check both IP and identifier limits, deny if either trips.

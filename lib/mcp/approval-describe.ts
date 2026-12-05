@@ -314,6 +314,35 @@ export async function describeApproval(
         confirmPhrase: 'Confirm — block the user',
       }
     }
+    case 'delete_end_user': {
+      // Named by the account's address: an id alone does not tell the person
+      // whose account goes. Looked up when the call names only the id.
+      const userId = str('userId')
+      let address = str('email')
+      if (!address && userId) {
+        try {
+          const { executeWithUserContext } = await import('@/lib/services/workspace-rls')
+          const rows = await executeWithUserContext<{ email: string | null }>(
+            projectId,
+            '',
+            true,
+            `SELECT "email" FROM "workspace_${projectId}"."users" WHERE "id"::text = $1 LIMIT 1`,
+            [userId],
+          )
+          address = rows[0]?.email ?? null
+        } catch { /* keep the id */ }
+      }
+      const who = address ?? (userId ? `with id ${userId}` : null)
+      return {
+        tool,
+        target: who
+          ? `the account of the end-user ${who} (their sessions end, and the account cannot be put back)`
+          : 'no end-user (the call names none)',
+        rowCount: null,
+        reversible: false,
+        confirmPhrase: 'Confirm — delete the user',
+      }
+    }
     case 'remove_permission':
       // The table whose rules go. The card said "a row-level security policy",
       // naming no table, though the call removes every rule on it and switches

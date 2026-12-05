@@ -14,6 +14,19 @@ export interface AuthResponse {
   user: User
 }
 
+/**
+ * What `auth.signUp()` returns. While the project requires a verified email,
+ * the account is created without a session: `token` is null,
+ * `emailVerificationRequired` is true and `message` says what to tell the
+ * person. They verify from the emailed link, then sign in.
+ */
+export interface SignUpResponse {
+  token: string | null
+  user: User
+  emailVerificationRequired?: boolean
+  message?: string
+}
+
 export interface User {
   id: string
   email: string

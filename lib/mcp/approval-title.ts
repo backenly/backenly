@@ -25,6 +25,7 @@ const VERBS: Record<string, string> = {
   delete_webhook: 'Delete',
   discard_branch: 'Discard',
   block_end_user: 'Block',
+  delete_end_user: 'Delete',
   remove_permission: 'Remove',
   disable_oauth_provider: 'Turn off',
   remove_auth_smtp: 'Remove',

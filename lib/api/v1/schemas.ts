@@ -7,7 +7,13 @@ import { z } from 'zod'
 // End-user auth, in the words an app shows its users. Both runtimes parse with
 // these (app/api/v1/[projectId]/auth/*, server/routes/auth.ts), so the same body
 // is refused the same way by either.
-const email = z.string({ required_error: 'Email is required.' }).email('Email must be a valid email address.')
+const typedEmail = z.string({ required_error: 'Email is required.' }).trim().email('Email must be a valid email address.')
+
+// A new account's address is stored trimmed and lowercased, so `Ana@…` and
+// `ana@…` are one account (lib/services/end-user-auth-table.ts normalizeEndUserEmail).
+// Sign-in keeps the capitals as typed: the account stored with exactly that
+// spelling wins over one that differs only in capitals (resolveEndUserByEmail).
+const email = typedEmail.toLowerCase()
 
 export const signUpSchema = z.object({
   email,
@@ -19,7 +25,7 @@ export const signUpSchema = z.object({
 })
 
 export const signInSchema = z.object({
-  email,
+  email: typedEmail,
   password: z.string({ required_error: 'Password is required.' }).min(1, 'Password is required.'),
 })
 

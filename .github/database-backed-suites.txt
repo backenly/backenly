@@ -3111,3 +3111,38 @@ tests/integration/enable-teams-on-a-branch.spec.ts
 # value are still a signed-out visitor; a function call leaves a token
 # Backenly cannot read to the function. Needs a real Postgres.
 tests/integration/user-token-refusals.spec.ts
+# The email_verified column added only by the governed switch (and the admin
+# users API), never by resend, a link or a sign-up while verification is off.
+# Needs a real Postgres.
+tests/integration/email-verified-column-follows-the-setting.spec.ts
+# A sign-up while the project requires a verified email gets no session, and
+# refresh refuses an unverified account's session. Needs a real Postgres.
+tests/integration/verified-email-required-before-a-session.spec.ts
+# An email address is one account whatever its capitals, on both runtimes and
+# every email flow, and new users tables hold each address once. Needs a real Postgres.
+tests/integration/emails-are-one-account-whatever-the-capitals.spec.ts
+# The operator report and governed index for users tables that predate it. Needs a real Postgres.
+tests/integration/end-user-email-uniqueness.spec.ts
+# Auth's changes to the users table (creation, missing columns, last_login,
+# metadata, is_blocked) are governed changes the drift check does not flag. Needs a real Postgres.
+tests/integration/users-table-changes-are-recorded.spec.ts
+# Logout signs out a token sent as X-User-Token, on both runtimes, and answers
+# 401 when no token was sent. Needs a real Postgres.
+tests/integration/logout-reads-x-user-token.spec.ts
+# A new password reset link replaces the older ones, also for requests at the same
+# moment. Needs a real Postgres.
+tests/integration/newest-reset-link-replaces-older-ones.spec.ts
+# End-user auth limits answer RATE_LIMITED with the same budgets on both runtimes,
+# and using a reset link has its own budget. Needs a real Postgres.
+tests/integration/auth-throttles-answer-rate-limited.spec.ts
+# A first magic-link sign-in is held to the plan's monthly active users cap. Needs a real Postgres.
+tests/integration/magic-link-sign-up-checks-the-user-cap.spec.ts
+# Without an App URL the sign-in code email carries the code alone, and an older
+# link uses nothing up. Needs a real Postgres.
+tests/integration/code-email-link-needs-an-app-url.spec.ts
+# Opening a magic link uses nothing up; its page's button signs in and sends the person
+# to an allowed redirectTo or the App URL. Needs a real Postgres.
+tests/integration/magic-link-asks-before-signing-in.spec.ts
+# An agent's auth delete_user waits for a person, names the account by email on its card,
+# and deletes as the admin users API does. Needs a real Postgres.
+tests/integration/agents-can-delete-end-users.spec.ts

@@ -92,7 +92,7 @@ export interface AIAction {
     | 'SET_ENV_VAR' | 'LIST_ENV_VARS' | 'DELETE_ENV_VAR'
     // Auth
     | 'ENABLE_AUTH' | 'ADD_PROVIDER' | 'DISABLE_PROVIDER'
-    | 'LIST_USERS' | 'BLOCK_USER' | 'UNBLOCK_USER' | 'RESET_PASSWORD'
+    | 'LIST_USERS' | 'BLOCK_USER' | 'UNBLOCK_USER' | 'DELETE_USER' | 'RESET_PASSWORD'
     // IAM (API Keys)
     | 'CREATE_KEY' | 'REVOKE_KEY' | 'ROTATE_KEY' | 'SET_KEY_PERMISSIONS' | 'LIST_KEYS'
     // Monitoring
@@ -2415,6 +2415,13 @@ export async function validateAction(
       preview = `Unblock user ${action.params.email || action.params.userId}`
       break
 
+    case 'DELETE_USER':
+      if (!action.params.userId && !action.params.email) {
+        errors.push('User ID or email is required')
+      }
+      preview = `Delete user ${action.params.email || action.params.userId}`
+      break
+
     case 'RESET_PASSWORD':
       // 🎯 Entity resolution: Accept email or userId
       if (!action.params.userId && !action.params.email) {
@@ -3875,6 +3882,9 @@ async function executeSingleAction(
 
       case 'BLOCK_USER':
         return await executeBlockUser(action.params, projectId)
+
+      case 'DELETE_USER':
+        return await executeDeleteUser(action.params, projectId)
 
       case 'UNBLOCK_USER':
         return await executeUnblockUser(action.params, projectId)
@@ -8833,6 +8843,72 @@ async function executeListUsers(projectId: string, params?: any): Promise<Execut
 }
 
 /**
+ * The users table's is_blocked column, added where it is missing as one
+ * governed change (lib/services/end-user-auth-table.ts changeUsersTable).
+ * BLOCK_USER is not a governed action (a block is a row's value, not the
+ * backend's shape), and its ALTER on every block, outside the change history,
+ * was reported by Backenly's own drift check as a change made outside the
+ * governed pipeline whenever it added the column.
+ */
+async function ensureIsBlockedColumn(db: Awaited<ReturnType<typeof projectDb>>, projectId: string, schemaName: string): Promise<void> {
+  const present = await db.$queryRawUnsafe<unknown[]>(
+    `SELECT 1 FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'users' AND column_name = 'is_blocked'`,
+    schemaName,
+  )
+  if (present.length > 0) return
+  const { changeUsersTable } = await import('@/lib/services/end-user-auth-table')
+  await changeUsersTable(projectId, schemaName, 'Add is_blocked to users', () =>
+    db.$executeRawUnsafe(`ALTER TABLE "${schemaName}"."users" ADD COLUMN IF NOT EXISTS is_blocked BOOLEAN DEFAULT FALSE`),
+  )
+}
+
+/**
+ * The id of the end-user account an address names, whatever its capitals
+ * (lib/services/end-user-auth-table.ts resolveEndUserByEmail); null for none,
+ * or for two accounts that differ only in capitals.
+ */
+async function endUserIdByEmail(projectId: string, schemaName: string, email: string): Promise<string | null> {
+  const { resolveEndUserByEmail } = await import('@/lib/services/end-user-auth-table')
+  const { user } = await resolveEndUserByEmail<{ id: unknown }>(projectId, schemaName, email, '"id"')
+  return user ? String(user.id) : null
+}
+
+/**
+ * AUTH: Delete an end-user's account — the admin users API's own delete
+ * (lib/services/end-user-admin.ts adminDeleteUser), so both remove an account
+ * the same way: the row, its sessions, its unused links and resets, and a 409
+ * while rows of the app's tables still reference the user. A destructive tool
+ * (DESTRUCTIVE_TOOLS): it runs only when a person approves the call.
+ * Production's users, as block_user acts on.
+ */
+async function executeDeleteUser(params: any, projectId: string): Promise<ExecutionResult> {
+  const { userId, email } = params
+  if (!userId && !email) return { success: false, message: 'userId or email is required' }
+  const schemaName = `workspace_${projectId}`
+  const named = String(email || userId)
+  try {
+    // By email: the account the address names, whatever its capitals, as block_user finds it.
+    const id = userId ? String(userId) : await endUserIdByEmail(projectId, schemaName, String(email))
+    if (!id) return { success: false, message: `User "${named}" not found in this project` }
+
+    const { adminDeleteUser } = await import('@/lib/services/end-user-admin')
+    const { mainAuthEnvironment } = await import('@/lib/branches/auth-environment')
+    const result = await adminDeleteUser({ projectId, env: mainAuthEnvironment(projectId) }, id)
+    if (result.status === 200) {
+      return {
+        success: true,
+        message: `Deleted the account of ${named} and ended their sessions.`,
+        data: { deleted: true, userId: id },
+      }
+    }
+    const message: string = result.body?.error?.message ?? 'The user could not be deleted.'
+    return { success: false, message: result.status === 404 ? `User "${named}" not found in this project` : message, error: message }
+  } catch (error: any) {
+    return { success: false, message: `Failed to delete user: ${error.message}`, error: error.message }
+  }
+}
+
+/**
  * AUTH: Block User
  * Adds is_blocked=true to the workspace users table.
  * Signin route checks this column and rejects blocked users.
@@ -8845,10 +8921,8 @@ async function executeBlockUser(params: any, projectId: string): Promise<Executi
   try {
     const schemaName = `workspace_${projectId}`
 
-    // Ensure is_blocked column exists (idempotent)
-    await db.$executeRawUnsafe(
-      `ALTER TABLE "${schemaName}"."users" ADD COLUMN IF NOT EXISTS is_blocked BOOLEAN DEFAULT FALSE`
-    )
+    // Ensure is_blocked column exists, as one governed change when it does not.
+    await ensureIsBlockedColumn(db, projectId, schemaName)
 
     let identifier: string
     let paramValue: string | number
@@ -8867,13 +8941,14 @@ async function executeBlockUser(params: any, projectId: string): Promise<Executi
     // executeResetPassword's read below; `id` is cast because the column may be
     // uuid. RETURNING is the row count executeWithUserContext can report.
     const { executeWithUserContext } = await import('@/lib/services/workspace-rls')
-    const where = identifier === 'email' ? `"email" = $1` : `"id"::text = $1`
-    const updated = await executeWithUserContext<{ id: string }>(
+    // By email: the account the address names, whatever its capitals.
+    const target = identifier === 'email' ? await endUserIdByEmail(projectId, schemaName, String(paramValue)) : String(paramValue)
+    const updated = target === null ? [] : await executeWithUserContext<{ id: string }>(
       projectId,
       '',
       true,
-      `UPDATE "${schemaName}"."users" SET is_blocked = TRUE WHERE ${where} RETURNING id`,
-      [String(paramValue)]
+      `UPDATE "${schemaName}"."users" SET is_blocked = TRUE WHERE "id"::text = $1 RETURNING id`,
+      [target]
     )
 
     if (updated.length === 0) {
@@ -9001,9 +9076,7 @@ async function executeUnblockUser(params: any, projectId: string): Promise<Execu
     // is_blocked must exist before we can unblock — BLOCK_USER adds it on
     // first block, but a user might be calling unblock on a never-blocked
     // project.
-    await db.$executeRawUnsafe(
-      `ALTER TABLE "${schemaName}"."users" ADD COLUMN IF NOT EXISTS is_blocked BOOLEAN DEFAULT FALSE`
-    )
+    await ensureIsBlockedColumn(db, projectId, schemaName)
 
     const identifier = email ? 'email' : 'id'
     const paramValue = email || userId
@@ -9012,13 +9085,14 @@ async function executeUnblockUser(params: any, projectId: string): Promise<Execu
     // hides every row from a claimless query, so unblock reported "not found"
     // and changed nothing.
     const { executeWithUserContext } = await import('@/lib/services/workspace-rls')
-    const where = identifier === 'email' ? `"email" = $1` : `"id"::text = $1`
-    const updated = await executeWithUserContext<{ id: string }>(
+    // By email: the account the address names, whatever its capitals.
+    const target = identifier === 'email' ? await endUserIdByEmail(projectId, schemaName, String(paramValue)) : String(paramValue)
+    const updated = target === null ? [] : await executeWithUserContext<{ id: string }>(
       projectId,
       '',
       true,
-      `UPDATE "${schemaName}"."users" SET is_blocked = FALSE WHERE ${where} RETURNING id`,
-      [String(paramValue)]
+      `UPDATE "${schemaName}"."users" SET is_blocked = FALSE WHERE "id"::text = $1 RETURNING id`,
+      [target]
     )
 
     if (updated.length === 0) {

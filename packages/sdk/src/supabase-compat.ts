@@ -620,7 +620,12 @@ class CompatAuth {
 
   private sessionResult(res: any) {
     const user = res?.user ?? res?.data?.user ?? null
-    const token = res?.token ?? res?.data?.token ?? (this.backend as any).getUserToken?.() ?? null
+    // The answer's own token when it carries one, null included: a sign-up
+    // while the project requires a verified email answers token null, and
+    // supabase-js returns session null then. Falling back to the token this
+    // client already held reported someone else's session for the new user.
+    const answered = res && typeof res === 'object' && 'token' in res ? res.token : res?.data && 'token' in res.data ? res.data.token : undefined
+    const token = answered !== undefined ? answered : (this.backend as any).getUserToken?.() ?? null
     const session: CompatSession | null = token ? { access_token: token, token_type: 'bearer', user } : null
     return { data: { user, session }, error: null }
   }

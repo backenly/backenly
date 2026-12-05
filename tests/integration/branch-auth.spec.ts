@@ -310,11 +310,17 @@ describe('sign-in', () => {
     try {
       const up = await auth('signup', { email: 'unverified@example.test', password: PASSWORD }, previewKey)
       expect(up.status).toBe(201)
+      // A branch never asks for verification, so its sign-up is recorded verified.
       const row = await executeWithUserContext<{ email_verified: boolean }>(
         projectId,
         '', true, `SELECT email_verified FROM "${qa.schemaName}"."users" WHERE email = $1`, ['unverified@example.test'],
       )
-      expect(row[0].email_verified).toBe(false)
+      expect(row[0].email_verified).toBe(true)
+      // A row recorded unverified, as one cloned from production would be, still signs in on the branch.
+      await executeWithUserContext(
+        projectId,
+        '', true, `UPDATE "${qa.schemaName}"."users" SET email_verified = false WHERE email = $1`, ['unverified@example.test'],
+      )
       const res = await auth('signin', { email: 'unverified@example.test', password: PASSWORD }, previewKey)
       expect(res.status).toBe(200)
       // Production still enforces it.
