@@ -15,7 +15,8 @@ import { recordedV1 } from '@/lib/traffic/recorded-v1'
 import { cacheControlFor, clampIsPublic } from '@/lib/storage/access-policy'
 import { apiUploader, uploaderOf } from '@/lib/storage/uploader'
 import { forgetFileNames, keepFileNames, storedFileName, withFileName } from '@/lib/storage/file-names'
-import { assertFileAllowed, isUploadRejected } from '@/lib/storage/upload-policy'
+import { isUploadRejected } from '@/lib/storage/upload-policy'
+import { assertBucketAccepts, uploadRefusalCode } from '@/lib/storage/file-rules'
 import { confirmClaim, createClaimedRow, exactObjectName, fileExistsError, mustNotOverwrite, nameHeld } from '@/lib/storage/object-claims'
 import { objectName, storageKeyName } from '@/lib/storage/object-name'
 import { recordStorageObject } from '@/lib/storage/object-metadata'
@@ -168,7 +169,7 @@ async function handleInitiate(request: NextRequest, context: { projectId: string
     await assertQuotaAvailable(context.projectId, contentLength)
   } catch (err) {
     if (err instanceof QuotaExceededError) {
-      return createErrorResponse(ErrorCodes.FORBIDDEN, err.message, 413)
+      return createErrorResponse(ErrorCodes.PLAN_LIMIT_EXCEEDED, err.message, 413)
     }
     throw err
   }
@@ -305,7 +306,7 @@ async function handleInitiate(request: NextRequest, context: { projectId: string
   if (bucketRecord.maxFileSizeBytes && requestedBytes > bucketRecord.maxFileSizeBytes) {
     const mb = (b: bigint) => (Number(b) / (1024 * 1024)).toFixed(2)
     return createErrorResponse(
-      ErrorCodes.PLAN_LIMIT_EXCEEDED,
+      ErrorCodes.FILE_TOO_LARGE,
       `File size (${mb(requestedBytes)}MB) exceeds bucket's maximum allowed size (${mb(bucketRecord.maxFileSizeBytes)}MB)`,
       413,
       { reason: 'FILE_TOO_LARGE' }
@@ -314,16 +315,10 @@ async function handleInitiate(request: NextRequest, context: { projectId: string
 
   // Validate filename and MIME type against bucket upload policy (executables, allowed types, spoofing)
   try {
-    assertFileAllowed(bucketRecord as any, { name: filename, mimeType: contentType })
+    assertBucketAccepts(bucketRecord as any, { name: filename, mimeType: contentType })
   } catch (err: any) {
     if (isUploadRejected(err)) {
-      const code =
-        err.status === 404 ? ErrorCodes.NOT_FOUND
-        : err.status === 403 ? ErrorCodes.FORBIDDEN
-        : err.status === 409 ? ErrorCodes.CONFLICT
-        : err.status === 413 ? ErrorCodes.PLAN_LIMIT_EXCEEDED
-        : ErrorCodes.VALIDATION_ERROR
-      return createErrorResponse(code, err.message, err.status, { reason: err.code })
+      return createErrorResponse(uploadRefusalCode(err), err.message, err.status, { reason: err.code })
     }
     throw err
   }
@@ -614,7 +609,7 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
     await cleanupRefusal()
     const limitGB = (MAX_ASSEMBLED_BYTES / (1024 ** 3)).toFixed(1)
     return createErrorResponse(
-      ErrorCodes.PLAN_LIMIT_EXCEEDED,
+      ErrorCodes.FILE_TOO_LARGE,
       `File exceeds ${limitGB} GB limit`,
       413,
       { reason: 'FILE_TOO_LARGE' }
@@ -626,7 +621,7 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
     await cleanupRefusal()
     const mb = (b: bigint) => (Number(b) / (1024 * 1024)).toFixed(2)
     return createErrorResponse(
-      ErrorCodes.PLAN_LIMIT_EXCEEDED,
+      ErrorCodes.FILE_TOO_LARGE,
       `File size (${mb(realTotalBytes)}MB) exceeds bucket's maximum allowed size (${mb(bucket.maxFileSizeBytes)}MB)`,
       413,
       { reason: 'FILE_TOO_LARGE' }
@@ -639,7 +634,7 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
   } catch (err: any) {
     await cleanupRefusal()
     if (err instanceof QuotaExceededError) {
-      return createErrorResponse(ErrorCodes.FORBIDDEN, err.message, 413)
+      return createErrorResponse(ErrorCodes.PLAN_LIMIT_EXCEEDED, err.message, 413)
     }
     throw err
   }
@@ -672,13 +667,7 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
     await cleanupRefusal()
 
     if (isUploadRejected(error)) {
-      const code =
-        error.status === 404 ? ErrorCodes.NOT_FOUND
-        : error.status === 403 ? ErrorCodes.FORBIDDEN
-        : error.status === 409 ? ErrorCodes.CONFLICT
-        : error.status === 413 ? ErrorCodes.PLAN_LIMIT_EXCEEDED
-        : ErrorCodes.VALIDATION_ERROR
-      return createErrorResponse(code, error.message, error.status, { reason: error.code })
+      return createErrorResponse(uploadRefusalCode(error), error.message, error.status, { reason: error.code })
     }
 
     throw error

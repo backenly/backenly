@@ -144,6 +144,9 @@ export const ErrorCodes = {
   VALIDATION_ERROR: 'VALIDATION_ERROR',
   RATE_LIMIT_EXCEEDED: 'RATE_LIMIT_EXCEEDED',
   PLAN_LIMIT_EXCEEDED: 'PLAN_LIMIT_EXCEEDED',
+  // A file larger than its bucket takes, or than one upload carries: the
+  // bucket's own rule, not a plan's limit (413).
+  FILE_TOO_LARGE: 'FILE_TOO_LARGE',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
   BAD_REQUEST: 'BAD_REQUEST',
   CONFLICT: 'CONFLICT',

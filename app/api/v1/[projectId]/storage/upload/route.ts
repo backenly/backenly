@@ -10,6 +10,7 @@ import { prisma } from '@/lib/db'
 import { processImage, mimeToExtension } from '@/lib/storage/image-processor'
 import { assertQuotaAvailable, QuotaExceededError } from '@/lib/services/storageQuota'
 import { isUploadRejected, MAX_BUFFERED_UPLOAD_BYTES } from '@/lib/storage/upload-policy'
+import { uploadRefusalCode } from '@/lib/storage/file-rules'
 import { exactObjectName } from '@/lib/storage/object-claims'
 import { objectName } from '@/lib/storage/object-name'
 import path from 'path'
@@ -153,7 +154,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       const limitMB = GLOBAL_MAX_FILE_SIZE_BYTES / (1024 * 1024)
       const fileMB = (file.size / (1024 * 1024)).toFixed(1)
       return createErrorResponse(
-        'FILE_TOO_LARGE',
+        ErrorCodes.FILE_TOO_LARGE,
         `File size (${fileMB} MB) exceeds the ${limitMB} MB a single upload may carry. Use a multipart upload for larger files.`,
         413
       )
@@ -272,8 +273,9 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       isPublic: clampIsPublic(isPublic, (bucketRecord as any).accessPolicy),
     })
   } catch (error: any) {
+    // The account's storage is the plan's limit (lib/services/storageQuota.ts).
     if (error instanceof QuotaExceededError) {
-      return createErrorResponse(ErrorCodes.FORBIDDEN, error.message, 413)
+      return createErrorResponse(ErrorCodes.PLAN_LIMIT_EXCEEDED, error.message, 413)
     }
 
     // A refusal of the upload itself (lib/storage/upload-policy.ts) carries its
@@ -281,13 +283,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     // missed any refusal worded differently and would have mislabelled a real
     // failure that happened to contain "exceeds".
     if (isUploadRejected(error)) {
-      const code =
-        error.status === 404 ? ErrorCodes.NOT_FOUND
-        : error.status === 403 ? ErrorCodes.FORBIDDEN
-        : error.status === 409 ? ErrorCodes.CONFLICT
-        : error.status === 413 ? ErrorCodes.PLAN_LIMIT_EXCEEDED
-        : ErrorCodes.VALIDATION_ERROR
-      return createErrorResponse(code, error.message, error.status, { reason: error.code })
+      return createErrorResponse(uploadRefusalCode(error), error.message, error.status, { reason: error.code })
     }
 
     console.error('Storage upload error:', error)

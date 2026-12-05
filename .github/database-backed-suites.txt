@@ -2902,3 +2902,11 @@ tests/integration/storage-upload-names.spec.ts
 # completion answer `name` beside the storage key in `path`, and
 # /storage/sign takes that name. Needs a real Postgres for the file rows.
 tests/integration/storage-upload-answer-names.spec.ts
+# Agents and the console set which files a bucket takes: create_bucket takes
+# allowedTypes (MIME types, image/* for a family, [] for any) and
+# maxFileSizeMb, set_file_rules changes them in one History entry,
+# list_buckets and the console's bucket list show them, a family takes any of
+# its types; a file over the bucket's size answers 413 FILE_TOO_LARGE and a
+# full quota 413 PLAN_LIMIT_EXCEEDED; the console's route checks what it is
+# sent. Real provisioned project, real executor; needs a real Postgres.
+tests/integration/storage-bucket-file-rules.spec.ts

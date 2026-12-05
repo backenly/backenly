@@ -11,7 +11,7 @@
  */
 
 import { useEffect, useRef, useState } from 'react'
-import { ChevronLeft, Copy, Download, KeyRound, Trash2, Upload } from 'lucide-react'
+import { ChevronLeft, Copy, Download, FileCheck, KeyRound, Trash2, Upload } from 'lucide-react'
 import { GridFooter, PaneToolbar, type MenuItems } from '@/components/console/InstrumentBar'
 import { ErrorRow, RefusedLine } from '@/components/console/states'
 import { Time } from '@/components/console/Time'
@@ -79,6 +79,8 @@ export interface FilesPaneProps {
   onEditPolicy: () => void
   /** Who may upload into the bucket in view. */
   onEditUploads: () => void
+  /** Which files the bucket in view takes. */
+  onEditFileRules: () => void
 
   /** Phone: back to the buckets list. */
   onBack: () => void
@@ -121,6 +123,7 @@ export function FilesPane(props: FilesPaneProps) {
     onDeleteBucket,
     onEditPolicy,
     onEditUploads,
+    onEditFileRules,
     onBack,
     actionError,
     onDismissError,
@@ -155,6 +158,7 @@ export function FilesPane(props: FilesPaneProps) {
             ? [
                 { label: 'Read access…', icon: KeyRound, onClick: onEditPolicy },
                 { label: 'Upload access…', icon: Upload, onClick: onEditUploads },
+                { label: 'File rules…', icon: FileCheck, onClick: onEditFileRules },
               ]
             : []),
           ...(canAdminister ? [{ separator: true } as const, { label: 'Delete bucket…', icon: Trash2, danger: true, onClick: onDeleteBucket }] : []),

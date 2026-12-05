@@ -15,6 +15,7 @@ Call as `storage { action: "<action>", … }`.
 | `set_public` | make a bucket public or private (shorthand for the public_read / private policies) | `bucketName`, `isPublic` | no | no |
 | `set_policy` | set the enforced access policy: public_read, cdn_cacheable, private or owner_only | `bucketName`, `policy` | no | no |
 | `set_uploads` | who may upload into a bucket: signed_in (any signed-in user of the app), listed:<table>.<column> (only the users with a row in that table, such as listed:admins.user_id) or server_only (only your server, with a service-role key) | `bucketName`, `uploads` | no | no |
+| `set_file_rules` | which files a bucket takes: allowedTypes and maxFileSizeMb | `bucketName` | no | no |
 | `list_buckets` | every bucket with its visibility and who may upload | nothing | yes | no |
 | `list_files` | the files in one bucket | `bucketName` | yes | no |
 | `signed_url` | a time-limited download link for one file | `bucketName`, `path` | yes | no |
@@ -33,6 +34,10 @@ A bucket says who may upload into it, and a service-role key may under every rul
 - `listed:<table>.<column>`: only the signed-in users who have a row in that table of the project, their id in that column. For what some users publish from the app itself, such as admins adding product photos: `storage { action: "set_uploads", bucketName: "product-photos", uploads: "listed:admins.user_id" }`. The table and column must exist when the rule is set. The user is looked up at every upload, so removing their row stops their next one. The list is only as closed as its table: give that table row-level security that keeps the app's users from adding a row for themselves. Anyone else is answered 403 `UPLOADS_LISTED_ONLY`, and 403 `UPLOADS_LIST_MISSING` if the table or column has since been dropped or renamed.
 
 Under every rule a user changes only the files they uploaded. Who may read the files is the access policy above, set separately.
+
+## Which files a bucket takes
+
+A bucket made without saying takes files up to 10 MB of `.jpg .jpeg .png .gif .webp .pdf .txt .csv`. Set other rules when you create it, or later with `storage { action: "set_file_rules", bucketName, allowedTypes, maxFileSizeMb }`. `allowedTypes` are MIME types, `image/*` for a family and `[]` for any type; setting them also empties the bucket's list of extensions, so the types decide. `maxFileSizeMb` is up to 2048; a file sent through `/storage/upload` carries at most 100 MB whatever the bucket allows, and larger files go as multipart or signed uploads. Executable files are refused whatever the rules say, and so is a file whose extension claims another type. `list_buckets` shows each bucket's rules. A file over its bucket's size is answered 413 `FILE_TOO_LARGE`; a full storage quota, which is the plan's, 413 `PLAN_LIMIT_EXCEEDED`.
 
 ## Files
 

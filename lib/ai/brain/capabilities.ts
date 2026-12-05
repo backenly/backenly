@@ -211,6 +211,12 @@ export const TOOL_CAPABILITIES: Capability[] = [
     tool: 'set_bucket_uploads',
   },
   {
+    id: 'set_bucket_file_rules',
+    name: 'Set which files a bucket takes',
+    what: 'Set the MIME types a bucket takes (image/* for a family, [] for any) and its largest file in MB. A bucket made without saying takes files up to 10 MB of jpg, png, gif, webp, pdf, txt and csv. Executable files are refused whatever the rules say.',
+    tool: 'set_bucket_file_rules',
+  },
+  {
     id: 'list_buckets',
     name: 'List buckets (read)',
     what: 'List storage buckets with name, public/private, and file count.',

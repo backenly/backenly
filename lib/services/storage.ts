@@ -9,7 +9,8 @@ import { requireStorageSecret } from '@/lib/auth/jwt-secret'
 import { StorageUnavailableError } from '@/lib/storage/errors'
 import { signExportToken } from '@/lib/storage/export-token'
 import { getProjectQuota } from '@/lib/services/storageQuota'
-import { UploadRejectedError, assertFileAllowed, assertFileSize } from '@/lib/storage/upload-policy'
+import { UploadRejectedError, assertFileSize } from '@/lib/storage/upload-policy'
+import { assertBucketAccepts, rulesOf, type FileRuleColumns, type FileRulesView } from '@/lib/storage/file-rules'
 import { checksumOf, fileExistsError, lockObjectName, mustNotOverwrite, nameHeld } from '@/lib/storage/object-claims'
 import { markStorageObjectDeleted, markStorageObjectRestored, recordStorageObject, removeStorageObject } from '@/lib/storage/object-metadata'
 import { NEW_BUCKET_UPLOADS, uploadRuleOf, type UploadRule } from '@/lib/storage/upload-access'
@@ -69,10 +70,11 @@ export interface StorageService {
   /**
    * A bucket made on purpose. `uploads` says who may upload into it
    * (lib/storage/upload-access.ts): only a service-role key unless asked for
-   * signed_in.
+   * signed_in. `rules` which files it takes (lib/storage/file-rules.ts): the
+   * column defaults unless asked.
    */
-  createBucket(name: string, projectId: string, isPublic?: boolean, uploads?: UploadRule): Promise<{ id: string; name: string; isPublic: boolean; uploads: UploadRule }>
-  listBuckets(projectId: string): Promise<Array<{ id: string; name: string; isPublic: boolean; accessPolicy: string; uploads: UploadRule; fileCount: number; totalSize: bigint }>>
+  createBucket(name: string, projectId: string, isPublic?: boolean, uploads?: UploadRule, rules?: FileRuleColumns): Promise<{ id: string; name: string; isPublic: boolean; uploads: UploadRule }>
+  listBuckets(projectId: string): Promise<Array<{ id: string; name: string; isPublic: boolean; accessPolicy: string; uploads: UploadRule; rules: FileRulesView; fileCount: number; totalSize: bigint }>>
   deleteBucket(bucketId: string, projectId: string): Promise<void>
   getBucket(bucketId: string, projectId: string): Promise<{ id: string; name: string; isPublic: boolean } | null>
 
@@ -170,11 +172,11 @@ export class LocalStorageService implements StorageService {
   }
 
   /** One change in the project's history, whoever asks (lib/changes/resources/storage.ts). */
-  async createBucket(name: string, projectId: string, isPublic: boolean = false, uploads: UploadRule = NEW_BUCKET_UPLOADS) {
-    return governed(projectId, `Create bucket ${name}`, () => this.createBucketNow(name, projectId, isPublic, uploads))
+  async createBucket(name: string, projectId: string, isPublic: boolean = false, uploads: UploadRule = NEW_BUCKET_UPLOADS, rules: FileRuleColumns = {}) {
+    return governed(projectId, `Create bucket ${name}`, () => this.createBucketNow(name, projectId, isPublic, uploads, rules))
   }
 
-  private async createBucketNow(name: string, projectId: string, isPublic: boolean, uploads: UploadRule) {
+  private async createBucketNow(name: string, projectId: string, isPublic: boolean, uploads: UploadRule, rules: FileRuleColumns) {
     if (!projectId) {
       throw new Error('Project ID is required for tenant isolation')
     }
@@ -199,6 +201,9 @@ export class LocalStorageService implements StorageService {
         accessPolicy: isPublic ? 'public_read' : 'private',
         // Who may upload into it, stated rather than left to the column's default.
         uploadPolicy: uploads,
+        // Which files it takes, when asked (lib/storage/file-rules.ts); the
+        // column defaults otherwise.
+        ...rules,
       },
     })
 
@@ -242,6 +247,8 @@ export class LocalStorageService implements StorageService {
       accessPolicy: bucket.accessPolicy,
       // Who may upload into it (lib/storage/upload-access.ts).
       uploads: uploadRuleOf(bucket.uploadPolicy),
+      // Which files it takes (lib/storage/file-rules.ts).
+      rules: rulesOf(bucket),
       fileCount: bucket.files.length,
       totalSize: bucket.files.reduce((sum, file) => sum + file.size, BigInt(0)), // Keep as BigInt
     }))
@@ -440,7 +447,7 @@ export class LocalStorageService implements StorageService {
     }
 
     // Type, extension and spoofing checks (lib/storage/upload-policy.ts, shared with the S3 driver)
-    assertFileAllowed(bucket, file)
+    assertBucketAccepts(bucket, file)
 
     // ============ P0: STORAGE QUOTA VALIDATION ============
     const project = await prisma.project.findUnique({

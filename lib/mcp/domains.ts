@@ -105,6 +105,7 @@ export const DOMAIN_TOOLS: DomainTool[] = [
       set_public: { tool: 'set_bucket_public', gloss: 'make a bucket public or private (shorthand for the public_read / private policies)' },
       set_policy: { tool: 'set_bucket_policy', gloss: 'set the enforced access policy: public_read, cdn_cacheable, private or owner_only' },
       set_uploads: { tool: 'set_bucket_uploads', gloss: 'who may upload into a bucket: signed_in (any signed-in user of the app), listed:<table>.<column> (only the users with a row in that table, such as listed:admins.user_id) or server_only (only your server, with a service-role key)' },
+      set_file_rules: { tool: 'set_bucket_file_rules', gloss: 'which files a bucket takes: allowedTypes and maxFileSizeMb' },
       list_buckets: { tool: 'list_buckets', gloss: 'every bucket with its visibility and who may upload' },
       list_files: { tool: 'list_files', gloss: 'the files in one bucket' },
       signed_url: { tool: 'generate_signed_url', gloss: 'a time-limited download link for one file' },
@@ -113,6 +114,8 @@ export const DOMAIN_TOOLS: DomainTool[] = [
     },
     argText: {
       bucketName: 'The bucket.', path: 'The file\'s path in the bucket.',
+      allowedTypes: 'MIME types; image/* for a family, [] for any.',
+      maxFileSizeMb: 'Largest file, in MB.',
       uploads: 'signed_in: any signed-in app user. listed:<table>.<column>: only signed-in users with a row in that table, their id in that column (listed:admins.user_id). server_only: your server only (service-role key).',
     },
   },
