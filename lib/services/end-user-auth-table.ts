@@ -38,6 +38,7 @@
 import { prisma } from '@/lib/db'
 import { isCheckAccountAddress } from '@/lib/services/check-accounts'
 import { workspaceRawClient, type WorkspaceRawClient } from '@/lib/data-plane/regional'
+import { sqlStateOf } from '@/lib/db/existing-rows'
 
 /** One row of `information_schema.columns` for the users table. */
 export interface AuthUsersColumn {
@@ -238,6 +239,75 @@ export async function purgeSyntheticAuthArtifacts(
   return results
 }
 
+/**
+ * An address as an account stores it: trimmed and lowercased, so `Ana@…` and
+ * `ana@…` are one account, as Supabase lowercases every address it takes
+ * (supabase/auth `validateEmail`).
+ */
+export function normalizeEndUserEmail(address: string): string {
+  return address.trim().toLowerCase()
+}
+
+/** The unique index that holds each address once whatever its capitals. */
+export const EMAIL_LOWER_INDEX = 'users_email_lower_unique'
+
+/**
+ * The account an address names, read as the service role: `columns` of it.
+ *
+ * The address stored exactly as given wins; otherwise the one account whose
+ * address differs from it only in capitals. Two or more of those, which only
+ * accounts made before addresses were stored lowercased can be, name no
+ * account (`ambiguous`), and the caller answers as it answers an address with
+ * none: a sign-in refuses, a reset sends nothing.
+ */
+export async function resolveEndUserByEmail<T extends Record<string, any> = Record<string, any>>(
+  projectId: string,
+  schemaName: string,
+  address: string,
+  columns = '*',
+): Promise<{ user: T | null; ambiguous: boolean }> {
+  const { executeWithUserContext } = await import('./workspace-rls')
+  const rows = await executeWithUserContext<T & { backenly_exact_match: boolean }>(
+    projectId,
+    '',
+    true,
+    `SELECT ${columns}, ("email" = $1) AS "backenly_exact_match"
+       FROM "${schemaName}"."users"
+      WHERE lower("email") = lower($1)
+      ORDER BY ("email" = $1) DESC
+      LIMIT 2`,
+    [address],
+  )
+  const first = rows[0]
+  if (!first) return { user: null, ambiguous: false }
+  if (!first.backenly_exact_match && rows.length > 1) return { user: null, ambiguous: true }
+  const { backenly_exact_match: _exact, ...user } = first
+  return { user: user as unknown as T, ambiguous: false }
+}
+
+/**
+ * Whether an account already has this address, whatever its capitals; `exceptId`
+ * leaves one account out (the one an update is changing).
+ */
+export async function endUserEmailTaken(
+  projectId: string,
+  schemaName: string,
+  address: string,
+  exceptId?: string,
+): Promise<boolean> {
+  const { executeWithUserContext } = await import('./workspace-rls')
+  const rows = await executeWithUserContext<{ taken: number }>(
+    projectId,
+    '',
+    true,
+    `SELECT 1 AS taken FROM "${schemaName}"."users"
+      WHERE lower("email") = lower($1)${exceptId !== undefined ? ` AND "id"::text <> $2` : ''}
+      LIMIT 1`,
+    exceptId !== undefined ? [address, exceptId] : [address],
+  )
+  return rows.length > 0
+}
+
 /** Read the current column list of `workspace_{projectId}.users`. */
 async function introspectColumns(db: WorkspaceRawClient, schemaName: string): Promise<AuthUsersColumn[]> {
   return db.$queryRawUnsafe<AuthUsersColumn[]>(
@@ -367,6 +437,7 @@ export async function ensureAuthUsersTable(
 
   // 1. Schema + canonical table. Both IF NOT EXISTS — no-ops when present.
   if (!onBranch) await db.$executeRawUnsafe(`CREATE SCHEMA IF NOT EXISTS "${schemaName}"`)
+  const creating = (await introspectColumns(db, schemaName)).length === 0
   await db.$executeRawUnsafe(`
     CREATE TABLE IF NOT EXISTS "${schemaName}"."users" (
       "id"           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -380,6 +451,17 @@ export async function ensureAuthUsersTable(
       "updatedAt"    TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
     )
   `)
+  // A table made here holds each address once, whatever its capitals. A table
+  // that already existed gets the index from scripts/end-user-email-uniqueness.ts,
+  // which adds it only where no two addresses differ only in capitals.
+  if (creating) {
+    await db
+      .$executeRawUnsafe(`CREATE UNIQUE INDEX IF NOT EXISTS "${EMAIL_LOWER_INDEX}" ON "${schemaName}"."users" (lower("email"))`)
+      .catch((e: any) => {
+        // Created at the same moment by another first sign-up.
+        if (!['42P07', '23505'].includes(sqlStateOf(e) ?? '')) throw e
+      })
+  }
 
   // 2. Introspect the live table.
   let cols = await introspectColumns(db, schemaName)

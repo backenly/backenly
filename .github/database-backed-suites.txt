@@ -2831,3 +2831,8 @@ tests/integration/email-verified-column-follows-the-setting.spec.ts
 # A sign-up while the project requires a verified email gets no session, and
 # refresh refuses an unverified account's session. Needs a real Postgres.
 tests/integration/verified-email-required-before-a-session.spec.ts
+# An email address is one account whatever its capitals, on both runtimes and
+# every email flow, and new users tables hold each address once. Needs a real Postgres.
+tests/integration/emails-are-one-account-whatever-the-capitals.spec.ts
+# The operator report and governed index for users tables that predate it. Needs a real Postgres.
+tests/integration/end-user-email-uniqueness.spec.ts

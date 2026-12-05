@@ -8658,6 +8658,17 @@ async function executeListUsers(projectId: string, params?: any): Promise<Execut
 }
 
 /**
+ * The id of the end-user account an address names, whatever its capitals
+ * (lib/services/end-user-auth-table.ts resolveEndUserByEmail); null for none,
+ * or for two accounts that differ only in capitals.
+ */
+async function endUserIdByEmail(projectId: string, schemaName: string, email: string): Promise<string | null> {
+  const { resolveEndUserByEmail } = await import('@/lib/services/end-user-auth-table')
+  const { user } = await resolveEndUserByEmail<{ id: unknown }>(projectId, schemaName, email, '"id"')
+  return user ? String(user.id) : null
+}
+
+/**
  * AUTH: Block User
  * Adds is_blocked=true to the workspace users table.
  * Signin route checks this column and rejects blocked users.
@@ -8692,13 +8703,14 @@ async function executeBlockUser(params: any, projectId: string): Promise<Executi
     // executeResetPassword's read below; `id` is cast because the column may be
     // uuid. RETURNING is the row count executeWithUserContext can report.
     const { executeWithUserContext } = await import('@/lib/services/workspace-rls')
-    const where = identifier === 'email' ? `"email" = $1` : `"id"::text = $1`
-    const updated = await executeWithUserContext<{ id: string }>(
+    // By email: the account the address names, whatever its capitals.
+    const target = identifier === 'email' ? await endUserIdByEmail(projectId, schemaName, String(paramValue)) : String(paramValue)
+    const updated = target === null ? [] : await executeWithUserContext<{ id: string }>(
       projectId,
       '',
       true,
-      `UPDATE "${schemaName}"."users" SET is_blocked = TRUE WHERE ${where} RETURNING id`,
-      [String(paramValue)]
+      `UPDATE "${schemaName}"."users" SET is_blocked = TRUE WHERE "id"::text = $1 RETURNING id`,
+      [target]
     )
 
     if (updated.length === 0) {
@@ -8837,13 +8849,14 @@ async function executeUnblockUser(params: any, projectId: string): Promise<Execu
     // hides every row from a claimless query, so unblock reported "not found"
     // and changed nothing.
     const { executeWithUserContext } = await import('@/lib/services/workspace-rls')
-    const where = identifier === 'email' ? `"email" = $1` : `"id"::text = $1`
-    const updated = await executeWithUserContext<{ id: string }>(
+    // By email: the account the address names, whatever its capitals.
+    const target = identifier === 'email' ? await endUserIdByEmail(projectId, schemaName, String(paramValue)) : String(paramValue)
+    const updated = target === null ? [] : await executeWithUserContext<{ id: string }>(
       projectId,
       '',
       true,
-      `UPDATE "${schemaName}"."users" SET is_blocked = FALSE WHERE ${where} RETURNING id`,
-      [String(paramValue)]
+      `UPDATE "${schemaName}"."users" SET is_blocked = FALSE WHERE "id"::text = $1 RETURNING id`,
+      [target]
     )
 
     if (updated.length === 0) {

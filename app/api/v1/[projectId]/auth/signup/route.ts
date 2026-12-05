@@ -144,7 +144,9 @@ async function signUp(request: NextRequest, projectId: string, env: AuthEnvironm
       projectId,
       '',
       true,
-      `SELECT id FROM "${schemaName}"."users" WHERE email = $1 LIMIT 1`,
+      // Whatever its capitals: an account made before addresses were stored
+      // lowercased may hold `Ana@…`, and this sign-up's `ana@…` is the same address.
+      `SELECT id FROM "${schemaName}"."users" WHERE lower(email) = lower($1) LIMIT 1`,
       [email],
     )
 

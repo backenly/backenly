@@ -26,7 +26,7 @@ import { prisma } from '@/lib/db'
 import { isRegionError, workspaceRawClient, type WorkspaceRawClient } from '@/lib/data-plane/regional'
 import { hashPassword } from '@/lib/auth/password'
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
-import { ensureAuthUsersTable, introspectAuthUsersTable, stampLastLogin, isReservedTestEmail, userIdCast } from '@/lib/services/end-user-auth-table'
+import { ensureAuthUsersTable, introspectAuthUsersTable, stampLastLogin, isReservedTestEmail, userIdCast, resolveEndUserByEmail } from '@/lib/services/end-user-auth-table'
 import { trackEndUserActive } from '@/lib/quota/kernel'
 import { emitEndUserCreated } from '@/lib/services/end-user-auth-events'
 import { resolveJwtSecret } from '@/lib/services/jwtSecretManager'
@@ -670,7 +670,7 @@ export async function endUserExists(projectId: string, schemaName: string, email
       projectId,
       '',
       true,
-      `SELECT 1 AS found FROM "${schemaName}"."users" WHERE email = $1 LIMIT 1`,
+      `SELECT 1 AS found FROM "${schemaName}"."users" WHERE lower(email) = lower($1) LIMIT 1`,
       [email],
     )
     return rows.length > 0
@@ -716,7 +716,7 @@ export async function issueEndUserPasswordReset(
   projectId: string,
   emailRaw: string,
 ): Promise<{ found: boolean; emailSent: boolean }> {
-  const email = emailRaw.toLowerCase().trim()
+  const typed = emailRaw.toLowerCase().trim()
   const schemaName = `workspace_${projectId}`
   // The project's database, in its region. Resolved before the user lookup's
   // fail-soft catch, so an unreachable region is never read as "no user".
@@ -745,16 +745,16 @@ export async function issueEndUserPasswordReset(
 
   // Look up user — do NOT leak existence via the response.
   // Service-role: caller has no session user id yet, RLS would hide the row.
-  const users = await executeWithUserContext<{ id: string; email: string }>(
-    projectId,
-    '',
-    true,
-    `SELECT id, email FROM "${schemaName}"."users" WHERE email = $1 LIMIT 1`,
-    [email],
-  ).catch(() => [] as { id: string; email: string }[])
+  // Whatever its capitals (resolveEndUserByEmail): an account made as `Ana@…`
+  // before addresses were stored lowercased is the one `ana@…` names.
+  const account = (
+    await resolveEndUserByEmail<{ id: string; email: string }>(projectId, schemaName, typed, '"id", "email"').catch(() => null)
+  )?.user ?? null
 
   let emailSent = false
-  if (users.length > 0) {
+  if (account) {
+    // The reset is stored and sent for the address as the account holds it.
+    const email = account.email
     const token = crypto.randomBytes(32).toString('hex')
     const expiresAt = new Date(Date.now() + 60 * 60 * 1000) // 1 hour
 
@@ -798,7 +798,7 @@ export async function issueEndUserPasswordReset(
     }
   }
 
-  return { found: users.length > 0, emailSent }
+  return { found: account !== null, emailSent }
 }
 
 /** The shortest password a reset accepts: the API and the hosted reset page check the same number. */
@@ -899,19 +899,17 @@ export async function resetEndUserPassword(
     }
 
     // Fetch the user — service-role since the caller is not yet authenticated.
-    const users = await executeWithUserContext<any>(
-      projectId,
-      '',
-      true,
-      `SELECT id, email, name${usersSchema.hasIsBlocked ? ', is_blocked' : ''} FROM "${schemaName}"."users" WHERE email = $1 LIMIT 1`,
-      [reset.email],
-    ).catch(() => [] as any[])
+    // The address the reset was stored for, whatever its capitals.
+    const user = (
+      await resolveEndUserByEmail<any>(projectId, schemaName, reset.email, `"id", "email", "name"${usersSchema.hasIsBlocked ? ', "is_blocked"' : ''}`).catch(
+        () => null,
+      )
+    )?.user
 
-    if (users.length === 0) {
+    if (!user) {
       return err('NOT_FOUND', 'User account not found.', 404)
     }
 
-    const user = users[0]
     // A suspended account is refused before its password changes or a session
     // is issued, with the answer sign-in and refresh give it. The link stays
     // unused.
@@ -1152,20 +1150,21 @@ export async function requestEmailVerification(
  * verification: nobody there is waiting for a link. It never adds the column
  * itself; only the governed switch does (verifyExistingUsers).
  */
-async function issueEmailVerification(projectId: string, email: string): Promise<void> {
+async function issueEmailVerification(projectId: string, typed: string): Promise<void> {
   const schemaName = `workspace_${projectId}`
   if (!(await hasEmailVerifiedColumn(projectId, schemaName))) return
   const db = await workspaceRawClient(projectId)
   await ensureTokenTable(db, schemaName, '_email_verifications')
 
-  const users = await executeWithUserContext<{ id: string; email_verified: boolean }>(
-    projectId,
-    '', true,
-    `SELECT id, "email_verified" FROM "${schemaName}"."users" WHERE email = $1 LIMIT 1`,
-    [email],
-  ).catch(() => [] as any[])
+  // Whatever its capitals; the link is stored and sent for the address as the account holds it.
+  const account = (
+    await resolveEndUserByEmail<{ id: string; email: string; email_verified: boolean }>(
+      projectId, schemaName, typed, '"id", "email", "email_verified"',
+    ).catch(() => null)
+  )?.user
+  const email = account?.email ?? typed
 
-  if (users.length > 0 && !users[0].email_verified) {
+  if (account && !account.email_verified) {
     const token = crypto.randomBytes(32).toString('hex')
     await db.$executeRawUnsafe(
       `DELETE FROM "${schemaName}"."_email_verifications" WHERE email = $1 AND used_at IS NULL`,
@@ -1315,12 +1314,21 @@ export async function verifyMagicLink(projectId: string, tokenRaw: unknown): Pro
     // every account already counts as verified, and none is added here.
     const tracksVerification = usersSchema.columns.has('email_verified')
 
-    let users = await executeWithUserContext<any>(
-      projectId,
-      '', true,
-      `SELECT id, email${usersSchema.hasName ? ', name' : ''}${usersSchema.hasRole ? ', role' : ''}${usersSchema.hasIsBlocked ? ', is_blocked' : ''} FROM "${schemaName}"."users" WHERE email = $1 LIMIT 1`,
-      [email],
-    ).catch(() => [] as any[])
+    // The account the link's address names, whatever its capitals: a first
+    // link to `ana@…` for an account made as `Ana@…` signs that account in,
+    // instead of creating a second one.
+    const found = (
+      await resolveEndUserByEmail<any>(
+        projectId,
+        schemaName,
+        email,
+        `"id", "email"${usersSchema.hasName ? ', "name"' : ''}${usersSchema.hasRole ? ', "role"' : ''}${usersSchema.hasIsBlocked ? ', "is_blocked"' : ''}`,
+      ).catch(() => null)
+    )
+    let users: any[] = found?.user ? [found.user] : []
+    // Two accounts that differ only in capitals: the link names neither, and
+    // no third one is made. The answer an expired link gets.
+    if (found?.ambiguous) return err('BAD_REQUEST', 'Invalid or expired link.', 400)
 
     // A suspended account is refused before it is verified or signed in, with
     // the answer sign-in and refresh give it.
@@ -1360,7 +1368,7 @@ export async function verifyMagicLink(projectId: string, tokenRaw: unknown): Pro
         projectId,
         '', true,
         `UPDATE "${schemaName}"."users" SET "email_verified" = TRUE WHERE email = $1`,
-        [email],
+        [users[0].email],
       ).catch(() => {})
     }
 

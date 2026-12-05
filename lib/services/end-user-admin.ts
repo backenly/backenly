@@ -40,6 +40,7 @@ import { listUserSessions, revokeUserSessions } from '@/lib/auth/end-user-sessio
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
 import {
   buildUserInsert,
+  endUserEmailTaken,
   ensureAuthUsersTable,
   introspectAuthUsersTable,
   userIdCast,
@@ -303,6 +304,13 @@ export async function adminCreateUser(ctx: AdminContext, raw: unknown): Promise<
   try {
     let schema = await ensureAuthUsersTable(ctx.projectId, { email: input.email }, ctx.env.schemaName)
 
+    // One account per address, whatever its capitals: the table's own unique
+    // key compares exact spellings, and an account made before addresses were
+    // stored lowercased may hold `Ana@…`.
+    if (await endUserEmailTaken(ctx.projectId, ctx.env.schemaName, input.email)) {
+      return err('CONFLICT', 'An account with this email already exists.', 409)
+    }
+
     // A new account is subject to the account's monthly active users cap, as
     // a sign-up is. A preview branch's users are test users and are not.
     if (!ctx.env.branch) {
@@ -386,7 +394,7 @@ export async function adminListUsers(
     if (schema.columns.has('deleted_at')) where.push('"deleted_at" IS NULL')
     if (emailFilter) {
       values.push(emailFilter)
-      where.push(`"email" = $${values.length}`)
+      where.push(`lower("email") = lower($${values.length})`)
     }
     const whereSql = `WHERE ${where.join(' AND ')}`
     const order = schema.createdAtColumn ? `"${schema.createdAtColumn}" DESC, "id"` : '"id"'
@@ -461,6 +469,9 @@ export async function adminUpdateUser(ctx: AdminContext, userId: unknown, raw: u
       schema = await introspectAuthUsersTable(ctx.projectId, ctx.env.schemaName)
     }
     if (meta !== undefined) schema = await ensureMetadataColumn(ctx, schema)
+    if (input.email !== undefined && (await endUserEmailTaken(ctx.projectId, ctx.env.schemaName, input.email, userId))) {
+      return err('CONFLICT', 'An account with this email already exists.', 409)
+    }
 
     const sets: string[] = []
     const values: unknown[] = []
@@ -598,7 +609,7 @@ export async function adminDeleteUser(ctx: AdminContext, userId: unknown): Promi
     if (address) {
       for (const table of ['_magic_links', '_password_resets']) {
         await db
-          .$executeRawUnsafe(`DELETE FROM "${ctx.env.schemaName}"."${table}" WHERE email = $1 AND used_at IS NULL`, address)
+          .$executeRawUnsafe(`DELETE FROM "${ctx.env.schemaName}"."${table}" WHERE lower(email) = lower($1) AND used_at IS NULL`, address)
           .catch(() => {})
       }
     }
