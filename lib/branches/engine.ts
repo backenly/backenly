@@ -269,8 +269,20 @@ async function cutBranch(projectId: string, userId: string, name: string, option
     }
   }
 
+  // The project's own SQL functions, copied with their owner and callers, and
+  // what production's were kept with the branch, so a merge is refused while
+  // production's function has changed since (lib/sql-functions/branches.ts).
+  let sqlFunctions: Record<string, string> = {}
+  try {
+    const { copySqlFunctionsToBranch } = await import('@/lib/sql-functions/branches')
+    sqlFunctions = await copySqlFunctionsToBranch(projectId, mainSchema, schemaName)
+  } catch (e: any) {
+    await pool.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`).catch(() => {})
+    return { ok: false as const, error: `Branch created but its database functions could not be copied: ${e?.message ?? String(e)}` }
+  }
+
   const row = await prisma.workspaceBranch.create({
-    data: { projectId, name, schemaName, createdBy: userId, baseSnapshot: toBaseSnapshot(base) },
+    data: { projectId, name, schemaName, createdBy: userId, baseSnapshot: toBaseSnapshot(base, sqlFunctions) },
   })
   await audit(projectId, userId, 'BRANCH_CREATED', {
     branch: name,
@@ -298,18 +310,27 @@ async function cutBranch(projectId: string, userId: string, name: string, option
 /** What is kept of main's schema at branch time: enough for computeSchemaDiff. */
 type SchemaSnapshot = Awaited<ReturnType<typeof readSchemaSnapshot>>
 
-function toBaseSnapshot(s: SchemaSnapshot) {
+function toBaseSnapshot(s: SchemaSnapshot, sqlFunctions: Record<string, string> = {}) {
   return {
     tables: s.tables.map((t) => ({
       tableName: t.tableName,
       columns: t.columns.map((c: any) => ({ columnName: c.columnName, dataType: c.dataType, isNullable: c.isNullable })),
     })),
+    // The project's own SQL functions on production, by identity, as digests.
+    sqlFunctions,
   }
 }
 
-function fromBaseSnapshot(raw: unknown): { tables: Array<{ tableName: string; columns: any[] }> } | null {
+function fromBaseSnapshot(
+  raw: unknown,
+): { tables: Array<{ tableName: string; columns: any[] }>; sqlFunctions?: Record<string, string> } | null {
   const tables = (raw as { tables?: unknown })?.tables
-  return Array.isArray(tables) ? { tables: tables as Array<{ tableName: string; columns: any[] }> } : null
+  if (!Array.isArray(tables)) return null
+  const fns = (raw as { sqlFunctions?: unknown })?.sqlFunctions
+  return {
+    tables: tables as Array<{ tableName: string; columns: any[] }>,
+    ...(fns && typeof fns === 'object' ? { sqlFunctions: fns as Record<string, string> } : {}),
+  }
 }
 
 /** Tables a schema diff touches, by name. */
@@ -410,6 +431,15 @@ export async function diffBranch(projectId: string, branchId: string): Promise<
   // And staged row security whose table's rules production changed since it
   // was staged: the merge would replace them, unread.
   const changedRules = await rlsConflicts(projectId, staged)
+  // And a project function the branch's statements replace whose production
+  // function changed since the branch was cut (lib/sql-functions/branches.ts).
+  const { sqlFunctionConflicts } = await import('@/lib/sql-functions/branches')
+  const changedSqlFunctions = await sqlFunctionConflicts(projectId, {
+    mainSchema: `workspace_${projectId}`,
+    branchSchema: branch.schemaName,
+    base: base?.sqlFunctions,
+    statements: migrations,
+  })
   const { withRenames } = await import('./renames')
   return {
     ok: true,
@@ -418,7 +448,7 @@ export async function diffBranch(projectId: string, branchId: string): Promise<
     migrations,
     staged,
     mainChanged,
-    conflicts: [...mainChanged.filter((t) => touched.has(t)), ...changedRules, ...changedFunctions],
+    conflicts: [...mainChanged.filter((t) => touched.has(t)), ...changedRules, ...changedFunctions, ...changedSqlFunctions],
     recorded: true,
     authors,
   }

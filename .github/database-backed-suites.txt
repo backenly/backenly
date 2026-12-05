@@ -3086,3 +3086,9 @@ tests/integration/sql-functions-apply-migration.spec.ts
 # function comes back with the callers it had, and a snapshot restore hands it
 # back to the project's function role with its grants. Needs a real Postgres.
 tests/integration/ledger-function-owners-and-grants.spec.ts
+# Preview branches carry a project's own SQL functions: cut with production's,
+# re-pointed, owned by the function role, with their callers; a function
+# replaced or created on the branch reaches production through the merge; a
+# merge is refused while production's function changed since the cut. Needs a
+# real Postgres.
+tests/integration/branches-carry-sql-functions.spec.ts
