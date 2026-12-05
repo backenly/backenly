@@ -365,10 +365,14 @@ describe('the auth doc describes the API the runtime serves', () => {
     expect(authDoc).toContain('{ data: { user, token } }')
   })
 
-  it('logout reads the current token, not X-User-Token', () => {
+  it('logout reads the current token wherever the client sends it, X-User-Token included', () => {
+    // It once read only Authorization and { token }, and answered "signed out"
+    // to a token sent as X-User-Token while the session kept working
+    // (production audit, 2026-12-05). The runtime reads all three now.
     const logoutRow = authDoc.split('\n').find((l) => l.includes('`/auth/logout`')) ?? ''
     expect(logoutRow).toContain('Authorization: Bearer')
-    expect(logoutRow).not.toContain('X-User-Token')
+    expect(logoutRow).toContain('X-User-Token')
+    expect(authRouter).toMatch(/userTokenHeader: req\.get\('x-user-token'\)/)
   })
 
   it('the 404 hint lists only routes the router registers', () => {

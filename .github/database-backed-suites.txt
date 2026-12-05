@@ -2824,3 +2824,6 @@ tests/integration/rpc-endpoint.spec.ts
 # project's storage_objects following upload, delete, restore and removal,
 # reconciled, lockable by a function. Needs a real Postgres.
 tests/integration/storage-objects.spec.ts
+# Logout signs out a token sent as X-User-Token, on both runtimes, and answers
+# 401 when no token was sent. Needs a real Postgres.
+tests/integration/logout-reads-x-user-token.spec.ts
