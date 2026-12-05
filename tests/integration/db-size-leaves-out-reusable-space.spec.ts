@@ -94,7 +94,7 @@ describe('deleting rows from an account over its database limit', () => {
     const after = await measureProjectDbSize(projectId)
     expect(after.basis).toBe('reusable_excluded')
     // The table keeps its pages on disk; what counts is what the rows use.
-    expect(after.onDiskBytes).toBeGreaterThan(4n * BigInt(MB))
+    expect(after.onDiskBytes).toBeGreaterThan(BigInt(4 * MB))
     expect(Number(after.bytes)).toBeLessThan(Number(before.bytes) / 4)
 
     invalidateRestrictions()
@@ -127,7 +127,7 @@ describe('without the free space map', () => {
       const reading = await measureProjectDbSize(projectId)
       expect(reading.basis).toBe('on_disk')
       expect(reading.bytes).toBe(reading.onDiskBytes)
-      expect(reading.reusableBytes).toBe(0n)
+      expect(reading.reusableBytes).toBe(BigInt(0))
       const physical = await sql.query(
         `SELECT COALESCE(SUM(pg_total_relation_size(c.oid)), 0)::bigint AS n
            FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace

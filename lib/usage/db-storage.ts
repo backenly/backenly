@@ -141,7 +141,7 @@ export async function measureProjectDbSize(projectId: string): Promise<DbSizeRea
     WHERE (n.nspname = ${canonical} OR left(n.nspname, length(${prefix})) = ${prefix})
       AND c.relkind IN ('r', 'm', 'p')`
   const onDiskBytes = BigInt(rows[0]?.total_bytes ?? 0)
-  return { bytes: onDiskBytes, onDiskBytes, reusableBytes: 0n, basis: 'on_disk' }
+  return { bytes: onDiskBytes, onDiskBytes, reusableBytes: BigInt(0), basis: 'on_disk' }
 }
 
 /** A table is vacuumed by reclaimReusableSpace at most once in this long. */
