@@ -359,8 +359,8 @@ export function readOnlyView(domain: DomainTool): DomainTool | null {
     name: domain.name,
     title: domain.title,
     summary:
-      `${domain.title}, read-only: every action here only reads. A change needs a read-write key, which only a ` +
-      'person can issue.',
+      `${domain.title}, read-only: every action here only reads. A change needs read-write access, which only a ` +
+      'person grants.',
     actions: Object.fromEntries(reads),
     openWorld: false,
     argText: domain.argText,
