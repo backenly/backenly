@@ -67,6 +67,17 @@ export interface TrustScoreboard {
    * back" — that number could never fall and so measured nothing.
    */
   verifiedRate: number | null
+  /**
+   * Every fix applied in the window, whether the loop applied it on its own or
+   * a person approved it: the findings that ended applied (status auto_fixed),
+   * the rows appliedChanges lists. Overview's loop counts these beside its
+   * "Last fix", the newest of the same rows, so the two cannot disagree; it
+   * counted autonomousFixes and read "0 in 30 days" beside "Last fix 1 min
+   * ago" after two approved fixes.
+   */
+  appliedFixes: number
+  /** Of appliedFixes, those re-probed after the fix and confirmed gone (isVerifiedFix). */
+  appliedFixesVerified: number
 }
 
 export interface ActivityItem {
@@ -404,6 +415,8 @@ export async function buildTrustReport(
     pending,
     applied,
     lastShadow,
+    appliedFixes,
+    appliedFixesVerified,
   ] = await Promise.all([
     getProjectAutonomyLevel(projectId),
     getProjectAutonomyCap(projectId),
@@ -485,6 +498,21 @@ export async function buildTrustReport(
       where: { projectId, action: 'AUTONOMY_SHADOW_DECISION' },
       orderBy: { timestamp: 'desc' },
       select: { details: true, timestamp: true },
+    }),
+    // Every fix applied in the window, on its own or after approval (see
+    // TrustScoreboard.appliedFixes), and of those the ones confirmed by the
+    // re-probe: the `verification` stamp isVerifiedFix reads, 'confirmed' only.
+    prisma.healthFinding.count({
+      where: { projectId, status: 'auto_fixed', autoFixed: true, fixAppliedAt: { gte: since } },
+    }),
+    prisma.healthFinding.count({
+      where: {
+        projectId,
+        status: 'auto_fixed',
+        autoFixed: true,
+        fixAppliedAt: { gte: since },
+        details: { path: ['rollbackData', 'verification'], equals: 'confirmed' },
+      },
     }),
   ])
 
@@ -658,6 +686,8 @@ export async function buildTrustReport(
       breakerTrips,
       rollbacks,
       verifiedRate,
+      appliedFixes,
+      appliedFixesVerified,
     },
     recentActivity,
     pendingApprovals,

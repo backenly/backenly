@@ -64,6 +64,18 @@ export interface Scoreboard {
   autonomousFixes: number
   rollbacks: number
   verifiedRate: number | null
+  /**
+   * Every fix applied in the window, on Backenly's own or after approval: the
+   * changes this section lists. Absent from a server that predates it.
+   */
+  appliedFixes?: number
+  /** Of appliedFixes, those re-checked and confirmed. */
+  appliedFixesVerified?: number
+}
+
+/** The fixes the tally counts: every applied one where the report says it, else the loop's own. */
+function fixedCount(s: Scoreboard): number {
+  return typeof s.appliedFixes === 'number' ? s.appliedFixes : s.autonomousFixes
 }
 
 /** One line of the activity feed (trust report `recentActivity`). */
@@ -161,7 +173,7 @@ export function AppliedChangesPanel({
       id="autonomy-applied"
       title="Changes Backenly made"
       count={changes.length}
-      aside={scoreboard && (scoreboard.autonomousFixes > 0 || scoreboard.rollbacks > 0) ? <Tally s={scoreboard} /> : undefined}
+      aside={scoreboard && (fixedCount(scoreboard) > 0 || scoreboard.rollbacks > 0) ? <Tally s={scoreboard} /> : undefined}
     >
       <Panel>
         {changes.length === 0 ? (
@@ -193,11 +205,16 @@ export function AppliedChangesPanel({
 
 /** "Last 30 days  2 fixed  0 undone  2 re-checked", each its own fact. */
 function Tally({ s }: { s: Scoreboard }) {
-  const rechecked = s.verifiedRate === null ? null : Math.round(s.verifiedRate * s.autonomousFixes)
+  const rechecked =
+    typeof s.appliedFixes === 'number'
+      ? (s.appliedFixesVerified ?? 0)
+      : s.verifiedRate === null
+        ? null
+        : Math.round(s.verifiedRate * s.autonomousFixes)
   return (
     <span className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12.5px] tabular-nums text-faint">
       <span>Last {s.windowDays} days</span>
-      <span>{s.autonomousFixes.toLocaleString('en-US')} fixed</span>
+      <span>{fixedCount(s).toLocaleString('en-US')} fixed</span>
       <span>{s.rollbacks.toLocaleString('en-US')} undone</span>
       {rechecked !== null && <span>{rechecked.toLocaleString('en-US')} re-checked</span>}
     </span>
