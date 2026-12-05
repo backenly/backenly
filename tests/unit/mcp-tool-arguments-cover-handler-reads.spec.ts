@@ -26,7 +26,7 @@ import ts from 'typescript'
 import { BRANCH_ACTIONS, STATE_SECTIONS, buildDispatchable } from '@/lib/mcp/catalog'
 import { DOMAIN_TOOLS } from '@/lib/mcp/domains'
 import { isDbTool } from '@/lib/mcp/db-tool-requests'
-import { refuseUnknownArguments, toolArguments } from '@/lib/mcp/tool-arguments'
+import { ASKS_A_READ_TO_WRITE, refuseUnknownArguments, toolArguments } from '@/lib/mcp/tool-arguments'
 
 const ROOT = process.cwd()
 
@@ -418,7 +418,12 @@ describe('what a call may carry covers what its handler reads', () => {
   })
 
   it.each(CALLS.map((c) => [c.call, c] as const))('%s', (_label, c) => {
-    expect(unexplained(c.handler, BRAIN.get(c.handler) ?? [], c.supported)).toEqual([])
+    // read_backend_state refuses, on purpose, an argument that makes the tool
+    // behind a section write (autoFix: readiness's fixes); deploy's readiness
+    // action takes it. Listed once, in lib/mcp/tool-arguments.ts.
+    const reads = [...(BRAIN.get(c.handler) ?? [])]
+      .filter((k) => !(c.call.startsWith('read_backend_state ') && ASKS_A_READ_TO_WRITE.has(k)))
+    expect(unexplained(c.handler, reads, c.supported)).toEqual([])
   })
 
   it('covers what the route itself reads, for each tool it serves', () => {
