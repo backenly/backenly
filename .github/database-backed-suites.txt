@@ -2872,3 +2872,9 @@ tests/integration/storage-non-ascii-names.spec.ts
 # count with the bucket's read rule applied in the query. Needs a real
 # Postgres for the file rows and their JSON status.
 tests/integration/storage-file-listing.spec.ts
+# A link's expiresAt says when the link stops working: null from
+# /storage/sign for a public file, the link's own end for a file flagged
+# public in a bucket made private, 10 seconds for a CDN link asked for 10,
+# and a presigned S3 link's end no later than the credentials that signed it.
+# Needs a real Postgres for the file rows.
+tests/integration/storage-link-expiry.spec.ts

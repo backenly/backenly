@@ -113,6 +113,13 @@ export interface StorageService {
   getFile(fileId: string, projectId: string): Promise<{ path: string; buffer: Buffer; mimeType: string | null; name: string } | null>
   getFileUrl(fileId: string, projectId: string, expiresIn?: number): Promise<string>
   /**
+   * The same link, and when it stops working: null for one that does not
+   * expire (a public file's address), else the moment its signature ends, as
+   * the code that signs it knows it (a signed CDN's clamp, the credentials an
+   * S3 link was signed with).
+   */
+  getFileLink(fileId: string, projectId: string, expiresIn?: number): Promise<{ url: string; expiresAt: Date | null }>
+  /**
    * A time-limited link an administrator can hand to a script to take this
    * file out of the project, public or private, INCLUDING while the project is
    * paused. Only the admin-only export route may call this.
@@ -816,6 +823,11 @@ export class LocalStorageService implements StorageService {
   }
 
   async getFileUrl(fileId: string, projectId: string, expiresIn?: number): Promise<string> {
+    return (await this.getFileLink(fileId, projectId, expiresIn)).url
+  }
+
+  /** A link to the file and when it stops working (null: never), from the code that signs it. */
+  async getFileLink(fileId: string, projectId: string, expiresIn?: number): Promise<{ url: string; expiresAt: Date | null }> {
     if (!projectId) {
       throw new Error('Project ID is required for tenant isolation')
     }
@@ -846,12 +858,13 @@ export class LocalStorageService implements StorageService {
     // tightened to private keeps isPublic=true on its files, and a token-less
     // URL for one of them is a link the download route refuses.
     if (policyAllowsPublic(file.bucket.accessPolicy) && file.isPublic) {
-      return `${baseUrl}/${fileId}/download`
+      return { url: `${baseUrl}/${fileId}/download`, expiresAt: null }
     }
 
-    // For private files, generate a signed URL
+    // For private files, generate a signed URL. The token starts with the
+    // moment it expires (`<expires ms>:<hmac>`).
     const token = await this.generateAccessToken(fileId, expiresIn)
-    return `${baseUrl}/${fileId}/download?token=${token}`
+    return { url: `${baseUrl}/${fileId}/download?token=${token}`, expiresAt: new Date(Number(token.split(':')[0])) }
   }
 
   /**

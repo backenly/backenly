@@ -7,7 +7,7 @@ import { prisma } from '@/lib/db'
 import { storageService } from '@/lib/services/storage'
 import { isStorageUnavailable } from '@/lib/storage/errors'
 import { storedFileName, withFileNames } from '@/lib/storage/file-names'
-import { effectiveLinkSeconds, linkLifetime } from '@/lib/storage/link-lifetime'
+import { linkLifetime } from '@/lib/storage/link-lifetime'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
 
 /** The most files one call signs. */
@@ -30,6 +30,7 @@ const NOT_STORED = new Set(['pending', 'uploading', 'aborted', 'failed', 'confli
  * the key check already refuses a service-role key sent from a browser.
  *
  * Answer: { data: [{ fileId, path, signedUrl, expiresAt } | { fileId?, path?, error }] },
+ * `expiresAt` null for a public file, whose address does not expire,
  * in the order asked, one entry for each id or name.
  */
 async function handlePOST(request: NextRequest, props: { params: Promise<{ projectId: string }> }) {
@@ -65,7 +66,6 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     }
     const lifetime = linkLifetime(body?.expiresIn, true)
     if ('error' in lifetime) return createErrorResponse(ErrorCodes.BAD_REQUEST, lifetime.error, 400)
-    const expiresAt = new Date(Date.now() + effectiveLinkSeconds(lifetime.seconds) * 1000).toISOString()
 
     const stored = (row: { metadata: unknown }) => !NOT_STORED.has(String((row.metadata as { status?: unknown } | null)?.status ?? ''))
 
@@ -103,12 +103,13 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       }
     }
 
-    const sign = async (file: { id: string; name: string }) => ({
-      fileId: file.id,
-      path: file.name,
-      signedUrl: await storageService.getFileUrl(file.id, context.projectId, lifetime.seconds),
-      expiresAt,
-    })
+    // Each link with its own end, from the code that signs it: null for a
+    // public file's address, which does not expire (one time for the whole
+    // batch gave public files an expiresAt).
+    const sign = async (file: { id: string; name: string }) => {
+      const link = await storageService.getFileLink(file.id, context.projectId, lifetime.seconds)
+      return { fileId: file.id, path: file.name, signedUrl: link.url, expiresAt: link.expiresAt ? link.expiresAt.toISOString() : null }
+    }
     const data = [
       ...(await Promise.all(fileIds.map(async (id) => (byId.has(id) ? sign(byId.get(id)!) : { fileId: id, error: 'File not found' })))),
       ...(await Promise.all(paths.map(async (p) => (byPath.has(p) ? sign(byPath.get(p)!) : { path: p, error: 'File not found' })))),
