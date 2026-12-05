@@ -203,12 +203,21 @@ export async function uploadFile(
             reject(new Error('Failed to parse response'))
           }
         } else {
+          // The upload route answers a refusal as { message, code } (a blocked
+          // type, a file over the bucket's limit, a full quota); only a
+          // tenant refusal answers { error }. Reading `error` alone turned
+          // every refusal into "Failed to upload file".
+          let reason: string | null = null
           try {
-            const error = JSON.parse(xhr.responseText)
-            reject(new Error(error.error || 'Failed to upload file'))
+            const body = JSON.parse(xhr.responseText)
+            reason =
+              typeof body?.message === 'string' && body.message ? body.message
+              : typeof body?.error === 'string' && body.error ? body.error
+              : null
           } catch {
-            reject(new Error('Failed to upload file'))
+            /* not JSON */
           }
+          reject(new Error(reason ?? 'Failed to upload file'))
         }
       })
 
