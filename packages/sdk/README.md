@@ -182,7 +182,7 @@ uploaded them.
 service-role key, may.
 
 ```ts
-// Under exactly this name, or a 409 FILE_EXISTS: never renamed, never replaced.
+// Under exactly this name, or a 409 (code CONFLICT, details.reason FILE_EXISTS): never renamed, never replaced.
 const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer())
 const checksumSha256 = btoa(String.fromCharCode(...new Uint8Array(digest)))
 const receipt = await backend.storage.upload(file, 'reservations/r1/receipt.jpg', { bucket: 'receipts', exact: true, checksumSha256 })

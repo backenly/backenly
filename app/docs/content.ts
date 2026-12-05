@@ -268,9 +268,9 @@ await backend.auth.signIn({ email, password })
     metaDescription:
       'Storage for your app: buckets for user uploads, private files with expiring links, public files with stable URLs, image resizing, and file-type rules.',
     why:
-      'A database is built for rows of text and numbers, not for a 4 MB photo or a 200-page PDF. Putting files in tables makes every query slower and every backup larger. Storage gives files their own home, organised in buckets, and your database keeps only each file’s path. Private files are read through links that expire, so a file meant for one person does not end up public.',
+      'A database is built for rows of text and numbers, not for a 4 MB photo or a 200-page PDF. Putting files in tables makes every query slower and every backup larger. Storage gives files their own home, organised in buckets, and your database keeps only each file’s id. Private files are read through links that expire, so a file meant for one person does not end up public.',
     examples: [
-      'A user uploads a profile photo. The app stores it in an avatars bucket and saves its path on the user’s profile row.',
+      'A user uploads a profile photo. The app stores it in an avatars bucket and saves its id on the user’s profile row.',
       'A shop shows product photos to every visitor from a public bucket.',
       'An invoicing app keeps PDFs private and gives each customer a download link that expires.',
       'A marketplace converts uploaded photos to WebP at a fixed width so pages load faster.',
@@ -278,7 +278,7 @@ await backend.auth.signIn({ email, password })
     how: [
       {
         title: 'Your agent creates a bucket',
-        body: 'A bucket is a folder with its own rules. It is private unless you make it public, and it can limit which file types it accepts.',
+        body: 'A bucket is a folder with its own rules. It is private unless you make it public, it can limit which file types it accepts, and only your server uploads into it unless you ask for your app’s users to.',
       },
       {
         title: 'Your app uploads the file',
@@ -294,13 +294,13 @@ await backend.auth.signIn({ email, password })
       },
     ],
     prompts: [
-      'Create a private avatars bucket that only accepts images, and store each user’s photo path on their profile.',
+      'Create a private avatars bucket that only accepts images, and store each user’s photo id on their profile.',
       'Create a public bucket for the product photos in the shop’s catalogue.',
     ],
     code: {
       label: 'From your app',
       language: 'js',
-      code: `const { path, url } = await backend.storage.upload(file, \`avatars/\${userId}.jpg\`, {
+      code: `const { id, name, url } = await backend.storage.upload(file, \`avatars/\${userId}.jpg\`, {
   bucket: 'avatars',
   format: 'webp',
   width: 512,
@@ -308,9 +308,11 @@ await backend.auth.signIn({ email, password })
     },
     notes: [
       'Uploads come from your app. Your agent manages buckets and links, but does not upload files itself.',
+      'A bucket your agent creates takes uploads only from your server, with a service-role key. For uploads from the browser, as above, ask your agent for a bucket that signed-in users upload to (uploads `signed_in`), or change it in the console under Storage, then the bucket, then Upload access. Anyone else is refused with `UPLOADS_SERVER_ONLY`.',
+      'An upload that names no bucket, as the SDK’s `upload(file)` does unless told, goes to a bucket named `default`, which the first such upload creates: private, taking uploads from any signed-in user of your app, and files up to 10 MB of jpg, png, gif, webp, pdf, txt and csv.',
       'Deleting a file or a bucket from your agent waits for a person to approve it in the console.',
-      'An upload with `exact: true` is stored under exactly its path or refused with `FILE_EXISTS`: never renamed, never replaced. It can carry the file’s SHA-256, and different bytes are refused.',
-      'A private file’s link lasts an hour unless the app asks for another time, from 10 seconds to 7 days. Your server can sign up to 100 files at once at `/storage/sign`, for example a submission’s photos for 60 seconds.',
+      'An upload with `exact: true` is stored under exactly its path or refused with 409, code `CONFLICT` and reason `FILE_EXISTS`: never renamed, never replaced. It can carry the file’s SHA-256, and different bytes are refused.',
+      'A private file’s link lasts an hour unless the app asks for another time: from 10 seconds to 7 days where files are kept on the server’s own disk, and up to 24 hours on S3 storage, Backenly Cloud included. On Backenly Cloud a link for a project kept in another region is signed by S3 and can end sooner, when the server credentials that signed it expire. The answer’s `expiresAt` says when each link ends. Your server can sign up to 100 files at once at `/storage/sign`, for example a submission’s photos for 60 seconds.',
       'How much you can store depends on your plan. See [Pricing](/pricing).',
     ],
   },

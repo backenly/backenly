@@ -3,15 +3,28 @@ export const dynamic = 'force-dynamic'
 import { NextRequest } from 'next/server'
 import { v1ApiMiddleware, requirePermission, requireCapability } from '@/lib/api/v1/middleware'
 import { createErrorResponse, createSuccessResponse, ErrorCodes } from '@/lib/api/v1/errors'
-import { listFilesSchema, paginationSchema } from '@/lib/api/v1/schemas'
-import { validateQueryParams } from '@/lib/validation/schemas'
 import { storageService } from '@/lib/services/storage'
 import { prisma } from '@/lib/db'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
+import { readableFilesWhere } from '@/lib/storage/file-listing'
+
+/** The most files one page lists; a larger `limit` is read as this. */
+const MAX_LIMIT = 1000
+const DEFAULT_LIMIT = 100
+
+/** A whole number written as one (no sign, no decimals), or null. */
+function wholeNumber(raw: string | null): number | null {
+  return raw !== null && /^\d{1,9}$/.test(raw.trim()) ? Number(raw.trim()) : null
+}
 
 /**
- * GET /v1/{projectId}/storage/files
- * List files in storage bucket
+ * GET /v1/{projectId}/storage/files?bucket=&prefix=&limit=&offset=
+ *
+ * The stored files of one bucket that the caller may read, newest first.
+ * `prefix`: the start of the name, exactly (case and all), such as a folder
+ * `photos/`. `limit`: 1 to 1000 (100 when absent; more is read as 1000).
+ * `offset`: 0 or more. `meta.total` is how many files match, across pages.
+ * Uploads that were never finished are not listed (lib/storage/file-listing.ts).
  */
 async function handleGET(request: NextRequest, props: { params: Promise<{ projectId: string }> }) {
   const params = await props.params;
@@ -36,8 +49,17 @@ async function handleGET(request: NextRequest, props: { params: Promise<{ projec
     const searchParams = request.nextUrl.searchParams
     const bucket = searchParams.get('bucket')
     const prefix = searchParams.get('prefix') || undefined
-    const limit = parseInt(searchParams.get('limit') || '100', 10)
-    const offset = parseInt(searchParams.get('offset') || '0', 10)
+    // Whole numbers only: `offset=-1` answered 500 and `limit=0` or `limit=abc`
+    // silently listed 100.
+    const askedLimit = searchParams.has('limit') ? wholeNumber(searchParams.get('limit')) : DEFAULT_LIMIT
+    if (askedLimit === null || askedLimit < 1) {
+      return createErrorResponse(ErrorCodes.VALIDATION_ERROR, `limit must be a whole number from 1 to ${MAX_LIMIT}.`, 400)
+    }
+    const limit = Math.min(askedLimit, MAX_LIMIT)
+    const offset = searchParams.has('offset') ? wholeNumber(searchParams.get('offset')) : 0
+    if (offset === null) {
+      return createErrorResponse(ErrorCodes.VALIDATION_ERROR, 'offset must be a whole number, 0 or more.', 400)
+    }
 
     if (!bucket) {
       return createErrorResponse(
@@ -63,28 +85,30 @@ async function handleGET(request: NextRequest, props: { params: Promise<{ projec
       )
     }
 
-    // List files
-    const files = await storageService.listFiles(
-      bucketRecord.id,
-      context.projectId,
-      {
-        limit,
-        offset,
-        search: prefix,
-      }
-    )
-
     // Per-row policy, with the one decision function every serving path is
     // supposed to call. This listing used to return EVERY file in a private or
     // owner_only bucket to any read key — carrying a working signed URL per
     // row — so "private" governed the download route while the list route
-    // handed out both the names and the links.
+    // handed out both the names and the links. The rule is applied in the
+    // query (readableFilesWhere, the listing form of mayRead), so a page is
+    // full and the total counts what this caller may see.
     const { mayRead } = await import('@/lib/storage/access-policy')
     const reader = context.endUserId
       ? { kind: 'endUser' as const, userId: context.endUserId }
       : context.apiKey.serviceRole || context.apiKey.role === 'admin'
         ? { kind: 'operator' as const, userId: context.apiKey.userId }
         : { kind: 'anonymous' as const }
+    const readable = readableFilesWhere(bucketRecord.accessPolicy, reader)
+    if (!readable) {
+      return createSuccessResponse([], { limit, page: Math.floor(offset / limit), total: 0, hasMore: false })
+    }
+
+    const filter = { prefix, readable }
+    const [files, total] = await Promise.all([
+      storageService.listFiles(bucketRecord.id, context.projectId, { limit, offset, ...filter }),
+      storageService.countFiles(bucketRecord.id, context.projectId, filter),
+    ])
+
     const visible = files.filter((file) =>
       mayRead(
         { bucketPolicy: bucketRecord.accessPolicy, fileIsPublic: file.isPublic, uploadedBy: file.uploadedBy },
@@ -114,8 +138,8 @@ async function handleGET(request: NextRequest, props: { params: Promise<{ projec
       {
         limit,
         page: Math.floor(offset / limit),
-        total: files.length,
-        hasMore: files.length === limit,
+        total,
+        hasMore: offset + files.length < total,
       }
     )
   } catch (error: any) {

@@ -66,21 +66,27 @@ export function quotaOf(used: number, limit: number | null): Quota {
 }
 
 /**
- * The bar's quota fact: "312.4 MB of 1 GB" and a 4px meter. In white with
+ * The bar's quota fact: "312.4 MB of 1 GB across all your projects", a 4px
+ * meter, and this project's own share beside it. The plan's storage is pooled
+ * across the account's projects and uploads are checked against the pool
+ * (lib/services/storageQuota.ts), so the meter is the pool's: it used to set
+ * this project's bytes against the account's limit, which looked roomy while
+ * uploads were refused (production audit, 2026-12-05, C6). In white with
  * "Nearly full" from 80%, and with "Full. Uploads are blocked." from 95%, the
  * meter brightening with it (the words carry the meaning, not a hue), and on
  * Free the way to more room. A deployment with no cap says so instead of
  * drawing a meter that can never move.
  */
-export function QuotaFact({ quota, upgradeHref }: { quota: Quota; upgradeHref?: string | null }) {
+export function QuotaFact({ quota, projectUsed = null, upgradeHref }: { quota: Quota; projectUsed?: number | null; upgradeHref?: string | null }) {
   const { used, limit, unlimited, percent, warning, full } = quota
   if (limit === null) return <span>{formatBytes(used)} used</span>
-  if (unlimited) return <span>{formatBytes(used)} used, no limit</span>
+  if (unlimited) return <span>{formatBytes(projectUsed ?? used)} used, no limit</span>
   const fill = full ? 'bg-zinc-50' : warning ? 'bg-zinc-200' : 'bg-zinc-400'
   return (
     <span className="inline-flex items-center gap-[8px]">
       <span>
         {formatBytes(used)} of {formatBytes(limit)}
+        {projectUsed !== null && <span className="hidden sm:inline"> across all your projects</span>}
       </span>
       {used > 0 && (
         <span
@@ -95,6 +101,7 @@ export function QuotaFact({ quota, upgradeHref }: { quota: Quota; upgradeHref?: 
           <span className={`absolute inset-y-0 left-0 rounded-full ${fill}`} style={{ width: `${Math.max(Math.min(percent, 100), 3)}%` }} />
         </span>
       )}
+      {projectUsed !== null && <span className="hidden text-faint sm:inline">{formatBytes(projectUsed)} in this project</span>}
       {warning && (
         <span className="font-medium">
           <span className="sm:hidden">{full ? 'Full' : 'Nearly full'}</span>

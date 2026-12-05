@@ -8,7 +8,7 @@ import { prisma } from '@/lib/db'
 import { isStorageUnavailable } from '@/lib/storage/errors'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
 import { withFileName } from '@/lib/storage/file-names'
-import { effectiveLinkSeconds, linkLifetime } from '@/lib/storage/link-lifetime'
+import { linkLifetime } from '@/lib/storage/link-lifetime'
 
 /**
  * GET /v1/{projectId}/storage/files/{fileId}[?expiresIn=seconds]
@@ -81,15 +81,17 @@ async function handleGET(
     const lifetime = linkLifetime(request.nextUrl.searchParams.get('expiresIn'), mayExtend)
     if ('error' in lifetime) return createErrorResponse(ErrorCodes.BAD_REQUEST, lifetime.error, 400)
 
-    // Get file URL
-    const url = await storageService.getFileUrl(params.fileId, context.projectId, lifetime.seconds)
+    // The link, and when it stops working, from the code that signs it: a
+    // link that does not expire says so by having no expiresAt. Reading
+    // `row.isPublic` alone gave a file still flagged public in a bucket made
+    // private since no expiresAt, though its link expires.
+    const link = await storageService.getFileLink(params.fileId, context.projectId, lifetime.seconds)
 
     return createSuccessResponse({
       id: params.fileId,
       path: row.path,
-      url,
-      // When a private file's link stops working; a public file's does not.
-      ...(row.isPublic ? {} : { expiresAt: new Date(Date.now() + effectiveLinkSeconds(lifetime.seconds) * 1000).toISOString() }),
+      url: link.url,
+      ...(link.expiresAt ? { expiresAt: link.expiresAt.toISOString() } : {}),
       size: Number(row.size),
       contentType: row.mimeType,
       // A regional project's name is kept in its region (lib/storage/file-names.ts).

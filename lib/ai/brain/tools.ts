@@ -91,6 +91,7 @@ export type ToolName =
   | 'set_bucket_public'
   | 'set_bucket_policy'
   | 'set_bucket_uploads'
+  | 'set_bucket_file_rules'
   | 'add_rls'
   | 'set_rls'
   | 'create_trigger'
@@ -632,6 +633,8 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
           'column, such as listed:admins.user_id; the table and column must exist. ' +
           'server_only: only your server, with a service-role key. Default server_only.',
       },
+      allowedTypes: { type: 'array', items: { type: 'string' }, description: 'MIME types it takes; image/* for a family, [] for any. Default: jpg, png, gif, webp, pdf, txt, csv.' },
+      maxFileSizeMb: { type: 'number', description: 'Largest file in MB, up to 2048. Default 10.' },
     },
     ['bucketName']),
   fn('add_rls',
@@ -1424,6 +1427,15 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
       uploads: { type: 'string', description: 'signed_in, listed:<table>.<column> (such as listed:admins.user_id) or server_only.' },
     },
     ['bucketName', 'uploads']),
+  fn('set_bucket_file_rules',
+    'Set which files a bucket takes, from the next upload: allowedTypes (MIME types; image/* for a family, [] for any) ' +
+    'and maxFileSizeMb (up to 2048). Executables stay refused.',
+    {
+      bucketName: { type: 'string' },
+      allowedTypes: { type: 'array', items: { type: 'string' } },
+      maxFileSizeMb: { type: 'number' },
+    },
+    ['bucketName']),
   fn('delete_bucket',
     'DESTRUCTIVE. Delete a storage bucket AND every file inside it. Requires explicit user confirmation in the same turn.',
     { bucketName: { type: 'string' } },
@@ -1808,11 +1820,25 @@ export const TOOL_TO_ACTION: Record<string, (args: any) => AIAction> = {
   // dispatchTool() that handles the "no credentials yet → ask the user" flow.
   create_bucket: (a) => ({
     action: 'CREATE_BUCKET',
-    params: { bucketName: a.bucketName, isPublic: !!a.isPublic, ...(a.uploads !== undefined ? { uploads: a.uploads } : {}) },
+    params: {
+      bucketName: a.bucketName,
+      isPublic: !!a.isPublic,
+      ...(a.uploads !== undefined ? { uploads: a.uploads } : {}),
+      ...(a.allowedTypes !== undefined ? { allowedTypes: a.allowedTypes } : {}),
+      ...(a.maxFileSizeMb !== undefined ? { maxFileSizeMb: a.maxFileSizeMb } : {}),
+    },
   }),
   set_bucket_public: (a) => ({ action: 'SET_BUCKET_PUBLIC', params: { bucketName: a.bucketName, isPublic: !!a.isPublic } }),
   set_bucket_policy: (a) => ({ action: 'SET_BUCKET_POLICY', params: { bucketName: a.bucketName, policy: a.policy } }),
   set_bucket_uploads: (a) => ({ action: 'SET_BUCKET_UPLOADS', params: { bucketName: a.bucketName, uploads: a.uploads } }),
+  set_bucket_file_rules: (a) => ({
+    action: 'SET_BUCKET_FILE_RULES',
+    params: {
+      bucketName: a.bucketName,
+      ...(a.allowedTypes !== undefined ? { allowedTypes: a.allowedTypes } : {}),
+      ...(a.maxFileSizeMb !== undefined ? { maxFileSizeMb: a.maxFileSizeMb } : {}),
+    },
+  }),
   // ── set_rls: the four commands arrive as top-level arguments ───────────────
   //
   // Flat `select`/`insert`/`update`/`delete` rather than a nested `commands`
@@ -4646,6 +4672,7 @@ export function humanTitle(name: string, args: Record<string, unknown>): string 
     case 'set_bucket_public': return `Making ${args.bucketName ?? 'bucket'} ${args.isPublic ? 'public' : 'private'}`
     case 'set_bucket_policy': return `Setting ${args.bucketName ?? 'bucket'} access policy to ${args.policy ?? '…'}`
     case 'set_bucket_uploads': return `Setting who may upload into ${args.bucketName ?? 'bucket'} to ${args.uploads ?? '…'}`
+    case 'set_bucket_file_rules': return `Setting which files ${args.bucketName ?? 'bucket'} takes`
     case 'delete_bucket': return `Deleting bucket ${args.bucketName ?? ''}`.trim()
     case 'delete_file': return `Deleting file ${args.path ?? ''}`.trim()
     case 'connect_frontend': return `Connecting frontend ${args.url ?? ''}`.trim()
