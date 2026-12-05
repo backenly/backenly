@@ -58,7 +58,7 @@ function atQuotaBehaviour(axis: OverageAxis): string {
     case 'mau':
       return 'New end users cannot sign up until the 1st; existing users keep working.'
     case 'db_bytes':
-      return `Schema changes and bulk writes that grow the database are paused. If usage is still over in ${GRACE_DAYS} days, the data API becomes read-only (reads and deletes keep working) until it is back under.`
+      return `Schema changes and bulk writes that grow the database are paused. If usage is still over in ${GRACE_DAYS} days, the data API becomes read-only (reads and deletes keep working) until the limit is raised. Deleting rows usually does not lower the measured size, because PostgreSQL keeps that space for the table to reuse.`
     case 'file_bytes':
       return 'New uploads are refused; existing files stay available.'
     case 'fn_runs':
