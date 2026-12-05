@@ -88,22 +88,37 @@ function fromException(e: unknown): CompatError {
 // ── query builder ──────────────────────────────────────────────────────────────
 
 /**
- * Serialise a value into a PostgREST filter operand.
+ * A single-value operator's operand (eq, neq, gt, like, fts…), as written.
  *
- * PostgREST reserves `,` `.` `(` `)` and `"` inside filter values, and the escape
- * is a double-quoted string with backslash-escaped quotes. Getting this wrong is
- * how a value containing a comma silently becomes two filters.
+ * PostgREST takes everything after the operator as the value, quote marks
+ * included (v14.15 QueryParams.hs: a filter is parsed with pSingleVal, which is
+ * `many anyChar`), and the query string is percent-encoded when it is built,
+ * so nothing here needs escaping. postgrest-js sends these values as written
+ * too. Quoting them made `.eq('email', 'ana@example.com')` compare against the
+ * address in quote marks and match nothing.
  */
 function operand(value: unknown): string {
+  return value === null ? 'null' : String(value)
+}
+
+/**
+ * One element of a list operand, `in.(…)` and the like(any)/(all) family.
+ *
+ * Inside a list PostgREST ends a bare element at `,` or `)`, and reads a
+ * double-quoted one with backslash escapes (pListElement, pQuotedValue), so an
+ * element with a comma, a bracket, a quote, a dot or a space is quoted. That
+ * keeps a value with a comma one element instead of two.
+ */
+function listElement(value: unknown): string {
   if (value === null) return 'null'
   if (typeof value === 'boolean' || typeof value === 'number') return String(value)
   const s = String(value)
   return /[,.()"\s]/.test(s) ? `"${s.replace(/(["\\])/g, '\\$1')}"` : s
 }
 
-/** `{a: 1}` / `[1,2]` → the PostgREST array or JSON literal an operator expects. */
+/** `[1, 'a,b']` → the list a list operator expects: `(1,"a,b")`. */
 function listOperand(values: unknown[]): string {
-  return `(${values.map((v) => operand(v)).join(',')})`
+  return `(${values.map((v) => listElement(v)).join(',')})`
 }
 
 /** PostgREST array literal for the array operators: cs / cd / ov. */
@@ -252,12 +267,15 @@ export class CompatQueryBuilder<T = any> implements PromiseLike<CompatResult<T[]
     return this.push(column, `${op}${opts?.config ? `(${opts.config})` : ''}.${operand(query)}`)
   }
 
-  /** Raw escape hatch — `filter('col', 'gte', 5)`, same as supabase-js. */
+  /**
+   * Raw escape hatch — `filter('col', 'gte', 5)`, same as supabase-js: the
+   * operand goes as written, so `filter('id', 'in', '(1,2)')` is a list.
+   */
   filter(column: string, operator: string, value: unknown): this {
     return this.push(column, `${operator}.${operand(value)}`)
   }
 
-  /** Negation — `.not('status', 'eq', 'draft')`. */
+  /** Negation — `.not('status', 'eq', 'draft')`, `.not('id', 'in', '(1,2)')`; the operand as written. */
   not(column: string, operator: string, value: unknown): this {
     return this.push(column, `not.${operator}.${operand(value)}`)
   }
