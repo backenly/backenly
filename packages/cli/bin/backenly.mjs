@@ -202,7 +202,12 @@ async function cmdLink(flags) {
   }
 
   console.log(green('✔') + ` Linked to ${bold(overview.project.name)} (${projectId})`)
-  console.log(`  ${overview.schema.tableCount} tables · ${overview.counts.endpoints} endpoints · ${overview.counts.functions} functions`)
+  console.log(`  ${overview.schema.tableCount} tables · ${restTables(overview)} on the REST API · ${overview.counts.functions} functions`)
+}
+
+/** Tables on the REST API: `restTables` from servers that send it, `endpoints` (the same count) from older ones. */
+function restTables(o) {
+  return o.counts.restTables ?? o.counts.endpoints
 }
 
 async function cmdStatus(flags) {
@@ -213,8 +218,8 @@ async function cmdStatus(flags) {
   console.log(`  status       ${o.project.status ?? 'active'}${o.project.deployed ? ' · deployed' : ''}`)
   console.log(`  api base     ${o.apiBase}`)
   console.log(`  tables       ${o.schema.tableCount}`)
-  console.log(`  endpoints    ${o.counts.endpoints}`)
-  console.log(`  functions    ${o.counts.functions}`)
+  console.log(`  REST API     ${restTables(o)} ${restTables(o) === 1 ? 'table' : 'tables'}`)
+  console.log(`  functions    ${o.counts.functions}${typeof o.counts.httpFunctions === 'number' ? ` (${o.counts.httpFunctions} answer HTTP)` : ''}`)
   console.log(dim(`  schema read  ${o.schema.generatedAt}`))
 }
 

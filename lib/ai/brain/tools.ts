@@ -17,6 +17,7 @@ import type { AIAction } from '../minimal-executor'
 import { conversationFor } from './model'
 import type { ConversationTurn } from './memory'
 import { collectProof, formatProof } from '../proof-system'
+import { restTablesInWords } from '@/lib/api/api-surface'
 import { AiError, generate } from '../llm'
 import { kickReconciler, shouldKickFor } from '@/lib/autonomy/event-trigger'
 import { WEBHOOK_EVENT_TYPES } from '@/lib/webhooks/events'
@@ -2994,7 +2995,7 @@ export async function dispatchTool(
       return finalize({
         ok: true,
         summary: clip(
-          `🚀 **Your APIs (${apis.length}):**\n\n${lines}\n\nEvery table is served at \`/api/v2/${ctx.projectId}/<table>\`, ` +
+          `🚀 **${restTablesInWords(apis.length)}:**\n\n${lines}\n\nEvery table is served at \`/api/v2/${ctx.projectId}/<table>\`, ` +
           `in PostgREST's grammar. \`/api/v1/${ctx.projectId}/db/<table>\` is deprecated, kept for existing apps.`,
         ),
         data: { apis },

@@ -6,7 +6,7 @@ The terminal door into your [Backenly](https://backenly.com) backend — built f
 # Link this repo to your project (key: dashboard → Connect → Agents → Generate key)
 npx @backenly/cli link --project <PROJECT_ID> --key <SCOPED_KEY>
 
-npx @backenly/cli status           # tables, endpoints, functions at a glance
+npx @backenly/cli status           # tables, the REST API and functions at a glance
 npx @backenly/cli schema           # every table, column, type, FK relationship
 npx @backenly/cli types --client   # generate backenly.types.ts + typed client
 npx @backenly/cli types --out src/backenly.types.ts   # the types where your app imports them; --out - prints them
