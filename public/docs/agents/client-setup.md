@@ -79,7 +79,7 @@ The base is `https://backenly.com/api/v1/{projectId}`.
 Two headers, and they are not interchangeable:
 
 - `x-api-key: <project key>` identifies the **project**. Required on every request. Do not send the project key as `Authorization: Bearer`: the data API reads that header as an end-user JWT, and a project key is not one, so the request fails with 401.
-- `X-User-Token: <end-user JWT>` identifies the **end-user**; it is what row-level security reads. Without it the request is anonymous and RLS-protected rows come back empty rather than erroring.
+- `X-User-Token: <end-user JWT>` identifies the **end-user**; it is what row-level security reads. Without it the request is anonymous and RLS-protected rows come back empty rather than erroring. A token that has expired answers 401 `USER_TOKEN_EXPIRED`, and one that is not a session of this project 401 `INVALID_USER_TOKEN`: refresh it or sign the user in again, or send no token to read signed out.
 
 The project key is not the MCP key this page set up. Create the app's own with `connect { action: "create_api_key", description: "web app" }`: publishable (`proj_live_…`), safe in a browser and bound by row-level security. A server-only service-role key (`svc_live_…`) is created by a person in Settings → API keys → New key → Admin; an agent asking for one is refused with `SERVICE_KEY_REQUIRES_HUMAN`. The runtime refuses an MCP key from anywhere (`MCP_KEY_IN_APP`) and a service-role key from a browser (`SERVICE_ROLE_IN_BROWSER`). Without an end-user's `X-User-Token` a publishable key only reads, so an app with no sign-in writes through a Backenly function or its own server.
 

@@ -3104,3 +3104,10 @@ tests/integration/rpc-switch-follows-sql-function-support.spec.ts
 # rules are built on the branch only; the merge brings tables, rules and the
 # invitations' unique indexes to production. Needs a real Postgres.
 tests/integration/enable-teams-on-a-branch.spec.ts
+# An end-user token that is sent but is not a session of the project (expired,
+# badly signed, another project's, signed out) answers 401 with a
+# WWW-Authenticate challenge on /db, /api/v2, /database/* and the Next v1
+# routes; no token, an empty one, "null", "undefined" and the key as a Bearer
+# value are still a signed-out visitor; a function call leaves a token
+# Backenly cannot read to the function. Needs a real Postgres.
+tests/integration/user-token-refusals.spec.ts

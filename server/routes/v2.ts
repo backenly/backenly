@@ -58,6 +58,7 @@ import {
 import { authRefusalStatus, getProjectIdFromAuth, refuseIfKeyLacksMethodPermission } from './dynamic'
 import { ENVIRONMENT_HEADER, environmentHeaderValue } from '@/lib/branches/key-scope'
 import { dataAnswerType } from '@/lib/security/data-answers'
+import { invalidTokenChallenge, isUserTokenRefusal } from '@/lib/security/user-token-rejection'
 import { enforceKeyRateLimit, enforceRateLimitByKeyId } from '../lib/auth'
 import { clientIpFromNodeRequest } from '@/lib/security/client-ip'
 import { asyncRoute } from '../lib/async-route'
@@ -131,6 +132,10 @@ router.all('/:projectId/*', asyncRoute(async (req: Request, res: Response) => {
     // wrong and send them to re-issue it, which is the opposite of the fix: the
     // key is fine, the place it is being used from is not.
     const status = auth.success ? 401 : authRefusalStatus(auth.code)
+    // A refused end-user token carries RFC 6750's challenge, as PostgREST's 401 does.
+    if (!auth.success && isUserTokenRefusal(auth.code)) {
+      res.setHeader('WWW-Authenticate', invalidTokenChallenge(auth.error ?? 'The end-user token is not valid.'))
+    }
     return res.status(status).json({
       code: auth.success ? 'PROJECT_MISMATCH' : (auth.code ?? 'UNAUTHORIZED'),
       message: auth.success ? 'This key does not belong to that project.' : (auth.error ?? 'Unauthorized'),

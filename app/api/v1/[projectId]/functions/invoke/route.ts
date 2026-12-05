@@ -14,7 +14,8 @@ import { markAsWritten, recordedV1 } from '@/lib/traffic/recorded-v1'
 async function handlePOST(request: NextRequest, props: { params: Promise<{ projectId: string }> }) {
   const params = await props.params;
   try {
-    const middleware = await v1ApiMiddleware(request, params)
+    // A function may check a token of its own making (lib/security/user-token-rejection.ts).
+    const middleware = await v1ApiMiddleware(request, params, { functionCall: true })
     if (middleware.response) {
       return middleware.response
     }

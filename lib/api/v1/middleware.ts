@@ -28,6 +28,7 @@ import { MCP_KEY_HINT, MCP_KEY_IN_APP, isMcpCredential, mcpKeyRefusalMessage } f
 import { ADMIN_KEY_IN_BROWSER, adminKeyInBrowser, isRlsBoundAdminKey } from '@/lib/security/admin-key-placement'
 import { clientWindowOf, describeClientWindow, isSharedKey } from '@/lib/security/shared-key-rate'
 import { endUserBearerToken } from '@/lib/security/end-user-bearer'
+import { invalidTokenChallenge, presentedUserToken, USER_TOKEN_EXPIRED, userTokenRejection } from '@/lib/security/user-token-rejection'
 import { checkEndUserSession, sessionRefusalMessage, type SessionClaims } from '@/lib/auth/end-user-sessions'
 import { endUserSqlClaims, type EndUserSqlClaims } from '@/lib/services/rls-session'
 import { isCustomerManagedForRequest } from '@/lib/security/security-mode'
@@ -99,8 +100,12 @@ export interface V1ApiContext {
 export async function v1ApiMiddleware(
   request: NextRequest,
   params: { projectId: string },
-  /** `countRequest: false` for a presence write, which the presence route counts per user (lib/security/shared-key-rate.ts). */
-  { countRequest = true }: { countRequest?: boolean } = {},
+  /**
+   * `countRequest: false` for a presence write, which the presence route counts per user (lib/security/shared-key-rate.ts).
+   * `functionCall: true` for a route that calls a function: a function may check a token of its own
+   * making, so there only this project's own expired token is refused (lib/security/user-token-rejection.ts).
+   */
+  { countRequest = true, functionCall = false }: { countRequest?: boolean; functionCall?: boolean } = {},
 ): Promise<{ context: V1ApiContext; response?: NextResponse }> {
   // 0. Generate correlation ID for request tracing
   const correlationId = request.headers.get('x-correlation-id') || crypto.randomUUID()
@@ -499,8 +504,9 @@ export async function v1ApiMiddleware(
   let endUserClaims: EndUserSqlClaims | null = null
   let checkedSession: SessionClaims | null = null
   if (!apiKeyRecord.serviceRole) {
+    // An empty X-User-Token, or "null" or "undefined", is no token at all.
     const userTokenHeader =
-      request.headers.get('x-user-token') ?? endUserBearerToken(request.headers.get('authorization'))
+      presentedUserToken(request.headers.get('x-user-token')) ?? endUserBearerToken(request.headers.get('authorization'))
     if (userTokenHeader) {
       const rawToken = userTokenHeader.startsWith('Bearer ')
         ? userTokenHeader.substring(7)
@@ -508,11 +514,25 @@ export async function v1ApiMiddleware(
       // Verify with the project's own jwtSecret — end-user tokens are signed
       // with project.jwtSecret (not the platform JWT_SECRET) to prevent cross-project replay.
       let payload: any = null
+      let verifyError: unknown = null
       if (project.jwtSecret) {
         try {
           payload = jwt.verify(rawToken, resolveJwtSecret(project.jwtSecret), { algorithms: ['HS256'] }) as any
-        } catch {
-          // Token invalid or signed with wrong key — payload stays null
+        } catch (err) {
+          verifyError = err
+        }
+      }
+      // A token that is not a session of this project (expired, badly signed,
+      // another project's, a realtime ticket) is refused with 401, as the
+      // runtime refuses it (lib/security/user-token-rejection.ts). It used to be
+      // read as a signed-out visitor, so an app with an expired token showed
+      // empty data and got no signal to refresh (production audit 2026-12-05, D8).
+      if (!(payload?.projectId === projectId && payload.userId && payload.typ === undefined)) {
+        const rejection = userTokenRejection(verifyError)
+        if (!functionCall || rejection.code === USER_TOKEN_EXPIRED) {
+          const response = createErrorResponse(rejection.code, rejection.error, 401, { hint: rejection.hint })
+          response.headers.set('WWW-Authenticate', invalidTokenChallenge(rejection.error))
+          return { context: {} as V1ApiContext, response }
         }
       }
       // Accept only project-scoped sessions issued for THIS project: never a
