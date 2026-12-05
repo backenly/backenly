@@ -2859,3 +2859,6 @@ tests/integration/legacy-data-routes-customer-managed.spec.ts
 # Backenly's own tables and customer-managed projects alone. Needs a real
 # Postgres for the catalog and the premise role.
 __tests__/database/template-rules-force-row-security.test.ts
+# Opening a magic link uses nothing up; its page's button signs in and sends the person
+# to an allowed redirectTo or the App URL. Needs a real Postgres.
+tests/integration/magic-link-asks-before-signing-in.spec.ts
