@@ -63,9 +63,11 @@ import {
   regionRawClient,
   regionSetting,
   databaseClient,
+  partitionReachable,
   workspaceRawClient,
   type ProjectDatabase,
 } from '@/lib/data-plane/regional'
+import { ensureSessionHelpers, ensureSessionHelpersOrWarn } from '@/lib/auth/end-user-sessions'
 import {
   ensurePoolerLogins,
   isPoolerDatabaseMissing,
@@ -1287,6 +1289,45 @@ export async function reconcileDirectConnectionLimits(): Promise<{ projects: num
   return { projects: byProject.size, changed }
 }
 
+/**
+ * The hourly pass beside it (instrumentation.ts, on the home region's
+ * scheduler): every project with a login has the SQL helpers its own
+ * migrations and functions call (lib/auth/end-user-sessions.ts). A login is how
+ * a developer runs their own SQL, and the helpers used to arrive only with the
+ * project's first sign-in, so this installs them in a project that had its
+ * login before they were installed earlier, and in a schema that lost them (a
+ * restore from before them). Projects in a region this process cannot reach
+ * are left to the next pass, and said once per pass, not per project. One
+ * project at a time; one that fails is counted and named in one line, and the
+ * next pass tries again. Says how many it installed, and only when it did.
+ */
+export async function ensureSessionHelpersForLogins(): Promise<{ projects: number; installed: number; failed: number }> {
+  const rows = await prisma.databaseCredential.findMany({ select: { projectId: true } }).catch(() => [])
+  const projects = [...new Set(rows.map((r) => r.projectId))].map((id) => ({ id }))
+  if (projects.length === 0) return { projects: 0, installed: 0, failed: 0 }
+  const { reachable, unreachable } = await partitionReachable(projects)
+  if (unreachable.length > 0) {
+    console.warn(
+      `[DirectAccess] SQL helpers pass: ${unreachable.length} project(s) with a login are in a region this process cannot reach; left for the next pass`,
+    )
+  }
+  let installed = 0
+  const failed: string[] = []
+  for (const { id } of reachable) {
+    try {
+      const db = await workspaceRawClient(id)
+      if (await ensureSessionHelpers(db, await resolveWorkspaceSchema(id))) installed += 1
+    } catch (err) {
+      failed.push(`${id} (${err instanceof Error ? err.name : 'Error'})`)
+    }
+  }
+  if (installed > 0) console.log(`[DirectAccess] installed the SQL helpers in ${installed} project(s) with a login`)
+  if (failed.length > 0) {
+    console.warn(`[DirectAccess] SQL helpers pass: not installed in ${failed.length} project(s): ${failed.slice(0, 10).join(', ')}`)
+  }
+  return { projects: reachable.length, installed, failed: failed.length }
+}
+
 // ── Grants sync — the hook called after DDL, for every project ───────────────
 //
 // For EVERY project, with or without direct-access credentials, because the
@@ -1321,6 +1362,14 @@ export async function syncDirectAccessGrants(projectId: string): Promise<void> {
   const rw = rows.find(r => r.mode === 'READ_WRITE')?.roleName ?? null
   const owner = rw ? names.owner : null
   const schema = await resolveWorkspaceSchema(projectId)
+
+  // The SQL helpers a developer's own migrations and functions call
+  // (backenly_jwt_claim and the session helpers). They used to arrive with the
+  // project's first sign-in, and migrations run before anyone signs in, so a
+  // login met a schema without them and its first policy failed with 42883.
+  // Issuing a login and allowing schema changes both sync here, and so does
+  // every DDL after; never at the cost of the sync (lib/auth/end-user-sessions.ts).
+  await ensureSessionHelpersOrWarn(db, schema, `grants sync for project ${projectId}`)
 
   await db.$queryRaw`SELECT public.backenly_direct_sync_schema(${schema}, ${ro}, ${rw}, ${owner})`
 

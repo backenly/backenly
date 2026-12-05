@@ -24,6 +24,31 @@
  * (createVisibleEventQueue): a check that answers late never lets a later change
  * overtake an earlier one.
  *
+ * ── Where the check cannot decide ───────────────────────────────────────────
+ *
+ * The check runs as the application's role, a member of the role that owns a
+ * project's tables, and PostgreSQL does not filter a table's owner unless the
+ * table forces row-level security. Backenly's own tables force it, with
+ * policies for every role, so the check decides there. Two kinds of table it
+ * cannot decide for, and their changes reach service-role subscribers only
+ * until a check runs under the subscriber's own database role:
+ *
+ *   - a table with row-level security on but not forced, in any project: its
+ *     own policies would not apply to the check, and every subscriber received
+ *     every row (found before customer-managed security could be switched on,
+ *     2026-12-05). Read per table with its primary key, and kept as long.
+ *   - every table of a project whose security its own migrations manage, where
+ *     grants decide too: a stream opened with any other key is refused
+ *     (realtimeRefusal, REALTIME_NOT_AVAILABLE), and one opened before the
+ *     switch receives no table's changes after it.
+ *
+ * The mode is read through securityModeOrUnknown and kept for MODE_TTL_MS.
+ * When it cannot be read, the last answer stands for MODE_FALLBACK_MS; with
+ * none, a table's change is reported as not delivered (CHANGES_NOT_DELIVERED),
+ * never dropped in silence, and the stream stays open: a moment the platform
+ * database does not answer is not a decision about the project. Frames that
+ * are not a table's (broadcast, presence) are never held back here.
+ *
  * ── How the checks reach the database ───────────────────────────────────────
  *
  * Each check used to be its own transaction, started the moment the event
@@ -47,6 +72,7 @@ import { executeWithUserContext } from '@/lib/services/workspace-rls'
 import type { EndUserSqlClaims } from '@/lib/services/rls-session'
 import { workspaceRawClient } from '@/lib/data-plane/regional'
 import { quoteIdent, workspaceSchemaName } from '@/lib/security/workspace-schema'
+import { securityModeOrUnknown } from '@/lib/security/security-mode'
 
 export interface RealtimeSubscriber {
   projectId: string
@@ -82,12 +108,39 @@ export interface VisibilityDeps {
    * the subscriber can select now, as positions in `rows`. One query for all.
    */
   visibleRows(subscriber: RealtimeSubscriber, table: string, key: PrimaryKeyColumn[], rows: unknown[][]): Promise<Set<number>>
+  /**
+   * The project's security mode: 'customer' when its own migrations manage it,
+   * whose changes reach service-role subscribers only (see the header), and
+   * 'unknown' when it cannot be read. The live deps always answer it; a test
+   * that leaves it out gets a managed project.
+   */
+  securityMode?(projectId: string): Promise<RealtimeSecurityMode>
+  /**
+   * Whether the table's row-level security is on, and forced (see the header).
+   * A table that is gone reads 'off'. The live deps always answer it; a test
+   * that leaves it out gets a forced table.
+   */
+  rowSecurity?(projectId: string, table: string): Promise<TableRowSecurity>
 }
+
+/** A project's security mode as realtime reads it (lib/security/security-mode.ts securityModeOrUnknown). */
+export type RealtimeSecurityMode = 'managed' | 'customer' | 'unknown'
+
+/** A table's row-level security: on and forced, on but not forced, or off. */
+export type TableRowSecurity = 'forced' | 'unforced' | 'off'
 
 /** What visibleChange asks; one shared instance batches and bounds the asking. */
 export interface VisibilityChecker {
   primaryKey(projectId: string, table: string): Promise<PrimaryKeyColumn[] | null>
   canSelect(subscriber: RealtimeSubscriber, table: string, key: PrimaryKeyColumn[], values: unknown[]): Promise<boolean>
+  /** As VisibilityDeps.securityMode, kept for MODE_TTL_MS. Absent on a checker a test builds by hand: a managed project. */
+  securityMode?(projectId: string): Promise<RealtimeSecurityMode>
+  /** The mode when it is known now without asking, so a change is not held up for it; null when it must be asked. */
+  securityModeNow?(projectId: string): RealtimeSecurityMode | null
+  /** As VisibilityDeps.rowSecurity, kept as long as the primary key. Absent on a hand-built checker: forced. */
+  rowSecurity?(projectId: string, table: string): Promise<TableRowSecurity>
+  /** The table's row-level security when it is known now without asking; null when it must be asked. */
+  rowSecurityNow?(projectId: string, table: string): TableRowSecurity | null
 }
 
 /** The database could not answer a check, even after retrying. */
@@ -117,6 +170,24 @@ export async function visibleChange(
   checker: VisibilityChecker = liveChecker(),
 ): Promise<RealtimeChange | null> {
   if (subscriber.serviceRole) return change
+  // Not a table's change (broadcast, presence): no row to check.
+  if (!change.table) return change
+  // Not even that a row changed, from a table this check cannot decide for
+  // (see the header). An unreadable mode is reported, never dropped in silence.
+  if (checker.securityMode) {
+    const mode = checker.securityModeNow?.(subscriber.projectId) ?? (await checker.securityMode(subscriber.projectId))
+    if (mode === 'customer') return null
+    if (mode === 'unknown') throw new VisibilityCheckFailed(change.table, new Error("the project's security setting could not be read"))
+  }
+  if (checker.rowSecurity) {
+    const rls =
+      checker.rowSecurityNow?.(subscriber.projectId, change.table) ??
+      (await checker.rowSecurity(subscriber.projectId, change.table))
+    if (rls === 'unforced') {
+      noteUnforced(subscriber.projectId, change.table)
+      return null
+    }
+  }
   // No row data (a payload too large to send): it says a row changed, not which.
   if (!change.data) return change
 
@@ -129,6 +200,34 @@ export async function visibleChange(
 
   if (!(await checker.canSelect(subscriber, change.table, key, values))) return null
   return { ...change, old: change.old ? pick(change.old, key) : (change.old ?? null) }
+}
+
+/**
+ * A stream refused because its project's changes reach service-role
+ * subscribers only (see the header). Final: the SDK stops reconnecting. The
+ * message says "API key", which SDKs from before this code also read as final.
+ */
+export const REALTIME_NOT_AVAILABLE = 'REALTIME_NOT_AVAILABLE'
+
+export const REALTIME_NOT_AVAILABLE_MESSAGE =
+  "Realtime is not available to this API key: this project's security is managed by its own migrations, and " +
+  "realtime cannot yet apply the project's own row rules to each subscriber, so it would send rows they may not " +
+  "read. A server's service-role key still receives every change."
+
+/**
+ * The error frame that refuses a stream for `subscriber`, or null when it may
+ * be opened. Asked when a stream opens and at each of its periodic checks, so
+ * one opened before its project was switched is closed. Only a project known
+ * to be customer-managed is refused: while the mode cannot be read the stream
+ * opens, or stays open, and its table changes are reported as not delivered.
+ */
+export async function realtimeRefusal(
+  subscriber: RealtimeSubscriber,
+  checker: VisibilityChecker = liveChecker(),
+): Promise<{ type: 'error'; code: string; message: string } | null> {
+  if (subscriber.serviceRole || !checker.securityMode) return null
+  if ((await checker.securityMode(subscriber.projectId)) !== 'customer') return null
+  return { type: 'error', code: REALTIME_NOT_AVAILABLE, message: REALTIME_NOT_AVAILABLE_MESSAGE }
 }
 
 /** The SDK passes an error frame to subscribers, and closes the stream only for codes it knows are fatal. */
@@ -201,6 +300,25 @@ const MAX_ROWS_PER_QUERY = 200
 const RETRY_DELAYS_MS = [250, 1_000]
 
 const PRIMARY_KEY_TTL_MS = 60_000
+
+/** How long a project's security mode is kept: a switch reaches open streams within this, and their periodic check. */
+const MODE_TTL_MS = 5_000
+
+/** How long the last definite mode stands in for one that cannot be read. */
+const MODE_FALLBACK_MS = 60_000
+
+/** Tables found with row-level security on but not forced, said once per process each. */
+const unforcedSaid = new Set<string>()
+function noteUnforced(projectId: string, table: string): void {
+  const k = `${projectId}/${table}`
+  if (unforcedSaid.has(k)) return
+  if (unforcedSaid.size > 10_000) unforcedSaid.clear()
+  unforcedSaid.add(k)
+  console.warn(
+    `[realtime] project ${projectId} table "${table}" has row-level security on but not forced: its changes go to ` +
+      'service-role subscribers only (FORCE ROW LEVEL SECURITY lets the check apply its policies)',
+  )
+}
 
 export interface VisibilityCheckerOptions {
   concurrency?: number
@@ -359,7 +477,70 @@ export function createVisibilityChecker(deps: VisibilityDeps, options: Visibilit
     }
   }
 
-  return { primaryKey, canSelect }
+  // A project's mode, kept for MODE_TTL_MS so the changes of a busy table are
+  // not each held up for it, and read once at a time however many ask. When it
+  // cannot be read, the last definite answer stands for MODE_FALLBACK_MS.
+  const modes = new Map<string, { mode: 'managed' | 'customer'; at: number }>()
+  const modeReads = new Map<string, Promise<RealtimeSecurityMode>>()
+  const securityModeNow = (projectId: string): RealtimeSecurityMode | null => {
+    if (!deps.securityMode) return 'managed'
+    const hit = modes.get(projectId)
+    return hit && Date.now() - hit.at < MODE_TTL_MS ? hit.mode : null
+  }
+  const securityMode = (projectId: string): Promise<RealtimeSecurityMode> => {
+    const known = securityModeNow(projectId)
+    if (known) return Promise.resolve(known)
+    let read = modeReads.get(projectId)
+    if (!read) {
+      read = deps.securityMode!(projectId)
+        .catch((): RealtimeSecurityMode => 'unknown')
+        .then((mode): RealtimeSecurityMode => {
+          if (mode !== 'unknown') {
+            if (modes.size > 5_000) modes.clear()
+            modes.set(projectId, { mode, at: Date.now() })
+            return mode
+          }
+          const last = modes.get(projectId)
+          return last && Date.now() - last.at < MODE_FALLBACK_MS ? last.mode : 'unknown'
+        })
+        .finally(() => modeReads.delete(projectId))
+      modeReads.set(projectId, read)
+    }
+    return read
+  }
+
+  // A table's row-level security, kept as long as its primary key and read once
+  // at a time. A failed read rejects: the change is reported as not delivered.
+  const tables = new Map<string, { rls: TableRowSecurity; at: number }>()
+  const tableReads = new Map<string, Promise<TableRowSecurity>>()
+  const tableKey = (projectId: string, table: string) => `${projectId}\u0000${table}`
+  const rowSecurityNow = (projectId: string, table: string): TableRowSecurity | null => {
+    if (!deps.rowSecurity) return 'forced'
+    const hit = tables.get(tableKey(projectId, table))
+    return hit && Date.now() - hit.at < PRIMARY_KEY_TTL_MS ? hit.rls : null
+  }
+  const rowSecurity = (projectId: string, table: string): Promise<TableRowSecurity> => {
+    const known = rowSecurityNow(projectId, table)
+    if (known) return Promise.resolve(known)
+    const k = tableKey(projectId, table)
+    let read = tableReads.get(k)
+    if (!read) {
+      read = withRetries(() => deps.rowSecurity!(projectId, table))
+        .then((rls) => {
+          if (tables.size > 10_000) tables.clear()
+          tables.set(k, { rls, at: Date.now() })
+          return rls
+        })
+        .catch((err) => {
+          throw new VisibilityCheckFailed(table, err)
+        })
+        .finally(() => tableReads.delete(k))
+      tableReads.set(k, read)
+    }
+    return read
+  }
+
+  return { primaryKey, canSelect, securityMode, securityModeNow, rowSecurity, rowSecurityNow }
 }
 
 // ── The live checks ─────────────────────────────────────────────────────────
@@ -416,7 +597,23 @@ async function liveVisibleRows(
   return new Set(found.map((r) => Number(r.i) - 1))
 }
 
-export const liveDeps: VisibilityDeps = { primaryKey: livePrimaryKey, visibleRows: liveVisibleRows }
+/** A table's row-level security, from the catalog of the database holding it. A table that is gone reads 'off'. */
+async function liveRowSecurity(projectId: string, table: string): Promise<TableRowSecurity> {
+  const db = await workspaceRawClient(projectId)
+  const qualified = `${quoteIdent(workspaceSchemaName(projectId))}.${quoteIdent(table)}`
+  const [row] = await db.$queryRaw<Array<{ on: boolean; forced: boolean }>>`
+    SELECT c.relrowsecurity AS on, c.relforcerowsecurity AS forced FROM pg_class c WHERE c.oid = to_regclass(${qualified})
+  `
+  if (!row?.on) return 'off'
+  return row.forced ? 'forced' : 'unforced'
+}
+
+export const liveDeps: VisibilityDeps = {
+  primaryKey: livePrimaryKey,
+  visibleRows: liveVisibleRows,
+  securityMode: securityModeOrUnknown,
+  rowSecurity: liveRowSecurity,
+}
 
 let shared: VisibilityChecker | null = null
 

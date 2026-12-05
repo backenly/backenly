@@ -19,8 +19,14 @@
  * All related loads run through executeWithUserContext so own_rows / RLS
  * policies apply to included rows exactly as they would to a direct query —
  * a user who can't read a row directly can't read it via include either.
+ * That holds only where the related table forces row-level security, since
+ * the load runs as the table's owner: a related table whose row-level security
+ * is on but not forced is refused to every key but a service-role one, as the
+ * query's own table is (unforcedTableRefusal, lib/api/v1/customer-managed-data.ts),
+ * by throwing LegacyDataRefusedError before anything of it is read.
  */
 
+import { LegacyDataRefusedError, unforcedTableRefusal } from '@/lib/api/v1/customer-managed-data'
 import { workspaceRawClient } from '@/lib/data-plane/regional'
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
 
@@ -269,6 +275,10 @@ export async function applyIncludes(opts: {
       for (const row of rows) row[key] = kind === 'has-many' ? [] : null
       continue
     }
+
+    // Read as the owner, so its policies apply only if it forces row-level security.
+    const refused = await unforcedTableRefusal(projectId, rls.isServiceRole, targetTable)
+    if (refused) throw new LegacyDataRefusedError(refused)
 
     const softDelete = meta.columns.get(targetTable)?.has('deleted_at')
       ? `AND "deleted_at" IS NULL` : ''

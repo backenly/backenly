@@ -120,6 +120,79 @@ export async function isCustomerManagedForRequest(projectId: string): Promise<bo
   }
 }
 
+const requestModeStates = new Map<string, { mode: SecurityMode; at: number }>()
+const requestModeReads = new Map<string, { read: Promise<SecurityMode>; at: number }>()
+/** How long a request waits for the row before answering from what it last read. */
+const REQUEST_MODE_READ_TIMEOUT_MS = 2_000
+/** A read still out after this long is left to settle on its own, and the next request starts another. */
+const REQUEST_MODE_READ_STALE_MS = 10_000
+/**
+ * How long a definite answer stands in for a read that fails or does not answer
+ * in time: 'customer', which refuses, for ten minutes; 'managed', which lets
+ * the routes run as the owner, for a minute only, as realtime's does.
+ */
+const REQUEST_MODE_FALLBACK_MS: Record<SecurityMode, number> = { customer: 10 * 60_000, managed: 60_000 }
+/** Bumped by every switch, so a read that began before it is not kept after it. */
+let requestModeGeneration = 0
+
+/**
+ * securityModeOrUnknown for a check made on every request (the v1 table routes,
+ * lib/api/v1/customer-managed-data.ts). A definite answer is reused for ten
+ * seconds, as isCustomerManagedForRequest's is, so the platform database, a
+ * round trip away outside the home region, is read once per project in that
+ * time rather than on every request, and requests that arrive together share
+ * one read.
+ *
+ * A request waits for that read two seconds at most. When it fails or is late,
+ * the last definite answer stands in: a customer-managed one, which refuses,
+ * for up to ten minutes; a managed one, which lets these routes run as the
+ * owner, for a minute, since a switch written by another process while this
+ * one cannot read the row would otherwise stay unseen (a table with row-level
+ * security off is protected by grants alone, which these routes bypass). After
+ * that, and in a process that has never read the row, the answer is 'unknown'
+ * (503). A failed read is never kept; a read still out after ten seconds is
+ * replaced by the next request's; a switch in this process drops the read in
+ * flight and keeps nothing it answers.
+ */
+export async function securityModeForRequest(projectId: string): Promise<SecurityMode | 'unknown'> {
+  const hit = requestModeStates.get(projectId)
+  if (hit && Date.now() - hit.at < REQUEST_MODE_CACHE_MS) return hit.mode
+  let entry = requestModeReads.get(projectId)
+  if (!entry || Date.now() - entry.at > REQUEST_MODE_READ_STALE_MS) {
+    const generation = requestModeGeneration
+    const started = getSecurityMode(projectId).then((mode) => {
+      if (generation === requestModeGeneration) {
+        if (requestModeStates.size > 5_000) requestModeStates.clear()
+        requestModeStates.set(projectId, { mode, at: Date.now() })
+      }
+      return mode
+    })
+    const fresh = { read: started, at: Date.now() }
+    // It leaves the map when it settles, unless a later read has replaced it.
+    fresh.read = started.finally(() => {
+      if (requestModeReads.get(projectId) === fresh) requestModeReads.delete(projectId)
+    })
+    fresh.read.catch(() => {})
+    requestModeReads.set(projectId, fresh)
+    entry = fresh
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      entry.read,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('the security mode read did not answer in time')), REQUEST_MODE_READ_TIMEOUT_MS)
+        timer.unref?.()
+      }),
+    ])
+  } catch {
+    const last = requestModeStates.get(projectId)
+    return last && Date.now() - last.at < REQUEST_MODE_FALLBACK_MS[last.mode] ? last.mode : 'unknown'
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
 /**
  * Backenly's own tables: `users` holds the project's end users and their
  * password hashes, and the `_`-prefixed tables are its bookkeeping. Their rules
@@ -324,10 +397,18 @@ export async function setSecurityMode(
       console.warn(`[SecurityMode] ${projectId} is now ${mode}, but the audit entry was not written:`, (err as Error)?.message)
     })
 
+  // This process answers from the row at once; others within ten seconds.
+  requestModeGeneration += 1
+  requestModeCache.delete(projectId)
+  requestModeStates.delete(projectId)
+  requestModeReads.delete(projectId)
   return { mode, changed: true }
 }
 
 /** Forget the request-path answers, so the next request reads the row: for tests and tools that change the mode directly. */
 export function clearRequestModeCache(): void {
+  requestModeGeneration += 1
   requestModeCache.clear()
+  requestModeStates.clear()
+  requestModeReads.clear()
 }

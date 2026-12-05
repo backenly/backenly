@@ -305,14 +305,15 @@ describe('CREATE TABLE: the first table brings shared helpers, a second reuses t
     withBoth = await moment(TABLES)
   }, 120_000)
 
-  it('the first table is a governed change that brings set_updated_at() and backenly_jwt_claim()', async () => {
-    expect(Object.keys(empty.cat.objects ?? {})).toEqual([])
+  it('the first table is a governed change that brings set_updated_at(); the claim reader is there from the project’s creation', async () => {
+    // Installed when the project is created (lib/projects/provision.ts), so a
+    // developer's own migrations find it before any table or sign-in.
+    expect(Object.keys(empty.cat.objects ?? {})).toEqual(['backenly_jwt_claim(claim text)'])
     const row = await record(first)
     expect(row).toMatchObject({ status: 'healthy', risk: 'additive', source: 'dashboard', actorUserId: ownerId })
     expect((row.verification as any).outcome).toBe('confirmed')
     const footprint = row.footprint as any[]
     expect(footprint.map((c) => `${c.kind}:${c.object ?? 'table'}:${c.after}`).sort()).toEqual([
-      'added:function:backenly_jwt_claim(claim text)',
       'added:function:set_updated_at()',
       'added:table:notebooks',
     ])
@@ -347,9 +348,10 @@ describe('CREATE TABLE: the first table brings shared helpers, a second reuses t
     const done = out as Extract<typeof out, { ok: true }>
     expect(done.verification.outcome).toBe('confirmed')
     const kept = done.verification.checks.filter((c) => /kept:/.test(c.detail)).map((c) => [c.label, c.detail])
+    // The claim reader was never the first table's, so the restore leaves it
+    // alone without having to keep it; its definition is checked below.
     expect(kept).toEqual(expect.arrayContaining([
       ['set_updated_at()', expect.stringMatching(/kept: trigger trg_set_updated_at_journals on journals uses it/)],
-      ['backenly_jwt_claim(claim text)', expect.stringMatching(/kept: policy .* on journals uses it/)],
     ]))
 
     const now = await catalog()

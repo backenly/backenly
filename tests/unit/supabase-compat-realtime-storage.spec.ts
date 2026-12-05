@@ -259,6 +259,22 @@ describe("the stream's own frames", () => {
     expect(FakeEventSource.opened).toHaveLength(1)
   })
 
+  it('treat a stream this key may not open as final too (REALTIME_NOT_AVAILABLE), without reconnecting', async () => {
+    // A project whose security its own migrations manage sends changes to
+    // server keys only (lib/realtime/visibility.ts realtimeRefusal).
+    const { statuses, stream } = await listen([{ event: '*', table: 'messages' }])
+
+    stream.send({ type: 'error', code: 'REALTIME_NOT_AVAILABLE', message: 'Realtime is not available to this key.' })
+    await jest.advanceTimersByTimeAsync(60_000)
+    await settle()
+
+    expect(statuses).toEqual([
+      ['SUBSCRIBED', undefined],
+      ['CHANNEL_ERROR', 'Realtime is not available to this key.'],
+    ])
+    expect(FakeEventSource.opened).toHaveLength(1)
+  })
+
   it('are reported once by a channel listening to two tables', async () => {
     const { statuses, stream } = await listen([
       { event: '*', table: 'messages' },
