@@ -185,8 +185,10 @@ export async function handleViaPostgrest(
   if (!operation) return false
   // PUT is the same partial update as PATCH here, as the API documents. Sent
   // through as PUT, PostgREST read it as its own full-row upsert and refused
-  // every one of them with 405 (found by fuzzing the data API).
-  const method = operation === 'update' ? 'PATCH' : req.method
+  // every one of them with 405 (found by fuzzing the data API). HEAD is read
+  // upstream as the GET it stands for, so a row that exists is not answered
+  // 404 for want of a body; Express sends no body for HEAD.
+  const method = operation === 'update' ? 'PATCH' : req.method.toUpperCase() === 'HEAD' ? 'GET' : req.method
 
   // The PostgREST serving the project's region. Without one, the request
   // falls through to the legacy handler, which also runs in the project's
