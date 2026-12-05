@@ -6206,6 +6206,28 @@ async function addColumns(
     }
     // ── END REAL DB CHECK ────────────────────────────────────────────────────
 
+    // ── A column the table already has, from SQL as written ──────────────────
+    // PostgreSQL refuses ADD COLUMN of a column the table has (42701) and, with
+    // IF NOT EXISTS, leaves the column, its default and its constraints as they
+    // are. This path skipped the first and said "Added", leaving the old type,
+    // and refused the second with a raw 42701 (production audit, 2026-12-05).
+    // apply_migration's plan check (lib/mcp/apply-migration.ts) refuses both
+    // before anything runs; this holds a column that appeared since.
+    if (params.asWritten === true && tableExistsInDB && colsToAdd.length === 1) {
+      const spec0 = params.column && typeof params.column === 'object' ? params.column as Record<string, unknown> : null
+      const name = String(spec0?.name ?? colsToAdd[0].name)
+      const there = await db.$queryRawUnsafe<Array<{ data_type: string }>>(
+        `SELECT data_type FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 AND column_name = $3`,
+        postgresSchema, tableName, name,
+      )
+      if (there.length > 0) {
+        if (params.ifNotExists === true) {
+          return { success: true, message: `${tableName} already has a column ${name}; ADD COLUMN IF NOT EXISTS left it unchanged.`, data: { unchanged: true } }
+        }
+        return columnExists(tableName, name, there[0].data_type)
+      }
+    }
+
     // ── Intent ledger ────────────────────────────────────────────────────────
     // What was asked for, recorded once the column exists: a refused ADD COLUMN
     // leaves its table without it, which the ledger would then report as a
@@ -6277,6 +6299,9 @@ async function addColumns(
       try {
         await db.$executeRawUnsafe(`ALTER TABLE "${postgresSchema}"."${tableName}" ADD COLUMN "${name}" ${definition}`)
       } catch (err: any) {
+        // A column that appeared since the check above: Postgres's own refusal,
+        // in its words, not Prisma's wrapping of it.
+        if (String(err?.message ?? '').includes('42701')) return columnExists(tableName, name, null)
         // Prisma reports this one as "Code: `23502`. Message: `N/A`", which an agent cannot act on.
         if (String(err?.message ?? '').includes('23502')) {
           return {
@@ -6308,28 +6333,46 @@ async function addColumns(
     }
 
     const addedCols: string[] = []
+    // Columns the table already had, with their types: left as they are, and said so.
+    const hadCols: Array<{ name: string; type: string }> = []
     // A migration's column carries its declared type (sqlType); keep it on this path too.
     const sqlType = spec && colsToAdd.length === 1 && typeof spec.sqlType === 'string' ? spec.sqlType : undefined
     for (const col of colsToAdd) {
-      await addColumnToTable(
+      const had = await addColumnToTable(
         tableName, { name: col.name, type: col.type, ...(sqlType ? { sqlType } : {}) }, projectId, apiKey, target,
         params.asWritten === true,
       )
-      addedCols.push(col.name)
+      if (had === null) addedCols.push(col.name)
+      else hadCols.push({ name: col.name, type: had })
+    }
+    // From SQL as written, a column that appeared since the check above is
+    // refused as Postgres refuses it.
+    if (params.asWritten === true && hadCols.length > 0 && params.ifNotExists !== true) {
+      return columnExists(tableName, hadCols[0].name, hadCols[0].type)
     }
 
-    // Column schema changed — evict cached Zod validation schema
-    import('@/lib/services/workspace-validator').then(({ invalidateSchemaCache }) => invalidateSchemaCache(projectId, tableName)).catch(() => {})
-    await recordAdded(colsToAdd.map((c) => ({
-      name: c.name,
-      type: c.type,
-      ...(sqlType ? { sqlType } : {}),
-      ...(spec && colsToAdd.length === 1 && typeof spec.nullable === 'boolean' ? { nullable: spec.nullable } : {}),
-    })))
+    if (addedCols.length > 0) {
+      // Column schema changed — evict cached Zod validation schema
+      import('@/lib/services/workspace-validator').then(({ invalidateSchemaCache }) => invalidateSchemaCache(projectId, tableName)).catch(() => {})
+      await recordAdded(colsToAdd.filter((c) => addedCols.includes(c.name)).map((c) => ({
+        name: c.name,
+        type: c.type,
+        ...(sqlType ? { sqlType } : {}),
+        ...(spec && colsToAdd.length === 1 && typeof spec.nullable === 'boolean' ? { nullable: spec.nullable } : {}),
+      })))
+    }
 
+    // A column the table already had is not reported as added: it kept the
+    // type it had, whatever this call asked for.
+    const had = hadCols.length
+      ? `${hadCols.map((c) => `"${c.name}" (${c.type})`).join(', ')} ${hadCols.length === 1 ? 'was' : 'were'} already on "${tableName}" and left unchanged`
+      : ''
     return {
       success: true,
-      message: `✅ Added ${addedCols.map(c => `"${c}"`).join(', ')} to table "${tableName}"`,
+      message: addedCols.length
+        ? `✅ Added ${addedCols.map(c => `"${c}"`).join(', ')} to table "${tableName}"${had ? `; ${had}` : ''}`
+        : `Nothing added: ${had}.`,
+      ...(hadCols.length ? { data: { unchanged: hadCols.map((c) => c.name) } } : {}),
     }
   } catch (error: any) {
     return { success: false, message: `Execution failed: ${error.message}`, error: error.message }
@@ -6585,7 +6628,8 @@ async function addColumnToTable(
   target: SchemaTarget = {},
   // From SQL (apply_migration): the column as written, nothing from its name.
   asWritten = false,
-): Promise<void> {
+): Promise<string | null> {
+  // Null once the column is added; the type of the column already there otherwise.
   // Both names are written into ALTER TABLE: plain identifiers only (assertSafeSqlName).
   assertSafeSqlName(tableName, 'table')
   assertSafeSqlName(column?.name, 'column')
@@ -6597,15 +6641,16 @@ async function addColumnToTable(
     
     // Check if column already exists
     const columnsQuery = `
-      SELECT column_name 
+      SELECT column_name, data_type
       FROM information_schema.columns
       WHERE table_schema = $1 AND table_name = $2 AND column_name = $3
     `
     const existingColumn: any[] = await db.$queryRawUnsafe(columnsQuery, postgresSchema, tableName, column.name)
     
     if (existingColumn.length > 0) {
+      // Left as it is, and its type returned so the caller says so rather than "Added".
       console.log(`⚠️ [AI Executor] Column "${column.name}" already exists in "${tableName}" - skipping (idempotent)`)
-      return
+      return String(existingColumn[0].data_type ?? 'unknown type')
     }
     
     // Apply constraint-first system: detect FK columns, unique columns, etc.
@@ -6672,10 +6717,26 @@ async function addColumnToTable(
         console.warn(`[AI Executor] Index create failed for ${column.name} (non-fatal):`, idxErr?.message)
       }
     }
+    return null
   } catch (error: any) {
     console.error(`❌ [AI Executor] Failed to add column:`, error)
     throw error
   }
+}
+
+/**
+ * ADD COLUMN of a column the table already has, refused as PostgreSQL refuses
+ * it (SQLSTATE 42701), in its words, with the type the column keeps and how to
+ * change it.
+ */
+function columnExists(tableName: string, columnName: string, type: string | null): ExecutionResult {
+  return {
+    success: false,
+    code: 'COLUMN_EXISTS',
+    message:
+      `column "${columnName}" of relation "${tableName}" already exists${type ? ` (it is ${type})` : ''}, so nothing was added. ` +
+      `ALTER COLUMN ${columnName} TYPE changes its type; ADD COLUMN IF NOT EXISTS leaves it as it is.`,
+  } as ExecutionResult
 }
 
 /**
