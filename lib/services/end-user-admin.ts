@@ -161,12 +161,28 @@ const UPDATE_INPUT = z
   })
   .strict()
 
+/** The fields an account takes, for a refusal that names one it does not. */
+const ACCOUNT_FIELDS = 'email, password, name, role, emailVerified, blocked and metadata'
+
+/**
+ * A refused body, in sentences: "Nothing was changed: email must be a valid
+ * email address. isAdmin is not a field this API takes (it takes …)." Each
+ * field's own message already names the field and ends its sentence.
+ */
 function invalid(error: z.ZodError): AuthFlowResult {
   const fields = error.flatten().fieldErrors
   const unknownKeys = error.issues.flatMap((issue) => (issue.code === 'unrecognized_keys' ? issue.keys : []))
-  const parts = Object.entries(fields).map(([field, messages]) => `${field}: ${(messages ?? []).join(' ')}`)
-  if (unknownKeys.length > 0) parts.push(`not a field this API takes: ${unknownKeys.join(', ')}`)
-  return err('VALIDATION_ERROR', `Nothing was changed. ${parts.join('; ')}.`, 400, { fields })
+  const sentences = Object.values(fields).flatMap((messages) => messages ?? [])
+  if (unknownKeys.length > 0) {
+    const named = unknownKeys.length === 1 ? `${unknownKeys[0]} is not a field` : `${listed(unknownKeys)} are not fields`
+    sentences.push(`${named} this API takes (it takes ${ACCOUNT_FIELDS}).`)
+  }
+  return err('VALIDATION_ERROR', `Nothing was changed: ${sentences.join(' ')}`, 400, { fields })
+}
+
+/** "a", "a and b", "a, b and c". */
+function listed(items: string[]): string {
+  return items.length <= 1 ? (items[0] ?? '') : `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`
 }
 
 // ─── Reading ──────────────────────────────────────────────────────────────────
