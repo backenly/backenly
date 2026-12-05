@@ -7501,7 +7501,7 @@ async function executeSetBucketUploads(params: any, projectId: string): Promise<
   try {
     const { prisma } = await import('@/lib/db')
     const bucket = await prisma.storageBucket.findFirst({ where: { name: bucketName, projectId } })
-    if (!bucket) return { success: false, message: `Bucket "${bucketName}" not found. Run LIST_BUCKETS to see the buckets in this project.` }
+    if (!bucket) return { success: false, message: `Bucket "${bucketName}" not found. read_backend_state { section: "buckets" } lists the buckets in this project.` }
     const listRefusal = await uploadListRefusal(uploads, projectId)
     if (listRefusal) return listRefusal
 
@@ -12384,7 +12384,7 @@ async function executeListFiles(params: any, projectId: string): Promise<Executi
       if (!bucket) {
         return {
           success: false,
-          message: `Bucket "${bucketName}" not found. Run LIST_BUCKETS to see the buckets in this project.`,
+          message: `Bucket "${bucketName}" not found. read_backend_state { section: "buckets" } lists the buckets in this project.`,
           error: 'bucket_not_found',
         }
       }
@@ -12507,7 +12507,7 @@ async function resolveStorageFile(
       select: { id: true },
     })
     if (!bucket) {
-      return { error: `Bucket "${bucketName}" not found. Run LIST_BUCKETS to see the buckets.` }
+      return { error: `Bucket "${bucketName}" not found. read_backend_state { section: "buckets" } lists the buckets in this project.` }
     }
     bucketId = bucket.id
   }
@@ -12520,7 +12520,9 @@ async function resolveStorageFile(
   return file
     ? { file: await withFileName(projectId, file) }
     : {
-        error: `File "${fileName}"${bucketName ? ` in bucket "${bucketName}"` : ''} not found. Run LIST_FILES first.`,
+        error:
+          `File "${fileName}"${bucketName ? ` in bucket "${bucketName}"` : ''} not found. ` +
+          `read_backend_state { section: "files"${bucketName ? `, bucketName: "${bucketName}"` : ''} } lists the files${bucketName ? ' in it' : ''}.`,
       }
 }
 

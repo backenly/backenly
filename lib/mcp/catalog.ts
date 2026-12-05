@@ -776,7 +776,7 @@ export function buildDispatchable(): McpToolDescriptor[] {
       'deploy_code, each with its branchId. ' +
       `${docsPointer('branches')}\n` +
       'Required arguments in parentheses:\n' +
-      '- create (name): kebab-case; at most 5 active\n' +
+      '- create (name): at most 5 active\n' +
       '- connect (branchId): a preview key\n' +
       '- diff (branchId): what a merge would replay\n' +
       '- merge (branchId): replays its migrations, then its rules and functions, onto production; refused while ' +
@@ -790,7 +790,7 @@ export function buildDispatchable(): McpToolDescriptor[] {
           enum: Object.keys(BRANCH_ACTIONS),
           description: 'Start with "list" for ids.',
         },
-        name: { type: 'string', description: 'For create, e.g. "add-payments".' },
+        name: { type: 'string', description: 'For create, e.g. "feature/add-payments".' },
         branchId: { type: 'string', description: 'From list.' },
         includeData: { type: 'boolean', description: 'For create: also copy every production row.' },
         serviceRole: {

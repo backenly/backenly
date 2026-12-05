@@ -1249,7 +1249,7 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
   // riskiest gap in the surface. lib/branches/engine.ts is the implementation.
   fn('create_branch',
     'Create a preview branch: a copy of this project\'s schema in an isolated PostgreSQL schema, carrying ' +
-    'its own row-security policies and its own sequences. Max 5 active branches. Names are lowercase kebab-case.\n' +
+    'its own row-security policies and its own sequences. Max 5 active branches. Names are like git branch names, e.g. feature/add-payments.\n' +
     'The branch starts EMPTY: production rows are not copied unless you ask for them, so a test cannot damage ' +
     'real data.\n' +
     'Returns the branch\'s PREVIEW ENDPOINT, ready to test: the base URL (the same as production), a client key ' +
@@ -1308,7 +1308,7 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
   fn('get_metrics',
     'Read live performance metrics (request rate, p50/p95 latency, error rate, top endpoints) over a window. Use for "is the API healthy?" / "what is slow?".',
     {
-      windowMinutes: { type: 'integer', minimum: 5, maximum: 1440, description: 'Lookback window. Default 60 minutes.' },
+      windowMinutes: { type: 'integer', minimum: 5, maximum: 1440, description: 'Lookback window in minutes. Default 1440 (the last 24 hours).' },
     }),
   fn('get_errors',
     'Read recent error log entries (5xx + uncaught exceptions) — endpoint, status, message, count, last seen.',
@@ -2779,11 +2779,11 @@ export async function dispatchTool(
         '',
         '## 5. Operations that need a human (and how to get them done)',
         '- These never execute directly. Ask for them with their domain tool and the exact call is parked for a human on the project\'s Autonomy page: `deploy { action: "deploy" }`, `deploy { action: "rollback" }`, `functions { action: "delete" }`, `storage { action: "delete_bucket" }`, `connect { action: "revoke_api_key" }` and the others each tool\'s description marks. The response carries an `approval` id; poll `check_approval { id }` until it reports executed or rejected. Once approved, the call you sent runs verbatim.',
-        '- Dropping a table or column, truncating a table and discarding a branch have no domain action: describe them to `backend_chat`, which parks them the same way.',
+        '- To drop a table, send `apply_migration` a lone `DROP TABLE <name>`; to drop a column, `ALTER TABLE <name> DROP COLUMN <column>` (on a protected production, on a branch you then merge). Either waits for a person before it reaches production, and uses no AI credits. `branch { action: "discard", branchId }` drops a branch at once. Truncating a table has no tool of its own: describe it to `backend_chat`, which parks it the same way.',
         '- The operation DOES happen — a human just confirms it first. You can request it; you cannot approve it.',
         '- **Every change is governed**, whoever made it: Backenly takes a checkpoint first, applies it, then runs protected verification you cannot skip or change. A change that fails verification is recovered automatically when that is provably lossless, and otherwise waits for a person. The `change` in an apply_migration response says which (its status is healthy, recovered, awaiting approval or needing a person), with the reason.',
         '- `deploy { action: "changes" }` lists changes and how each ended. To ask for the state before one, `deploy { action: "revert_change", changeId }`: a person approves it, and sees exactly what it would set aside first. You cannot run or approve a restore yourself.',
-        '- A migration on production applies completely or not at all. If a statement fails after others ran, those are rolled back automatically: `applied` in the response is what is live, `rolledBack` is what ran and was undone. Fix the failing statement and send the whole migration again.',
+        '- A migration stops at the first statement that fails. On production, Backenly then restores the state before it when that loses nothing: `rolledBack` lists what was undone, so fix the failing statement and send the whole migration again. Otherwise what ran stays in effect (`applied`) and a person decides: do not replay it. On a branch nothing is undone: fix the failing statement and send only `remaining`.',
         '',
         '## 6. Ship',
         '- `read_backend_state { section: "readiness" }` first — the behavioural + security scorecard, with the exact blockers. Publishing runs this gate anyway and refuses on blockers, so reading it first saves a round trip.',
