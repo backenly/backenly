@@ -40,6 +40,7 @@ import { listUserSessions, revokeUserSessions } from '@/lib/auth/end-user-sessio
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
 import {
   buildUserInsert,
+  changeUsersTable,
   endUserEmailTaken,
   ensureAuthUsersTable,
   introspectAuthUsersTable,
@@ -213,8 +214,10 @@ function metadataOf(value: unknown): Record<string, unknown> {
 async function ensureMetadataColumn(ctx: AdminContext, schema: AuthUsersSchema): Promise<AuthUsersSchema> {
   if (schema.columns.has('metadata')) return schema
   const db = await workspaceRawClient(ctx.projectId)
-  await db.$executeRawUnsafe(
-    `ALTER TABLE "${ctx.env.schemaName}"."users" ADD COLUMN IF NOT EXISTS "metadata" JSONB DEFAULT '{}'::jsonb`,
+  // As one governed change, so Backenly's own drift check does not report it
+  // as a change made outside the governed pipeline (changeUsersTable).
+  await changeUsersTable(ctx.projectId, ctx.env.schemaName, 'Add metadata to users', () =>
+    db.$executeRawUnsafe(`ALTER TABLE "${ctx.env.schemaName}"."users" ADD COLUMN IF NOT EXISTS "metadata" JSONB DEFAULT '{}'::jsonb`),
   )
   return introspectAuthUsersTable(ctx.projectId, ctx.env.schemaName)
 }

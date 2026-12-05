@@ -2871,3 +2871,6 @@ tests/integration/verified-email-required-before-a-session.spec.ts
 tests/integration/emails-are-one-account-whatever-the-capitals.spec.ts
 # The operator report and governed index for users tables that predate it. Needs a real Postgres.
 tests/integration/end-user-email-uniqueness.spec.ts
+# Auth's changes to the users table (creation, missing columns, last_login,
+# metadata, is_blocked) are governed changes the drift check does not flag. Needs a real Postgres.
+tests/integration/users-table-changes-are-recorded.spec.ts
