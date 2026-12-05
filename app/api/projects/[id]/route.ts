@@ -39,6 +39,9 @@ const PROJECT_RESPONSE_SELECT = {
   description: true,
   userId: true,
   projectStatus: true,
+  // Why the last publish failed, already sanitized (lib/deployment/go-live.ts).
+  // The Deploy page shows it under "The last publish failed", also after a reload.
+  deploymentError: true,
   deployedAt: true,
   environment: true,
   apiUrlDev: true,

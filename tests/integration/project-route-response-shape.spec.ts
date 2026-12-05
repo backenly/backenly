@@ -112,6 +112,27 @@ describe('GET /api/projects/[id]', () => {
   }, 60_000)
 })
 
+describe('a failed publish, read again', () => {
+  afterAll(async () => {
+    await prisma.project
+      .update({ where: { id: projectId }, data: { projectStatus: 'PRIVATE', deploymentError: null } })
+      .catch(() => {})
+  })
+
+  it('answers why the last publish failed, so the Deploy page can still say it after a reload', async () => {
+    await prisma.project.update({
+      where: { id: projectId },
+      data: { projectStatus: 'FAILED', deploymentError: 'Table "orders" has no primary key.' },
+    })
+    const { GET } = await import('@/app/api/projects/[id]/route')
+    const res: any = await GET(req('GET') as any, {} as any)
+    expect(res.status).toBe(200)
+    const body = await res.json()
+    expect(body.data.projectStatus).toBe('FAILED')
+    expect(body.data.deploymentError).toBe('Table "orders" has no primary key.')
+  }, 60_000)
+})
+
 describe('the API address GET /api/projects/[id] answers', () => {
   const API_VARIABLE = 'PUBLIC_API_ORIGIN_US_EAST_1'
   const savedEdition = process.env.BACKENLY_EDITION
