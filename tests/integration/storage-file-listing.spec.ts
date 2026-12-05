@@ -155,3 +155,29 @@ describe('the console’s listing and the agent’s list_files', () => {
     expect(((wild as { data?: { files?: Array<{ name: string }> } }).data?.files ?? []).map((f) => f.name)).toEqual(['a_b.png'])
   }, 60_000)
 })
+
+/**
+ * Bucket counts leave unfinished uploads out too: a bucket holding eleven
+ * stored files and four uploads that never finished said fifteen, in the
+ * console's bucket list, the storage stats and the agent's list_buckets.
+ */
+describe('bucket counts', () => {
+  const STORED_COUNT = STORED.length + 1
+  it('count stored files only, in the bucket list, the bucket and project stats', async () => {
+    const { storageService } = await import('@/lib/services/storage')
+    const photos = (await storageService.listBuckets(projectId)).find((b) => b.name === 'photos')
+    expect(photos?.fileCount).toBe(STORED_COUNT)
+    expect(Number(photos?.totalSize)).toBe(STORED_COUNT * 70)
+    const stats = await storageService.getBucketStats(photosId, projectId)
+    expect(stats.fileCount).toBe(STORED_COUNT)
+    const project = await storageService.getProjectStats(projectId)
+    expect(project.totalFiles).toBe(STORED_COUNT + 12)
+    expect(project.buckets.find((b) => b.name === 'photos')?.fileCount).toBe(STORED_COUNT)
+  }, 60_000)
+
+  it('the agent’s list_buckets says the same count', async () => {
+    const { executeAction } = await import('@/lib/ai/minimal-executor')
+    const r = await executeAction({ action: 'LIST_BUCKETS', params: {} } as never, projectId)
+    expect((r as { message: string }).message).toContain(`**photos** — ${STORED_COUNT} files`)
+  }, 60_000)
+})

@@ -206,7 +206,9 @@ export class S3StorageService implements StorageService {
       where: { projectId },
       include: {
         files: {
-          where: { deletedAt: null }, // Only count active files
+          // Only stored files: not deleted, and not an upload still in flight
+          // (lib/storage/file-listing.ts), as the listings count them.
+          where: { deletedAt: null, AND: [STORED_FILES] },
           select: { size: true },
         },
       },
@@ -912,6 +914,8 @@ export class S3StorageService implements StorageService {
       where: { 
         bucketId,
         deletedAt: null,
+        // Stored files only, as the listings count them (lib/storage/file-listing.ts).
+        AND: [STORED_FILES],
       },
       select: { size: true },
     })
@@ -927,7 +931,8 @@ export class S3StorageService implements StorageService {
       throw new Error('Project ID is required for tenant isolation')
     }
 
-    const where = { projectId, deletedAt: null }
+    // Stored files only, as the listings count them (lib/storage/file-listing.ts).
+    const where = { projectId, deletedAt: null, AND: [STORED_FILES] }
 
     const [files, buckets] = await Promise.all([
       prisma.storageFile.findMany({
@@ -944,7 +949,7 @@ export class S3StorageService implements StorageService {
         where: { projectId },
         include: {
           files: {
-            where: { deletedAt: null },
+            where: { deletedAt: null, AND: [STORED_FILES] },
             select: { size: true },
           },
         },

@@ -216,8 +216,9 @@ export class LocalStorageService implements StorageService {
         files: {
           // Soft-deleted files must not inflate the bucket's file count or
           // size — listFiles() already excludes them, so the counts shown in
-          // the dashboard would otherwise disagree with the file list.
-          where: { deletedAt: null },
+          // the dashboard would otherwise disagree with the file list. Nor
+          // must an upload still in flight (lib/storage/file-listing.ts).
+          where: { deletedAt: null, AND: [STORED_FILES] },
           select: {
             size: true,
           },
@@ -945,7 +946,7 @@ export class LocalStorageService implements StorageService {
     }
 
     const files = await prisma.storageFile.findMany({
-      where: { bucketId, projectId, deletedAt: null }, // Scope to project, active only
+      where: { bucketId, projectId, deletedAt: null, AND: [STORED_FILES] }, // Scope to project, stored files only
       select: { size: true },
     })
 
@@ -967,7 +968,7 @@ export class LocalStorageService implements StorageService {
         // Active files only — soft-deleted files no longer count toward usage
         // (project.storageUsed is decremented on delete, so including them here
         // made the dashboard's "storage used" disagree with the real counter).
-        where: { projectId, deletedAt: null },
+        where: { projectId, deletedAt: null, AND: [STORED_FILES] },
         select: {
           size: true,
           bucketId: true,
@@ -980,7 +981,7 @@ export class LocalStorageService implements StorageService {
         where,
         include: {
           files: {
-            where: { deletedAt: null },
+            where: { deletedAt: null, AND: [STORED_FILES] },
             select: { size: true },
           },
         },
