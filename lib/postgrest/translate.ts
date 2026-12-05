@@ -32,18 +32,6 @@ export const RESERVED_QUERY_PARAMS = new Set([
 
 const IDENT = /^[a-zA-Z_][a-zA-Z0-9_]*$/
 
-/**
- * PostgREST reads `,` as a value separator and `.` as the operator delimiter, so
- * a raw value containing either would be reparsed as syntax. Double-quoting is
- * PostgREST's own escape hatch; inner quotes and backslashes are escaped so a
- * crafted value cannot terminate the quoted region early and inject an operator.
- */
-export function encodeFilterValue(value: string): string {
-  const raw = String(value ?? '')
-  if (/^[a-zA-Z0-9_\-+:@ ]*$/.test(raw)) return raw
-  return `"${raw.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
-}
-
 export interface TranslateReadOptions {
   /** Column filters + controls exactly as the caller sent them. */
   query: Record<string, string | string[] | undefined>
@@ -168,11 +156,19 @@ export function translateReadQuery(opts: TranslateReadOptions): TranslatedQuery 
     // `count=exact` asks for a total (wantsExactCount); any other value of a
     // column named `count` is still a filter.
     if (key === 'count' && value === 'exact') continue
-    parts.push(`${encodeURIComponent(key)}=eq.${encodeURIComponent(encodeFilterValue(value))}`)
+    // The value goes out as written, percent-encoded and nothing more.
+    // PostgREST takes everything after `eq.` as the operand, quote marks
+    // included (v14.15 QueryParams.hs: pSingleVal = many anyChar); quoting is
+    // an escape only inside in.(…) and or=(…). Wrapped in quotes, a value with
+    // a dot, comma, slash or space was compared with its quote marks and
+    // matched nothing: every email address and URL (production audit
+    // 2026-12-05). Percent-encoding keeps it one query value, so it cannot add
+    // a filter or an operator.
+    parts.push(`${encodeURIComponent(key)}=eq.${encodeURIComponent(value)}`)
   }
 
   if (recordId !== undefined) {
-    parts.push(`${pk}=eq.${encodeURIComponent(encodeFilterValue(recordId))}`)
+    parts.push(`${pk}=eq.${encodeURIComponent(recordId)}`)
   }
 
   // Soft-delete predicate — re-added because PostgREST has no notion of it.
