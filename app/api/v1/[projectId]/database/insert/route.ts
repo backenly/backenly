@@ -5,12 +5,12 @@ import { v1ApiMiddleware, requirePermission, requireCapability } from '@/lib/api
 import { createErrorResponse, createSuccessResponse, handleValidationError, ErrorCodes, regionErrorResponse, dataRefusalResponse } from '@/lib/api/v1/errors'
 import { legacyDataRefusal, unforcedTableRefusal } from '@/lib/api/v1/customer-managed-data'
 import { insertSchema } from '@/lib/api/v1/schemas'
-import { typedParams } from '@/lib/api/v1/typed-params'
-import { validateRequestBody } from '@/lib/validation/schemas'
+import { executeInsertPlan, insertPlan, oversizedRequest } from '@/lib/api/v1/insert-rows'
+import { validateRequest } from '@/lib/validation/schemas'
+import { describeIssues } from '@/lib/validation/plain-issues'
 import { prisma } from '@/lib/db'
 import type { QueryContext } from '@/lib/db/query-errors'
 import { columnTypes } from '@/lib/mcp/runtime-db'
-import { executeWithUserContext } from '@/lib/services/workspace-rls'
 import { validateInsertPayload } from '@/lib/services/workspace-validator'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
 import { projectRestriction, restrictionDetails, restrictionMessage } from '@/lib/usage/restrictions'
@@ -55,10 +55,17 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       )
     }
 
-    const validation = await validateRequestBody(insertSchema, request)
-    if (!validation.success) {
-      return handleValidationError((validation as { success: false; error: string; status: number }).error as any)
+    // Read once: the size check runs before zod walks the rows (lib/api/v1/insert-rows.ts).
+    let body: unknown
+    try {
+      body = await request.json()
+    } catch {
+      return handleValidationError('Invalid JSON in request body')
     }
+    const tooLarge = oversizedRequest(body)
+    if (tooLarge) return createErrorResponse('PAYLOAD_TOO_LARGE', tooLarge, 413)
+    const validation = validateRequest(insertSchema, body)
+    if ('error' in validation) return handleValidationError(describeIssues(validation.error).message)
 
     const { table, data } = validation.data
     const tableName = table.toLowerCase()
@@ -74,45 +81,36 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     const unforced = await unforcedTableRefusal(context.projectId, !!context.apiKey?.serviceRole, tableName)
     if (unforced) return createErrorResponse(unforced.code, unforced.message, unforced.status)
 
-    // Build INSERT from data object
-    const rows = Array.isArray(data) ? data : [data]
+    // One row, or several inserted together: all of them or none (lib/api/v1/insert-rows.ts).
+    const several = Array.isArray(data)
+    const rows: Array<Record<string, any>> = several ? data : [data]
     const inserted: any[] = []
     // Each value is cast to its column's type (lib/api/v1/typed-params.ts).
     const types = await columnTypes(context.projectId, schemaName, tableName)
 
-    for (const row of rows) {
-      // Validate row fields against live table schema (types, lengths, required columns)
+    // Every row is checked against the live table schema (types, lengths,
+    // required columns) before any is written.
+    for (const [i, row] of rows.entries()) {
       const fieldValidation = await validateInsertPayload(context.projectId, tableName, row)
       if (!fieldValidation.success) {
         const failure = fieldValidation as import('@/lib/services/workspace-validator').ValidationFailure
         return createErrorResponse(
           ErrorCodes.VALIDATION_ERROR,
-          failure.error,
+          several ? `Row ${i + 1} of ${rows.length}: ${failure.error}` : failure.error,
           422,
-          { fields: failure.fields }
+          several ? { row: i, fields: failure.fields } : { fields: failure.fields },
         )
       }
-
-      const cols = Object.keys(row).filter(c => /^[a-z_][a-z0-9_]*$/i.test(c))
-      if (cols.length === 0) continue
-
-      const colList = cols.map(c => `"${c}"`).join(', ')
-      const bound = typedParams(types)
-      refusal = bound.context(tableName)
-      const placeholders = cols.map(c => bound.bind(c, row[c])).join(', ')
-
-      const sql = `INSERT INTO "${schemaName}"."${tableName}" (${colList}) VALUES (${placeholders}) RETURNING *`
-      const result = await executeWithUserContext(
-        context.projectId,
-        context.endUserId ?? '',
-        context.apiKey.serviceRole,
-        sql,
-        bound.values,
-        context.endUserRole ?? 'user',
-        context.endUserClaims ?? null,
-      )
-      if (result[0]) inserted.push(result[0])
     }
+
+    const plan = insertPlan(schemaName, tableName, rows, types)
+    refusal = plan.context
+    inserted.push(...(await executeInsertPlan(context.projectId, {
+      userId: context.endUserId ?? '',
+      isServiceRole: context.apiKey.serviceRole,
+      userRole: context.endUserRole ?? 'user',
+      endUser: context.endUserClaims ?? null,
+    }, plan)))
 
     // Fire event triggers + AI functions + activity log + notifications (non-blocking)
     if (inserted.length > 0) {

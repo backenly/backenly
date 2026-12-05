@@ -17,6 +17,7 @@ import { resolveEndUserFromToken } from '../lib/end-user-identity'
 import { applyIncludes, UnknownRelationError } from '@/lib/services/relational-include'
 import { workspaceTableExists } from '@/lib/mcp/schema-introspection'
 import { asyncRoute } from '../lib/async-route'
+import { executeInsertPlan, insertPlan, oversizedRequest, MAX_INSERT_ROWS, MAX_OBJECT_KEYS } from '@/lib/api/v1/insert-rows'
 
 const router = Router()
 
@@ -103,42 +104,13 @@ const deleteSchema = z.object({
 
 // ── Request size, before validation ────────────────────────────────────────────
 
-/** The most rows one insert may carry; larger loads go in batches. */
-export const MAX_INSERT_ROWS = 1000
-/** The most keys one object in a request may carry: PostgreSQL's limit on a table's columns. */
-export const MAX_OBJECT_KEYS = 1600
-
-/** True when the object has more than `max` keys, counted without building a list of them. */
-function keysOver(value: object, max: number): boolean {
-  let n = 0
-  for (const _key in value) if (++n > max) return true
-  return false
-}
-
-/**
- * Why a body is too large to validate, or null. Checked before zod sees it:
- * zod 3 walks every element of an array and every key of a record before it
- * reports any limit, so a body of very many small rows or keys costs memory out
- * of all proportion to its size (GHSA-mrhx-c7xc-m3w5 describes the same in
- * zod 4). Within these limits the body is at most the JSON parser's 10 MB.
- */
-function oversized(body: unknown): string | null {
-  if (!body || typeof body !== 'object') return null
-  const { data, where, orderBy, include } = body as Record<string, unknown>
-  if (Array.isArray(data) && data.length > MAX_INSERT_ROWS) {
-    return `An insert can carry at most ${MAX_INSERT_ROWS} rows; send larger loads in batches.`
-  }
-  for (const value of [...(Array.isArray(data) ? data : [data]), where, orderBy, include]) {
-    if (value && typeof value === 'object' && !Array.isArray(value) && keysOver(value, MAX_OBJECT_KEYS)) {
-      return `An object in the request can carry at most ${MAX_OBJECT_KEYS} keys.`
-    }
-  }
-  return null
-}
+// The size limits and the size check are shared with the Next route
+// (lib/api/v1/insert-rows.ts). Re-exported for the suites that read them here.
+export { MAX_INSERT_ROWS, MAX_OBJECT_KEYS }
 
 /** Answers 413 for a body over the limits above; true when it did. */
 function refusedAsOversized(req: Request, res: Response): boolean {
-  const reason = oversized(req.body)
+  const reason = oversizedRequest(req.body)
   if (!reason) return false
   sendError(res, 'PAYLOAD_TOO_LARGE', reason, 413)
   return true
@@ -324,17 +296,10 @@ router.post('/:projectId/database/insert', asyncRoute(v1AuthMiddleware), asyncRo
     if (refuseIfBlocked(res, rls)) return
     // Each value is cast to its column's type (lib/api/v1/typed-params.ts).
     const types = await columnTypes(ctx.projectId, schemaName, tableName)
-    for (const row of rows) {
-      const cols = Object.keys(row).filter(c => /^[a-z_][a-z0-9_]*$/i.test(c))
-      if (cols.length === 0) continue
-      const colList = cols.map(c => `"${c}"`).join(', ')
-      const bound = typedParams(types)
-      refusal = bound.context(tableName)
-      const placeholders = cols.map(c => bound.bind(c, row[c])).join(', ')
-      const sql = `INSERT INTO "${schemaName}"."${tableName}" (${colList}) VALUES (${placeholders}) RETURNING *`
-      const result = await executeWithUserContext<any>(ctx.projectId, rls.userId, rls.isServiceRole, sql, bound.values, rls.role)
-      if (result[0]) inserted.push(result[0])
-    }
+    // Every row in one transaction: all of them, or none (lib/api/v1/insert-rows.ts).
+    const plan = insertPlan(schemaName, tableName, rows, types)
+    refusal = plan.context
+    inserted.push(...(await executeInsertPlan(ctx.projectId, { userId: rls.userId, isServiceRole: rls.isServiceRole, userRole: rls.role }, plan)))
 
     // Non-blocking triggers + AI functions
     if (inserted.length > 0) {
