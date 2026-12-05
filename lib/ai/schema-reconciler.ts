@@ -437,6 +437,8 @@ export async function detectSchemaDrift(projectId: string): Promise<Reconciliati
           migration: [
             jwtClaimFunctionSql(schema),
             `ALTER TABLE "${schema}"."${tableName}" ENABLE ROW LEVEL SECURITY;`,
+            // Forced, so the rule holds for the table's owner, as Backenly's own reads run.
+            `ALTER TABLE "${schema}"."${tableName}" FORCE ROW LEVEL SECURITY;`,
             `CREATE POLICY IF NOT EXISTS user_isolation ON "${schema}"."${tableName}"`,
             `  USING (${ownRowsPredicate(schema, ownerCol)});`,
           ].join('\n'),

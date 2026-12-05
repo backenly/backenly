@@ -719,13 +719,17 @@ export async function qualifyParity(args: ParityArgs, log: (line: string) => voi
     })
     await check('storage', 'signed-upload-race', [], async () => {
       const bytes = `raced ${run}`
-      const opts = { bucket: args.bucket, path: `${prefix}/race`, filename: 'one.txt', contentType: 'text/plain', contentLength: Buffer.byteLength(bytes), exact: true }
+      // application/octet-stream: signed uploads take media types and this
+      // one, and refuse text/plain, so with text/plain the race could never
+      // run and the check could never pass. The bytes go up as the same type.
+      const type = 'application/octet-stream'
+      const opts = { bucket: args.bucket, path: `${prefix}/race`, filename: 'one.bin', contentType: type, contentLength: Buffer.byteLength(bytes), exact: true }
       const outcomes = await Promise.allSettled([server.storage.createSignedUploadUrl(opts), server.storage.createSignedUploadUrl(opts)])
       const won = outcomes.filter((o) => o.status === 'fulfilled') as PromiseFulfilledResult<Awaited<ReturnType<typeof server.storage.createSignedUploadUrl>>>[]
       const lost = outcomes.filter((o) => o.status === 'rejected') as PromiseRejectedResult[]
       must(won.length === 1 && lost.length === 1, `${won.length} links made, ${lost.length} refused`)
       must(lost[0].reason instanceof BackenlyError && lost[0].reason.status === 409, `the second signer got ${describeError(lost[0].reason)}`)
-      const stored = await server.storage.uploadToSignedUrl(won[0].value, file(bytes))
+      const stored = await server.storage.uploadToSignedUrl(won[0].value, new Blob([bytes], { type }))
       madeFileIds.push(stored.id)
       const [signed] = await server.storage.createSignedUrls({ fileIds: [stored.id] }, 60)
       must('signedUrl' in signed, `the stored file could not be signed: ${JSON.stringify(signed)}`)
