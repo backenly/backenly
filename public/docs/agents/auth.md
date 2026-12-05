@@ -18,7 +18,7 @@ Call as `auth { action: "<action>", … }`.
 | `reset_password` | send a password reset to one user (userId or email) | nothing | no | no |
 | `block_user` | stop one user from signing in | `userId or email` | no | waits for a human |
 | `unblock_user` | let a blocked user sign in again | `userId or email` | no | no |
-| `enable_teams` | organizations with members and roles | nothing | no | no |
+| `enable_teams` | organizations with members and roles; with branchId, built on that preview branch for its merge | nothing | no | no |
 | `email_settings` | how verification and password-reset emails are sent, whether the last test worked, the templates, and the sign-in email policy | nothing | yes | no |
 | `set_email_policy` | the app name and URL auth emails link to, whether sign-in requires a verified email (needs a working sender first), whether magic links are on (off until turned on; needs the app URL), whether six-digit email codes are on (off until turned on; needs a working sender) and how many minutes one lasts, whether anyone may sign up, and how many days a session lasts | nothing | no | no |
 | `set_smtp` | the SMTP server auth emails are sent through (the password is stored encrypted and never returned) | `host`, `port`, `username`, `fromAddress` | no | no |

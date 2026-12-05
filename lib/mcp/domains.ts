@@ -75,7 +75,7 @@ export const DOMAIN_TOOLS: DomainTool[] = [
       reset_password: { tool: 'reset_end_user_password', gloss: 'send a password reset to one user (userId or email)', brief: 'userId or email' },
       block_user: { tool: 'block_end_user', gloss: 'stop one user from signing in' },
       unblock_user: { tool: 'unblock_end_user', gloss: 'let a blocked user sign in again' },
-      enable_teams: { tool: 'enable_teams', gloss: 'organizations with members and roles' },
+      enable_teams: { tool: 'enable_teams', gloss: 'organizations with members and roles; with branchId, built on that preview branch for its merge' },
       email_settings: { tool: 'get_auth_email_settings', gloss: 'how verification and password-reset emails are sent, whether the last test worked, the templates, and the sign-in email policy' },
       set_email_policy: { tool: 'set_auth_email_policy', gloss: 'the app name and URL auth emails link to, whether sign-in requires a verified email (needs a working sender first), whether magic links are on (off until turned on; needs the app URL), whether six-digit email codes are on (off until turned on; needs a working sender) and how many minutes one lasts, whether anyone may sign up, and how many days a session lasts' },
       set_smtp: { tool: 'set_auth_smtp', gloss: 'the SMTP server auth emails are sent through (the password is stored encrypted and never returned)' },
@@ -89,7 +89,7 @@ export const DOMAIN_TOOLS: DomainTool[] = [
       clientId: '', clientSecret: '', requireEmailVerification: '', magicLinksEnabled: '',
       allowSignUps: '', sessionLifetimeDays: '', emailCodesEnabled: '', emailCodeMinutes: '',
       host: '', port: '', password: '', fromName: '', enabled: '', to: '',
-      appName: '', appUrl: 'Where reset links land.', fromAddress: 'A verified sender.',
+      appName: '', appUrl: 'Where reset links land.', fromAddress: 'A verified sender.', branchId: '',
     },
   },
   {

@@ -918,7 +918,9 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     ['operations']),
   fn('enable_teams',
     'Wire up first-class team / organization multi-tenancy. Creates organizations, organization_members, and organization_invitations tables with standard CRUD APIs, plus an /orgs/accept-invite endpoint. Use this whenever the user wants B2B SaaS, "users belong to a company / team / workspace", invitable seats, or anything multi-tenant where rows must be scoped to an org.',
-    {},
+    {
+      branchId: { type: 'string', description: 'Build the teams tables and their rules on this preview branch instead of production; the branch\'s merge brings them.' },
+    },
     []),
   fn('enable_push_notifications',
     'Connect OneSignal so the project can send mobile / web push notifications. Creates device_tokens + push_notifications tables and a register-device function. If the user has NOT pasted credentials yet (appId + restApiKey), call this with empty args — the tool returns a needsCredentials prompt that the brain should relay via ask_user.',
@@ -2611,6 +2613,21 @@ export async function dispatchTool(
   const staged = await stageOnBranchInstead(name, args, ctx, title)
   if (staged) return staged
 
+  // ── enable_teams with a branchId: built on that preview branch ─────────────
+  // Its tables as the branch's migration and its rules staged for the merge,
+  // from any door (lib/branches/teams-branch.ts). Production is untouched.
+  if (name === 'enable_teams' && typeof args.branchId === 'string' && args.branchId.trim()) {
+    const { stageTeamsOnBranch } = await import('@/lib/branches/teams-branch')
+    const { currentAttribution } = await import('@/lib/changes/attribution')
+    ctx.onToolEvent?.({ phase: 'start', tool: name as ToolName, title: `${title} on a preview branch` })
+    const r = await stageTeamsOnBranch(ctx.projectId, args.branchId.trim(), {
+      userId: ctx.userId ?? '',
+      apiKeyId: ctx.apiKeyId ?? currentAttribution()?.apiKeyId ?? null,
+    })
+    ctx.onToolEvent?.({ phase: r.ok ? 'done' : 'fail', tool: name as ToolName, title, detail: r.summary })
+    return { ok: r.ok, summary: r.summary, ...(r.code ? { code: r.code } : {}), ...(r.data ? { data: r.data } : {}) }
+  }
+
   // ── A rule without a branch goes on production's tables ───────────────────
   // set_rls and add_rls sent without a branchId install on production. Asked
   // for a table only an open branch has (or an EXISTS reading one), the rule
@@ -2631,7 +2648,13 @@ export async function dispatchTool(
       // person approves (lib/branches/build-branch.ts).
       if (ctx.buildBranch) return await buildOnBranch(name, args, ctx, title)
       const refusal = branchRequired(`${name}${args.tableName ? ` on "${String(args.tableName)}"` : ''}`)
-      return { ok: false, summary: `${refusal.error} ${refusal.hint}`, code: refusal.code }
+      // Teams are not SQL an agent writes: they have a branch form of their own.
+      const hint = name === 'enable_teams'
+        ? 'Create one with branch { "action": "create", "name": "teams" }, then send auth { "action": "enable_teams", ' +
+          '"branchId": "<id>" }: the teams tables and their rules are built there, test them through the branch\'s ' +
+          'preview endpoint, then branch { "action": "merge", "branchId": "<id>" } to request the merge.'
+        : refusal.hint
+      return { ok: false, summary: `${refusal.error} ${hint}`, code: refusal.code }
     }
     // Its access rules and function code wait for a person: the exact call is
     // parked, and a person's approval runs it verbatim, without this flag.
