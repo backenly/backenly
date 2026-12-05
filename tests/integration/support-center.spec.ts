@@ -254,6 +254,24 @@ describe('reading and corresponding', () => {
     expect(onClosed.status).toBe(409)
     expect((await onClosed.json()).code).toBe('CASE_CLOSED')
   })
+
+  it('reopening writes no reply: the case keeps its last reply’s author and time', async () => {
+    // The case list says "Team replied 40m ago" from these two fields, so a
+    // reopen that moved the time read as "Team replied just now".
+    const ticket = await fileTicket(alice)
+    const staff = await makeUser()
+    await staffReply(ticket.id, staff.id, 'Rotate the key and try again.')
+    const answered = await prisma.supportTicket.findUniqueOrThrow({ where: { id: ticket.id } })
+
+    await detailPATCH(req({ bearer: alice.token, method: 'PATCH', body: { action: 'resolve' } }), params(ticket.id))
+    await new Promise((r) => setTimeout(r, 20))
+    const reopened = await detailPATCH(req({ bearer: alice.token, method: 'PATCH', body: { action: 'reopen' } }), params(ticket.id))
+    expect((await reopened.json()).ticket.status).toBe('open')
+
+    const row = await prisma.supportTicket.findUniqueOrThrow({ where: { id: ticket.id } })
+    expect(row.lastMessageBy).toBe('staff')
+    expect(row.lastMessageAt.toISOString()).toBe(answered.lastMessageAt.toISOString())
+  })
 })
 
 describe('the AI first responder', () => {

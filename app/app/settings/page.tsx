@@ -35,6 +35,7 @@ import { DeploymentRecoverySection } from '@/components/app/DeploymentRecoverySe
 import { AuthRequestError, deleteAccount, signOut } from '@/lib/api/auth'
 import type { Reauthentication } from '@/lib/api/projects'
 import { SignInAgain } from '@/components/console/SignInAgain'
+import { RefusedLine } from '@/components/console/states'
 
 type Section = 'profile' | 'security' | 'notifications' | 'recovery' | 'support' | 'danger'
 
@@ -105,6 +106,8 @@ export default function SettingsPage() {
   const [deletingAccount, setDeletingAccount] = useState(false)
   // Set when the server asks for a sign-in from the last ten minutes first.
   const [deleteReauth, setDeleteReauth] = useState<Reauthentication | null>(null)
+  // The server's reason when it refuses the deletion, shown in the dialog.
+  const [deleteRefusal, setDeleteRefusal] = useState<string | null>(null)
   // The account's email, typed back: the server deletes with nothing else.
   const deleteConfirmed = !!user?.email && deleteConfirmText.trim().toLowerCase() === user.email.toLowerCase()
 
@@ -178,6 +181,7 @@ export default function SettingsPage() {
     if (!deleteConfirmed) return
     setDeletingAccount(true)
     setDeleteReauth(null)
+    setDeleteRefusal(null)
     try {
       // On success the document is replaced; the modal stays on "Deleting…"
       // until it is, rather than closing over the deleted account's settings.
@@ -189,11 +193,9 @@ export default function SettingsPage() {
         setDeleteReauth(err.reauth)
         return
       }
-      // A plan still being paid for, or money paid in advance: the answer says what to do first.
-      const settleFirst = err instanceof AuthRequestError && (err.code === 'ACCOUNT_HAS_LIVE_PLAN' || err.code === 'ACCOUNT_HOLDS_BALANCE')
-      showToast(settleFirst ? err.message : 'Failed to delete account', 'error')
-      setShowDeleteModal(false)
-      setDeleteConfirmText('')
+      // A refusal says why (a 409 names what to do first): the dialog stays
+      // open with the reason, and Cancel closes it.
+      setDeleteRefusal(err instanceof Error && err.message ? err.message : 'The account was not deleted. Try again.')
     }
   }
 
@@ -386,13 +388,13 @@ export default function SettingsPage() {
 
       {/* Delete account modal */}
       {showDeleteModal && (
-        <ModalShell onClose={() => !deletingAccount && setShowDeleteModal(false)} accent="danger">
+        <ModalShell onClose={() => { if (!deletingAccount) { setShowDeleteModal(false); setDeleteRefusal(null) } }} accent="danger">
           <div className="flex items-center justify-between border-b border-white/[0.06] px-5 py-4">
             <div className="flex items-center gap-2.5">
               <AlertTriangle className="h-4 w-4 text-zinc-50" />
               <h3 className="text-base font-semibold text-white">Delete account</h3>
             </div>
-            <button onClick={() => setShowDeleteModal(false)} className="rounded-md p-1 text-zinc-500 transition hover:bg-white/[0.06] hover:text-white" aria-label="Close">
+            <button onClick={() => { setShowDeleteModal(false); setDeleteRefusal(null) }} className="rounded-md p-1 text-zinc-500 transition hover:bg-white/[0.06] hover:text-white" aria-label="Close">
               <X className="h-4 w-4" />
             </button>
           </div>
@@ -421,9 +423,10 @@ export default function SettingsPage() {
                 />
               </KitField>
               {deleteReauth && <SignInAgain reauth={deleteReauth} onSignedIn={() => void handleDeleteAccount()} />}
+              {deleteRefusal && <RefusedLine className="mt-[10px]">{deleteRefusal}</RefusedLine>}
             </div>
             <div className="mt-5 flex items-center justify-end gap-2">
-              <KitButton variant="secondary" onClick={() => { setShowDeleteModal(false); setDeleteConfirmText(''); setDeleteReauth(null) }} disabled={deletingAccount}>
+              <KitButton variant="secondary" onClick={() => { setShowDeleteModal(false); setDeleteConfirmText(''); setDeleteReauth(null); setDeleteRefusal(null) }} disabled={deletingAccount}>
                 Cancel
               </KitButton>
               <KitButton

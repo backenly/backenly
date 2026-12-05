@@ -228,9 +228,12 @@ export async function reopenTicket(userId: string, ticketId: string) {
   if (ticket.status !== 'resolved') {
     throw new SupportError(409, 'NOT_RESOLVED', 'Only a resolved case can be reopened.')
   }
+  // Only the status changes. lastMessageAt and lastMessageBy describe the last
+  // message written, and the case list reads them as "Team replied 40m ago":
+  // moving the time here, with no message, read as "Team replied just now".
   return prisma.supportTicket.update({
     where: { id: ticket.id },
-    data: { status: 'open', resolvedAt: null, resolvedBy: null, lastMessageAt: new Date() },
+    data: { status: 'open', resolvedAt: null, resolvedBy: null },
   })
 }
 

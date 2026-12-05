@@ -192,7 +192,8 @@ function General({ project, role, onSaved }: { project: Project; role: ProjectRo
     setError(null)
     try {
       const updated = await updateProject(project.id, { name: name.trim(), description: description.trim() || null })
-      // The top bar and the switcher read the same project: let them read it afresh.
+      // updateProject has told the top bar and the switcher the new name; the
+      // next read of this project asks the server again.
       forgetProjectReads(project.id)
       onSaved({ ...project, ...updated })
       setSaved(true)
