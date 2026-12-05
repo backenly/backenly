@@ -101,6 +101,47 @@ describe('a dismissed finding', () => {
   }, 120_000)
 })
 
+describe('a dismissal made before dismissals were stamped', () => {
+  // The Review Queue's dismiss stamped nothing before this release, and the
+  // console's nothing before 2026-10-11. Those rows are a person's decision too.
+  const onPayments = (f: { details: unknown }) =>
+    (f.details as any)?.tableName === 'payments' && (f.details as any)?.columnName === 'order_id'
+
+  it('stays dismissed: the finding is not filed again', async () => {
+    await q(`CREATE TABLE "${schema}"."payments" (id uuid PRIMARY KEY, order_id uuid)`)
+    await prisma.table.create({ data: { projectId, name: 'payments', schema, description: 'fixture' } })
+    await prisma.healthFinding.create({
+      data: {
+        projectId, type: 'missing_fk_index', severity: 'info', status: 'dismissed', autoFixed: false,
+        details: { tableName: 'payments', columnName: 'order_id' },
+      },
+    })
+
+    await runObserverForProject(projectId)
+
+    const rows = (await prisma.healthFinding.findMany({ where: { projectId, type: 'missing_fk_index' } })).filter(onPayments)
+    expect(rows.map((f) => f.status)).toEqual(['dismissed'])
+  }, 120_000)
+
+  it('does not hold back what Backenly withdrew itself when the problem is back', async () => {
+    // Only the withdrawn row: the scan above filed this one as well.
+    await prisma.healthFinding.deleteMany({
+      where: { projectId, type: 'missing_fk', details: { path: ['tableName'], equals: 'payments' } },
+    })
+    await prisma.healthFinding.create({
+      data: {
+        projectId, type: 'missing_fk', severity: 'warning', status: 'dismissed', autoFixed: false,
+        details: { tableName: 'payments', columnName: 'order_id', withdrawnBy: 'fk_reaper', withdrawnAt: new Date(0).toISOString() },
+      },
+    })
+
+    await runObserverForProject(projectId)
+
+    const live = (await prisma.healthFinding.findMany({ where: { projectId, type: 'missing_fk', status: { in: ['open', 'pending_approval'] } } })).filter(onPayments)
+    expect(live).toHaveLength(1)
+  }, 120_000)
+})
+
 describe('a fix a person undid', () => {
   /** A fix recorded as the approve route records one, for the FK finding. */
   async function recordedFix(findingId: string | null, kind: 'AI_SELF_CORRECT' | 'POST_EXEC_FIX') {

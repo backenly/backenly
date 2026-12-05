@@ -679,19 +679,16 @@ async function observeProject(projectId: string, result: ObserverResult): Promis
       },
       select: { id: true, details: true },
     })
-    const staleIds = staleApiFindings
-      .filter((f) => {
+    // Withdrawn as retired detections, so they are never read as a person's
+    // dismissal (lib/core/finding-decisions.ts).
+    await withdrawFindings(
+      staleApiFindings.filter((f) => {
         const name = (f.details as { tableName?: unknown } | null)?.tableName
         return typeof name === 'string'
           && (name.toLowerCase() === 'users' || isReservedWorkspaceTable(name))
-      })
-      .map((f) => f.id)
-    if (staleIds.length > 0) {
-      await prisma.healthFinding.updateMany({
-        where: { id: { in: staleIds } },
-        data: { status: 'dismissed' },
-      })
-    }
+      }),
+      'detector_retired',
+    )
   } catch { /* best-effort — a failed cleanup must never fail the scan */ }
 
   // Self-heal AI functions stuck in status='error'. lastError only clears on

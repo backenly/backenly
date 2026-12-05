@@ -82,25 +82,31 @@ export const POST = withProjectAccess(async (req: NextRequest, { user, projectId
     // Strategy: try the precise JSONB path filter first; fall back to clearing
     // ALL broken_webhook findings for this project if JSONB filtering fails.
     // The fallback is safe — the observer will re-raise findings still broken.
+    // Withdrawn, never dismissed: a dismissal is a person's decision, which
+    // later scans keep (lib/core/finding-decisions.ts), and these must come
+    // back while the webhook is still broken.
+    const { withdrawFindings } = await import('@/lib/core/finding-reaper')
     try {
-      await prisma.healthFinding.updateMany({
-        where: {
-          projectId,
-          type: 'broken_webhook',
-          status: { in: ['open', 'pending_approval'] },
-          details: { path: ['integrationId'], equals: integrationId },
-        },
-        data: { status: 'dismissed' },
-      })
+      await withdrawFindings(
+        await prisma.healthFinding.findMany({
+          where: {
+            projectId,
+            type: 'broken_webhook',
+            status: { in: ['open', 'pending_approval'] },
+            details: { path: ['integrationId'], equals: integrationId },
+          },
+          select: { id: true, details: true },
+        }),
+        'integration_reconnected',
+      )
     } catch {
-      await prisma.healthFinding.updateMany({
-        where: {
-          projectId,
-          type: 'broken_webhook',
-          status: { in: ['open', 'pending_approval'] },
-        },
-        data: { status: 'dismissed' },
-      }).catch(() => {})
+      await withdrawFindings(
+        await prisma.healthFinding.findMany({
+          where: { projectId, type: 'broken_webhook', status: { in: ['open', 'pending_approval'] } },
+          select: { id: true, details: true },
+        }),
+        'integration_reconnected',
+      ).catch(() => 0)
     }
 
     // Audit the key storage action
