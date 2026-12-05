@@ -121,7 +121,7 @@ export async function describeAccountUsage(
       if (r.overSince && r.graceEndsAt) {
         grace = { overSince: r.overSince.toISOString(), graceEndsAt: r.graceEndsAt.toISOString(), restricted: r.restricted }
         if (axis === 'db_bytes') {
-          const { accountDbSizeBasis } = await import('@/lib/usage/db-storage')
+          const { accountDbSizeBasis } = await import('@/lib/usage/storage-on-read')
           grace.sizeBasis = await accountDbSizeBasis(billingAccountId).catch(() => 'on_disk' as const)
         }
       }

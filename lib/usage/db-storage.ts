@@ -144,19 +144,6 @@ export async function measureProjectDbSize(projectId: string): Promise<DbSizeRea
   return { bytes: onDiskBytes, onDiskBytes, reusableBytes: 0n, basis: 'on_disk' }
 }
 
-/**
- * How database size is measured for an account's projects: leaving out
- * reusable space only when it does for every project checked, since a text
- * that says deleting rows helps must be true of each of them.
- */
-export async function accountDbSizeBasis(billingAccountId: string): Promise<DbSizeBasis> {
-  const { accountProjectsWhere } = await import('@/lib/usage/account')
-  const projects = await prisma.project.findMany({ where: accountProjectsWhere(billingAccountId), select: { id: true }, take: 20 })
-  if (projects.length === 0) return 'on_disk'
-  for (const p of projects) if ((await dbSizeBasis(p.id)) !== 'reusable_excluded') return 'on_disk'
-  return 'reusable_excluded'
-}
-
 /** A table is vacuumed by reclaimReusableSpace at most once in this long. */
 export const RECLAIM_EVERY_MS = 10 * 60_000
 

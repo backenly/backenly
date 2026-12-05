@@ -117,7 +117,7 @@ async function notify(
   // Whether deleting rows can bring database storage back under.
   const dbBasis: DbSizeBasis =
     axis === 'db_bytes'
-      ? await import('./db-storage').then((m) => m.accountDbSizeBasis(billingAccountId)).catch(() => 'on_disk' as const)
+      ? await import('./storage-on-read').then((m) => m.accountDbSizeBasis(billingAccountId)).catch(() => 'on_disk' as const)
       : 'on_disk'
   let title: string
   let body: string
@@ -267,15 +267,17 @@ async function remeasureOverDatabaseLimit(billingAccountId: string): Promise<voi
     select: { overSince: true },
   })
   if (!state?.overSince) return
-  const [{ accountProjectsWhere }, { reclaimReusableSpace, snapshotProjectDbStorage }] = await Promise.all([
-    import('./account'),
-    import('./db-storage'),
-  ])
+  const [{ accountProjectsWhere }, { reclaimReusableSpace, snapshotProjectDbStorage }, { measureAccountDbStorage }] =
+    await Promise.all([import('./account'), import('./db-storage'), import('./storage-on-read')])
   const projects = await prisma.project.findMany({ where: accountProjectsWhere(billingAccountId), select: { id: true } })
   for (const p of projects) {
-    await reclaimReusableSpace(p.id).catch(() => [])
-    await snapshotProjectDbStorage(p.id, billingAccountId)
+    const vacuumed = await reclaimReusableSpace(p.id).catch(() => [])
+    if (vacuumed.length > 0) await snapshotProjectDbStorage(p.id, billingAccountId)
   }
+  // Any other reading older than five minutes is taken again too: autovacuum
+  // marks a large delete free by itself, and the hourly sweep may not have
+  // measured it since.
+  await measureAccountDbStorage(billingAccountId)
 }
 
 async function setOverState(billingAccountId: string, axis: OverageAxis, over: boolean, now: Date): Promise<void> {
