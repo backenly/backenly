@@ -46,8 +46,3 @@ const plural = (n: number, one: string, many: string) => `${n.toLocaleString('en
 export function restTablesInWords(n: number): string {
   return `${plural(n, 'table', 'tables')} on the REST API`
 }
-
-/** "1 HTTP function". */
-export function httpFunctionsInWords(n: number): string {
-  return plural(n, 'HTTP function', 'HTTP functions')
-}
