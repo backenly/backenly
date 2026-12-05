@@ -79,7 +79,8 @@ interface AxisDescription {
   billable: boolean
   estimatedCents: number
   projectedCents: number
-  grace: { overSince: string; graceEndsAt: string; restricted: boolean } | null
+  /** `sizeBasis`: database storage only, whether deleting rows can bring it back under. */
+  grace: { overSince: string; graceEndsAt: string; restricted: boolean; sizeBasis?: 'reusable_excluded' | 'on_disk' } | null
   measuredAt?: string | null
 }
 
@@ -390,13 +391,14 @@ function GraceNotices({ axes, graceDays }: { axes: AxisDescription[]; graceDays:
           a.axis === 'db_bytes'
             ? 'the data API is read-only (reads and deletes still work)'
             : 'files are not served to your end users (API responses are never cut)'
-        // Deleting rows does not bring database storage back under: the size
-        // measured is the size on disk, and PostgreSQL keeps deleted rows'
-        // space for the table to reuse (lib/usage/db-storage.ts).
+        // Whether deleting rows brings database storage back under depends on
+        // how its size is measured (lib/usage/db-storage.ts).
         const lifts =
-          a.axis === 'db_bytes'
-            ? 'That lifts within minutes of the limit being raised. Deleting rows usually does not lower the measured size, because PostgreSQL keeps that space for the table to reuse.'
-            : 'That lifts within minutes of the limit being raised, or when the month resets.'
+          a.axis !== 'db_bytes'
+            ? 'That lifts within minutes of the limit being raised, or when the month resets.'
+            : g.sizeBasis === 'reusable_excluded'
+              ? 'That lifts within minutes of usage being back under the limit or the limit being raised. Deleted rows stop counting once PostgreSQL has marked their space free, which Backenly asks it to do within minutes; indexes keep most of their size until they are rebuilt.'
+              : 'That lifts within minutes of the limit being raised. Deleting rows usually does not lower the measured size, because PostgreSQL keeps that space for the table to reuse.'
         return (
           <KitNote key={a.axis} tone="warn" icon={AlertTriangle} title={`${label} is over the plan`}>
             {g.restricted

@@ -105,7 +105,7 @@ describe('baseline audit', () => {
 describe('the extension spec is a single source', () => {
   it('is what the capability capture uses', () => {
     expect(PLATFORM_EXTENSIONS).toBe(REQUIRED_EXTENSION_NAMES)
-    expect(REQUIRED_EXTENSION_NAMES).toEqual(['pg_stat_statements', 'pgstattuple', 'vector'])
+    expect(REQUIRED_EXTENSION_NAMES).toEqual(['pg_stat_statements', 'pgstattuple', 'vector', 'pg_freespacemap'])
   })
 
   it('only ever probes with reads', () => {

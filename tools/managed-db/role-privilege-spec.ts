@@ -31,7 +31,7 @@ export const GRANT_SQL_PATH = join('tools', 'managed-db', 'sql', 'grant-workspac
 export interface RolePrivilege {
   role: string
   /** CREATE on the database, or membership with the privileges of a predefined role. */
-  privilege: 'CREATE' | 'pg_read_all_stats'
+  privilege: 'CREATE' | 'pg_read_all_stats' | 'pg_stat_scan_tables'
   /** What breaks without it. */
   requiredBy: string
   evidence: string[]
@@ -73,6 +73,15 @@ export const REQUIRED_ROLE_PRIVILEGES: readonly RolePrivilege[] = [
       'lib/autonomy/index-trials.ts',
     ],
   },
+  {
+    role: 'backenly_user',
+    privilege: 'pg_stat_scan_tables',
+    requiredBy:
+      'Database size leaves out the space PostgreSQL has marked free for reuse, read with ' +
+      'pg_freespace(), which only superusers and roles with the privileges of pg_stat_scan_tables may ' +
+      'run. Without them size is the size on disk, which deleting rows does not lower.',
+    evidence: ['lib/usage/db-storage.ts', 'lib/autonomy/platform-capabilities.ts'],
+  },
 ]
 
 /**
@@ -84,6 +93,7 @@ export const REQUIRED_ROLE_PRIVILEGES: readonly RolePrivilege[] = [
 const ALLOWED_STATEMENT = [
   /^GRANT\s+CREATE\s+ON\s+DATABASE\s+:"dbname"\s+TO\s+backenly_user$/i,
   /^GRANT\s+pg_read_all_stats\s+TO\s+backenly_user$/i,
+  /^GRANT\s+pg_stat_scan_tables\s+TO\s+backenly_user$/i,
   /^SELECT\b/i,
   /^DO\s+\$\$/i,
 ]
