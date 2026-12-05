@@ -376,13 +376,14 @@ export async function register() {
       // matter it degrades to "as often as it can finish" instead of piling
       // overlapping sweeps onto the same projects. A guard, not a quota.
       //
-      // At second 40, not :00. Its probes stay together: it tells a platform
-      // fault from a tenant's by comparing projects probed at the same moment,
-      // which spreading them out would break. The reconciler and the
-      // infrastructure scan spread their projects over the first half of the
-      // minute instead (lib/scheduler/paced.ts), and the platform's own share
-      // runs at :30, so this burst meets neither in the process that also
-      // answers every request.
+      // At second 40, and spread: each project's probes start at their own
+      // moment over the next 45 seconds, two projects at most at once
+      // (runContractSweep, lib/scheduler/paced.ts). Probed five at a time back
+      // to back, the sweep slowed every request this process answered from
+      // second 40 for as long as the fleet took (production QA, 2026-12-03:
+      // seconds 40-49). A platform fault is still told from a tenant's: the
+      // pass compares its projects, and a failure that would be filed against
+      // a tenant is re-checked at one moment against projects that answered.
       cron.schedule('40 * * * * *', async () => {
         const g = globalThis as any
         if (g.__contractSweepRunning) return

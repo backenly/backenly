@@ -43,8 +43,9 @@
  *     never ends gives its slot back after SLOT_TIMEOUT_MS, so hung runs cost
  *     their own projects, never the whole pass.
  *
- * Not for the contract sweep: it compares projects probed at the same moment
- * to tell a platform fault from a tenant's, which spreading would break.
+ * The contract sweep paces its probes too, and re-checks at one moment any
+ * failure it would file against a tenant, since its projects are no longer
+ * probed together (runContractSweep, lib/services/workspace-observer.ts).
  *
  * The passes still run in the web process. Moving them to a process of their
  * own is the larger fix; this removes the spike until then.
