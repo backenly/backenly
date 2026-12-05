@@ -2999,3 +2999,8 @@ tests/integration/notices-without-the-inbox.spec.ts
 # cursor; a batch that stopped sends nothing; other jobs notify as before.
 # Needs a real Postgres for the owner, the job rows and the notices.
 tests/integration/backfill-sends-one-notice.spec.ts
+# A project's restore window is the plan it bills to (its organization's, not
+# its creator's own), its vaults are kept for that window plus the grace week,
+# and a plan that cannot be read purges nothing and refuses no restore for its
+# age. Needs a real Postgres for the project, its change records and vaults.
+tests/integration/change-window-reads-project-plan.spec.ts
