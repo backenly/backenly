@@ -26,6 +26,7 @@ import { ActorMark } from '@/components/console/ActorMark'
 import { CopyField, KIT, KitButton, KitConfirmDialog, Skeleton, Tag } from '@/components/inspector/kit'
 import { fetchUsers, setBlocked, USERS_PAGE_SIZE, type AuthStats, type EndUser } from './api'
 import { ProviderLabel } from './providers'
+import { UserSessions } from './UserSessions'
 
 export function UsersPane({
   projectId,
@@ -316,12 +317,10 @@ export function UsersPane({
                 </dd>
               </div>
             </dl>
+            <UserSessions projectId={projectId} userId={user.id} />
             <p className="flex flex-wrap gap-x-[16px] gap-y-[6px] text-[13px]">
               <Link href={`${base}/database?table=users&row=${encodeURIComponent(user.id)}`} className={LINK}>
                 Open in Database
-              </Link>
-              <Link href={`${base}/monitoring?view=logs&type=auth&q=${encodeURIComponent(user.email)}`} className={LINK}>
-                Sign-in logs
               </Link>
             </p>
           </div>
