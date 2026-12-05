@@ -6,7 +6,9 @@ export const dynamic = 'force-dynamic'
  * Returns current storage quota usage for the authenticated project (#75).
  *
  * Response:
- *   used        number  — bytes used
+ *   used        number  — bytes used by every project of the billing account
+ *                         (storage is pooled across them, lib/services/storageQuota.ts)
+ *   projectUsed number  — bytes this project alone uses
  *   limit       number  — bytes allowed
  *   available   number  — bytes remaining
  *   percentUsed number  — 0–100
@@ -24,6 +26,7 @@ export async function GET(request: NextRequest) {
 
       return NextResponse.json({
         used: quota.used.toString(),
+        projectUsed: quota.projectUsed.toString(),
         limit: quota.limit.toString(),
         available: quota.available.toString(),
         percentUsed: quota.percentUsed,
