@@ -171,8 +171,8 @@ export async function tableHasSoftDelete(projectId: string, schema: string, tabl
     return value
   } catch (err) {
     console.error(
-      `[postgrest/exposure] Could not determine soft-delete for ${cacheKey}; ` +
-      `filtering deleted rows out as a precaution.`,
+      '[postgrest/exposure] Could not determine soft-delete for %s; filtering deleted rows out as a precaution.',
+      cacheKey,
       err instanceof Error ? err.message : err,
     )
     // Filtering a column that does not exist yields a PostgREST error, which is
@@ -211,7 +211,8 @@ export async function tableHasIdColumn(projectId: string, schema: string, table:
     return value
   } catch (err) {
     console.error(
-      `[postgrest/exposure] Could not tell whether ${cacheKey} has an id column; reading it without an order.`,
+      '[postgrest/exposure] Could not tell whether %s has an id column; reading it without an order.',
+      cacheKey,
       err instanceof Error ? err.message : err,
     )
     return false
