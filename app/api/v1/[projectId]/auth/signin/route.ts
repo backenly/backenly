@@ -49,7 +49,7 @@ async function signIn(request: NextRequest, projectId: string, env: AuthEnvironm
     const mayBeProbe = carriesInternalToken(request)
     if (!mayBeProbe) {
       const limit = await admitSigninRequest(projectId, ip)
-      if (!limit.allowed) return throttledV1Response(limit)
+      if (!limit.allowed) return throttledV1Response(limit, 'RATE_LIMITED')
     }
 
     // Validate project exists. Existence and the signing secret are all this
@@ -80,7 +80,7 @@ async function signIn(request: NextRequest, projectId: string, env: AuthEnvironm
     const probe = mayBeProbe && isPlatformProbe(request, email)
     if (mayBeProbe && !probe) {
       const limit = await admitSigninRequest(projectId, ip)
-      if (!limit.allowed) return throttledV1Response(limit)
+      if (!limit.allowed) return throttledV1Response(limit, 'RATE_LIMITED')
     }
 
     // The failure budgets, per address and per account. The account one is
@@ -92,7 +92,7 @@ async function signIn(request: NextRequest, projectId: string, env: AuthEnvironm
     // the address as typed (normalised), never on whether it exists: a
     // different answer for real accounts would confirm which ones are real.
     const attempt = probe ? null : await admitSigninAttempt(projectId, ip, email)
-    if (attempt?.denied) return throttledV1Response(attempt.denied)
+    if (attempt?.denied) return throttledV1Response(attempt.denied, 'RATE_LIMITED')
     const schemaName = env.schemaName
     // The users table is in the project's database, in its region. Asked of
     // any other database it would not exist, and sign-in would answer that

@@ -656,6 +656,9 @@ export async function endUserExists(projectId: string, schemaName: string, email
   }
 }
 
+/** Forgot-password's answer, the same for every address. */
+export const PASSWORD_RESET_SENT_MESSAGE = 'If an account with that email exists, a password reset link has been sent.'
+
 export async function forgotEndUserPassword(projectId: string, emailRaw: unknown): Promise<AuthFlowResult> {
   try {
     const project = await authorizingProject(projectId)
@@ -670,7 +673,7 @@ export async function forgotEndUserPassword(projectId: string, emailRaw: unknown
     afterAnswering('ForgotPassword', () => issueEndUserPasswordReset(projectId, email))
 
     // Generic success — never reveal whether the email was found
-    return ok({ message: 'If an account with that email exists, a password reset link has been sent.' })
+    return ok({ message: PASSWORD_RESET_SENT_MESSAGE })
   } catch (error: any) {
     console.error('Forgot password error:', error?.message ?? error)
     return err('INTERNAL_ERROR', 'Failed to process password reset request', 500)
