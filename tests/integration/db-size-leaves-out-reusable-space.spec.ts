@@ -82,10 +82,10 @@ describe('deleting rows from an account over its database limit', () => {
     invalidateRestrictions()
     expect((await accountRestriction(userId, 'db_bytes')).restricted).toBe(true)
 
-    // The owner deletes 99% of the rows. Their statistics reach the views at
-    // the end of this transaction, as they do for a busy production backend.
-    await sql.query('SELECT pg_stat_force_next_flush()')
-    await sql.query(`DELETE FROM "${schema}".events WHERE id % 100 <> 0`)
+    // The owner deletes 99% of the rows. Their statistics reach the views
+    // when this transaction ends rather than up to a second later, which is
+    // all a test needs to say of a sweep that runs minutes after a delete.
+    await sql.query(`DELETE FROM "${schema}".events WHERE id % 100 <> 0; SELECT pg_stat_force_next_flush()`)
 
     // The usage-alert sweep's next pass over the account.
     invalidateAccountLimits()
