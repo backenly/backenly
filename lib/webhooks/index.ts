@@ -447,11 +447,19 @@ export async function retryFailedWebhooks(): Promise<number> {
 /**
  * Trigger outbound webhooks for a project event.
  * Delivery is fire-and-forget — failures are logged and retried by cron.
+ *
+ * `eventKey` names the event for good, when it has a durable identity (a
+ * captured row change: lib/webhooks/capture.ts). Each endpoint's delivery of it
+ * then has one id, derived from the event and the endpoint, so an event handed
+ * over again (a drain interrupted before it removed its rows) finds the log it
+ * already has and is not logged or sent a second time: the retry ladder sends
+ * it, under that id, which is the X-Webhook-Delivery receivers de-duplicate on.
  */
 export async function triggerWebhooks(
   projectId: string,
   eventType: WebhookEventType,
-  data: Record<string, any>
+  data: Record<string, any>,
+  options: { eventKey?: string } = {},
 ): Promise<void> {
   // A row event goes to the endpoints that listen to its table: those that
   // name it, and those that name none (every table). A sign-up is no table's.
@@ -477,7 +485,12 @@ export async function triggerWebhooks(
 
   await Promise.all(
     webhooks.map(async (webhook) => {
-      const log = await createLog(webhook, eventType, payload, bodies)
+      const eventKey = options.eventKey
+      const log = eventKey
+        ? await createLogOnce(webhook, eventType, payload, bodies, deliveryIdFor(projectId, eventKey, webhook.id))
+        : await createLog(webhook, eventType, payload, bodies)
+      // Logged by an earlier pass: the retry ladder sends it, under the same id.
+      if (!log) return
 
       // Fire-and-forget: don't await delivery so the HTTP response isn't delayed
       deliverWebhook(webhook.id, webhook.targetUrl, webhook.secret, payload, log.id, bodies).catch(
@@ -497,8 +510,8 @@ async function createLog(
   eventType: string,
   payload: WebhookPayload,
   bodies: RegionalBodies,
+  id: string = crypto.randomUUID(),
 ) {
-  const id = crypto.randomUUID()
   await bodies.set('webhook', id, { payload })
   return prisma.webhookLog.create({
     data: {
@@ -509,6 +522,49 @@ async function createLog(
       signature: generateWebhookSignature(JSON.stringify(payload), webhook.secret),
     },
   })
+}
+
+/**
+ * The log for a delivery whose id is derived (deliveryIdFor), or null when that
+ * delivery is already logged: by an earlier pass over the same event, or by a
+ * pass running beside this one. Nothing is written for a delivery already
+ * logged, so the payload its retries send stays the one it was logged with.
+ */
+async function createLogOnce(
+  webhook: { id: string; secret: string },
+  eventType: string,
+  payload: WebhookPayload,
+  bodies: RegionalBodies,
+  id: string,
+) {
+  if (await prisma.webhookLog.findUnique({ where: { id }, select: { id: true } })) return null
+  try {
+    return await createLog(webhook, eventType, payload, bodies, id)
+  } catch (err) {
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') return null
+    throw err
+  }
+}
+
+/** Fixed namespace of the delivery ids deliveryIdFor derives. Never change it: ids already sent would change. */
+const DELIVERY_ID_NAMESPACE = Buffer.from('6f1d2c9e4b7a4e0c8d3f5a2b1c0e9d87', 'hex')
+
+/**
+ * One delivery id per event and endpoint: an RFC 4122 name-based (version 5)
+ * UUID of the project, the event's key and the endpoint. An identifier, not a
+ * secret: it is sent in X-Webhook-Delivery with every attempt.
+ */
+export function deliveryIdFor(projectId: string, eventKey: string, webhookId: string): string {
+  const bytes = crypto
+    .createHash('sha1')
+    .update(DELIVERY_ID_NAMESPACE)
+    .update(`${projectId}\n${eventKey}\n${webhookId}`, 'utf8')
+    .digest()
+    .subarray(0, 16)
+  bytes[6] = (bytes[6] & 0x0f) | 0x50
+  bytes[8] = (bytes[8] & 0x3f) | 0x80
+  const hex = bytes.toString('hex')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 }
 
 /**
