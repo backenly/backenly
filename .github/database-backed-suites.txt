@@ -2100,6 +2100,10 @@ tests/integration/database-query-paging.spec.ts
 # both servers, as /db does. Needs a real Postgres and a NOSUPERUSER login, which
 # row-level security does not exempt.
 tests/integration/database-refusals-by-row-rules.spec.ts
+# The retired built-in cart and checkout: every route answers 410 GONE with what
+# to build instead to a valid key, and 401 without one. Needs a real Postgres
+# for the project and its key.
+tests/integration/retired-cart-checkout.spec.ts
 
 # presence.join() rejects with the server's code when a presence route refuses
 # it: PRESENCE_TOKEN_REQUIRED before sign-in, PRESENCE_IDENTITY_MISMATCH for a

@@ -85,7 +85,7 @@ const TABLE_COLUMNS: Record<string, DesignedColumns> = {
     { name: 'status', type: 'TEXT' },
     { name: 'total', type: 'DECIMAL' },
     { name: 'customer_name', type: 'TEXT' },
-    // One guest orders again with the same email (POST /checkout writes it on each order).
+    // One guest orders again with the same email (a checkout writes it on each order).
     { name: 'customer_email', type: 'TEXT', unique: false },
     { name: 'shipping_address', type: 'TEXT' },
     { name: 'created_at', type: 'TIMESTAMP' },
@@ -1110,15 +1110,15 @@ async function executeFlowNode(
 ): Promise<NodeExecutionResult> {
   // ── Special flow types ──────────────────────────────────────────────────────
 
-  // Checkout flow → GENERATE_CHECKOUT_FLOW (not just a table API)
+  // A plan compiled before the built-in cart and checkout were removed may
+  // still carry this node. Nothing is built for it, and it says so instead of
+  // reporting endpoints that answer 410 (lib/api/v1/retired-commerce.ts).
   if (node.id === 'flow.checkout') {
-    const result = await executeAction(
-      { action: 'GENERATE_CHECKOUT_FLOW', params: {} },
-      projectId
-    ) as ExecutionResult
-    return result.success
-      ? { nodeId: node.id, status: 'verified', detail: 'Cart → Order checkout flow ready', artifacts: result.artifacts }
-      : { nodeId: node.id, status: 'partial', detail: result.message }
+    return {
+      nodeId: node.id,
+      status: 'partial',
+      detail: 'Backenly no longer has a built-in cart and checkout. Keep the cart in a table with rules that let each user reach only their own rows, and create orders in a function.',
+    }
   }
 
   // Stats endpoint → GENERATE_AGGREGATE_API
