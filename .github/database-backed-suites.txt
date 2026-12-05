@@ -2859,3 +2859,7 @@ tests/integration/legacy-data-routes-customer-managed.spec.ts
 # Backenly's own tables and customer-managed projects alone. Needs a real
 # Postgres for the catalog and the premise role.
 __tests__/database/template-rules-force-row-security.test.ts
+# The agent's keys list says the preview keys that ended with their branches
+# on one line after the keys in use; data.keys keeps every key. Real rows,
+# through the MCP route.
+tests/integration/ended-preview-keys-one-line.spec.ts
