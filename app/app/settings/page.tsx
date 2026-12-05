@@ -189,7 +189,9 @@ export default function SettingsPage() {
         setDeleteReauth(err.reauth)
         return
       }
-      showToast('Failed to delete account', 'error')
+      // A plan still being paid for, or money paid in advance: the answer says what to do first.
+      const settleFirst = err instanceof AuthRequestError && (err.code === 'ACCOUNT_HAS_LIVE_PLAN' || err.code === 'ACCOUNT_HOLDS_BALANCE')
+      showToast(settleFirst ? err.message : 'Failed to delete account', 'error')
       setShowDeleteModal(false)
       setDeleteConfirmText('')
     }

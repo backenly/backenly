@@ -2980,3 +2980,7 @@ tests/integration/ended-preview-keys-one-line.spec.ts
 # deleted (users, database, files), a usage read does not measure it again, and
 # a restored one counts again: real projects, readings and active users.
 tests/integration/usage-deleted-projects-not-counted.spec.ts
+# Deleting an account is refused while one of its plans is live or it holds
+# money paid in advance, before the confirmation is asked for, and the account
+# and its projects stay: real sessions and accounts.
+tests/integration/account-deletion-refuses-live-plan.spec.ts
