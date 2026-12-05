@@ -341,7 +341,7 @@ const FEATURE_LIST: FeatureData[] = [
       },
       {
         q: 'Can I use a custom domain?',
-        a: 'Custom domains are available on Pro ($25 a month) and Enterprise.',
+        a: 'Not yet. Every project is served at its own address on Backenly, and custom domains are not offered on any plan yet.',
       },
       {
         q: 'What is the uptime guarantee?',
@@ -670,10 +670,9 @@ export const ATLAS: AtlasGroup[] = [
   {
     id: 'platform',
     title: 'Teams and hosting',
-    lede: 'Roles for your team, logs, custom domains, single sign-on and self-hosting.',
+    lede: 'Roles for your team, logs, single sign-on and self-hosting.',
     items: [
       { icon: Users, name: 'Organizations and roles' },
-      { icon: Globe, name: 'Custom domains', plan: 'Pro' },
       { icon: ScrollText, name: 'Logs for 7, 30 or 90 days' },
       { icon: LockKeyhole, name: 'Single sign-on', plan: 'Enterprise' },
       { icon: Github, name: 'Open source' },
