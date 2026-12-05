@@ -46,6 +46,11 @@ export interface TranslateReadOptions {
    * without counting them (toListEnvelope's `extraRow`).
    */
   extraRow?: boolean
+  /**
+   * The table has an `id` column: a list with no sort is read in id order,
+   * which is the order a cursor continues.
+   */
+  defaultOrder?: boolean
 }
 
 export interface TranslatedQuery {
@@ -54,6 +59,11 @@ export interface TranslatedQuery {
   /** Whether the caller asked for a bounded page (drives Content-Range use). */
   limit: number
   offset: number
+  /**
+   * The list continues after a cursor: the page's place is the cursor, not an
+   * offset, so how many rows come before it is not known.
+   */
+  cursor: boolean
 }
 
 const DEFAULT_LIMIT = 50
@@ -233,26 +243,75 @@ export function translateReadQuery(opts: TranslateReadOptions): TranslatedQuery 
     if (cols.length > 0) parts.push(`select=${encodeURIComponent(cols.join(','))}`)
   }
 
-  // Ordering: two params collapse into one.
+  // Ordering: two params collapse into one. A list with no sort is read in id
+  // order when the table has an id column, as /database/query reads it:
+  // without an ORDER BY, PostgreSQL returns rows in the order they lie, which
+  // the next page need not agree with, and a cursor could not continue it.
   const sort = firstValue(query.sort)
-  if (sort && IDENT.test(sort)) {
-    const dir = firstValue(query.order)?.toLowerCase() === 'desc' ? 'desc' : 'asc'
-    parts.push(`order=${encodeURIComponent(`${sort}.${dir}`)}`)
+  const sortColumn = typeof sort === 'string' && IDENT.test(sort) ? sort : undefined
+  const dir = String(firstValue(query.order) ?? '').toLowerCase() === 'desc' ? 'desc' : 'asc'
+  // The cursor is the last row's id, which a page gives as nextCursor
+  // (toListEnvelope): the next page is the rows past it in id order. It cannot
+  // continue a list sorted by another column (dbPagingRefusal says so first).
+  // Production audit 2026-12-05, D7: it was read as a control and never
+  // applied, so the same first page came back and a paging loop never ended.
+  const rawCursor = firstValue(query.cursor)
+  const cursor =
+    recordId === undefined && typeof rawCursor === 'string' && rawCursor !== '' && (!sortColumn || sortColumn === pk)
+      ? rawCursor
+      : undefined
+  if (sortColumn) {
+    parts.push(`order=${encodeURIComponent(`${sortColumn}.${dir}`)}`)
+  } else if (recordId === undefined && (opts.defaultOrder || cursor !== undefined)) {
+    parts.push(`order=${encodeURIComponent(`${pk}.${dir}`)}`)
+  }
+  if (cursor !== undefined) {
+    parts.push(`${pk}=${dir === 'desc' ? 'lt' : 'gt'}.${encodeURIComponent(cursor)}`)
   }
 
   // Pagination. Clamped: an unbounded limit lets one request pull an entire
-  // table into memory, which the old executor also refused to do.
+  // table into memory, which the old executor also refused to do. `page`
+  // counts from 1 and goes ahead of `offset`; a cursor goes ahead of both.
   const rawLimit = Number.parseInt(firstValue(query.limit) ?? '', 10)
   const rawOffset = Number.parseInt(firstValue(query.offset) ?? '', 10)
+  const rawPage = firstValue(query.page)
   const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, MAX_LIMIT) : DEFAULT_LIMIT
-  const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? rawOffset : 0
+  const page = typeof rawPage === 'string' && /^[1-9]\d*$/.test(rawPage) ? Number(rawPage) : undefined
+  const offset =
+    cursor !== undefined ? 0
+    : page !== undefined ? (page - 1) * limit
+    : Number.isFinite(rawOffset) && rawOffset > 0 ? rawOffset : 0
 
   if (recordId === undefined) {
     parts.push(`limit=${opts.extraRow ? limit + 1 : limit}`)
     if (offset > 0) parts.push(`offset=${offset}`)
   }
 
-  return { search: parts.join('&'), limit, offset }
+  return { search: parts.join('&'), limit, offset, cursor: cursor !== undefined }
+}
+
+/**
+ * Why a /db list's paging cannot be done as asked, or null.
+ *
+ * `page` counts from 1. A cursor is the last row's id, so it continues only a
+ * list in id order: sorted by another column, the rows past the cursor's id are
+ * not the rows after it, and an answer that looks right but skips and repeats
+ * rows is worse than a refusal.
+ */
+export function dbPagingRefusal(query: Record<string, unknown>): string | null {
+  const page = firstValue(query.page as string | string[] | undefined)
+  if (page !== undefined && !(typeof page === 'string' && /^[1-9]\d*$/.test(page))) {
+    return 'page counts from 1: ?page=2&limit=20 is the second page of 20 rows.'
+  }
+  const cursor = firstValue(query.cursor as string | string[] | undefined)
+  const sort = firstValue(query.sort as string | string[] | undefined)
+  if (typeof cursor === 'string' && cursor !== '' && typeof sort === 'string' && IDENT.test(sort) && sort !== 'id') {
+    return (
+      `cursor continues a list in id order, and this one is sorted by "${sort}". Page a sorted list with offset ` +
+      `(?sort=${sort}&limit=…&offset=…), or leave sort out to page by cursor.`
+    )
+  }
+  return null
 }
 
 /**
@@ -323,11 +382,15 @@ export function toListEnvelope(
   contentRange: string | null | undefined,
   limit: number,
   offset: number,
-  /** `fetched` asked for one row past the page (translateReadQuery's `extraRow`). */
-  { extraRow = false }: { extraRow?: boolean } = {},
+  /**
+   * `extraRow`: `fetched` asked for one row past the page (translateReadQuery's
+   * `extraRow`). `cursor`: the page continues after a cursor, so the rows
+   * before it are not known and neither is a total.
+   */
+  { extraRow = false, cursor = false }: { extraRow?: boolean; cursor?: boolean } = {},
 ): ListEnvelope {
   const rows = extraRow ? fetched.slice(0, limit) : fetched
-  const counted = parseContentRange(contentRange)
+  const counted = cursor ? null : parseContentRange(contentRange)
   // A count is the authority when there is one. Otherwise the extra row says
   // whether more follow; without it a full page is assumed to have more, since
   // claiming the end without knowing would stop a paginating client early.
@@ -338,8 +401,9 @@ export function toListEnvelope(
         ? fetched.length > limit
         : rows.length >= limit
   // Uncounted, the total is still known on the page where the rows end, unless
-  // the offset is past the end (no rows here, nothing to place the end by).
-  const total = counted ?? (!hasMore && (rows.length > 0 || offset === 0) ? offset + rows.length : null)
+  // the offset is past the end (no rows here, nothing to place the end by), or
+  // the page follows a cursor (the rows before it were never counted).
+  const total = cursor ? null : counted ?? (!hasMore && (rows.length > 0 || offset === 0) ? offset + rows.length : null)
 
   // Mirrors the legacy executor: the last row's id when more pages remain,
   // otherwise null. Reading it off the row rather than computing it keeps the

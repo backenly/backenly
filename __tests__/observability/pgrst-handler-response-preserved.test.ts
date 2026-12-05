@@ -11,6 +11,7 @@ jest.mock('@/lib/postgrest/exposure', () => ({
   checkExposure: jest.fn(async () => ({ allowed: true })),
   operationFor: jest.requireActual('@/lib/postgrest/exposure').operationFor,
   tableHasSoftDelete: jest.fn(async () => false),
+  tableHasIdColumn: jest.fn(async () => false),
 }))
 jest.mock('@/lib/postgrest/registration', () => ({ ensureSchemaRegistered: jest.fn(async () => {}) }))
 // The project resolves to the home region, whose PostgREST is POSTGREST_URL.

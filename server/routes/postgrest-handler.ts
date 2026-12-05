@@ -35,6 +35,7 @@ import {
   logPgrstClockDiagnostic,
 } from '@/lib/observability/pgrst-clock-diagnostic'
 import {
+  dbPagingRefusal,
   toApiError,
   toListEnvelope,
   toRecordEnvelope,
@@ -42,7 +43,7 @@ import {
   v2GrammarIn,
   wantsExactCount,
 } from '@/lib/postgrest/translate'
-import { checkExposure, operationFor, tableHasSoftDelete } from '@/lib/postgrest/exposure'
+import { checkExposure, operationFor, tableHasIdColumn, tableHasSoftDelete } from '@/lib/postgrest/exposure'
 import { ensureSchemaRegistered } from '@/lib/postgrest/registration'
 import { v1TableDeprecationHeaders } from '@/lib/api/v1/deprecation'
 import {
@@ -269,6 +270,11 @@ export async function handleViaPostgrest(
     const refusal = v2GrammarIn(req.query as Record<string, string | string[] | undefined>, { projectId: ctx.projectId, table })
     if (refusal) return answer(400, { error: refusal, code: 'UNSUPPORTED_QUERY' })
   }
+  // page counts from 1, and a cursor continues only a list in id order.
+  if (operation === 'list') {
+    const refusal = dbPagingRefusal(req.query as Record<string, unknown>)
+    if (refusal) return answer(400, { error: refusal, code: 'UNSUPPORTED_QUERY' })
+  }
 
   // Throws rather than falling back to main if the branch does not belong to
   // this project. Silently serving main to a credential the owner scoped to a
@@ -279,6 +285,9 @@ export async function handleViaPostgrest(
   let upstream: globalThis.Response
   let limit = 0
   let offset = 0
+  // The list continues after a cursor: no count is run for it, and its total
+  // is not known (toListEnvelope).
+  let cursorPage = false
   // A list counts its rows only when the caller asks (wantsExactCount); it
   // always reads one row past the page, so hasMore is exact either way.
   const exactCount =
@@ -319,9 +328,12 @@ export async function handleViaPostgrest(
         hasSoftDelete,
         recordId,
         extraRow: operation === 'list',
+        // A list with no sort is read in id order, which a cursor continues.
+        defaultOrder: operation === 'list' && (await tableHasIdColumn(ctx.projectId, schema, table)),
       })
       limit = translated.limit
       offset = translated.offset
+      cursorPage = translated.cursor
       url = upstreamUrl(baseUrl, table, translated.search)
     } else if (operation === 'create') {
       url = upstreamUrl(baseUrl, table, '')
@@ -353,7 +365,7 @@ export async function handleViaPostgrest(
     // time. `return=representation` makes writes echo the row the way the old
     // executor did.
     if (operation === 'list') {
-      if (exactCount) headers['prefer'] = 'count=exact'
+      if (exactCount && !cursorPage) headers['prefer'] = 'count=exact'
       else delete headers['prefer']
     } else {
       headers['prefer'] = 'return=representation'
@@ -562,7 +574,7 @@ export async function handleViaPostgrest(
       // reported with a diagnosis naming the auth layer — see
       // classifyRequestOutcome. A genuinely empty table for an authenticated
       // caller passes through untouched.
-      const envelope = toListEnvelope(rows, upstream.headers.get('content-range'), limit, offset, { extraRow: true })
+      const envelope = toListEnvelope(rows, upstream.headers.get('content-range'), limit, offset, { extraRow: true, cursor: cursorPage })
       return answer(200, envelope as unknown as Record<string, unknown>, {
         rowCount: envelope.data.length,
         tableHasRls: await tableHasRls(ctx.projectId, schema, table),
