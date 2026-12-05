@@ -2865,3 +2865,11 @@ tests/integration/legacy-data-routes-customer-managed.spec.ts
 # Backenly's own tables and customer-managed projects alone. Needs a real
 # Postgres for the catalog and the premise role.
 __tests__/database/template-rules-force-row-security.test.ts
+# Inbound webhooks are checked the way each provider signs them: Twilio's
+# X-Twilio-Signature over the public URL and its form fields (or bodySHA256 for
+# JSON), answered with empty TwiML; Resend's Svix signature with its whsec_
+# secret and a five-minute window; Stripe and other providers as before. The
+# connect step stores Resend's secret, refuses one for Twilio before storing
+# anything, and names each receiver. Real route and vault rows; the provider's
+# key check is stood in for.
+tests/integration/inbound-webhook-signatures.spec.ts
