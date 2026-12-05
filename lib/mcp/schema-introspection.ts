@@ -493,6 +493,72 @@ export async function getTableSchema(
   })
 }
 
+/** A row-level security rule as PostgreSQL holds it now (pg_policies). */
+export interface LivePolicy {
+  table: string
+  name: string
+  /** ALL, SELECT, INSERT, UPDATE or DELETE. */
+  command: string
+  roles: string[]
+  permissive: boolean
+  using: string | null
+  withCheck: string | null
+  /** The predicate as its author would send it to set_rls (toAuthorForm); null when Backenly did not install it. */
+  editableUsing: string | null
+  editableCheck: string | null
+}
+
+/**
+ * Every live row-level security rule on the project's exposed tables, and
+ * whether each exposed table has row security on, read from the catalog.
+ *
+ * read_backend_state's rules section listed Backenly's own registry of the
+ * rules it installed, with a description written from the template's name: a
+ * public_read table with no owner column read "only the owner (via "user_id")
+ * can write" though only server keys may write, and a rule replaced since by
+ * set_rls stayed listed (production audit, 2026-12-05). This is what
+ * get_table_schema reads, for every table at once.
+ */
+export async function listLivePolicies(projectId: string): Promise<{
+  tables: Array<{ table: string; rlsEnabled: boolean; forceRls: boolean }>
+  policies: LivePolicy[]
+}> {
+  const schema = schemaFor(projectId)
+  const db = await workspaceRawClient(projectId)
+  const [polRows, relRows] = await Promise.all([
+    db.$queryRawUnsafe<Array<any>>(
+      `SELECT tablename, policyname, cmd, roles, permissive, qual, with_check
+         FROM pg_policies WHERE schemaname = $1
+        ORDER BY tablename, cmd, policyname`,
+      schema,
+    ),
+    db.$queryRawUnsafe<Array<{ relname: string; relrowsecurity: boolean; relforcerowsecurity: boolean }>>(
+      `SELECT relname, relrowsecurity, relforcerowsecurity FROM pg_class
+        WHERE relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = $1) AND relkind IN ('r', 'p')
+        ORDER BY relname`,
+      schema,
+    ),
+  ])
+  return jsonSafe({
+    tables: relRows
+      .filter((r) => isExposedTable(r.relname))
+      .map((r) => ({ table: r.relname, rlsEnabled: r.relrowsecurity, forceRls: r.relforcerowsecurity })),
+    policies: polRows
+      .filter((p) => isExposedTable(p.tablename))
+      .map((p) => ({
+        table: p.tablename,
+        name: p.policyname,
+        command: String(p.cmd ?? 'ALL'),
+        roles: normalizeRoles(p.roles),
+        permissive: String(p.permissive ?? 'PERMISSIVE') !== 'RESTRICTIVE',
+        using: p.qual ?? null,
+        withCheck: p.with_check ?? null,
+        editableUsing: toAuthorForm(p.qual, schema),
+        editableCheck: toAuthorForm(p.with_check, schema),
+      })),
+  })
+}
+
 /**
  * Catalog-truth table list: exactly the tables that physically exist and are
  * exposed, with live column + record counts. Replaces the old metadata read

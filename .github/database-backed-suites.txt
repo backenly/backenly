@@ -2824,3 +2824,8 @@ tests/integration/rpc-endpoint.spec.ts
 # project's storage_objects following upload, delete, restore and removal,
 # reconciled, lockable by a function. Needs a real Postgres.
 tests/integration/storage-objects.spec.ts
+# read_backend_state's rules section reads the live rules from pg_policies:
+# the count, whole rules only with how many more there are, and each rule in
+# words from its expression, never a guessed owner column. Real provisioned
+# project, through the MCP route.
+tests/integration/rules-section-reads-live-policies.spec.ts

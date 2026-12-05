@@ -1221,7 +1221,7 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     'List authenticated end-users of the project (id, email, created at, blocked flag). Use before block_end_user / reset_end_user_password to resolve identity.',
     { limit: { type: 'integer', minimum: 1, maximum: 200 } }),
   fn('list_permissions',
-    'List every row-level-security policy in this project (table → template). Use to answer "what is locked down?" before recommending add_rls / remove_permission.',
+    'List every live row-level-security rule in this project: its table, command, roles and what it lets through, read from the database. Use to answer "what is locked down?" before recommending add_rls / remove_permission.',
     {}),
   fn('list_triggers',
     'List event triggers (insert/update/delete + webhook/notify). Use before create_trigger / delete_trigger / rotate_webhook_secret.',
@@ -2844,6 +2844,82 @@ export async function dispatchTool(
         summary: clip(`📊 **Your Tables (${tables.length}):**\n\n${lines}`),
         data: { tables },
       })
+    }
+
+    // ── Read: the live row-level security rules ────────────────────────────
+    // read_backend_state's rules section. It listed Backenly's registry of the
+    // rules it installed, described from the template's name, and was cut at
+    // 800 characters in the middle of a rule with no word of the rest: "30
+    // rules", 9 shown, the last stopping at "EXISTS (…", and a public_read
+    // table with no owner column described as written "only by the owner (via
+    // user_id)" (production audit, 2026-12-05). It now reads pg_policies and
+    // shows whole rules, then how many more there are.
+    if (name === 'list_permissions') {
+      const { listLivePolicies } = await import('@/lib/mcp/schema-introspection')
+      const live = await listLivePolicies(ctx.projectId)
+      const said = (raw: string | null, editable: string | null): string | null => {
+        if (raw == null) return null
+        const text = raw.trim()
+        if (/^\(*true\)*$/i.test(text)) return 'anyone'
+        if (/^\(*false\)*$/i.test(text)) return 'no one'
+        if (editable) return editable
+        return /service_role/i.test(text) ? 'server keys only' : text
+      }
+      const words = (p: (typeof live.policies)[number]): string => {
+        const target = said(p.using, p.editableUsing)
+        const write = said(p.withCheck, p.editableCheck)
+        // PostgreSQL: SELECT and DELETE read only USING, INSERT only WITH CHECK;
+        // UPDATE and ALL hold new rows to USING when they have no WITH CHECK.
+        const parts =
+          p.command === 'INSERT' ? [`may write: ${write ?? 'anyone'}`]
+          : p.command === 'SELECT' || p.command === 'DELETE' ? [`may target: ${target ?? 'anyone'}`]
+          : [`may target: ${target ?? 'anyone'}`, `may write: ${write ?? target ?? 'anyone'}`]
+        const roles = p.roles.length && !(p.roles.length === 1 && p.roles[0] === 'public') ? ` to ${p.roles.join(', ')}` : ''
+        return `${p.command}${roles}${p.permissive ? '' : ' (restrictive)'} — ${parts.join(' — ')}`
+      }
+      const policies = live.policies.map((p) => ({
+        tableName: p.table,
+        policyName: p.name,
+        operation: p.command,
+        role: p.roles.join(', '),
+        roles: p.roles,
+        permissive: p.permissive,
+        using: p.using,
+        withCheck: p.withCheck,
+        editableUsing: p.editableUsing,
+        editableCheck: p.editableCheck,
+        description: words(p),
+      }))
+      const off = live.tables.filter((t) => !t.rlsEnabled).map((t) => t.table)
+      const offLine = off.length ? `\nRow security is off on ${off.join(', ')}.` : ''
+      if (policies.length === 0) {
+        return finalize({
+          ok: true,
+          summary: `No row-level security rules yet.${offLine}\n\nTry: *"Users can only see their own posts"* — Backenly enforces it at the database level.`,
+          data: { policies, tables: live.tables },
+        })
+      }
+      const ruled = new Set(policies.map((p) => p.tableName)).size
+      const head =
+        `🔒 **Row-level security: ${policies.length} rule${policies.length === 1 ? '' : 's'} on ${ruled} table${ruled === 1 ? '' : 's'}.** ` +
+        `Server (service-role) keys pass every rule Backenly installs.${offLine}\n\n`
+      // Whole rules only, as many as fit, then how many more and where they are.
+      const BUDGET = 2400
+      const lines: string[] = []
+      let length = head.length
+      for (const p of policies) {
+        const line = `🔒 **${p.tableName}** ${p.description}`
+        if (length + line.length + 1 > BUDGET) break
+        lines.push(line)
+        length += line.length + 1
+      }
+      const rest = policies.slice(lines.length)
+      const restTables = new Set(rest.map((p) => p.tableName)).size
+      const more = rest.length
+        ? `\n… and ${rest.length} more rule${rest.length === 1 ? '' : 's'} on ${restTables} table${restTables === 1 ? '' : 's'}: ` +
+          'data.policies lists every rule, and get_table_schema { tableName } shows one table\'s.'
+        : ''
+      return finalize({ ok: true, summary: `${head}${lines.join('\n')}${more}`, data: { policies, tables: live.tables } })
     }
 
     // ── Read: REST APIs derived from the LIVE catalog (auto-exposure) ──────
