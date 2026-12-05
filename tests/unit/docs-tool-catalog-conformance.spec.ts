@@ -111,7 +111,7 @@ describe('the agent docs describe the real MCP surface', () => {
       'admin_only', 'all_access', 'party_rows', 'own_rows', 'related_rows',
       'http_headers', 'search_path', 'gen_random_uuid', 'backenly_jwt_claim',
       'anon_key', 'project_id', 'pg_dump', 'pg_policies',
-      'on_signup', 'on_insert', 'on_update', 'on_delete_row',
+      'on_signup', 'on_insert', 'on_update', 'on_delete_row', 'on_webhook',
       'backenly_types', 'service_key', 'x_backenly_key', 'redirect_to',
       // Key prefixes: what a preview branch's keys start with.
       'proj_preview_', 'svc_preview_',
