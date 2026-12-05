@@ -805,7 +805,7 @@ export function isFromBackenly(rawBody, signatureHeader, secret) {
     notes: [
       'A key is shown once, when you create it. Backenly stores only a hash, so a lost key cannot be recovered: create a new one and revoke the old one.',
       'Revoking a key takes effect immediately, for every app and script using it.',
-      'Deleting a project is permanent.',
+      'Deleting a project stops its API at once. You can restore it from Recently deleted on the Projects page for 7 days; after that its database, tables, end users, files and change history are removed for good.',
     ],
   },
 ]
