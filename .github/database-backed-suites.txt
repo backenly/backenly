@@ -2859,3 +2859,9 @@ tests/integration/legacy-data-routes-customer-managed.spec.ts
 # Backenly's own tables and customer-managed projects alone. Needs a real
 # Postgres for the catalog and the premise role.
 __tests__/database/template-rules-force-row-security.test.ts
+# Teams on a protected production, built on a preview branch: enable_teams
+# needs sign-in first and says how to turn it on; without a branch its refusal
+# names the call with a branchId; with one, the three tables and their teams
+# rules are built on the branch only; the merge brings tables, rules and the
+# invitations' unique indexes to production. Needs a real Postgres.
+tests/integration/enable-teams-on-a-branch.spec.ts
