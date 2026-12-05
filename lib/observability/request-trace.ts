@@ -61,6 +61,12 @@ export interface RequestFacts {
   upstreamUnreachable?: boolean
   /** The table under request, for the explanation text. */
   table?: string
+  /**
+   * The table answered and no row matched the id the path named: a read,
+   * update or delete of /db/{table}/{id}. Told apart from a table that cannot
+   * be reached, which answers 404 too.
+   */
+  missingRow?: boolean
 }
 
 export interface RequestOutcome {
@@ -192,6 +198,19 @@ export function classifyRequestOutcome(f: RequestFacts): RequestOutcome {
           `carried. The key is valid; the policy declined it.`
         : `Backenly's exposure rules refused this operation on ${table}. The table is internal, ` +
           `or the key lacks the capability for it.`,
+    }
+  }
+
+  // A row id that matched nothing: the table is fine. Said as a table that
+  // could not be reached, it sent developers looking for a missing table
+  // (production audit 2026-12-05, D11).
+  if (f.status === 404 && f.missingRow) {
+    return {
+      layer: 'database',
+      silentFailure: false,
+      explanation:
+        `No row in ${table} has that id, or row-level security hides it from the identity this request ` +
+        `carried. The table itself is reachable.`,
     }
   }
 
