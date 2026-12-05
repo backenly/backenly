@@ -11,15 +11,10 @@ export interface Project {
   apiUrlDev?: string | null
   apiUrlStaging?: string | null
   apiUrlProd?: string | null
-  apiRequests: number
-  avgLatency: number
-  errorCount: number
   storageUsed: number
   storageLimit: number // P0: Storage quota limit
   maxFileSize: number // P0: Max individual file size
   maxFilesPerBucket: number // P1: Max files per bucket limit
-  activeUsers: number
-  lastMetricsUpdate?: Date | null
   createdAt: Date
   updatedAt: Date
   /** Set while the project is paused for inactivity. Never set on a self-hosted deployment. */
@@ -75,12 +70,7 @@ export interface Project {
     totalFunctions: number
     totalTables: number
     totalWorkspaces: number
-    apiRequests: number
-    avgLatency: number
-    errorCount: number
     storageUsed: number
-    activeUsers: number
-    lastMetricsUpdate?: Date | null
   }
 }
 
