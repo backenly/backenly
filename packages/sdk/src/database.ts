@@ -1,5 +1,5 @@
 import type { BackenlyClient } from './client.js'
-import type { QueryResponse, InsertResponse, UpdateResponse, DeleteResponse, OrderByOptions, QueryFilter, CountResponse } from './types.js'
+import type { QueryResponse, InsertResponse, UpdateResponse, DeleteResponse, OrderByOptions, QueryFilter, CountResponse, TablePage } from './types.js'
 import { BackenlyError, normalizeError } from './errors.js'
 import type { RealtimeCallback, Unsubscribe } from './realtime.js'
 
@@ -8,6 +8,21 @@ import type { RealtimeCallback, Unsubscribe } from './realtime.js'
  * nested object form: { comments: { include: { author: true } } }
  */
 export type IncludeInput = string | string[] | Record<string, any>
+
+/** What list() and page() filter, order and attach by. */
+export interface ListOptions {
+  where?: Record<string, any>
+  limit?: number
+  offset?: number
+  orderBy?: string
+  order?: 'asc' | 'desc'
+  include?: IncludeInput
+}
+
+/** The rows listAll() reads per request: the most the servers answer at once. */
+const LIST_ALL_PAGE = 1000
+/** The most rows listAll() returns unless told otherwise. */
+const LIST_ALL_MAX = 10_000
 
 function normalizeInclude(include: IncludeInput | undefined): Record<string, any> | undefined {
   if (!include) return undefined
@@ -37,7 +52,10 @@ export class TableClient<T = any> {
   ) {}
 
   /**
-   * Returns all records. Optionally filter: { where: { status: 'active' }, limit: 20 }.
+   * Returns one page of records: up to `limit`, 100 unless you say, at most
+   * 1,000. Filter with where: { where: { status: 'active' }, limit: 20 }.
+   * For the total and whether more rows follow, use page(); for every
+   * matching record, listAll().
    * Fetch related rows in the same request with include:
    *   backend.posts.list({ include: ['comments', 'author'] })
    * Relations follow the table's foreign keys — has-many relations attach as
@@ -145,6 +163,82 @@ export class TableClient<T = any> {
       return 0
     } catch (error) {
       throw normalizeError(error)
+    }
+  }
+
+  /**
+   * One page of records, with what list() leaves out: the total, whether more
+   * rows follow, and where the next page starts.
+   *   const first = await backend.posts.page({ limit: 50 })
+   *   const second = await backend.posts.page({ limit: 50, page: 2 })
+   * `page` counts from 1. To follow the rows in id order instead, read the
+   * first page with { orderBy: 'id' } and each next one with
+   * { cursor: previous.nextCursor }; cursorColumn names another column whose
+   * values are unique and never empty.
+   */
+  async page(options?: ListOptions & { page?: number; cursor?: string; cursorColumn?: string }): Promise<TablePage<T>> {
+    try {
+      const projectId = this.client.getProjectId()
+      const response = await this.client.request(`/api/v1/${projectId}/database/query`, {
+        method: 'POST',
+        body: JSON.stringify({
+          table: this.tableName,
+          where: options?.where,
+          orderBy: options?.orderBy ? { [options.orderBy]: options.order || 'asc' } : undefined,
+          limit: options?.limit,
+          offset: options?.offset,
+          page: options?.page,
+          cursor: options?.cursor,
+          cursorColumn: options?.cursorColumn,
+          include: normalizeInclude(options?.include),
+        }),
+      })
+      const data = unwrapRows<T>(response)
+      const meta: Record<string, any> = isRecord(response) && isRecord(response.meta) ? response.meta : {}
+      return {
+        data,
+        total: typeof meta.total === 'number' ? meta.total : data.length,
+        hasMore: meta.hasMore === true,
+        limit: typeof meta.limit === 'number' ? meta.limit : data.length,
+        ...(typeof meta.page === 'number' ? { page: meta.page } : {}),
+        nextCursor: typeof meta.nextCursor === 'string' ? meta.nextCursor : null,
+      }
+    } catch (error) {
+      throw normalizeError(error)
+    }
+  }
+
+  /**
+   * Every matching record, read 1,000 at a time in the order of the cursor
+   * column (`id`, unless cursorColumn names another column whose values are
+   * unique and never empty). When more than `max` records match (10,000 unless
+   * you say), it throws RESULT_TOO_LARGE rather than return some of them:
+   * filter with where, raise max, or read page by page with page().
+   */
+  async listAll(options?: { where?: Record<string, any>; include?: IncludeInput; cursorColumn?: string; max?: number }): Promise<T[]> {
+    const max = options?.max ?? LIST_ALL_MAX
+    const cursorColumn = options?.cursorColumn ?? 'id'
+    const read = { where: options?.where, include: options?.include, orderBy: cursorColumn, limit: LIST_ALL_PAGE, cursorColumn }
+    const rows: T[] = []
+    let next = await this.page(read)
+    for (;;) {
+      if (next.total > max || rows.length + next.data.length > max) {
+        throw new BackenlyError(
+          `${Math.max(next.total, rows.length + next.data.length)} records of "${this.tableName}" match, more than listAll() ` +
+            `returns at once (${max}). Filter with where, pass a larger max, or read page by page with page().`,
+          'RESULT_TOO_LARGE',
+        )
+      }
+      rows.push(...next.data)
+      if (!next.hasMore) return rows
+      if (!next.nextCursor) {
+        throw new BackenlyError(
+          `listAll() read ${rows.length} records of "${this.tableName}" and could not go on: the server did not say where ` +
+            `the next page starts. "${cursorColumn}" must be a column whose values are unique and never empty, such as id.`,
+          'PAGING_UNAVAILABLE',
+        )
+      }
+      next = await this.page({ ...read, cursor: next.nextCursor })
     }
   }
 
