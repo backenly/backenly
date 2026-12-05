@@ -13,6 +13,8 @@ import { UploadRejectedError, assertFileAllowed, assertFileSize } from '@/lib/st
 import { checksumOf, fileExistsError, lockObjectName, mustNotOverwrite, nameHeld } from '@/lib/storage/object-claims'
 import { markStorageObjectDeleted, markStorageObjectRestored, recordStorageObject, removeStorageObject } from '@/lib/storage/object-metadata'
 import { NEW_BUCKET_UPLOADS, uploadRuleOf, type UploadRule } from '@/lib/storage/upload-access'
+import { STORED_FILES, likePattern } from '@/lib/storage/file-listing'
+import type { Prisma } from '@prisma/client'
 
 /**
  * The thumbnail storage processing made for a file, or null. Processing writes
@@ -48,6 +50,19 @@ export interface UploadOptions {
   claimedBy?: string
 }
 
+/**
+ * What a listing narrows a bucket's files to (lib/storage/file-listing.ts):
+ * `search` a case-insensitive part of the name (the console's search box),
+ * `prefix` the start of the name, exactly (a folder: `photos/`), `readable`
+ * the reader's share of the bucket (readableFilesWhere). Rows that are no
+ * stored file yet are never listed.
+ */
+export interface FileListFilter {
+  search?: string
+  prefix?: string
+  readable?: Prisma.StorageFileWhereInput
+}
+
 export interface StorageService {
   // Bucket operations
   /**
@@ -76,7 +91,7 @@ export interface StorageService {
     file: { name: string; mimeType?: string },
     options: UploadOptions
   ): Promise<{ id: string; name: string; path: string; url: string; size: bigint }>
-  listFiles(bucketId: string | undefined, projectId: string, options?: { limit?: number; offset?: number; search?: string }): Promise<Array<{
+  listFiles(bucketId: string | undefined, projectId: string, options?: { limit?: number; offset?: number } & FileListFilter): Promise<Array<{
     id: string
     name: string
     size: bigint
@@ -94,7 +109,7 @@ export interface StorageService {
    * page can say "N of M" instead of presenting one page as everything.
    * Counts the metadata DB, so it is identical across blob drivers.
    */
-  countFiles(bucketId: string | undefined, projectId: string, search?: string): Promise<number>
+  countFiles(bucketId: string | undefined, projectId: string, filter?: string | FileListFilter): Promise<number>
   getFile(fileId: string, projectId: string): Promise<{ path: string; buffer: Buffer; mimeType: string | null; name: string } | null>
   getFileUrl(fileId: string, projectId: string, expiresIn?: number): Promise<string>
   /**
@@ -693,19 +708,12 @@ export class LocalStorageService implements StorageService {
     }
   }
 
-  async listFiles(bucketId: string | undefined, projectId: string, options?: { limit?: number; offset?: number; search?: string }) {
+  async listFiles(bucketId: string | undefined, projectId: string, options?: { limit?: number; offset?: number } & FileListFilter) {
     if (!projectId) {
       throw new Error('Project ID is required for tenant isolation')
     }
 
-    const where: any = {
-      projectId, // Required - always scope to project
-      deletedAt: null, // P1: Only show active files (not soft-deleted)
-    }
-    if (bucketId) where.bucketId = bucketId
-    if (options?.search) {
-      where.name = { contains: options.search, mode: 'insensitive' }
-    }
+    const where = this.filesWhere(bucketId, projectId, options ?? {})
 
     const files = await prisma.storageFile.findMany({
       where,
@@ -744,14 +752,25 @@ export class LocalStorageService implements StorageService {
    * console can say "N of M loaded" instead of presenting one page as the
    * whole project.
    */
-  async countFiles(bucketId: string | undefined, projectId: string, search?: string): Promise<number> {
+  async countFiles(bucketId: string | undefined, projectId: string, filter?: string | FileListFilter): Promise<number> {
     if (!projectId) {
       throw new Error('Project ID is required for tenant isolation')
     }
-    const where: any = { projectId, deletedAt: null }
-    if (bucketId) where.bucketId = bucketId
-    if (search) where.name = { contains: search, mode: 'insensitive' }
+    const where = this.filesWhere(bucketId, projectId, typeof filter === 'string' ? { search: filter } : filter ?? {})
     return prisma.storageFile.count({ where })
+  }
+
+  /**
+   * The rows a listing reads and counts: the project's (and bucket's) stored
+   * files, narrowed as asked (lib/storage/file-listing.ts). Active files only,
+   * never an upload still in flight.
+   */
+  private filesWhere(bucketId: string | undefined, projectId: string, filter: FileListFilter): Prisma.StorageFileWhereInput {
+    const and: Prisma.StorageFileWhereInput[] = [STORED_FILES]
+    if (filter.search) and.push({ name: { contains: likePattern(filter.search), mode: 'insensitive' } })
+    if (filter.prefix) and.push({ name: { startsWith: likePattern(filter.prefix) } })
+    if (filter.readable) and.push(filter.readable)
+    return { projectId, deletedAt: null, ...(bucketId ? { bucketId } : {}), AND: and }
   }
 
   async getFile(fileId: string, projectId: string) {

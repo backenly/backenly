@@ -31,7 +31,9 @@ import { NEW_BUCKET_UPLOADS, uploadRuleOf, type UploadRule } from '@/lib/storage
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import { prisma } from '@/lib/db'
 import crypto from 'crypto'
-import type { StorageService, UploadOptions } from './storage'
+import type { FileListFilter, StorageService, UploadOptions } from './storage'
+import type { Prisma } from '@prisma/client'
+import { STORED_FILES, likePattern } from '@/lib/storage/file-listing'
 import { checksumOf, fileExistsError, lockObjectName, mustNotOverwrite, nameHeld } from '@/lib/storage/object-claims'
 import { markStorageObjectDeleted, markStorageObjectRestored, recordStorageObject, removeStorageObject } from '@/lib/storage/object-metadata'
 import { generateUniqueStoragePath, enforceStorageQuota as enforceStorageLifecycleQuota, generatePresignedUrlExpiry } from '@/lib/storage/storage-lifecycle'
@@ -626,22 +628,12 @@ export class S3StorageService implements StorageService {
     }
   }
 
-  async listFiles(bucketId: string | undefined, projectId: string, options?: { limit?: number; offset?: number; search?: string }) {
+  async listFiles(bucketId: string | undefined, projectId: string, options?: { limit?: number; offset?: number } & FileListFilter) {
     if (!projectId) {
       throw new Error('Project ID is required for tenant isolation')
     }
 
-    const where: any = {
-      projectId,
-      deletedAt: null,
-    }
-    if (bucketId) where.bucketId = bucketId
-    if (options?.search) {
-      // A regional project's names are in its region, so it is searched there.
-      const ids = await fileIdsNamed(projectId, options.search, 'contains')
-      if (ids) where.id = { in: ids }
-      else where.name = { contains: options.search, mode: 'insensitive' }
-    }
+    const where = await this.filesWhere(bucketId, projectId, options ?? {})
 
     const rows = await prisma.storageFile.findMany({
       where,
@@ -678,18 +670,32 @@ export class S3StorageService implements StorageService {
    * How many active files match — the same WHERE as listFiles. Counts the
    * metadata DB, not S3, so it is cheap and identical across blob drivers.
    */
-  async countFiles(bucketId: string | undefined, projectId: string, search?: string): Promise<number> {
+  async countFiles(bucketId: string | undefined, projectId: string, filter?: string | FileListFilter): Promise<number> {
     if (!projectId) {
       throw new Error('Project ID is required for tenant isolation')
     }
-    const where: any = { projectId, deletedAt: null }
-    if (bucketId) where.bucketId = bucketId
-    if (search) {
-      const ids = await fileIdsNamed(projectId, search, 'contains')
-      if (ids) where.id = { in: ids }
-      else where.name = { contains: search, mode: 'insensitive' }
-    }
+    const where = await this.filesWhere(bucketId, projectId, typeof filter === 'string' ? { search: filter } : filter ?? {})
     return prisma.storageFile.count({ where })
+  }
+
+  /**
+   * The rows a listing reads and counts: the project's (and bucket's) stored
+   * files, narrowed as asked (lib/storage/file-listing.ts). Active files only,
+   * never an upload still in flight. A regional project's names are kept in
+   * its region, so they are searched there (lib/storage/file-names.ts).
+   */
+  private async filesWhere(bucketId: string | undefined, projectId: string, filter: FileListFilter): Promise<Prisma.StorageFileWhereInput> {
+    const and: Prisma.StorageFileWhereInput[] = [STORED_FILES]
+    if (filter.search) {
+      const ids = await fileIdsNamed(projectId, filter.search, 'contains')
+      and.push(ids ? { id: { in: ids } } : { name: { contains: likePattern(filter.search), mode: 'insensitive' } })
+    }
+    if (filter.prefix) {
+      const ids = await fileIdsNamed(projectId, filter.prefix, 'starts')
+      and.push(ids ? { id: { in: ids } } : { name: { startsWith: likePattern(filter.prefix) } })
+    }
+    if (filter.readable) and.push(filter.readable)
+    return { projectId, deletedAt: null, ...(bucketId ? { bucketId } : {}), AND: and }
   }
 
   async getFile(fileId: string, projectId: string) {

@@ -38,6 +38,8 @@ Under every rule a user changes only the files they uploaded. Who may read the f
 
 `signed_url` gives a time-limited download link for one file in a private bucket. Deleting a file or a bucket waits for a human; a deleted bucket takes everything in it.
 
+From the app, `GET /api/v1/{projectId}/storage/files?bucket=<name>` lists the bucket's stored files the caller may read, newest first. `prefix` is the start of the name, exactly (a folder: `prefix=photos/`); `limit` is 1 to 1000 (100 when absent, more is read as 1000) and `offset` 0 or more, and anything else is answered 400; `meta.total` counts every match across pages. An upload that was never finished is not listed, here or by `list_files`.
+
 ## Links, names and records from the app's server
 
 Relative to `https://backenly.com/api/v1/{projectId}`:

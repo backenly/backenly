@@ -2865,3 +2865,10 @@ __tests__/database/template-rules-force-row-security.test.ts
 # and a download is saved under its own name (RFC 6266 filename*). Needs a
 # real Postgres for the file rows.
 tests/integration/storage-non-ascii-names.spec.ts
+# A file listing lists stored files: GET /storage/files, the console's
+# listing and the agent's list_files leave out uploads that never finished,
+# read prefix as the start of the name (case-sensitive, wildcards literal),
+# answer 400 to a bad limit or offset, cap limit at 1000, and fill a page and
+# count with the bucket's read rule applied in the query. Needs a real
+# Postgres for the file rows and their JSON status.
+tests/integration/storage-file-listing.spec.ts
