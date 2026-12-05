@@ -104,10 +104,12 @@ it('CONTROL: a key on main keeps its own expiry', async () => {
   expect((await expiry(mainKeyId))!.getTime()).toBeGreaterThan(Date.now() + 29 * 24 * 60 * 60 * 1000)
 })
 
-it('the agent’s key list says which keys ended with their branch', async () => {
+it('the agent’s key list says which keys ended with their branch, on one line after the keys in use', async () => {
   const listed: any = await executeAction({ action: 'LIST_KEYS', params: {} } as any, projectId)
   expect(listed.success).toBe(true)
-  expect(listed.message).toContain('· ended with branch scratch (discarded)')
-  expect(listed.message).toContain('· ended with branch ready (merged)')
-  expect(listed.message).toMatch(/\*\*web app\*\*[^\n]*\(never used\)\n|\*\*web app\*\*[^\n]*\(never used\)$/)
+  const endedLine = listed.message.split('\n').find((l: string) => /preview keys? ended with (its|their) branch/.test(l))
+  expect(endedLine).toContain('Preview: scratch (discarded)')
+  expect(endedLine).toContain('Preview: ready (merged)')
+  expect(listed.message).not.toMatch(/\*\*Preview: (scratch|ready)\*\*/)
+  expect(listed.message).toMatch(/\*\*web app\*\*[^\n]*\(never used\)/)
 })
