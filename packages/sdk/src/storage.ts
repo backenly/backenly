@@ -3,7 +3,11 @@ import type { StorageUploadResponse } from './types.js'
 import { BackenlyError, errorFromResponse, normalizeError, pathSegment } from './errors.js'
 
 export interface StorageUploadOptions {
-  /** Bucket name to upload into. Defaults to 'default'. */
+  /**
+   * Bucket name to upload into. Defaults to 'default', which the first upload
+   * into it creates: private, taking uploads from any signed-in user of the
+   * app, and files up to 10 MB of jpg, png, gif, webp, pdf, txt and csv.
+   */
   bucket?: string
   /** Make the file publicly accessible. Defaults to false. */
   isPublic?: boolean
@@ -17,8 +21,9 @@ export interface StorageUploadOptions {
   quality?: number
   /**
    * Store the file under exactly `path` (folders with "/"), or not at all:
-   * refused with a 409 FILE_EXISTS BackenlyError if another file holds that
-   * name or is being uploaded to it, never renamed or replaced.
+   * refused with a 409 BackenlyError (`code` CONFLICT, `details.reason`
+   * FILE_EXISTS) if another file holds that name or is being uploaded to it,
+   * never renamed or replaced.
    */
   exact?: boolean
   /** Base64 SHA-256 of the bytes. The server refuses the upload (400 CHECKSUM_MISMATCH) when they differ. */
@@ -184,7 +189,9 @@ export class StorageModule {
   /**
    * A link to one file that works for `expiresIn` seconds (10 to 604800; an
    * hour when absent). Longer than an hour only for a service-role key or the
-   * file's uploader. On Backenly Cloud an S3 link lasts at most 24 hours.
+   * file's uploader. On Backenly Cloud a link lasts at most 24 hours, and an
+   * S3-signed one ends when the server credentials that signed it do, if
+   * sooner: `expiresAt` says when the link really ends.
    *
    * @example
    * const { signedUrl } = await backend.storage.createSignedUrl(fileId, 60)
