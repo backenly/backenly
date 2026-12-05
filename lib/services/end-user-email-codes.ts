@@ -64,7 +64,7 @@ import {
   endUserExists,
   type AuthFlowResult,
 } from '@/lib/services/end-user-auth-flows'
-import { buildUserInsert, ensureAuthUsersTable, stampLastLogin } from '@/lib/services/end-user-auth-table'
+import { buildUserInsert, ensureAuthUsersTable, resolveEndUserByEmail, stampLastLogin } from '@/lib/services/end-user-auth-table'
 import { JWTSecretManager, resolveJwtSecret } from '@/lib/services/jwtSecretManager'
 import { signUpsAllowed } from '@/lib/services/end-user-signup-policy'
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
@@ -450,13 +450,13 @@ async function signInByEmail(
   if (usersSchema.hasName) cols.push('name')
   if (usersSchema.hasRole) cols.push('role')
   if (usersSchema.hasIsBlocked) cols.push('is_blocked')
-  let users = await executeWithUserContext<any>(
-    projectId,
-    '',
-    true,
-    `SELECT ${cols.map((c) => `"${c}"`).join(', ')} FROM "${env.schemaName}"."users" WHERE email = $1 LIMIT 1`,
-    [email],
-  )
+  // The account the address names, whatever its capitals: a code for `ana@…`
+  // signs in the account made as `Ana@…` instead of creating a second one.
+  const found = await resolveEndUserByEmail<any>(projectId, env.schemaName, email, cols.map((c) => `"${c}"`).join(', '))
+  // Two accounts that differ only in capitals: the code names neither, and no
+  // third one is made.
+  if (found.ambiguous) return refused()
+  let users: any[] = found.user ? [found.user] : []
 
   // A suspended account is refused with the answer every sign-in gives it.
   if (users[0]?.is_blocked) return err('FORBIDDEN', 'This account has been suspended.', 403)
@@ -482,7 +482,7 @@ async function signInByEmail(
   } else if (tracksVerification) {
     // Typing the emailed code proves the inbox, as clicking a link does.
     await executeWithUserContext(projectId, '', true, `UPDATE "${env.schemaName}"."users" SET "email_verified" = TRUE WHERE email = $1`, [
-      email,
+      users[0].email,
     ]).catch(() => {})
   }
 

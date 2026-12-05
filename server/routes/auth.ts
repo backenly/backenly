@@ -6,7 +6,7 @@ import { workspaceRawClient } from '@/lib/data-plane/regional'
 import { hashPassword } from '@/lib/auth/password'
 import { checkEndUserPassword, endUserPasswordWriter, replaceImportedPasswordHash, startPasswordCheckTimer } from '@/lib/auth/end-user-password'
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
-import { ensureAuthUsersTable, buildUserInsert, AuthNotProvisionedError } from '@/lib/services/end-user-auth-table'
+import { ensureAuthUsersTable, buildUserInsert, AuthNotProvisionedError, resolveEndUserByEmail } from '@/lib/services/end-user-auth-table'
 import { isCheckAccountAddress } from '@/lib/services/check-accounts'
 import { sanitizeDiagnostic } from '@/lib/errors/diagnostic-sanitize'
 import { sendError, sendSuccess, ErrorCodes } from '../lib/response'
@@ -250,7 +250,9 @@ async function handleSignUp(req: Request, res: Response) {
       projectId,
       '',
       true,
-      `SELECT id FROM "${schemaName}"."users" WHERE email = $1 LIMIT 1`,
+      // Whatever its capitals: an account made before addresses were stored
+      // lowercased may hold `Ana@…`, and this sign-up's `ana@…` is the same address.
+      `SELECT id FROM "${schemaName}"."users" WHERE lower(email) = lower($1) LIMIT 1`,
       [email],
     )
     if (existing.length > 0) {
@@ -441,15 +443,10 @@ async function handleSignIn(req: Request, res: Response) {
     // moment a column doesn't exist (PG 42703 → 500 → "Failed to
     // authenticate user", but the real cause is schema mismatch, not bad
     // credentials).
-    const users = await executeWithUserContext<any>(
-      projectId,
-      '',
-      true,
-      `SELECT * FROM "${schemaName}"."users" WHERE email = $1 LIMIT 1`,
-      [email],
-    )
-
-    const user = users[0]
+    //
+    // The account stored with exactly the spelling typed wins; otherwise the
+    // one whose address differs from it only in capitals, as on the Next route.
+    const { user } = await resolveEndUserByEmail<any>(projectId, schemaName, email, '*')
     const storedHash: string | undefined = user ? (user.password ?? user.password_hash) : undefined
 
     // Both paths cost the same, as on the Next route. An unknown address used
