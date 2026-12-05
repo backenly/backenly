@@ -82,9 +82,17 @@ export function unknownQueryFieldsMessage(fields: string[]): string {
     `A query takes ${QUERY_FIELDS.slice(0, -1).join(', ')} and ${QUERY_FIELDS[QUERY_FIELDS.length - 1]}.`
 }
 
+/** A row of an insert: an object of column values. */
+const isRow = (value: unknown): boolean => value !== null && typeof value === 'object' && !Array.isArray(value)
+
 export const insertSchema = z.object({
   table: z.string().min(1).max(100),
-  data: z.record(z.any()),
+  // One row, or a list of rows inserted together: all of them or none
+  // (lib/api/v1/insert-rows.ts, which also caps the count before this runs).
+  data: z.custom<Record<string, any> | Array<Record<string, any>>>(
+    (value) => isRow(value) || (Array.isArray(value) && value.every(isRow)),
+    { message: 'data must be an object, or a list of objects.' },
+  ),
 })
 
 export const updateSchema = z.object({
