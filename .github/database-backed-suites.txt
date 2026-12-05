@@ -2884,3 +2884,9 @@ tests/integration/storage-link-expiry.spec.ts
 # a part under 5 MiB before the last is refused when it is sent. S3's answers
 # stubbed; needs a real Postgres for the tracking rows.
 tests/integration/storage-multipart-complete-errors.spec.ts
+# The buckets a video or asset table brings do what they are for: thumbnails
+# public_read, videos and source-assets private, all three taking uploads
+# only from the app's server, the video buckets taking video files; a bucket
+# of the same name that already exists is left as it was. Real provisioned
+# project, real executor; needs a real Postgres.
+tests/integration/media-buckets-follow-their-purpose.spec.ts
