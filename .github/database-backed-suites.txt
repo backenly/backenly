@@ -513,6 +513,10 @@ __tests__/database/constraint-picker.test.ts
 # a second project holding more rows of every severity.
 __tests__/database/logs-explorer-query.test.ts
 
+# The dashboard assistant's rate limit counts in the rate-limit store and writes
+# nothing to the project's request log; backenly logs leaves /api/ rows out.
+tests/integration/assistant-questions-not-traffic.spec.ts
+
 # The credential split. The application used to connect as POSTGRES_USER, which
 # initdb creates as a SUPERUSER - and superusers bypass RLS, including FORCE
 # ROW LEVEL SECURITY, so every policy the platform wrote was advisory for the
