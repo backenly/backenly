@@ -2095,6 +2095,11 @@ tests/integration/sdk-data-routes.spec.ts
 # every row once (a timestamp to the microsecond), and the SDK's page() and
 # listAll(). Needs a real Postgres for the tables, indexes and rows.
 tests/integration/database-query-paging.spec.ts
+# A write the table's row-level security refuses answers 401 (no signed-in user,
+# with how to sign in) or 403 (signed in) on /database/insert and /update, through
+# both servers, as /db does. Needs a real Postgres and a NOSUPERUSER login, which
+# row-level security does not exempt.
+tests/integration/database-refusals-by-row-rules.spec.ts
 
 # presence.join() rejects with the server's code when a presence route refuses
 # it: PRESENCE_TOKEN_REQUIRED before sign-in, PRESENCE_IDENTITY_MISMATCH for a
