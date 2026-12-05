@@ -33,7 +33,8 @@ import { withFileName } from '@/lib/storage/file-names'
  *
  * Body: { fileId: string }
  *
- * Response: { id, path, url, size, status: 'complete' }
+ * Response: { id, name, path, url, size, status: 'complete' }: `name` is the file's
+ * name in its bucket, `path` its storage key
  */
 async function handlePOST(request: NextRequest, props: { params: Promise<{ projectId: string }> }) {
   const params = await props.params;
@@ -91,10 +92,14 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       console.warn('[ConfirmUpload] Could not generate file URL:', err?.message)
     }
 
+    // The file's name in its bucket, read from the region for a regional project.
+    const name = (await withFileName(context.projectId, { id: fileRecord.id, name: fileRecord.name })).name
+
     // If already confirmed, return current state (idempotent)
     if (meta.status === 'complete') {
       return createSuccessResponse({
         id: fileRecord.id,
+        name,
         path: fileRecord.path,
         url,
         size: Number(fileRecord.size),
@@ -154,8 +159,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
           .send(new DeleteObjectCommand({ Bucket: getS3Config().bucket, Key: s3Key }))
           .catch((err: any) => console.warn('[ConfirmUpload] Could not remove the object of a refused upload:', err?.message))
       }
-      const named = await withFileName(context.projectId, { id: fileRecord.id, name: fileRecord.name })
-      return createErrorResponse(ErrorCodes.CONFLICT, fileExistsError(named.name).message, 409)
+      return createErrorResponse(ErrorCodes.CONFLICT, fileExistsError(name).message, 409)
     }
 
     // Its record in the project's own database, for a customer-managed project,
@@ -164,7 +168,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       id: fileRecord.id,
       bucketId: fileRecord.bucketId,
       bucketName: fileRecord.bucket.name,
-      path: (await withFileName(context.projectId, { id: fileRecord.id, name: fileRecord.name })).name,
+      path: name,
       size,
       mimeType: fileRecord.mimeType,
       checksumSha256,
@@ -183,6 +187,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
 
     return createSuccessResponse({
       id: fileRecord.id,
+      name,
       path: fileRecord.path,
       url,
       size: Number(size),

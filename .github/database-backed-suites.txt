@@ -2897,3 +2897,8 @@ tests/integration/media-buckets-follow-their-purpose.spec.ts
 # renamed, and the S3 key carries only the extension of the name's last part.
 # Needs a real Postgres for the file rows.
 tests/integration/storage-upload-names.spec.ts
+# An upload says the name the file got: the form upload (a taken name gets a
+# number, and the answer says which), confirm-upload and a multipart
+# completion answer `name` beside the storage key in `path`, and
+# /storage/sign takes that name. Needs a real Postgres for the file rows.
+tests/integration/storage-upload-answer-names.spec.ts

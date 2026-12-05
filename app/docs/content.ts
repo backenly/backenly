@@ -268,9 +268,9 @@ await backend.auth.signIn({ email, password })
     metaDescription:
       'Storage for your app: buckets for user uploads, private files with expiring links, public files with stable URLs, image resizing, and file-type rules.',
     why:
-      'A database is built for rows of text and numbers, not for a 4 MB photo or a 200-page PDF. Putting files in tables makes every query slower and every backup larger. Storage gives files their own home, organised in buckets, and your database keeps only each file’s path. Private files are read through links that expire, so a file meant for one person does not end up public.',
+      'A database is built for rows of text and numbers, not for a 4 MB photo or a 200-page PDF. Putting files in tables makes every query slower and every backup larger. Storage gives files their own home, organised in buckets, and your database keeps only each file’s id. Private files are read through links that expire, so a file meant for one person does not end up public.',
     examples: [
-      'A user uploads a profile photo. The app stores it in an avatars bucket and saves its path on the user’s profile row.',
+      'A user uploads a profile photo. The app stores it in an avatars bucket and saves its id on the user’s profile row.',
       'A shop shows product photos to every visitor from a public bucket.',
       'An invoicing app keeps PDFs private and gives each customer a download link that expires.',
       'A marketplace converts uploaded photos to WebP at a fixed width so pages load faster.',
@@ -294,13 +294,13 @@ await backend.auth.signIn({ email, password })
       },
     ],
     prompts: [
-      'Create a private avatars bucket that only accepts images, and store each user’s photo path on their profile.',
+      'Create a private avatars bucket that only accepts images, and store each user’s photo id on their profile.',
       'Create a public bucket for the product photos in the shop’s catalogue.',
     ],
     code: {
       label: 'From your app',
       language: 'js',
-      code: `const { path, url } = await backend.storage.upload(file, \`avatars/\${userId}.jpg\`, {
+      code: `const { id, name, url } = await backend.storage.upload(file, \`avatars/\${userId}.jpg\`, {
   bucket: 'avatars',
   format: 'webp',
   width: 512,

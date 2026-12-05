@@ -141,6 +141,7 @@ export class StorageModule {
         path: data.path,
         size: data.size,
         id: data.id,
+        name: data.name,
         contentType: data.contentType,
       } as StorageUploadResponse
     } catch (error) {
@@ -286,6 +287,7 @@ export class StorageModule {
         path: data.path,
         size: data.size,
         id: data.id,
+        name: data.name,
         contentType: file.type || undefined,
       } as StorageUploadResponse
     } catch (error) {

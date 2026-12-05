@@ -319,6 +319,23 @@ describe('storage: exact names, checksums and signed links', () => {
     expect(sent[0].headers['x-amz-checksum-sha256']).toBe('ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=')
   })
 
+  // Production audit 2026-12-05 (K5, S7): the answer's `path` is the storage
+  // key, which /storage/sign never finds, and a renamed upload did not say the
+  // name it got. The file's name rides along now, from both kinds of upload.
+  it('resolves an upload, and a signed upload, with the name the file got', async () => {
+    serve({
+      'POST /storage/upload': { status: 201, body: { data: { id: FILE_ID, name: 'r1/receipt_1.jpg', path: 'p/1.jpg', url: '/x', size: 3 } } },
+      'POST /storage/confirm-upload': { body: { data: { id: FILE_ID, name: 'r1/scan.pdf', path: 'p', url: 'https://s3.test/a', size: 3, status: 'complete' } } },
+      [`PUT https://bucket.s3.test/obj`]: { status: 200, text: '' },
+    })
+    const c = client()
+    const uploaded = await c.storage.upload(new Blob(['abc']) as File, 'r1/receipt.jpg', { bucket: 'receipts' })
+    expect(uploaded.name).toBe('r1/receipt_1.jpg')
+    const signed = { uploadUrl: 'https://bucket.s3.test/obj', fileId: FILE_ID, expiresAt: '2026-12-02T11:00:00.000Z', method: 'PUT' as const, maxBytes: 3, name: 'r1/scan.pdf' }
+    const stored = await c.storage.uploadToSignedUrl(signed, new Blob(['abc'], { type: 'application/pdf' }))
+    expect(stored.name).toBe('r1/scan.pdf')
+  })
+
   it('signs one file for a given time, and up to a hundred at once', async () => {
     serve({
       [`GET /storage/files/${FILE_ID}`]: {
