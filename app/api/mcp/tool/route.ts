@@ -23,7 +23,7 @@ import { z } from 'zod'
 import { mcpGuard, recordMcpCall, refuseIfReadOnly, type McpGuardAuth } from '@/lib/mcp/guard'
 import { corsHeaders, optionsResponse } from '@/lib/mcp/cors'
 import { catalogByName, STATE_SECTIONS, BRANCH_ACTIONS, isReadOnlyTool } from '@/lib/mcp/catalog'
-import { dispatchTool, isDestructiveTool, READ_ONLY_TOOLS } from '@/lib/ai/brain/tools'
+import { dispatchTool, isDestructiveTool, isReadOnlyCall } from '@/lib/ai/brain/tools'
 import { dbQuery, dbInsert, dbUpdate, dbDelete } from '@/lib/mcp/runtime-db'
 import { dbErrorBody } from '@/lib/db/query-errors'
 import { parseMcpBody } from '@/lib/mcp/request-body'
@@ -818,7 +818,10 @@ async function handleCall(request: NextRequest, auth: McpGuardAuth, startedAt: n
   }
 
   const heavy = HEAVY_TOOLS.has(dispatchName)
-  const isMutation = !READ_ONLY_TOOLS.has(dispatchName as any)
+  // Judged per call, as the brain's loop judges it (isReadOnlyCall): readiness
+  // with autoFix installs rules, generates the JWT secret and switches
+  // functions off, and was recorded as a read.
+  const isMutation = !isReadOnlyCall(dispatchName, dispatchArgs)
 
   // ── Charge half of the credit contract ────────────────────────────────────
   //
