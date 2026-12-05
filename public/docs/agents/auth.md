@@ -30,6 +30,8 @@ Call as `auth { action: "<action>", … }`.
 
 `add_oauth_provider` takes the provider's own `clientId` and `clientSecret`; the secret is stored encrypted. `set_smtp` stores the password encrypted and never returns it; `test_smtp` sends one real email and records whether the server accepted it. A template set with `set_email_template` must include `{{ctaUrl}}`, the link the email exists to deliver. `set_email_policy { sessionLifetimeDays }` sets how many days a session lasts however often it is refreshed (1 to 365, `0` for no limit), for sessions started from then on; with none set a session has no limit, or 30 days on a project whose security is managed by its own migrations.
 
+The end users' `users` table is Backenly's, not part of your schema: `create_table` refuses the name, and the REST API never serves it. `enable` creates it, or the first sign-up does, on production whether or not production is protected, and each is recorded in History as a governed change.
+
 ## Endpoints
 
 Relative to `https://backenly.com/api/v1/{projectId}`, with `x-api-key: <project key>`:
