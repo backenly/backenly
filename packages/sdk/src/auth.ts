@@ -292,17 +292,23 @@ export class AuthModule {
 
   /**
    * Passwordless sign-in: emails the user a single-use, 15-minute sign-in
-   * link. New users are created automatically on their first link. When the
-   * user clicks it they land back on your app already signed in — call
-   * `handleMagicLinkCallback()` on page load to pick up the session.
+   * link. New users are created automatically on their first link. The link
+   * opens a page with a Sign in button (opening it uses nothing up, so a mail
+   * scanner cannot spend it); pressing it brings the user back to your app
+   * signed in. Call `handleMagicLinkCallback()` on page load to pick up the
+   * session.
+   *
+   * `redirectTo` is where they land: an address on your App URL's origin or
+   * on a connected frontend of the project. Any other is refused with
+   * REDIRECT_NOT_ALLOWED. Without it, the App URL.
    *
    * @example
    * await backend.auth.signInWithMagicLink({ email })
-   * // …user clicks the emailed link…
+   * // …user presses Sign in on the emailed link's page…
    * // on page load:
    * const user = await backend.auth.handleMagicLinkCallback()
    */
-  async signInWithMagicLink(opts: { email: string }): Promise<{ message: string }> {
+  async signInWithMagicLink(opts: { email: string; redirectTo?: string }): Promise<{ message: string }> {
     try {
       const response = await this.client.request(`${this.baseUrl}/magic-link`, {
         method: 'POST',

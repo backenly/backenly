@@ -2888,3 +2888,6 @@ tests/integration/magic-link-sign-up-checks-the-user-cap.spec.ts
 # Without an App URL the sign-in code email carries the code alone, and an older
 # link uses nothing up. Needs a real Postgres.
 tests/integration/code-email-link-needs-an-app-url.spec.ts
+# Opening a magic link uses nothing up; its page's button signs in and sends the person
+# to an allowed redirectTo or the App URL. Needs a real Postgres.
+tests/integration/magic-link-asks-before-signing-in.spec.ts

@@ -43,6 +43,7 @@ import {
 import { checkCapability, v1AuthMiddleware } from '../lib/auth'
 import { requestEmailCode, throttleEmailSignIn, verifyEmailCode } from '@/lib/services/end-user-email-codes'
 import { codeLinkPage, submitCodeLink } from '@/lib/services/end-user-code-link-page'
+import { magicLinkPage, submitMagicLink } from '@/lib/services/end-user-magic-link-page'
 import { getAuthEmailContext } from '@/lib/services/end-user-auth-email'
 import { startSessionFor } from '@/lib/auth/end-user-session'
 import { SIGNUP_CLOSED_CODE, SIGNUP_CLOSED_MESSAGE, signUpsAllowed } from '@/lib/services/end-user-signup-policy'
@@ -737,7 +738,7 @@ async function handleMagicLinkRequest(req: Request, res: Response) {
     res.status(200).json({ data: { message: 'If that email is valid, a sign-in link has been sent.' } })
     return
   }
-  const result = await requestMagicLink(projectId, req.body?.email)
+  const result = await requestMagicLink(projectId, req.body?.email, req.body?.redirectTo)
   res.status(result.status).json(result.body)
 }
 
@@ -836,38 +837,30 @@ async function handleVerifyEmailPage(req: Request, res: Response) {
 }
 
 /**
- * GET /auth/magic?token=… — the target of the emailed magic link. On success:
- * redirects to the app with the session token in the URL fragment
- * ({appUrl}#backenly_token=…), which the SDK picks up automatically. Without a
- * configured App URL it shows a hosted confirmation instead.
+ * GET /auth/magic?token=… — the target of the emailed magic link: a page with
+ * a Sign in button, which uses nothing up (lib/services/end-user-magic-link-page.ts).
+ * Mail scanners open every link in an email; when opening it signed in, the
+ * scanner used the link up and the person found it already used.
  */
 async function handleMagicPage(req: Request, res: Response) {
-  const { projectId } = req.params
-  const token = typeof req.query.token === 'string' ? req.query.token : undefined
-  const emailCtx = await getAuthEmailContext(projectId).catch(
-    () => ({ appName: 'your app', appUrl: null as string | null, requireEmailVerification: false, magicLinksEnabled: true }),
-  )
-  const result = await verifyMagicLink(projectId, token)
-  if (result.status !== 200) {
-    res.status(400).type('html').send(
-      hostedPage('Link not valid', result.body?.error?.message || 'This sign-in link is invalid or has expired.', emailCtx.appUrl, emailCtx.appName),
-    )
+  const page = await magicLinkPage(req.params.projectId, req.query.token, req.query.redirect_to)
+  res.set(page.headers)
+  res.status(page.status).type('html').send(page.html)
+}
+
+/**
+ * POST /auth/magic — the page's button: uses the link, then back to the app
+ * with the session in the fragment ({appUrl}#backenly_token=…), which the SDK
+ * picks up (handleMagicLinkCallback).
+ */
+async function handleMagicSubmit(req: Request, res: Response) {
+  const page = await submitMagicLink(req.params.projectId, (req.body ?? {}) as Record<string, unknown>)
+  res.set(page.headers)
+  if (page.redirect) {
+    res.redirect(303, page.redirect)
     return
   }
-  const sessionToken: string = result.body?.data?.token
-  if (emailCtx.appUrl) {
-    // Fragment (not query): never sent to the app's server or logged there.
-    res.redirect(302, `${emailCtx.appUrl}#backenly_token=${encodeURIComponent(sessionToken)}`)
-    return
-  }
-  res.status(200).type('html').send(
-    hostedPage(
-      "You're signed in",
-      'Sign-in succeeded, but this app has not configured its App URL yet — add it in Backenly → Auth settings so this link can return users to the app automatically.',
-      null,
-      emailCtx.appName,
-    ),
-  )
+  res.status(page.status).type('html').send(page.html)
 }
 
 // ─── Admin users API (lib/services/end-user-admin.ts) ─────────────────────────
@@ -933,6 +926,7 @@ router.post('/:projectId/auth/resend-verification', asyncRoute(handleResendVerif
 router.post('/:projectId/auth/magic-link', asyncRoute(handleMagicLinkRequest))
 router.post('/:projectId/auth/magic-link/verify', asyncRoute(handleMagicLinkVerify))
 router.get('/:projectId/auth/magic', asyncRoute(handleMagicPage))
+router.post('/:projectId/auth/magic', asyncRoute(handleMagicSubmit))
 router.post('/:projectId/auth/otp', asyncRoute(handleEmailCodeRequest))
 router.post('/:projectId/auth/otp/verify', asyncRoute(handleEmailCodeVerify))
 router.get('/:projectId/auth/otp/link', asyncRoute(handleCodeLinkPage))

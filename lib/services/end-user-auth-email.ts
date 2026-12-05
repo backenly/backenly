@@ -240,8 +240,13 @@ export async function sendEndUserMagicLinkEmail(
   email: string,
   token: string,
   ctx: AuthEmailContext,
+  /** Where the page sends the person once signed in, already allowed (allowedSignInRedirect); the App URL when null. */
+  redirectTo: string | null = null,
 ): Promise<boolean> {
-  const magicUrl = await hostedAuthUrl(projectId, `magic?token=${encodeURIComponent(token)}`)
+  const magicUrl = await hostedAuthUrl(
+    projectId,
+    `magic?token=${encodeURIComponent(token)}${redirectTo ? `&redirect_to=${encodeURIComponent(redirectTo)}` : ''}`,
+  )
   const values: AuthEmailValues = { appName: ctx.appName, email, ctaUrl: magicUrl, expiry: BUILT_IN_EXPIRY.magic_link }
   return sendAuthEmail(
     projectId,

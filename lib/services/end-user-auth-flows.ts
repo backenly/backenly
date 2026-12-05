@@ -1240,7 +1240,7 @@ export async function verifyEndUserEmail(projectId: string, tokenRaw: unknown): 
  * account on first use (standard magic-link semantics) with a random password
  * hash, so the flow works for both new and returning users. Always 200.
  */
-export async function requestMagicLink(projectId: string, emailRaw: unknown): Promise<AuthFlowResult> {
+export async function requestMagicLink(projectId: string, emailRaw: unknown, redirectToRaw?: unknown): Promise<AuthFlowResult> {
   try {
     const project = await authorizingProject(projectId)
     if (!project) return err('NOT_FOUND', 'Project not found', 404)
@@ -1262,6 +1262,21 @@ export async function requestMagicLink(projectId: string, emailRaw: unknown): Pr
       return err('FORBIDDEN', 'Magic-link sign-in is disabled for this project.', 403)
     }
 
+    // Where the link sends the person once they sign in: `redirectTo`, when
+    // it is the App URL's origin or a connected frontend of the project
+    // (allowedSignInRedirect, the OAuth start's rule), and the App URL
+    // otherwise. Refused here, not after the link is opened, so the app's
+    // developer sees it. It depends only on the address asked for, so it says
+    // nothing about which emails have accounts.
+    let redirectTo: string | null = null
+    if (redirectToRaw !== undefined && redirectToRaw !== null && redirectToRaw !== '') {
+      if (typeof redirectToRaw !== 'string') return err('VALIDATION_ERROR', 'redirectTo must be a URL.', 400)
+      const { allowedSignInRedirect } = await import('@/lib/services/end-user-redirect')
+      const allowed = await allowedSignInRedirect(projectId, redirectToRaw, emailCtx.appUrl)
+      if ('refused' in allowed) return err('REDIRECT_NOT_ALLOWED', `The link was not sent: redirectTo ${allowed.refused}`, 400)
+      redirectTo = allowed.url
+    }
+
     const schemaName = `workspace_${projectId}`
     const db = await workspaceRawClient(projectId)
     const issue = async () => {
@@ -1276,7 +1291,7 @@ export async function requestMagicLink(projectId: string, emailRaw: unknown): Pr
         email, token, new Date(Date.now() + 15 * 60 * 1000),
       )
       try {
-        await sendEndUserMagicLinkEmail(projectId, email, token, emailCtx)
+        await sendEndUserMagicLinkEmail(projectId, email, token, emailCtx, redirectTo)
       } catch (mailErr: any) {
         console.warn('[MagicLink] send failed (non-fatal):', mailErr?.message)
       }
