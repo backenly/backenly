@@ -130,6 +130,10 @@ tests/integration/row-functions-watch-columns.spec.ts
 # trigger, outbox, queue, sandbox executor and run log.
 tests/integration/function-runs-queued.spec.ts
 
+# The Deploy page (GET /api/projects/[id]/state) and backenly status (GET /api/cli/overview)
+# count the same tables on the REST API and HTTP functions. Real session and MCP key.
+tests/integration/api-surface-counts.spec.ts
+
 # A function switched off stays off while its last runs finish, drops the runs
 # queued for it, and says how many (production QA re-test, 2026-11-16, N7).
 # Real capture, queue, sandbox executor and run log.

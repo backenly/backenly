@@ -14,7 +14,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db/prisma'
 import { mcpGuard, recordMcpCall } from '@/lib/mcp/guard'
 import { readWorkspaceSchema } from '@/lib/typegen/schema-reader'
-import { countExposedResources } from '@/lib/api/exposed-resources'
+import { apiSurface } from '@/lib/api/api-surface'
 import { resolvePublicBaseUrl } from '@/lib/services/public-url'
 import { isGeneratedEndpoint, projectGeneratedRoutes } from '@/lib/services/domain-endpoints'
 
@@ -27,7 +27,7 @@ export async function GET(request: NextRequest) {
   const auth = guard.auth!
 
   try {
-    const [project, schema, endpointCount, functionCount] = await Promise.all([
+    const [project, schema, surface, functionCount] = await Promise.all([
       prisma.project.findUnique({
         where: { id: auth.projectId },
         select: {
@@ -40,7 +40,7 @@ export async function GET(request: NextRequest) {
         },
       }),
       readWorkspaceSchema(auth.projectId),
-      countExposedResources(auth.projectId),
+      apiSurface(auth.projectId),
       // The project's own functions, not the endpoints generated for its tables.
       Promise.all([
         prisma.aiFunction.findMany({
@@ -85,7 +85,12 @@ export async function GET(request: NextRequest) {
         })),
       },
       counts: {
-        endpoints: endpointCount,
+        // What the API serves (lib/api/api-surface.ts), as the Deploy page and
+        // read_backend_state count it. `endpoints` is kept for CLIs that read
+        // it, with the meaning it always had here: the tables on the REST API.
+        endpoints: surface.restTables,
+        restTables: surface.restTables,
+        httpFunctions: surface.httpFunctions,
         functions: functionCount,
       },
       // Derived from the deployment the caller actually reached — a self-host

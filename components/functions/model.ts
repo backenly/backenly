@@ -10,6 +10,7 @@
 
 import { cronInWords } from '@/lib/services/cron-expression'
 import { isRouteModuleFunction } from '@/lib/services/ai-functions/route-module-shape'
+import { isHttpFunction } from '@/lib/functions/http-route'
 import type { GlyphState } from '@/components/inspector/kit'
 
 export interface AiFunction {
@@ -70,13 +71,13 @@ export interface TestRunResult {
 // HTTP-endpoint functions are stored with triggerType 'manual' and the route in
 // triggerTable ("GET /api/v1/{id}/fn/{name}"); cron jobs store the cron
 // expression there. Both are normalised so the page says what actually fires.
-
-const HTTP_ENDPOINT_RE = /^(GET|POST|PUT|PATCH|DELETE)\s+\S/i
+// Which functions answer HTTP is one rule (lib/functions/http-route.ts), the
+// one the API counts read too.
 
 export type TriggerKind = 'http' | 'on_signup' | 'on_db_insert' | 'on_db_update' | 'on_db_delete' | 'cron' | 'manual' | 'on_webhook' | string
 
 export function triggerKind(fn: Pick<AiFunction, 'triggerType' | 'triggerTable'>): TriggerKind {
-  if (fn.triggerType === 'manual' && fn.triggerTable && HTTP_ENDPOINT_RE.test(fn.triggerTable)) return 'http'
+  if (isHttpFunction(fn)) return 'http'
   return fn.triggerType
 }
 
@@ -124,7 +125,7 @@ export function payloadLabel(fn: Pick<AiFunction, 'triggerType' | 'triggerTable'
 }
 
 export function endpointOf(fn: Pick<AiFunction, 'triggerType' | 'triggerTable'>): { method: string; path: string } | null {
-  if (fn.triggerType !== 'manual' || !fn.triggerTable || !HTTP_ENDPOINT_RE.test(fn.triggerTable)) return null
+  if (!isHttpFunction(fn) || !fn.triggerTable) return null
   const [method, path] = fn.triggerTable.trim().split(/\s+/)
   return path ? { method: method.toUpperCase(), path } : null
 }
