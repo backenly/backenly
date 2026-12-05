@@ -315,7 +315,7 @@ const { data, error } = await supabase
       you: [
         'The data migration and the cutover window.',
         'Re-authoring policies into the claim form, and testing them.',
-        'Replacing any rpc() call sites. There is no SQL-function surface.',
+        'Recreating your SQL functions with apply_migration, and turning RPC on for the rpc() call sites.',
         'Deciding whether the governance trade is worth it for your team.',
       ],
     },

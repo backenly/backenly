@@ -192,7 +192,8 @@ function General({ project, role, onSaved }: { project: Project; role: ProjectRo
     setError(null)
     try {
       const updated = await updateProject(project.id, { name: name.trim(), description: description.trim() || null })
-      // The top bar and the switcher read the same project: let them read it afresh.
+      // updateProject has told the top bar and the switcher the new name; the
+      // next read of this project asks the server again.
       forgetProjectReads(project.id)
       onSaved({ ...project, ...updated })
       setSaved(true)
@@ -332,7 +333,7 @@ function Security({ projectId, role }: { projectId: string; role: ProjectRoleSta
     setError(null)
     try {
       const result = await setSecurityModeSetting(projectId, choice, confirm)
-      setState({ mode: result.mode, databaseAgrees: true })
+      setState((prev) => ({ ...prev, mode: result.mode, databaseAgrees: true }))
       setChoice(result.mode)
       setConfirming(false)
       setSaved(true)
@@ -373,22 +374,34 @@ function Security({ projectId, role }: { projectId: string; role: ProjectRoleSta
       >
         <fieldset disabled={!role.canAdminister || saving} className="divide-y divide-white/[0.06]">
           <legend className="sr-only">Who writes this project’s access rules</legend>
-          {SECURITY_CHOICES.map((c) => (
-            <label key={c.mode} className="flex cursor-pointer items-start gap-[12px] px-[20px] py-[12px] has-[:disabled]:cursor-default">
-              <input
-                type="radio"
-                name={groupName}
-                value={c.mode}
-                checked={choice === c.mode}
-                onChange={() => setChoice(c.mode)}
-                className={`mt-[3px] h-[14px] w-[14px] shrink-0 accent-zinc-200 ${FOCUS}`}
-              />
-              <span className="min-w-0">
-                <span className="block text-[13px] leading-[20px] text-zinc-200">{c.label}</span>
-                <span className="block text-[12.5px] leading-[18px] text-zinc-400">{c.detail}</span>
-              </span>
-            </label>
-          ))}
+          {SECURITY_CHOICES.map((c) => {
+            // The database has not taken the release customer-managed security
+            // needs, so switching would be refused: shown, not offered. A
+            // project already on it keeps both choices, so it can switch back.
+            const notAvailable = c.mode === 'customer' && state.available === false && state.mode !== 'customer'
+            return (
+              <label key={c.mode} className="flex cursor-pointer items-start gap-[12px] px-[20px] py-[12px] has-[:disabled]:cursor-default">
+                <input
+                  type="radio"
+                  name={groupName}
+                  value={c.mode}
+                  checked={choice === c.mode}
+                  onChange={() => setChoice(c.mode)}
+                  disabled={notAvailable}
+                  className={`mt-[3px] h-[14px] w-[14px] shrink-0 accent-zinc-200 ${FOCUS}`}
+                />
+                <span className="min-w-0">
+                  <span className="block text-[13px] leading-[20px] text-zinc-200">{c.label}</span>
+                  <span className="block text-[12.5px] leading-[18px] text-zinc-400">{c.detail}</span>
+                  {notAvailable && (
+                    <span className="mt-[4px] block text-[12.5px] leading-[18px] text-zinc-300">
+                      Not available on this project yet: its database does not support it.
+                    </span>
+                  )}
+                </span>
+              </label>
+            )
+          })}
         </fieldset>
         {role.canAdminister && (
           <div className={`flex flex-wrap items-center justify-end gap-x-[12px] gap-y-[8px] border-t ${RULE} px-[20px] py-[12px]`}>
@@ -440,8 +453,10 @@ function Security({ projectId, role }: { projectId: string; role: ProjectRoleSta
 /**
  * Whether the app may call the project's own PostgreSQL functions at
  * /rpc/{name} (lib/postgrest/rpc.ts). On, each function's EXECUTE grants
- * decide who may call it, the publishable key included. Turned on with
- * customer-managed security; the owner may turn it off again.
+ * decide who may call it: signed-in users and server keys by default,
+ * signed-out callers once a GRANT names anon. Turned on with customer-managed
+ * security; the owner may turn it off again. Where the project's database
+ * cannot hold functions yet, it cannot be turned on, and the line says why.
  */
 function RpcSetting({ projectId, role, customerManaged }: { projectId: string; role: ProjectRoleState; customerManaged: boolean }) {
   const [state, setState] = useState<RpcSettingState | null>(null)
@@ -468,7 +483,9 @@ function RpcSetting({ projectId, role, customerManaged }: { projectId: string; r
           <span className="block text-[12.5px] leading-[18px] text-zinc-400">
             {state?.customerManaged
               ? 'Turned on with migration-managed security: the app calls your PostgreSQL functions at /rpc/{name}, as each one’s EXECUTE grants allow.'
-              : 'Lets the app call your PostgreSQL functions at /rpc/{name}. Each function’s EXECUTE grants decide who may call it, the publishable key included.'}
+              : state?.available === false && !state.effective
+                ? state.unavailableReason ?? 'SQL functions are not available on this project’s database yet, so there is nothing to call.'
+                : 'Lets the app call the functions your agent created with apply_migration at /rpc/{name}. Signed-in users may call them; signed-out callers only those a GRANT opens to anon.'}
           </span>
           {error && <RefusedLine className="mt-[6px]">{error}</RefusedLine>}
         </span>
@@ -476,7 +493,7 @@ function RpcSetting({ projectId, role, customerManaged }: { projectId: string; r
           <KitSwitch
             checked={state.effective}
             label="Database functions over HTTP"
-            disabled={!role.canAdminister || saving}
+            disabled={!role.canAdminister || saving || (state.available === false && !state.effective)}
             onChange={async (next) => {
               setSaving(true)
               setError(null)

@@ -84,7 +84,7 @@ describe('read_backend_state’s overview', () => {
       nothingBuilt: false,
     } as unknown as ProofBlock
     const text = formatProof(proof)
-    expect(text).toContain('REST endpoints at /api/v2/{projectId}/<table>')
+    expect(text).toContain('tables on the REST API at /api/v2/{projectId}/<table>')
     expect(recommendsDb(text)).toEqual([])
   })
 })

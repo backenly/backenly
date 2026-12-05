@@ -9,10 +9,14 @@ import { requireStorageSecret } from '@/lib/auth/jwt-secret'
 import { StorageUnavailableError } from '@/lib/storage/errors'
 import { signExportToken } from '@/lib/storage/export-token'
 import { getProjectQuota } from '@/lib/services/storageQuota'
-import { UploadRejectedError, assertFileAllowed, assertFileSize } from '@/lib/storage/upload-policy'
+import { UploadRejectedError, assertFileSize } from '@/lib/storage/upload-policy'
+import { assertBucketAccepts, rulesOf, type FileRuleColumns, type FileRulesView } from '@/lib/storage/file-rules'
 import { checksumOf, fileExistsError, lockObjectName, mustNotOverwrite, nameHeld } from '@/lib/storage/object-claims'
 import { markStorageObjectDeleted, markStorageObjectRestored, recordStorageObject, removeStorageObject } from '@/lib/storage/object-metadata'
 import { NEW_BUCKET_UPLOADS, uploadRuleOf, type UploadRule } from '@/lib/storage/upload-access'
+import { STORED_FILES, likePattern } from '@/lib/storage/file-listing'
+import type { Prisma } from '@prisma/client'
+import { nameWithSuffix } from '@/lib/storage/object-name'
 
 /**
  * The thumbnail storage processing made for a file, or null. Processing writes
@@ -48,15 +52,29 @@ export interface UploadOptions {
   claimedBy?: string
 }
 
+/**
+ * What a listing narrows a bucket's files to (lib/storage/file-listing.ts):
+ * `search` a case-insensitive part of the name (the console's search box),
+ * `prefix` the start of the name, exactly (a folder: `photos/`), `readable`
+ * the reader's share of the bucket (readableFilesWhere). Rows that are no
+ * stored file yet are never listed.
+ */
+export interface FileListFilter {
+  search?: string
+  prefix?: string
+  readable?: Prisma.StorageFileWhereInput
+}
+
 export interface StorageService {
   // Bucket operations
   /**
    * A bucket made on purpose. `uploads` says who may upload into it
    * (lib/storage/upload-access.ts): only a service-role key unless asked for
-   * signed_in.
+   * signed_in. `rules` which files it takes (lib/storage/file-rules.ts): the
+   * column defaults unless asked.
    */
-  createBucket(name: string, projectId: string, isPublic?: boolean, uploads?: UploadRule): Promise<{ id: string; name: string; isPublic: boolean; uploads: UploadRule }>
-  listBuckets(projectId: string): Promise<Array<{ id: string; name: string; isPublic: boolean; accessPolicy: string; uploads: UploadRule; fileCount: number; totalSize: bigint }>>
+  createBucket(name: string, projectId: string, isPublic?: boolean, uploads?: UploadRule, rules?: FileRuleColumns): Promise<{ id: string; name: string; isPublic: boolean; uploads: UploadRule }>
+  listBuckets(projectId: string): Promise<Array<{ id: string; name: string; isPublic: boolean; accessPolicy: string; uploads: UploadRule; rules: FileRulesView; fileCount: number; totalSize: bigint }>>
   deleteBucket(bucketId: string, projectId: string): Promise<void>
   getBucket(bucketId: string, projectId: string): Promise<{ id: string; name: string; isPublic: boolean } | null>
 
@@ -76,7 +94,7 @@ export interface StorageService {
     file: { name: string; mimeType?: string },
     options: UploadOptions
   ): Promise<{ id: string; name: string; path: string; url: string; size: bigint }>
-  listFiles(bucketId: string | undefined, projectId: string, options?: { limit?: number; offset?: number; search?: string }): Promise<Array<{
+  listFiles(bucketId: string | undefined, projectId: string, options?: { limit?: number; offset?: number } & FileListFilter): Promise<Array<{
     id: string
     name: string
     size: bigint
@@ -94,9 +112,16 @@ export interface StorageService {
    * page can say "N of M" instead of presenting one page as everything.
    * Counts the metadata DB, so it is identical across blob drivers.
    */
-  countFiles(bucketId: string | undefined, projectId: string, search?: string): Promise<number>
+  countFiles(bucketId: string | undefined, projectId: string, filter?: string | FileListFilter): Promise<number>
   getFile(fileId: string, projectId: string): Promise<{ path: string; buffer: Buffer; mimeType: string | null; name: string } | null>
   getFileUrl(fileId: string, projectId: string, expiresIn?: number): Promise<string>
+  /**
+   * The same link, and when it stops working: null for one that does not
+   * expire (a public file's address), else the moment its signature ends, as
+   * the code that signs it knows it (a signed CDN's clamp, the credentials an
+   * S3 link was signed with).
+   */
+  getFileLink(fileId: string, projectId: string, expiresIn?: number): Promise<{ url: string; expiresAt: Date | null }>
   /**
    * A time-limited link an administrator can hand to a script to take this
    * file out of the project, public or private, INCLUDING while the project is
@@ -147,11 +172,11 @@ export class LocalStorageService implements StorageService {
   }
 
   /** One change in the project's history, whoever asks (lib/changes/resources/storage.ts). */
-  async createBucket(name: string, projectId: string, isPublic: boolean = false, uploads: UploadRule = NEW_BUCKET_UPLOADS) {
-    return governed(projectId, `Create bucket ${name}`, () => this.createBucketNow(name, projectId, isPublic, uploads))
+  async createBucket(name: string, projectId: string, isPublic: boolean = false, uploads: UploadRule = NEW_BUCKET_UPLOADS, rules: FileRuleColumns = {}) {
+    return governed(projectId, `Create bucket ${name}`, () => this.createBucketNow(name, projectId, isPublic, uploads, rules))
   }
 
-  private async createBucketNow(name: string, projectId: string, isPublic: boolean, uploads: UploadRule) {
+  private async createBucketNow(name: string, projectId: string, isPublic: boolean, uploads: UploadRule, rules: FileRuleColumns) {
     if (!projectId) {
       throw new Error('Project ID is required for tenant isolation')
     }
@@ -176,6 +201,9 @@ export class LocalStorageService implements StorageService {
         accessPolicy: isPublic ? 'public_read' : 'private',
         // Who may upload into it, stated rather than left to the column's default.
         uploadPolicy: uploads,
+        // Which files it takes, when asked (lib/storage/file-rules.ts); the
+        // column defaults otherwise.
+        ...rules,
       },
     })
 
@@ -201,8 +229,9 @@ export class LocalStorageService implements StorageService {
         files: {
           // Soft-deleted files must not inflate the bucket's file count or
           // size — listFiles() already excludes them, so the counts shown in
-          // the dashboard would otherwise disagree with the file list.
-          where: { deletedAt: null },
+          // the dashboard would otherwise disagree with the file list. Nor
+          // must an upload still in flight (lib/storage/file-listing.ts).
+          where: { deletedAt: null, AND: [STORED_FILES] },
           select: {
             size: true,
           },
@@ -219,6 +248,8 @@ export class LocalStorageService implements StorageService {
       accessPolicy: bucket.accessPolicy,
       // Who may upload into it (lib/storage/upload-access.ts).
       uploads: uploadRuleOf(bucket.uploadPolicy),
+      // Which files it takes (lib/storage/file-rules.ts).
+      rules: rulesOf(bucket),
       fileCount: bucket.files.length,
       totalSize: bucket.files.reduce((sum, file) => sum + file.size, BigInt(0)), // Keep as BigInt
     }))
@@ -417,7 +448,7 @@ export class LocalStorageService implements StorageService {
     }
 
     // Type, extension and spoofing checks (lib/storage/upload-policy.ts, shared with the S3 driver)
-    assertFileAllowed(bucket, file)
+    assertBucketAccepts(bucket, file)
 
     // ============ P0: STORAGE QUOTA VALIDATION ============
     const project = await prisma.project.findUnique({
@@ -511,24 +542,22 @@ export class LocalStorageService implements StorageService {
           break
 
         case 'version': {
-          // Increment version number
+          // Increment version number. The name keeps its folders
+          // (lib/storage/object-name.ts): path.basename dropped them, so
+          // `qa/x/doc.pdf` became `doc_v2.pdf` in the bucket's root.
           version = existingFile.version + 1
-          const ext = path.extname(file.name)
-          const baseName = path.basename(file.name, ext)
-          finalFileName = `${baseName}_v${version}${ext}`
+          finalFileName = nameWithSuffix(file.name, `_v${version}`)
           break
         }
 
         case 'auto_rename':
         default: {
-          // Auto-rename with counter
-          const ext = path.extname(file.name)
-          const baseName = path.basename(file.name, ext)
+          // Auto-rename with counter, the folders kept.
           let counter = 1
           
           // Find next available name
           while (true) {
-            const candidateName = `${baseName}_${counter}${ext}`
+            const candidateName = nameWithSuffix(file.name, `_${counter}`)
             const exists = await prisma.storageFile.findFirst({
               where: {
                 bucketId,
@@ -693,19 +722,12 @@ export class LocalStorageService implements StorageService {
     }
   }
 
-  async listFiles(bucketId: string | undefined, projectId: string, options?: { limit?: number; offset?: number; search?: string }) {
+  async listFiles(bucketId: string | undefined, projectId: string, options?: { limit?: number; offset?: number } & FileListFilter) {
     if (!projectId) {
       throw new Error('Project ID is required for tenant isolation')
     }
 
-    const where: any = {
-      projectId, // Required - always scope to project
-      deletedAt: null, // P1: Only show active files (not soft-deleted)
-    }
-    if (bucketId) where.bucketId = bucketId
-    if (options?.search) {
-      where.name = { contains: options.search, mode: 'insensitive' }
-    }
+    const where = this.filesWhere(bucketId, projectId, options ?? {})
 
     const files = await prisma.storageFile.findMany({
       where,
@@ -744,14 +766,25 @@ export class LocalStorageService implements StorageService {
    * console can say "N of M loaded" instead of presenting one page as the
    * whole project.
    */
-  async countFiles(bucketId: string | undefined, projectId: string, search?: string): Promise<number> {
+  async countFiles(bucketId: string | undefined, projectId: string, filter?: string | FileListFilter): Promise<number> {
     if (!projectId) {
       throw new Error('Project ID is required for tenant isolation')
     }
-    const where: any = { projectId, deletedAt: null }
-    if (bucketId) where.bucketId = bucketId
-    if (search) where.name = { contains: search, mode: 'insensitive' }
+    const where = this.filesWhere(bucketId, projectId, typeof filter === 'string' ? { search: filter } : filter ?? {})
     return prisma.storageFile.count({ where })
+  }
+
+  /**
+   * The rows a listing reads and counts: the project's (and bucket's) stored
+   * files, narrowed as asked (lib/storage/file-listing.ts). Active files only,
+   * never an upload still in flight.
+   */
+  private filesWhere(bucketId: string | undefined, projectId: string, filter: FileListFilter): Prisma.StorageFileWhereInput {
+    const and: Prisma.StorageFileWhereInput[] = [STORED_FILES]
+    if (filter.search) and.push({ name: { contains: likePattern(filter.search), mode: 'insensitive' } })
+    if (filter.prefix) and.push({ name: { startsWith: likePattern(filter.prefix) } })
+    if (filter.readable) and.push(filter.readable)
+    return { projectId, deletedAt: null, ...(bucketId ? { bucketId } : {}), AND: and }
   }
 
   async getFile(fileId: string, projectId: string) {
@@ -797,6 +830,11 @@ export class LocalStorageService implements StorageService {
   }
 
   async getFileUrl(fileId: string, projectId: string, expiresIn?: number): Promise<string> {
+    return (await this.getFileLink(fileId, projectId, expiresIn)).url
+  }
+
+  /** A link to the file and when it stops working (null: never), from the code that signs it. */
+  async getFileLink(fileId: string, projectId: string, expiresIn?: number): Promise<{ url: string; expiresAt: Date | null }> {
     if (!projectId) {
       throw new Error('Project ID is required for tenant isolation')
     }
@@ -827,12 +865,13 @@ export class LocalStorageService implements StorageService {
     // tightened to private keeps isPublic=true on its files, and a token-less
     // URL for one of them is a link the download route refuses.
     if (policyAllowsPublic(file.bucket.accessPolicy) && file.isPublic) {
-      return `${baseUrl}/${fileId}/download`
+      return { url: `${baseUrl}/${fileId}/download`, expiresAt: null }
     }
 
-    // For private files, generate a signed URL
+    // For private files, generate a signed URL. The token starts with the
+    // moment it expires (`<expires ms>:<hmac>`).
     const token = await this.generateAccessToken(fileId, expiresIn)
-    return `${baseUrl}/${fileId}/download?token=${token}`
+    return { url: `${baseUrl}/${fileId}/download?token=${token}`, expiresAt: new Date(Number(token.split(':')[0])) }
   }
 
   /**
@@ -926,7 +965,7 @@ export class LocalStorageService implements StorageService {
     }
 
     const files = await prisma.storageFile.findMany({
-      where: { bucketId, projectId, deletedAt: null }, // Scope to project, active only
+      where: { bucketId, projectId, deletedAt: null, AND: [STORED_FILES] }, // Scope to project, stored files only
       select: { size: true },
     })
 
@@ -948,7 +987,7 @@ export class LocalStorageService implements StorageService {
         // Active files only — soft-deleted files no longer count toward usage
         // (project.storageUsed is decremented on delete, so including them here
         // made the dashboard's "storage used" disagree with the real counter).
-        where: { projectId, deletedAt: null },
+        where: { projectId, deletedAt: null, AND: [STORED_FILES] },
         select: {
           size: true,
           bucketId: true,
@@ -961,7 +1000,7 @@ export class LocalStorageService implements StorageService {
         where,
         include: {
           files: {
-            where: { deletedAt: null },
+            where: { deletedAt: null, AND: [STORED_FILES] },
             select: { size: true },
           },
         },

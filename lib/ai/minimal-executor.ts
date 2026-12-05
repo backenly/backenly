@@ -84,6 +84,7 @@ export interface AIAction {
     // Storage
     | 'CREATE_BUCKET' | 'DELETE_BUCKET' | 'UPLOAD_FILE' | 'LIST_FILES' | 'LIST_BUCKETS' | 'DELETE_FILE' | 'GENERATE_SIGNED_URL' | 'SET_BUCKET_PUBLIC' | 'SET_BUCKET_POLICY'
     | 'SET_BUCKET_UPLOADS'
+    | 'SET_BUCKET_FILE_RULES'
     // Connect Frontend
     | 'CONNECT_FRONTEND' | 'DISCONNECT_FRONTEND' | 'LIST_CONNECTED_APPS'
     // Deploy
@@ -91,7 +92,7 @@ export interface AIAction {
     | 'SET_ENV_VAR' | 'LIST_ENV_VARS' | 'DELETE_ENV_VAR'
     // Auth
     | 'ENABLE_AUTH' | 'ADD_PROVIDER' | 'DISABLE_PROVIDER'
-    | 'LIST_USERS' | 'BLOCK_USER' | 'UNBLOCK_USER' | 'RESET_PASSWORD'
+    | 'LIST_USERS' | 'BLOCK_USER' | 'UNBLOCK_USER' | 'DELETE_USER' | 'RESET_PASSWORD'
     // IAM (API Keys)
     | 'CREATE_KEY' | 'REVOKE_KEY' | 'ROTATE_KEY' | 'SET_KEY_PERMISSIONS' | 'LIST_KEYS'
     // Monitoring
@@ -136,6 +137,8 @@ export interface AIAction {
     | 'ENABLE_VECTOR_SEARCH'
     // Team / org multi-tenancy primitive (orgs + members + invitations)
     | 'ENABLE_TEAMS'
+    // A project's own SQL functions (lib/sql-functions/execute.ts)
+    | 'CREATE_SQL_FUNCTION' | 'SET_FUNCTION_GRANTS' | 'DROP_SQL_FUNCTION'
     // Webhook secret rotation
     | 'ROTATE_WEBHOOK_SECRET'
     // Push notifications via OneSignal
@@ -154,7 +157,6 @@ export interface AIAction {
     // Aggregate stats endpoint (GAP: custom aggregate queries)
     | 'GENERATE_AGGREGATE_API'
     // Cart → Order transactional checkout flow
-    | 'GENERATE_CHECKOUT_FLOW'
     // Health check endpoint
     | 'GENERATE_HEALTH_CHECK'
     // Domain business logic — generates real TypeScript code for lifecycle flows (Issue 7)
@@ -1121,24 +1123,15 @@ export async function inferAndSaveRelationships(projectId: string): Promise<void
     if (tableNames.size === 0) return
 
     // ── Layer 1: Real FK constraints (authoritative) ───────────────────────────
+    // One row per column pair, from pg_constraint (lib/db/foreign-keys.ts).
+    const { foreignKeysSql } = await import('@/lib/db/foreign-keys')
     const realFKRows = await db.$queryRawUnsafe<{
       child_table: string; child_col: string
       parent_table: string; parent_col: string
     }[]>(
-      `SELECT
-         kcu.table_name  AS child_table,
-         kcu.column_name AS child_col,
-         ccu.table_name  AS parent_table,
-         ccu.column_name AS parent_col
-       FROM information_schema.table_constraints tc
-       JOIN information_schema.key_column_usage kcu
-         ON tc.constraint_name = kcu.constraint_name
-        AND tc.table_schema    = kcu.table_schema
-       JOIN information_schema.constraint_column_usage ccu
-         ON tc.constraint_name = ccu.constraint_name
-        AND tc.table_schema    = ccu.table_schema
-       WHERE tc.constraint_type = 'FOREIGN KEY'
-         AND tc.table_schema = $1`,
+      `SELECT table_name AS child_table, column_name AS child_col,
+              foreign_table_name AS parent_table, foreign_column_name AS parent_col
+         FROM (${foreignKeysSql()}) fk`,
       postgresSchema
     ).catch((err: any) => { console.error('[MinimalExecutor] FK query failed:', err); return [] as any[] })
 
@@ -1410,20 +1403,10 @@ export async function introspectSchema(projectId: string): Promise<string> {
     // Pre-fetch all FK relationships for the schema in one query
     let fkMap: Map<string, Map<string, string>> = new Map()
     try {
+      // One row per column pair, from pg_constraint (lib/db/foreign-keys.ts).
+      const { foreignKeysSql } = await import('@/lib/db/foreign-keys')
       const fkRows = await db.$queryRawUnsafe<any[]>(
-        `SELECT
-           kcu.table_name,
-           kcu.column_name,
-           ccu.table_name AS referenced_table
-         FROM information_schema.table_constraints tc
-         JOIN information_schema.key_column_usage kcu
-           ON tc.constraint_name = kcu.constraint_name
-           AND tc.table_schema = kcu.table_schema
-         JOIN information_schema.constraint_column_usage ccu
-           ON tc.constraint_name = ccu.constraint_name
-           AND tc.table_schema = ccu.table_schema
-         WHERE tc.constraint_type = 'FOREIGN KEY'
-           AND tc.table_schema = $1`,
+        `SELECT table_name, column_name, foreign_table_name AS referenced_table FROM (${foreignKeysSql()}) fk`,
         postgresSchema
       )
       for (const row of fkRows) {
@@ -1647,6 +1630,7 @@ STORAGE:
 - SET_BUCKET_PUBLIC - Make bucket public/private
 - SET_BUCKET_POLICY - Set a bucket's access policy (public_read | cdn_cacheable | private | owner_only)
 - SET_BUCKET_UPLOADS - Set who may upload into a bucket (signed_in: any signed-in user of the app | server_only: only the app's server)
+- SET_BUCKET_FILE_RULES - Set which files a bucket takes (allowedTypes: MIME types, type/* for a family, [] for any; maxFileSizeMb)
 - LIST_BUCKETS - List all storage buckets
 - UPLOAD_FILE - Upload file to bucket
 - LIST_FILES - List files in bucket
@@ -2295,6 +2279,16 @@ export async function validateAction(
       preview = `Set who may upload into bucket "${action.params.bucketName}" to ${action.params.uploads}`
       break
 
+    case 'SET_BUCKET_FILE_RULES':
+      if (!action.params.bucketName) {
+        errors.push('Bucket name is required')
+      }
+      if (action.params.allowedTypes === undefined && action.params.maxFileSizeMb === undefined) {
+        errors.push('allowedTypes or maxFileSizeMb is required')
+      }
+      preview = `Set which files bucket "${action.params.bucketName}" takes`
+      break
+
     case 'DELETE_BUCKET':
       if (!action.params.bucketName) {
         errors.push('Bucket name is required')
@@ -2419,6 +2413,13 @@ export async function validateAction(
         errors.push('User ID or email is required')
       }
       preview = `Unblock user ${action.params.email || action.params.userId}`
+      break
+
+    case 'DELETE_USER':
+      if (!action.params.userId && !action.params.email) {
+        errors.push('User ID or email is required')
+      }
+      preview = `Delete user ${action.params.email || action.params.userId}`
       break
 
     case 'RESET_PASSWORD':
@@ -2594,10 +2595,6 @@ export async function validateAction(
       preview = action.params.name
         ? `Generate aggregate stats endpoint "${action.params.name}"`
         : 'Generate aggregate stats endpoint'
-      break
-
-    case 'GENERATE_CHECKOUT_FLOW':
-      preview = 'Generate cart → order checkout flow with transactional order creation'
       break
 
     case 'GENERATE_HEALTH_CHECK':
@@ -3296,6 +3293,7 @@ const GOVERNED_ACTIONS = new Set<AIAction['action']>([
   'SET_PERMISSION', 'REMOVE_PERMISSION', 'ENABLE_REALTIME', 'DISABLE_REALTIME',
   'CREATE_TRIGGER', 'DELETE_TRIGGER', 'SYNC_COLUMN', 'REMOVE_SYNC_COLUMN',
   'FIX_TABLE', 'FIX_AUTH', 'FIX_REALTIME', 'REGISTER_TABLE', 'RUN_DATA_MIGRATION',
+  'CREATE_SQL_FUNCTION', 'SET_FUNCTION_GRANTS', 'DROP_SQL_FUNCTION',
   // Creates the table first when it is missing.
   'GENERATE_API',
   // The rest of the backend is one history with the schema (lib/changes/resources).
@@ -3303,7 +3301,7 @@ const GOVERNED_ACTIONS = new Set<AIAction['action']>([
   // only, so the change lock is never held while a model is answering:
   // CREATE_AI_FUNCTION, FIX_AI_FUNCTION, CREATE_CRON_JOB, GENERATE_FUNCTION,
   // GENERATE_DOMAIN_LOGIC.
-  'CREATE_BUCKET', 'SET_BUCKET_PUBLIC', 'SET_BUCKET_POLICY', 'SET_BUCKET_UPLOADS', 'DELETE_BUCKET', 'FIX_STORAGE',
+  'CREATE_BUCKET', 'SET_BUCKET_PUBLIC', 'SET_BUCKET_POLICY', 'SET_BUCKET_UPLOADS', 'SET_BUCKET_FILE_RULES', 'DELETE_BUCKET', 'FIX_STORAGE',
   'DELETE_AI_FUNCTION', 'TOGGLE_AI_FUNCTION', 'DELETE_CRON_JOB',
   'ROTATE_WEBHOOK_SECRET', 'SET_ENV_VAR', 'DELETE_ENV_VAR',
   'CREATE_KEY', 'REVOKE_KEY', 'ROTATE_KEY', 'SET_KEY_PERMISSIONS', 'SET_RATE_LIMIT', 'REMOVE_RATE_LIMIT',
@@ -3352,13 +3350,17 @@ export async function executeAction(
     if (change?.recovery) {
       // It ran, failed protected verification or failed part-way, and Backenly
       // acted on that. The caller hears what is true now, not "success".
+      // A run that failed keeps its own reason: the summary and the recovery
+      // say what is true now, and only the executor knows why it stopped. It
+      // comes last, so a long reason is what a clip shortens.
       const failing = change.verification?.checks.find((c) => c.outcome === 'contradicted')
+      const reason = result.success ? '' : String(result.message || result.error || '').trim()
       return {
         ...result,
         success: false,
-        message:
-          `${change.summary}: ${failing ? `failed production verification (${failing.label.toLowerCase()}: ${failing.detail}). ` : 'failed part-way. '}` +
-          change.recovery.explanation,
+        message: failing
+          ? `${change.summary}: failed production verification (${failing.label.toLowerCase()}: ${failing.detail}). ${change.recovery.explanation}`
+          : `${change.summary}. It failed part-way. ${change.recovery.explanation}` + (reason ? ` What failed: ${reason}` : ''),
         error: `CHANGE_${change.status.toUpperCase()}`,
         code: `CHANGE_${change.status.toUpperCase()}`,
         change: { id: change.id, seq: change.seq, status: change.status },
@@ -3802,6 +3804,9 @@ async function executeSingleAction(
       case 'SET_BUCKET_UPLOADS':
         return await executeSetBucketUploads(action.params, projectId)
 
+      case 'SET_BUCKET_FILE_RULES':
+        return await executeSetBucketFileRules(action.params, projectId)
+
       case 'LIST_BUCKETS':
         return await executeListBuckets(projectId)
       
@@ -3877,6 +3882,9 @@ async function executeSingleAction(
 
       case 'BLOCK_USER':
         return await executeBlockUser(action.params, projectId)
+
+      case 'DELETE_USER':
+        return await executeDeleteUser(action.params, projectId)
 
       case 'UNBLOCK_USER':
         return await executeUnblockUser(action.params, projectId)
@@ -3997,6 +4005,22 @@ async function executeSingleAction(
       // ========== TEAM / ORG MULTI-TENANCY ==========
       case 'ENABLE_TEAMS':
         return await executeEnableTeams(action.params, projectId, apiKey)
+
+      // ========== A PROJECT'S OWN SQL FUNCTIONS ==========
+      // From apply_migration's CREATE FUNCTION and GRANT/REVOKE EXECUTE, and a
+      // person's approval of DROP FUNCTION (lib/sql-functions/execute.ts).
+      case 'CREATE_SQL_FUNCTION': {
+        const { createSqlFunction } = await import('@/lib/sql-functions/execute')
+        return (await createSqlFunction(action.params, projectId)) as ExecutionResult
+      }
+      case 'SET_FUNCTION_GRANTS': {
+        const { setSqlFunctionGrants } = await import('@/lib/sql-functions/execute')
+        return (await setSqlFunctionGrants(action.params, projectId)) as ExecutionResult
+      }
+      case 'DROP_SQL_FUNCTION': {
+        const { dropSqlFunction } = await import('@/lib/sql-functions/execute')
+        return (await dropSqlFunction(action.params, projectId)) as ExecutionResult
+      }
 
       // ========== WEBHOOK SECRET ROTATION ==========
       case 'ROTATE_WEBHOOK_SECRET':
@@ -4163,8 +4187,6 @@ async function executeSingleAction(
         return await executeGenerateAggregateApi(action.params, projectId)
 
       // ========== CHECKOUT FLOW ===========
-      case 'GENERATE_CHECKOUT_FLOW':
-        return await executeGenerateCheckoutFlow(projectId)
 
       // ========== HEALTH CHECK ===========
       case 'GENERATE_HEALTH_CHECK':
@@ -4809,18 +4831,25 @@ async function executeCreateTable(
       /^(videos?|assets?|media_files?|uploads?)$/.test(tableName))
 
     if (isVideoDomainTable) {
-      const VIDEO_BUCKETS = [
-        { name: 'videos', isPublic: false, reason: 'Auto-created for video output storage' },
-        { name: 'thumbnails', isPublic: true, reason: 'Auto-created for public thumbnail previews' },
-        { name: 'source-assets', isPublic: false, reason: 'Auto-created for private source asset uploads' },
-      ]
-      for (const bkt of VIDEO_BUCKETS) {
+      // Each with the access, uploads, types and size its purpose needs
+      // (lib/storage/media-buckets.ts). One that exists is left as it is.
+      const { MEDIA_BUCKETS } = await import('@/lib/storage/media-buckets')
+      for (const bkt of MEDIA_BUCKETS) {
         try {
           const existing = await prisma.storageBucket.findFirst({ where: { projectId, name: bkt.name } })
           if (!existing) {
             // history: GOVERNED_ACTIONS (CREATE_TABLE)
             await prisma.storageBucket.create({
-              data: { name: bkt.name, projectId, isPublic: bkt.isPublic },
+              data: {
+                name: bkt.name,
+                projectId,
+                isPublic: bkt.isPublic,
+                accessPolicy: bkt.accessPolicy,
+                uploadPolicy: bkt.uploadPolicy,
+                allowedExtensions: [...bkt.allowedExtensions],
+                allowedMimeTypes: [...bkt.allowedMimeTypes],
+                maxFileSizeBytes: bkt.maxFileSizeBytes,
+              },
             })
             console.log(`🪣 [AI Executor] Auto-created storage bucket "${bkt.name}" for video domain table "${tableName}"`)
           }
@@ -4869,7 +4898,7 @@ async function executeCreateTable(
             const fkExists = await db.$queryRawUnsafe<{ count: string }[]>(
               `SELECT COUNT(*) AS count FROM information_schema.table_constraints tc
                JOIN information_schema.key_column_usage kcu
-                 ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+                 ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema AND tc.table_name = kcu.table_name
                WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = $1
                  AND kcu.table_name = $2 AND kcu.column_name = $3`,
               postgresSchema, tableName, col.name
@@ -4925,7 +4954,7 @@ async function executeCreateTable(
         const alreadyHasFk = await db.$queryRawUnsafe<{ count: string }[]>(
           `SELECT COUNT(*) AS count FROM information_schema.table_constraints tc
              JOIN information_schema.key_column_usage kcu
-               ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+               ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema AND tc.table_name = kcu.table_name
             WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = $1
               AND kcu.table_name = $2 AND kcu.column_name = $3`,
           postgresSchema, tableName, col.name,
@@ -5295,7 +5324,7 @@ async function executeCreateJunctionTable(
         const rows = await db.$queryRawUnsafe<{ data_type: string }[]>(
           `SELECT c.data_type FROM information_schema.columns c
            JOIN information_schema.table_constraints tc ON tc.table_schema = c.table_schema AND tc.table_name = c.table_name
-           JOIN information_schema.key_column_usage kcu ON kcu.constraint_name = tc.constraint_name AND kcu.column_name = c.column_name
+           JOIN information_schema.key_column_usage kcu ON kcu.constraint_name = tc.constraint_name AND kcu.table_schema = tc.table_schema AND kcu.table_name = tc.table_name AND kcu.column_name = c.column_name
            WHERE tc.constraint_type = 'PRIMARY KEY' AND c.table_schema = $1 AND c.table_name = $2
            LIMIT 1`,
           schema, tableName
@@ -6206,6 +6235,28 @@ async function addColumns(
     }
     // ── END REAL DB CHECK ────────────────────────────────────────────────────
 
+    // ── A column the table already has, from SQL as written ──────────────────
+    // PostgreSQL refuses ADD COLUMN of a column the table has (42701) and, with
+    // IF NOT EXISTS, leaves the column, its default and its constraints as they
+    // are. This path skipped the first and said "Added", leaving the old type,
+    // and refused the second with a raw 42701 (production audit, 2026-12-05).
+    // apply_migration's plan check (lib/mcp/apply-migration.ts) refuses both
+    // before anything runs; this holds a column that appeared since.
+    if (params.asWritten === true && tableExistsInDB && colsToAdd.length === 1) {
+      const spec0 = params.column && typeof params.column === 'object' ? params.column as Record<string, unknown> : null
+      const name = String(spec0?.name ?? colsToAdd[0].name)
+      const there = await db.$queryRawUnsafe<Array<{ data_type: string }>>(
+        `SELECT data_type FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 AND column_name = $3`,
+        postgresSchema, tableName, name,
+      )
+      if (there.length > 0) {
+        if (params.ifNotExists === true) {
+          return { success: true, message: `${tableName} already has a column ${name}; ADD COLUMN IF NOT EXISTS left it unchanged.`, data: { unchanged: true } }
+        }
+        return columnExists(tableName, name, there[0].data_type)
+      }
+    }
+
     // ── Intent ledger ────────────────────────────────────────────────────────
     // What was asked for, recorded once the column exists: a refused ADD COLUMN
     // leaves its table without it, which the ledger would then report as a
@@ -6277,6 +6328,9 @@ async function addColumns(
       try {
         await db.$executeRawUnsafe(`ALTER TABLE "${postgresSchema}"."${tableName}" ADD COLUMN "${name}" ${definition}`)
       } catch (err: any) {
+        // A column that appeared since the check above: Postgres's own refusal,
+        // in its words, not Prisma's wrapping of it.
+        if (String(err?.message ?? '').includes('42701')) return columnExists(tableName, name, null)
         // Prisma reports this one as "Code: `23502`. Message: `N/A`", which an agent cannot act on.
         if (String(err?.message ?? '').includes('23502')) {
           return {
@@ -6308,28 +6362,46 @@ async function addColumns(
     }
 
     const addedCols: string[] = []
+    // Columns the table already had, with their types: left as they are, and said so.
+    const hadCols: Array<{ name: string; type: string }> = []
     // A migration's column carries its declared type (sqlType); keep it on this path too.
     const sqlType = spec && colsToAdd.length === 1 && typeof spec.sqlType === 'string' ? spec.sqlType : undefined
     for (const col of colsToAdd) {
-      await addColumnToTable(
+      const had = await addColumnToTable(
         tableName, { name: col.name, type: col.type, ...(sqlType ? { sqlType } : {}) }, projectId, apiKey, target,
         params.asWritten === true,
       )
-      addedCols.push(col.name)
+      if (had === null) addedCols.push(col.name)
+      else hadCols.push({ name: col.name, type: had })
+    }
+    // From SQL as written, a column that appeared since the check above is
+    // refused as Postgres refuses it.
+    if (params.asWritten === true && hadCols.length > 0 && params.ifNotExists !== true) {
+      return columnExists(tableName, hadCols[0].name, hadCols[0].type)
     }
 
-    // Column schema changed — evict cached Zod validation schema
-    import('@/lib/services/workspace-validator').then(({ invalidateSchemaCache }) => invalidateSchemaCache(projectId, tableName)).catch(() => {})
-    await recordAdded(colsToAdd.map((c) => ({
-      name: c.name,
-      type: c.type,
-      ...(sqlType ? { sqlType } : {}),
-      ...(spec && colsToAdd.length === 1 && typeof spec.nullable === 'boolean' ? { nullable: spec.nullable } : {}),
-    })))
+    if (addedCols.length > 0) {
+      // Column schema changed — evict cached Zod validation schema
+      import('@/lib/services/workspace-validator').then(({ invalidateSchemaCache }) => invalidateSchemaCache(projectId, tableName)).catch(() => {})
+      await recordAdded(colsToAdd.filter((c) => addedCols.includes(c.name)).map((c) => ({
+        name: c.name,
+        type: c.type,
+        ...(sqlType ? { sqlType } : {}),
+        ...(spec && colsToAdd.length === 1 && typeof spec.nullable === 'boolean' ? { nullable: spec.nullable } : {}),
+      })))
+    }
 
+    // A column the table already had is not reported as added: it kept the
+    // type it had, whatever this call asked for.
+    const had = hadCols.length
+      ? `${hadCols.map((c) => `"${c.name}" (${c.type})`).join(', ')} ${hadCols.length === 1 ? 'was' : 'were'} already on "${tableName}" and left unchanged`
+      : ''
     return {
       success: true,
-      message: `✅ Added ${addedCols.map(c => `"${c}"`).join(', ')} to table "${tableName}"`,
+      message: addedCols.length
+        ? `✅ Added ${addedCols.map(c => `"${c}"`).join(', ')} to table "${tableName}"${had ? `; ${had}` : ''}`
+        : `Nothing added: ${had}.`,
+      ...(hadCols.length ? { data: { unchanged: hadCols.map((c) => c.name) } } : {}),
     }
   } catch (error: any) {
     return { success: false, message: `Execution failed: ${error.message}`, error: error.message }
@@ -6585,7 +6657,8 @@ async function addColumnToTable(
   target: SchemaTarget = {},
   // From SQL (apply_migration): the column as written, nothing from its name.
   asWritten = false,
-): Promise<void> {
+): Promise<string | null> {
+  // Null once the column is added; the type of the column already there otherwise.
   // Both names are written into ALTER TABLE: plain identifiers only (assertSafeSqlName).
   assertSafeSqlName(tableName, 'table')
   assertSafeSqlName(column?.name, 'column')
@@ -6597,15 +6670,16 @@ async function addColumnToTable(
     
     // Check if column already exists
     const columnsQuery = `
-      SELECT column_name 
+      SELECT column_name, data_type
       FROM information_schema.columns
       WHERE table_schema = $1 AND table_name = $2 AND column_name = $3
     `
     const existingColumn: any[] = await db.$queryRawUnsafe(columnsQuery, postgresSchema, tableName, column.name)
     
     if (existingColumn.length > 0) {
+      // Left as it is, and its type returned so the caller says so rather than "Added".
       console.log(`⚠️ [AI Executor] Column "${column.name}" already exists in "${tableName}" - skipping (idempotent)`)
-      return
+      return String(existingColumn[0].data_type ?? 'unknown type')
     }
     
     // Apply constraint-first system: detect FK columns, unique columns, etc.
@@ -6672,10 +6746,26 @@ async function addColumnToTable(
         console.warn(`[AI Executor] Index create failed for ${column.name} (non-fatal):`, idxErr?.message)
       }
     }
+    return null
   } catch (error: any) {
     console.error(`❌ [AI Executor] Failed to add column:`, error)
     throw error
   }
+}
+
+/**
+ * ADD COLUMN of a column the table already has, refused as PostgreSQL refuses
+ * it (SQLSTATE 42701), in its words, with the type the column keeps and how to
+ * change it.
+ */
+function columnExists(tableName: string, columnName: string, type: string | null): ExecutionResult {
+  return {
+    success: false,
+    code: 'COLUMN_EXISTS',
+    message:
+      `column "${columnName}" of relation "${tableName}" already exists${type ? ` (it is ${type})` : ''}, so nothing was added. ` +
+      `ALTER COLUMN ${columnName} TYPE changes its type; ADD COLUMN IF NOT EXISTS leaves it as it is.`,
+  } as ExecutionResult
 }
 
 /**
@@ -7133,10 +7223,15 @@ async function executeCreateBucket(params: any, projectId: string): Promise<Exec
   const uploads = uploadAccess.isUploadRule(requestedUploads) ? requestedUploads : uploadAccess.NEW_BUCKET_UPLOADS
   const listRefusal = await uploadListRefusal(uploads, projectId)
   if (listRefusal) return listRefusal
+  // Which files it takes (lib/storage/file-rules.ts): the defaults unless the
+  // call says. A rule that is not one is refused before anything is made.
+  const fileRules = await import('@/lib/storage/file-rules')
+  const askedRules = fileRules.fileRuleColumns({ allowedTypes: params.allowedTypes, maxFileSizeMb: params.maxFileSizeMb })
+  if ('error' in askedRules) return { success: false, message: `Nothing was created. ${askedRules.error}`, error: 'INVALID_FILE_RULES' }
 
   try {
     const { storageService } = await import('@/lib/services/storage')
-    const bucket = await storageService.createBucket(bucketName, projectId, isPublic, uploads)
+    const bucket = await storageService.createBucket(bucketName, projectId, isPublic, uploads, askedRules.columns)
 
     // ── Phase: Atomic create+verify ───────────────────────────────────────────
     // Always read back from DB to confirm the bucket actually exists.
@@ -7144,7 +7239,7 @@ async function executeCreateBucket(params: any, projectId: string): Promise<Exec
     const { prisma: prismaVerify } = await import('@/lib/db')
     const verified = await prismaVerify.storageBucket.findFirst({
       where: { name: bucketName, projectId },
-      select: { id: true, name: true, isPublic: true, accessPolicy: true, uploadPolicy: true },
+      select: { id: true, name: true, isPublic: true, accessPolicy: true, uploadPolicy: true, allowedMimeTypes: true, allowedExtensions: true, maxFileSizeBytes: true },
     })
 
     if (!verified) {
@@ -7185,6 +7280,9 @@ async function executeCreateBucket(params: any, projectId: string): Promise<Exec
     // Who may upload, also read back: an agent building profile photos learns
     // here that it must ask for signed_in, before the app's first upload fails.
     const verifiedUploads = uploadAccess.uploadRuleOf(verified.uploadPolicy)
+    // Which files it takes, read back: a bucket made without saying takes the
+    // defaults, and an agent learns them here rather than from a refused upload.
+    const verifiedRules = fileRules.rulesOf(verified)
     const message = [
       `Done — created \`${bucketName}\` bucket.`,
       '',
@@ -7192,6 +7290,7 @@ async function executeCreateBucket(params: any, projectId: string): Promise<Exec
       `✓ Storage bucket: \`${bucketName}\``,
       `✓ Visibility: ${visibilityLabel}`,
       `✓ Uploads: ${verifiedUploads}`,
+      `✓ Takes: ${fileRules.rulesWords(verifiedRules)}${askedRules.given ? '' : ' (the defaults; storage { action: "set_file_rules" } changes them)'}`,
       '✓ Verified in database',
       '',
       uploadAccess.whoMayUpload(bucketName, verifiedUploads),
@@ -7212,6 +7311,7 @@ async function executeCreateBucket(params: any, projectId: string): Promise<Exec
         isPublic: verified.isPublic,
         accessPolicy: verified.accessPolicy,
         uploads: verifiedUploads,
+        rules: verifiedRules,
         verified: true,
       },
       artifacts: { buckets: [bucketName] },
@@ -7255,6 +7355,30 @@ async function executeCreateBucket(params: any, projectId: string): Promise<Exec
                 'storage { "action": "set_policy" }.',
               error: 'BUCKET_VISIBILITY_MISMATCH',
               data,
+            }
+          }
+          // Which files it takes, likewise compared only when the call said.
+          if (askedRules.given) {
+            const full = await prismaCheck.storageBucket.findUnique({
+              where: { id: existing.id },
+              select: { allowedMimeTypes: true, allowedExtensions: true, maxFileSizeBytes: true },
+            })
+            const now = full ? fileRules.rulesOf(full) : null
+            const asked = askedRules.columns
+            const same =
+              now !== null &&
+              (asked.allowedMimeTypes === undefined ||
+                (JSON.stringify([...asked.allowedMimeTypes].sort()) === JSON.stringify([...now.allowedTypes].sort()) && now.allowedExtensions.length === 0)) &&
+              (asked.maxFileSizeBytes === undefined || Number(asked.maxFileSizeBytes) === now.maxFileSizeBytes)
+            if (!same) {
+              return {
+                success: false,
+                message:
+                  `Bucket "${bucketName}" already exists and takes ${now ? fileRules.rulesWords(now) : 'other files'}; this call asked for other file rules. ` +
+                  'Nothing changed. To change them, call storage { "action": "set_file_rules" }.',
+                error: 'BUCKET_FILE_RULES_MISMATCH',
+                data: { ...data, ...(now ? { rules: now } : {}) },
+              }
             }
           }
           // Who may upload is compared only when the call said: one that did
@@ -7410,7 +7534,7 @@ async function executeSetBucketUploads(params: any, projectId: string): Promise<
   try {
     const { prisma } = await import('@/lib/db')
     const bucket = await prisma.storageBucket.findFirst({ where: { name: bucketName, projectId } })
-    if (!bucket) return { success: false, message: `Bucket "${bucketName}" not found. Run LIST_BUCKETS to see the buckets in this project.` }
+    if (!bucket) return { success: false, message: `Bucket "${bucketName}" not found. read_backend_state { section: "buckets" } lists the buckets in this project.` }
     const listRefusal = await uploadListRefusal(uploads, projectId)
     if (listRefusal) return listRefusal
 
@@ -7433,11 +7557,54 @@ async function executeSetBucketUploads(params: any, projectId: string): Promise<
 }
 
 /**
+ * STORAGE: Set which files a bucket takes: its MIME types (`type/*` families,
+ * [] for any) and its largest file (lib/storage/file-rules.ts). A change in
+ * History like the bucket's other settings, restored with them
+ * (lib/changes/resources/storage.ts).
+ */
+async function executeSetBucketFileRules(params: any, projectId: string): Promise<ExecutionResult> {
+  const { bucketName } = params
+  if (!bucketName) return { success: false, message: 'Bucket name is required' }
+
+  const { fileRuleColumns, rulesOf, rulesWords } = await import('@/lib/storage/file-rules')
+  const asked = fileRuleColumns({ allowedTypes: params.allowedTypes, maxFileSizeMb: params.maxFileSizeMb })
+  if ('error' in asked) return { success: false, message: `Nothing changed. ${asked.error}`, error: 'INVALID_FILE_RULES' }
+  if (!asked.given) {
+    return { success: false, message: 'Nothing changed. Send allowedTypes (MIME types, image/* for a family, [] for any), maxFileSizeMb, or both.', error: 'INVALID_FILE_RULES' }
+  }
+
+  try {
+    const { prisma } = await import('@/lib/db')
+    const bucket = await prisma.storageBucket.findFirst({ where: { name: bucketName, projectId } })
+    if (!bucket) return { success: false, message: `Bucket "${bucketName}" not found. read_backend_state { section: "buckets" } lists the buckets in this project.` }
+
+    // Read back, so the answer reports what uploads will meet, not the request.
+    // history: GOVERNED_ACTIONS (SET_BUCKET_FILE_RULES)
+    const updated = await prisma.storageBucket.update({
+      where: { id: bucket.id },
+      data: asked.columns,
+      select: { allowedMimeTypes: true, allowedExtensions: true, maxFileSizeBytes: true },
+    })
+    const rules = rulesOf(updated)
+    return {
+      success: true,
+      message:
+        `Bucket "${bucketName}" now takes ${rulesWords(rules)}, from the next upload. ` +
+        'Executable files are refused whatever the rules say, and so is a file whose extension claims another type.',
+      data: { bucketName, rules },
+    }
+  } catch (error: any) {
+    return { success: false, message: `Failed to set which files the bucket takes: ${error.message}`, error: error.message }
+  }
+}
+
+/**
  * STORAGE: List Buckets
  */
 async function executeListBuckets(projectId: string): Promise<ExecutionResult> {
   try {
     const { storageService } = await import('@/lib/services/storage')
+    const { rulesWords } = await import('@/lib/storage/file-rules')
     const buckets = await storageService.listBuckets(projectId)
 
     if (buckets.length === 0) {
@@ -7453,7 +7620,7 @@ async function executeListBuckets(projectId: string): Promise<ExecutionResult> {
       // the two disagreed on buckets whose policy was changed elsewhere, and
       // this read-back is how an agent confirms a set_public took effect.
       const enforcedPublic = b.accessPolicy === 'public_read' || b.accessPolicy === 'cdn_cacheable'
-      return `• **${b.name}** — ${b.fileCount} file${b.fileCount !== 1 ? 's' : ''} · ${enforcedPublic ? 'public' : 'private'} (${b.accessPolicy}) · uploads: ${b.uploads}`
+      return `• **${b.name}** — ${b.fileCount} file${b.fileCount !== 1 ? 's' : ''} · ${enforcedPublic ? 'public' : 'private'} (${b.accessPolicy}) · uploads: ${b.uploads} · takes ${rulesWords(b.rules)}`
     }).join('\n')
 
     // StorageBucket carries BigInt columns (storageUsed / maxFileSize). Left raw,
@@ -7832,6 +7999,12 @@ async function executeCreateKey(params: any, projectId: string): Promise<Executi
     const { key: keyValue } = mintKey({ serviceRole: Boolean(serviceRole), branchId })
     const keyPrefix = keyValue.substring(0, 12)
     const keyHash = crypto.createHash('sha256').update(keyValue).digest('hex')
+    // A service-role key is one caller's: it gets its plan's per-minute rate
+    // (lib/quota/kernel.ts defaultServerKeyRate). A browser key keeps the
+    // schema's default, its per-address burst brake.
+    const keyRate = serviceRole
+      ? await (await import('@/lib/quota/kernel')).defaultServerKeyRate(projectId, project.userId)
+      : {}
         
     // history: GOVERNED_ACTIONS (CREATE_KEY)
     const apiKey = await prisma.apiKey.create({
@@ -7847,6 +8020,7 @@ async function executeCreateKey(params: any, projectId: string): Promise<Executi
         serviceRole,
         branchId,
         role: serviceRole ? 'service' : 'custom',
+        ...keyRate,
         // No silent expiry. Dashboard keys default to never expiring; this
         // tool used to stamp a hidden 365-day expiry that no message, doc or
         // console column mentioned — the runtime then refused the key a year
@@ -7932,17 +8106,28 @@ async function executeListKeys(projectId: string): Promise<ExecutionResult> {
       }
     }
     
-    const keyList = keys.map(key => {
+    // A preview key ends with its branch (merged or discarded) and never
+    // answers again. Listed among the live keys, a session's ended preview keys
+    // read as if still in use (production audit, 2026-12-05): they are said on
+    // one line after the live ones. data.keys still has every key.
+    const isEnded = (key: (typeof keys)[number]) => !!key.branch && key.branch.status !== 'active'
+    const live = keys.filter((key) => !isEnded(key))
+    const ended = keys.filter(isEnded)
+    const keyList = live.map(key => {
       const age = Math.floor((Date.now() - new Date(key.createdAt).getTime()) / (1000 * 60 * 60 * 24))
       const lastUsed = key.lastUsed ? `(used ${Math.floor((Date.now() - new Date(key.lastUsed).getTime()) / (1000 * 60 * 60))}h ago)` : '(never used)'
-      // A preview key ends with its branch: say so, rather than list it as live.
-      const ended = key.branch && key.branch.status !== 'active' ? ` · ended with branch ${key.branch.name} (${key.branch.status})` : ''
-      return `🔑 **${key.name}** (${key.keyPrefix}...) - Created ${age}d ago ${lastUsed}${ended}`
+      return `🔑 **${key.name}** (${key.keyPrefix}...) - Created ${age}d ago ${lastUsed}`
     }).join('\n')
-    
+    const endedLine = ended.length
+      ? `${ended.length === 1 ? '1 preview key ended with its branch' : `${ended.length} preview keys ended with their branches`}: ` +
+        `${ended.map((key) => `${key.name} (${key.branch!.status})`).join(', ')}. They no longer answer.`
+      : ''
+
     return {
       success: true,
-      message: `🔑 **Your API Keys (${keys.length}):**\n\n${keyList}`,
+      message: live.length
+        ? `🔑 **Your API Keys (${live.length}):**\n\n${keyList}${endedLine ? `\n\n${endedLine}` : ''}`
+        : `No API keys in use.${endedLine ? ` ${endedLine}` : ''}`,
       data: { keys }
     }
   } catch (error: any) {
@@ -8658,6 +8843,72 @@ async function executeListUsers(projectId: string, params?: any): Promise<Execut
 }
 
 /**
+ * The users table's is_blocked column, added where it is missing as one
+ * governed change (lib/services/end-user-auth-table.ts changeUsersTable).
+ * BLOCK_USER is not a governed action (a block is a row's value, not the
+ * backend's shape), and its ALTER on every block, outside the change history,
+ * was reported by Backenly's own drift check as a change made outside the
+ * governed pipeline whenever it added the column.
+ */
+async function ensureIsBlockedColumn(db: Awaited<ReturnType<typeof projectDb>>, projectId: string, schemaName: string): Promise<void> {
+  const present = await db.$queryRawUnsafe<unknown[]>(
+    `SELECT 1 FROM information_schema.columns WHERE table_schema = $1 AND table_name = 'users' AND column_name = 'is_blocked'`,
+    schemaName,
+  )
+  if (present.length > 0) return
+  const { changeUsersTable } = await import('@/lib/services/end-user-auth-table')
+  await changeUsersTable(projectId, schemaName, 'Add is_blocked to users', () =>
+    db.$executeRawUnsafe(`ALTER TABLE "${schemaName}"."users" ADD COLUMN IF NOT EXISTS is_blocked BOOLEAN DEFAULT FALSE`),
+  )
+}
+
+/**
+ * The id of the end-user account an address names, whatever its capitals
+ * (lib/services/end-user-auth-table.ts resolveEndUserByEmail); null for none,
+ * or for two accounts that differ only in capitals.
+ */
+async function endUserIdByEmail(projectId: string, schemaName: string, email: string): Promise<string | null> {
+  const { resolveEndUserByEmail } = await import('@/lib/services/end-user-auth-table')
+  const { user } = await resolveEndUserByEmail<{ id: unknown }>(projectId, schemaName, email, '"id"')
+  return user ? String(user.id) : null
+}
+
+/**
+ * AUTH: Delete an end-user's account — the admin users API's own delete
+ * (lib/services/end-user-admin.ts adminDeleteUser), so both remove an account
+ * the same way: the row, its sessions, its unused links and resets, and a 409
+ * while rows of the app's tables still reference the user. A destructive tool
+ * (DESTRUCTIVE_TOOLS): it runs only when a person approves the call.
+ * Production's users, as block_user acts on.
+ */
+async function executeDeleteUser(params: any, projectId: string): Promise<ExecutionResult> {
+  const { userId, email } = params
+  if (!userId && !email) return { success: false, message: 'userId or email is required' }
+  const schemaName = `workspace_${projectId}`
+  const named = String(email || userId)
+  try {
+    // By email: the account the address names, whatever its capitals, as block_user finds it.
+    const id = userId ? String(userId) : await endUserIdByEmail(projectId, schemaName, String(email))
+    if (!id) return { success: false, message: `User "${named}" not found in this project` }
+
+    const { adminDeleteUser } = await import('@/lib/services/end-user-admin')
+    const { mainAuthEnvironment } = await import('@/lib/branches/auth-environment')
+    const result = await adminDeleteUser({ projectId, env: mainAuthEnvironment(projectId) }, id)
+    if (result.status === 200) {
+      return {
+        success: true,
+        message: `Deleted the account of ${named} and ended their sessions.`,
+        data: { deleted: true, userId: id },
+      }
+    }
+    const message: string = result.body?.error?.message ?? 'The user could not be deleted.'
+    return { success: false, message: result.status === 404 ? `User "${named}" not found in this project` : message, error: message }
+  } catch (error: any) {
+    return { success: false, message: `Failed to delete user: ${error.message}`, error: error.message }
+  }
+}
+
+/**
  * AUTH: Block User
  * Adds is_blocked=true to the workspace users table.
  * Signin route checks this column and rejects blocked users.
@@ -8670,10 +8921,8 @@ async function executeBlockUser(params: any, projectId: string): Promise<Executi
   try {
     const schemaName = `workspace_${projectId}`
 
-    // Ensure is_blocked column exists (idempotent)
-    await db.$executeRawUnsafe(
-      `ALTER TABLE "${schemaName}"."users" ADD COLUMN IF NOT EXISTS is_blocked BOOLEAN DEFAULT FALSE`
-    )
+    // Ensure is_blocked column exists, as one governed change when it does not.
+    await ensureIsBlockedColumn(db, projectId, schemaName)
 
     let identifier: string
     let paramValue: string | number
@@ -8692,13 +8941,14 @@ async function executeBlockUser(params: any, projectId: string): Promise<Executi
     // executeResetPassword's read below; `id` is cast because the column may be
     // uuid. RETURNING is the row count executeWithUserContext can report.
     const { executeWithUserContext } = await import('@/lib/services/workspace-rls')
-    const where = identifier === 'email' ? `"email" = $1` : `"id"::text = $1`
-    const updated = await executeWithUserContext<{ id: string }>(
+    // By email: the account the address names, whatever its capitals.
+    const target = identifier === 'email' ? await endUserIdByEmail(projectId, schemaName, String(paramValue)) : String(paramValue)
+    const updated = target === null ? [] : await executeWithUserContext<{ id: string }>(
       projectId,
       '',
       true,
-      `UPDATE "${schemaName}"."users" SET is_blocked = TRUE WHERE ${where} RETURNING id`,
-      [String(paramValue)]
+      `UPDATE "${schemaName}"."users" SET is_blocked = TRUE WHERE "id"::text = $1 RETURNING id`,
+      [target]
     )
 
     if (updated.length === 0) {
@@ -8826,9 +9076,7 @@ async function executeUnblockUser(params: any, projectId: string): Promise<Execu
     // is_blocked must exist before we can unblock — BLOCK_USER adds it on
     // first block, but a user might be calling unblock on a never-blocked
     // project.
-    await db.$executeRawUnsafe(
-      `ALTER TABLE "${schemaName}"."users" ADD COLUMN IF NOT EXISTS is_blocked BOOLEAN DEFAULT FALSE`
-    )
+    await ensureIsBlockedColumn(db, projectId, schemaName)
 
     const identifier = email ? 'email' : 'id'
     const paramValue = email || userId
@@ -8837,13 +9085,14 @@ async function executeUnblockUser(params: any, projectId: string): Promise<Execu
     // hides every row from a claimless query, so unblock reported "not found"
     // and changed nothing.
     const { executeWithUserContext } = await import('@/lib/services/workspace-rls')
-    const where = identifier === 'email' ? `"email" = $1` : `"id"::text = $1`
-    const updated = await executeWithUserContext<{ id: string }>(
+    // By email: the account the address names, whatever its capitals.
+    const target = identifier === 'email' ? await endUserIdByEmail(projectId, schemaName, String(paramValue)) : String(paramValue)
+    const updated = target === null ? [] : await executeWithUserContext<{ id: string }>(
       projectId,
       '',
       true,
-      `UPDATE "${schemaName}"."users" SET is_blocked = FALSE WHERE ${where} RETURNING id`,
-      [String(paramValue)]
+      `UPDATE "${schemaName}"."users" SET is_blocked = FALSE WHERE "id"::text = $1 RETURNING id`,
+      [target]
     )
 
     if (updated.length === 0) {
@@ -10699,6 +10948,16 @@ export async function executeBranchSchemaAction(
     // Row security staged for the merge (lib/branches/staged-steps.ts): the
     // installer main's set_rls and add_rls use, into the branch's table.
     case 'SET_PERMISSION': return executeSetPermission(action.params, projectId, target)
+    // A project's own SQL functions, created in the branch's schema and
+    // replayed by the merge from the statement the branch logged.
+    case 'CREATE_SQL_FUNCTION': {
+      const { createSqlFunction } = await import('@/lib/sql-functions/execute')
+      return (await createSqlFunction(action.params, projectId, targetSchema)) as ExecutionResult
+    }
+    case 'SET_FUNCTION_GRANTS': {
+      const { setSqlFunctionGrants } = await import('@/lib/sql-functions/execute')
+      return (await setSqlFunctionGrants(action.params, projectId, targetSchema)) as ExecutionResult
+    }
     default:
       return {
         success: false,
@@ -12250,7 +12509,7 @@ async function executeListFiles(params: any, projectId: string): Promise<Executi
       if (!bucket) {
         return {
           success: false,
-          message: `Bucket "${bucketName}" not found. Run LIST_BUCKETS to see the buckets in this project.`,
+          message: `Bucket "${bucketName}" not found. read_backend_state { section: "buckets" } lists the buckets in this project.`,
           error: 'bucket_not_found',
         }
       }
@@ -12259,6 +12518,9 @@ async function executeListFiles(params: any, projectId: string): Promise<Executi
     // A regional project's names are kept in its region, so they are searched
     // there and read back from there (lib/storage/file-names.ts).
     const { fileIdsNamed, withFileNames } = await import('@/lib/storage/file-names')
+    // Stored files only, never an upload still in flight, and a prefix or
+    // search with its LIKE wildcards taken literally (lib/storage/file-listing.ts).
+    const { STORED_FILES, likePattern } = await import('@/lib/storage/file-listing')
     const term = prefix || search
     const namedIds = term ? await fileIdsNamed(projectId, term, prefix ? 'starts' : 'contains') : null
     const rows = await prisma.storageFile.findMany({
@@ -12266,12 +12528,13 @@ async function executeListFiles(params: any, projectId: string): Promise<Executi
         projectId,
         ...(bucket ? { bucketId: bucket.id } : {}),
         deletedAt: null,
+        AND: [STORED_FILES],
         ...(namedIds
           ? { id: { in: namedIds } }
           : prefix
-            ? { name: { startsWith: prefix } }
+            ? { name: { startsWith: likePattern(prefix) } }
             : search
-              ? { name: { contains: search, mode: 'insensitive' } }
+              ? { name: { contains: likePattern(search), mode: 'insensitive' } }
               : {}),
       },
       take: limit,
@@ -12369,7 +12632,7 @@ async function resolveStorageFile(
       select: { id: true },
     })
     if (!bucket) {
-      return { error: `Bucket "${bucketName}" not found. Run LIST_BUCKETS to see the buckets.` }
+      return { error: `Bucket "${bucketName}" not found. read_backend_state { section: "buckets" } lists the buckets in this project.` }
     }
     bucketId = bucket.id
   }
@@ -12382,7 +12645,9 @@ async function resolveStorageFile(
   return file
     ? { file: await withFileName(projectId, file) }
     : {
-        error: `File "${fileName}"${bucketName ? ` in bucket "${bucketName}"` : ''} not found. Run LIST_FILES first.`,
+        error:
+          `File "${fileName}"${bucketName ? ` in bucket "${bucketName}"` : ''} not found. ` +
+          `read_backend_state { section: "files"${bucketName ? `, bucketName: "${bucketName}"` : ''} } lists the files${bucketName ? ' in it' : ''}.`,
       }
 }
 
@@ -13378,6 +13643,21 @@ async function executeStoreIntegrationKey(params: any, projectId: string): Promi
   // is a known gap; a fabricated one is a lie in the vault.
   const webhookSecretPending = integrationId === 'stripe' && !webhookSecret
 
+  // A signing secret that cannot be this provider's is refused before anything
+  // is stored. The key used to be stored first and the secret refused after,
+  // so the answer said "not connected" while the key was connected.
+  if (webhookSecret) {
+    const { validateIntegrationKeyFormat } = await import('@/lib/services/integrationKeyStore')
+    const secretFormat = validateIntegrationKeyFormat(`${integrationId}_webhook_secret`, String(webhookSecret))
+    if ('error' in secretFormat) {
+      return {
+        success: false,
+        message: `**${integrationId} was not connected.** ${secretFormat.error}`,
+        error: 'INTEGRATION_KEY_FORMAT',
+      }
+    }
+  }
+
   try {
     const { storeIntegrationKey } = await import('@/lib/services/integrationKeyStore')
     const status = await storeIntegrationKey(projectId, integrationId, String(apiKey).trim())
@@ -13650,9 +13930,11 @@ async function executeStoreIntegrationKey(params: any, projectId: string): Promi
       })
     } catch { /* non-fatal — dashboard sync is best-effort */ }
 
-    const webhookUrl = webhookSecret
-      ? `\n\nWebhook URL: \`/api/v1/${projectId}/webhooks/${integrationId}\`\n\nConfigure this URL in your ${integrationId} dashboard to receive events.`
-      : ''
+    // Where this provider's webhooks are received and how they are checked,
+    // only for providers whose signatures the receiver checks the way they sign.
+    const { inboundWebhookUrl, receiverInstructions } = await import('@/lib/integrations/inbound-receiver')
+    const webhookUrl = await receiverInstructions(projectId, integrationId, { secretGiven: Boolean(webhookSecret) })
+    const stripeReceiver = webhookSecretPending ? await inboundWebhookUrl(projectId, 'stripe') : ''
 
     // Name the capability that is off, and say who has to do what. Stripe does
     // not let anyone register a webhook endpoint on a merchant's behalf, so this
@@ -13661,11 +13943,11 @@ async function executeStoreIntegrationKey(params: any, projectId: string): Promi
       ? [
           '',
           '⚠ **Webhook signature verification is NOT active.**',
-          `Backenly has no signing secret for Stripe, so \`/api/v1/${projectId}/webhooks/stripe\` will reject`,
+          `Backenly has no signing secret for Stripe, so \`${stripeReceiver}\` will reject`,
           'incoming events rather than trust an unverified payload.',
           '',
           'To finish: Stripe Dashboard → Developers → Webhooks → add endpoint',
-          `\`${process.env.NEXT_PUBLIC_APP_URL ?? 'https://backenly.com'}/api/v1/${projectId}/webhooks/stripe\``,
+          `\`${stripeReceiver}\``,
           'then send the signing secret (`whsec_…`) and Backenly will store it.',
           '',
           'Backenly cannot register the endpoint for you — Stripe has no API that allows it.',
@@ -14086,34 +14368,6 @@ async function executeGenerateAggregateApi(params: any, projectId: string): Prom
     }
   } catch (error: any) {
     return { success: false, message: `Failed to generate aggregate API: ${error.message}`, error: error.message }
-  }
-}
-
-/**
- * GENERATE_CHECKOUT_FLOW
- * Registers cart + checkout ApiDefinitions so the UI displays them.
- * The actual routes are already live at /v1/{projectId}/cart/* and /v1/{projectId}/checkout.
- */
-async function executeGenerateCheckoutFlow(projectId: string): Promise<ExecutionResult> {
-  try {
-    const routes = [
-      { path: '/cart',               ops: { get: true, delete: true }, description: 'In-memory cart (GET current cart, DELETE to clear)' },
-      { path: '/cart/items',         ops: { create: true },            description: 'Add item to cart (POST { productId, quantity })' },
-      { path: '/cart/items/:productId', ops: { update: true, delete: true }, description: 'Update or remove a specific cart item' },
-      { path: '/cart/clear',         ops: { delete: true },            description: 'Clear all cart items' },
-      { path: '/checkout',           ops: { create: true },            description: 'Convert cart to order (POST { customerName?, customerEmail?, shippingAddress? })' },
-    ]
-
-    // Routes are file-based — no DB registration needed
-    return {
-      success: true,
-      message: `Checkout flow ready.\n\nCart endpoints:\n- GET  /cart\n- POST /cart/items   { productId, quantity }\n- PATCH /cart/items/:productId   { quantity }\n- DELETE /cart/items/:productId\n- DELETE /cart/clear\n\nCheckout:\n- POST /checkout   { customerName?, customerEmail?, shippingAddress? }\n\nAll endpoints live at /api/v1/${projectId}/<path>`,
-      artifacts: {
-        apis: routes.map(r => ({ method: 'POST', path: r.path })),
-      },
-    }
-  } catch (error: any) {
-    return { success: false, message: `Failed to generate checkout flow: ${error.message}`, error: error.message }
   }
 }
 

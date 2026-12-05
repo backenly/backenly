@@ -9,6 +9,7 @@ import { prisma } from '@/lib/db'
 import { v1AuthMiddleware, checkPermission, checkCapability } from '../lib/auth'
 import { sendError, sendSuccess, ErrorCodes } from '../lib/response'
 import { asyncRoute } from '../lib/async-route'
+import { logsWhere, readLogsQuery } from '@/lib/api/v1/logs-query'
 
 const router = Router()
 
@@ -18,22 +19,21 @@ router.get('/:projectId/logs', asyncRoute(v1AuthMiddleware), asyncRoute(async (r
   if (!checkPermission(res, ctx, ['read', 'admin'])) return
   if (!checkCapability(res, ctx, '/logs')) return
 
-  try {
-    const type = req.query.type as string | undefined
-    const severity = req.query.severity as string | undefined
-    const limit = parseInt((req.query.limit as string) || '100', 10)
-    const offset = parseInt((req.query.offset as string) || '0', 10)
-    const startTime = req.query.startTime as string | undefined
-    const endTime = req.query.endTime as string | undefined
+  // A parameter that cannot be read answers 400 naming it (lib/api/v1/logs-query.ts).
+  const reading = readLogsQuery((name) => {
+    const value = req.query[name]
+    const first = Array.isArray(value) ? value[0] : value
+    return typeof first === 'string' ? first : undefined
+  })
+  if (reading.refusal) {
+    const { message, parameter } = reading.refusal
+    sendError(res, ErrorCodes.VALIDATION_ERROR, message, 400, { parameter })
+    return
+  }
 
-    const where: any = { projectId: ctx.projectId }
-    if (type) where.type = type
-    if (severity) where.severity = severity
-    if (startTime || endTime) {
-      where.createdAt = {}
-      if (startTime) where.createdAt.gte = new Date(startTime)
-      if (endTime) where.createdAt.lte = new Date(endTime)
-    }
+  try {
+    const { limit, offset } = reading.query
+    const where = logsWhere(ctx.projectId, reading.query)
 
     const [logs, total] = await Promise.all([
       prisma.log.findMany({

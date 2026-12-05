@@ -137,7 +137,7 @@ export const SUPABASE_NOTES = [
   'A table named users becomes profiles, because Backenly keeps your app’s users in its own users table.',
   'Enums arrive as text, and arrays stay arrays. The review lists the columns that change type before anything moves.',
   'Foreign keys are created with their tables. A key rows cannot satisfy while they arrive, such as one from a table to itself, is added once the rows are in.',
-  'Calls to rpc() do not work on Backenly. Your agent moves that logic into Backenly functions.',
+  'Your agent recreates your SQL functions with apply_migration, and rpc() calls them once RPC is turned on in Settings.',
 ]
 
 export const FIREBASE_NEEDS = [

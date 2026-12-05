@@ -13,7 +13,9 @@
  *   ✓  add-follows                                                  Merged Nov 12
  *   Production
  *      Protected production                                                 [●]
- *      Agents change the schema only on a branch. You approve each merge.
+ *      Agents change the schema only on a branch, and you approve each merge.
+ *      Changes to access rules and function code, switching a function off and
+ *      deletes wait for your approval too.
  *
  * A branch opens as its own page (?branch=<id>, BranchPage). This component
  * owns what both views share: the reads, the dialogs and the writes, so
@@ -349,7 +351,7 @@ export function BranchesPanel({ projectId, branchId = null }: { projectId: strin
                   <h3 className={ROW_TITLE}>Protected production</h3>
                   <p className="mt-[2px] text-[13px] leading-[20px] text-zinc-400">
                     {protection.value
-                      ? 'Agents change the schema only on a branch. You approve each merge.'
+                      ? 'Agents change the schema only on a branch, and you approve each merge. Changes to access rules and function code, switching a function off and deletes wait for your approval too.'
                       : "Agents can change production's schema directly."}
                   </p>
                   {protection.refused && <RefusedLine className="mt-[8px]">{protection.refused}</RefusedLine>}

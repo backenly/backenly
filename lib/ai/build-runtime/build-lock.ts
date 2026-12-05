@@ -38,9 +38,22 @@ import { Pool, type PoolClient } from 'pg'
 
 // The job record's deadline (timeoutAt): past it the queue's stuck-job sweep
 // closes a record whose holder stopped without releasing (lib/queue,
-// detectAndTimeoutStuckJobs). Also the age past which a holder in this process
-// is logged. Never a reason to take the lock from its holder.
+// detectAndTimeoutStuckJobs). A holder moves its record's deadline on while it
+// runs (HEARTBEAT_MS), so only a record nobody is holding reaches it. Also the
+// age past which a holder in this process is logged. Never a reason to take the
+// lock from its holder.
 const LOCK_TTL_MS      = 10 * 60 * 1000
+/**
+ * How often this process moves the deadline of every lock record it holds.
+ * Well inside LOCK_TTL_MS: a build of many tables, or an index built online on
+ * a large table, holds the lock longer than ten minutes, and its record was
+ * then swept as a dead job, which emailed its owner that a job had failed and
+ * had been terminated while it was still running.
+ */
+const HEARTBEAT_MS     = 60 * 1000
+
+/** The type of the record a lock acquisition writes. Bookkeeping, not work: lib/queue never runs or fails one. */
+export const BUILD_LOCK_JOB_TYPE = 'build_lock'
 const MAX_OPS_PER_HOUR = 10              // per project
 const COOLDOWN_MS      = 2 * 60 * 1000   // 2 min after any mutation
 
@@ -147,6 +160,8 @@ interface HeldLock {
   kind?: MutationKind
   /** Whether a holder this long has been logged (once per holder). */
   said?: boolean
+  /** The BackgroundJob row recording this acquisition, while it is held. */
+  recordId?: string
 }
 
 /** lockKey → the lock this process holds. The pin that makes unlock correct. */
@@ -177,6 +192,7 @@ async function pgTryAdvisoryLock(key: number): Promise<symbol | null> {
     if (res.rows[0]?.acquired === true) {
       const token = Symbol(`build-lock:${key}`)
       _heldLocks.set(key, { client, token, since: Date.now() })
+      startHeartbeat()
       return token
     }
     client.release()
@@ -205,6 +221,7 @@ async function pgAdvisoryUnlock(key: number, token: symbol): Promise<void> {
   const client = held.client
 
   _heldLocks.delete(key)
+  if (_heldLocks.size === 0) stopHeartbeat()
   try {
     const res = await client.query<{ released: boolean }>(
       'SELECT pg_advisory_unlock($1::bigint) AS released',
@@ -278,6 +295,41 @@ function sayLongHolder(projectId: string, key: number): void {
   )
 }
 
+// ── Heartbeat ──────────────────────────────────────────────────────────────────
+
+let heartbeat: ReturnType<typeof setInterval> | null = null
+
+function startHeartbeat(): void {
+  if (heartbeat) return
+  heartbeat = setInterval(() => {
+    refreshHeldLockRecords().catch(() => {})
+  }, HEARTBEAT_MS)
+  // Never what keeps a stopping process alive.
+  heartbeat.unref?.()
+}
+
+function stopHeartbeat(): void {
+  if (!heartbeat) return
+  clearInterval(heartbeat)
+  heartbeat = null
+}
+
+/**
+ * Move the deadline of every lock record this process holds to LOCK_TTL_MS
+ * from now. Only a record still 'running' moves, so a record its holder has
+ * just closed stays closed. Runs every HEARTBEAT_MS while any lock is held;
+ * exported so a test can run one beat.
+ */
+export async function refreshHeldLockRecords(): Promise<number> {
+  const ids = [..._heldLocks.values()].map((h) => h.recordId).filter((id): id is string => !!id)
+  if (ids.length === 0) return 0
+  const moved = await prisma.backgroundJob.updateMany({
+    where: { id: { in: ids }, type: BUILD_LOCK_JOB_TYPE, status: 'running' },
+    data: { timeoutAt: new Date(Date.now() + LOCK_TTL_MS) },
+  })
+  return moved.count
+}
+
 // ── Lock acquisition ───────────────────────────────────────────────────────────
 
 /**
@@ -312,7 +364,7 @@ export async function acquireBuildLock(
       const record = await prisma.backgroundJob.create({
         data: {
           projectId,
-          type: 'build_lock',
+          type: BUILD_LOCK_JOB_TYPE,
           status: 'running',
           payload: { kind, lockKey, lockedAt: new Date().toISOString() },
           maxAttempts: 1,
@@ -321,6 +373,8 @@ export async function acquireBuildLock(
         },
       })
       jobId = record.id
+      const holder = _heldLocks.get(lockKey)
+      if (holder && holder.token === token) holder.recordId = record.id
     } catch { /* non-fatal — advisory lock already acquired */ }
 
     return {

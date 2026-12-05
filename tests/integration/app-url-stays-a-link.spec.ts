@@ -162,6 +162,28 @@ describe('an App URL stored before saving checked it', () => {
   })
 })
 
+describe('an App URL with a query or a fragment of its own', () => {
+  // Production audit, 2026-12-05 (A8): the reset link was built by appending
+  // `?backenly_reset_token=…` to the App URL's text, so an App URL that already
+  // had a query made `…?lang=en?backenly_reset_token=…`, where the app finds
+  // no token, and one with a fragment carried the token inside the fragment.
+  it('keeps its query and adds the token to it', async () => {
+    await storeAppUrl('https://shop.example.test/account?lang=en')
+
+    const email = await resetEmail()
+
+    expect(email).toMatch(/href="https:\/\/shop\.example\.test\/account\?lang=en(&|&amp;)backenly_reset_token=[0-9a-f]{64}"/)
+  })
+
+  it('keeps its fragment after the query', async () => {
+    await storeAppUrl('https://shop.example.test/app#/reset')
+
+    const email = await resetEmail()
+
+    expect(email).toMatch(/href="https:\/\/shop\.example\.test\/app\?backenly_reset_token=[0-9a-f]{64}#\/reset"/)
+  })
+})
+
 describe('a real App URL', () => {
   it('still gets its link back and its reset link', async () => {
     await storeAppUrl('https://shop.example.test/account/')

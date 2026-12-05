@@ -17,6 +17,7 @@ import type { AIAction } from '../minimal-executor'
 import { conversationFor } from './model'
 import type { ConversationTurn } from './memory'
 import { collectProof, formatProof } from '../proof-system'
+import { restTablesInWords } from '@/lib/api/api-surface'
 import { AiError, generate } from '../llm'
 import { kickReconciler, shouldKickFor } from '@/lib/autonomy/event-trigger'
 import { WEBHOOK_EVENT_TYPES } from '@/lib/webhooks/events'
@@ -91,6 +92,7 @@ export type ToolName =
   | 'set_bucket_public'
   | 'set_bucket_policy'
   | 'set_bucket_uploads'
+  | 'set_bucket_file_rules'
   | 'add_rls'
   | 'set_rls'
   | 'create_trigger'
@@ -105,6 +107,12 @@ export type ToolName =
   | 'generate_aggregate_api'
   | 'run_data_migration'
   | 'enable_teams'
+  // A project's own SQL functions. Dispatched from apply_migration's statements
+  // and from a person's approval, never offered to backend_chat's model: they
+  // are in TOOL_TO_ACTION and not in BRAIN_TOOLS (lib/sql-functions/).
+  | 'create_sql_function'
+  | 'set_function_grants'
+  | 'drop_sql_function'
   | 'enable_push_notifications'
   | 'send_push'
   | 'rotate_webhook_secret'
@@ -154,6 +162,7 @@ export type ToolName =
   // Auth lifecycle
   | 'reset_end_user_password'
   | 'block_end_user'
+  | 'delete_end_user'
   | 'unblock_end_user'
   | 'remove_permission'
   // IAM (platform API keys)
@@ -240,6 +249,8 @@ export const DESTRUCTIVE_TOOLS: ReadonlySet<ToolName> = new Set<ToolName>([
   'delete_trigger',
   'delete_ai_function',
   'delete_cron_job',
+  // Apps calling it at /rpc/{name} stop working (lib/sql-functions/execute.ts)
+  'drop_sql_function',
   'remove_integration_key',
   // Drops the endpoint and its delivery history; not undoable from the dashboard
   'delete_webhook',
@@ -251,6 +262,8 @@ export const DESTRUCTIVE_TOOLS: ReadonlySet<ToolName> = new Set<ToolName>([
   'merge_branch',
   // Affects end-users / data exposure
   'block_end_user',
+  // Deletes an end-user's account and ends their sessions; nothing keeps it
+  'delete_end_user',
   'remove_permission',
   // Breaks live sign-in flow for end-users using this provider
   'disable_oauth_provider',
@@ -545,6 +558,12 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
           'true: add exactly this column with exactly the flags given, inferring nothing from its name ' +
           '(no UNIQUE on email, no foreign key on *_id). apply_migration sets it for ADD COLUMN.',
       },
+      ifNotExists: {
+        type: 'boolean',
+        description:
+          'true: when the table already has a column of this name, leave it, its type and its constraints as they ' +
+          'are and say nothing changed. apply_migration sets it for ADD COLUMN IF NOT EXISTS.',
+      },
     },
     ['tableName', 'column']),
   fn('create_index',
@@ -632,6 +651,8 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
           'column, such as listed:admins.user_id; the table and column must exist. ' +
           'server_only: only your server, with a service-role key. Default server_only.',
       },
+      allowedTypes: { type: 'array', items: { type: 'string' }, description: 'MIME types it takes; image/* for a family, [] for any. Default: jpg, png, gif, webp, pdf, txt, csv.' },
+      maxFileSizeMb: { type: 'number', description: 'Largest file in MB, up to 2048. Default 10.' },
     },
     ['bucketName']),
   fn('add_rls',
@@ -900,7 +921,9 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     ['operations']),
   fn('enable_teams',
     'Wire up first-class team / organization multi-tenancy. Creates organizations, organization_members, and organization_invitations tables with standard CRUD APIs, plus an /orgs/accept-invite endpoint. Use this whenever the user wants B2B SaaS, "users belong to a company / team / workspace", invitable seats, or anything multi-tenant where rows must be scoped to an org.',
-    {},
+    {
+      branchId: { type: 'string', description: 'Build the teams tables and their rules on this preview branch instead of production; the branch\'s merge brings them.' },
+    },
     []),
   fn('enable_push_notifications',
     'Connect OneSignal so the project can send mobile / web push notifications. Creates device_tokens + push_notifications tables and a register-device function. If the user has NOT pasted credentials yet (appId + restApiKey), call this with empty args — the tool returns a needsCredentials prompt that the brain should relay via ask_user.',
@@ -1137,7 +1160,7 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     {
       appName: { type: 'string', description: 'The name auth emails are branded with; empty falls back to the project name.' },
       appUrl: { type: 'string', description: 'The app\'s base URL; password reset links land on it. Empty falls back to the published URL.' },
-      requireEmailVerification: { type: 'boolean', description: 'Refuse sign-in until the address is verified.' },
+      requireEmailVerification: { type: 'boolean', description: 'Until the address is verified: a sign-up gets no session, and sign-in and token refresh are refused.' },
       magicLinksEnabled: { type: 'boolean', description: 'Offer passwordless sign-in by emailed link. Off until turned on, and turning it on needs appUrl: the link signs the user in by sending them to the app there.' },
       allowSignUps: { type: 'boolean', description: 'Whether anyone may create an account. Off, sign-up is refused and only the app\'s server creates accounts, with a service-role key on /auth/admin/users. On by default.' },
       // The range is in the words and checked by the save, not in the schema: an
@@ -1221,7 +1244,7 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     'List authenticated end-users of the project (id, email, created at, blocked flag). Use before block_end_user / reset_end_user_password to resolve identity.',
     { limit: { type: 'integer', minimum: 1, maximum: 200 } }),
   fn('list_permissions',
-    'List every row-level-security policy in this project (table → template). Use to answer "what is locked down?" before recommending add_rls / remove_permission.',
+    'List every live row-level-security rule in this project: its table, command, roles and what it lets through, read from the database. Use to answer "what is locked down?" before recommending add_rls / remove_permission.',
     {}),
   fn('list_triggers',
     'List event triggers (insert/update/delete + webhook/notify). Use before create_trigger / delete_trigger / rotate_webhook_secret.',
@@ -1240,7 +1263,7 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
   // riskiest gap in the surface. lib/branches/engine.ts is the implementation.
   fn('create_branch',
     'Create a preview branch: a copy of this project\'s schema in an isolated PostgreSQL schema, carrying ' +
-    'its own row-security policies and its own sequences. Max 5 active branches. Names are lowercase kebab-case.\n' +
+    'its own row-security policies and its own sequences. Max 5 active branches. Names are like git branch names, e.g. feature/add-payments.\n' +
     'The branch starts EMPTY: production rows are not copied unless you ask for them, so a test cannot damage ' +
     'real data.\n' +
     'Returns the branch\'s PREVIEW ENDPOINT, ready to test: the base URL (the same as production), a client key ' +
@@ -1299,7 +1322,7 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
   fn('get_metrics',
     'Read live performance metrics (request rate, p50/p95 latency, error rate, top endpoints) over a window. Use for "is the API healthy?" / "what is slow?".',
     {
-      windowMinutes: { type: 'integer', minimum: 5, maximum: 1440, description: 'Lookback window. Default 60 minutes.' },
+      windowMinutes: { type: 'integer', minimum: 5, maximum: 1440, description: 'Lookback window in minutes. Default 1440 (the last 24 hours).' },
     }),
   fn('get_errors',
     'Read recent error log entries (5xx + uncaught exceptions) — endpoint, status, message, count, last seen.',
@@ -1424,6 +1447,15 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
       uploads: { type: 'string', description: 'signed_in, listed:<table>.<column> (such as listed:admins.user_id) or server_only.' },
     },
     ['bucketName', 'uploads']),
+  fn('set_bucket_file_rules',
+    'Set which files a bucket takes, from the next upload: allowedTypes (MIME types; image/* for a family, [] for any) ' +
+    'and maxFileSizeMb (up to 2048). Executables stay refused.',
+    {
+      bucketName: { type: 'string' },
+      allowedTypes: { type: 'array', items: { type: 'string' } },
+      maxFileSizeMb: { type: 'number' },
+    },
+    ['bucketName']),
   fn('delete_bucket',
     'DESTRUCTIVE. Delete a storage bucket AND every file inside it. Requires explicit user confirmation in the same turn.',
     { bucketName: { type: 'string' } },
@@ -1487,6 +1519,9 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     { userId: { type: 'string' }, email: { type: 'string' } }),
   fn('block_end_user',
     'DESTRUCTIVE. Block an end-user — their existing JWT tokens stop working immediately and they cannot sign in. Reversible via unblock_end_user. Requires confirmation.',
+    { userId: { type: 'string' }, email: { type: 'string' } }),
+  fn('delete_end_user',
+    'DESTRUCTIVE. Delete an end-user\'s account and end their sessions; the account cannot be put back. Refused while rows of the app\'s tables still reference the user (delete those first, or block the user instead). Accepts either userId or email. Requires approval.',
     { userId: { type: 'string' }, email: { type: 'string' } }),
   fn('unblock_end_user',
     'Lift a block previously set by block_end_user — the user can sign in again. Accepts either userId or email.',
@@ -1574,7 +1609,7 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
       authToken: { type: 'string', description: 'Twilio: auth token.' },
       fromNumber: { type: 'string', description: 'Twilio: number SMS is sent from, e.g. +15550001111.' },
       label: { type: 'string', description: 'Optional human label, e.g. "Stripe live key".' },
-      webhookSecret: { type: 'string', description: 'Stripe only: the endpoint signing secret (whsec_…). Until it is stored, the Stripe receiver rejects every event.' },
+      webhookSecret: { type: 'string', description: 'Stripe or Resend: the endpoint signing secret (whsec_…). Until it is stored, that provider\'s receiver refuses every event. Twilio needs none: its requests are checked with the auth token.' },
       appId: { type: 'string', description: 'OneSignal only: the App ID, sent with the REST API key. Push stays off until both are stored.' },
       fromEmail: { type: 'string', description: 'Resend / SendGrid only: verified sender email address (e.g. "noreply@yourdomain.com"). Defaults "from" for ctx.integrations.email.send().' },
     },
@@ -1755,6 +1790,8 @@ export const TOOL_TO_ACTION: Record<string, (args: any) => AIAction> = {
       column: a.column,
       // From SQL (lib/mcp/migration-parser.ts): nothing is inferred from the name.
       ...(a.asWritten === true ? { asWritten: true } : {}),
+      // ADD COLUMN IF NOT EXISTS: a column already there is left as it is.
+      ...(a.ifNotExists === true ? { ifNotExists: true } : {}),
     },
   }),
   // Every declared field is forwarded. A mapper that quietly drops one is the
@@ -1808,11 +1845,25 @@ export const TOOL_TO_ACTION: Record<string, (args: any) => AIAction> = {
   // dispatchTool() that handles the "no credentials yet → ask the user" flow.
   create_bucket: (a) => ({
     action: 'CREATE_BUCKET',
-    params: { bucketName: a.bucketName, isPublic: !!a.isPublic, ...(a.uploads !== undefined ? { uploads: a.uploads } : {}) },
+    params: {
+      bucketName: a.bucketName,
+      isPublic: !!a.isPublic,
+      ...(a.uploads !== undefined ? { uploads: a.uploads } : {}),
+      ...(a.allowedTypes !== undefined ? { allowedTypes: a.allowedTypes } : {}),
+      ...(a.maxFileSizeMb !== undefined ? { maxFileSizeMb: a.maxFileSizeMb } : {}),
+    },
   }),
   set_bucket_public: (a) => ({ action: 'SET_BUCKET_PUBLIC', params: { bucketName: a.bucketName, isPublic: !!a.isPublic } }),
   set_bucket_policy: (a) => ({ action: 'SET_BUCKET_POLICY', params: { bucketName: a.bucketName, policy: a.policy } }),
   set_bucket_uploads: (a) => ({ action: 'SET_BUCKET_UPLOADS', params: { bucketName: a.bucketName, uploads: a.uploads } }),
+  set_bucket_file_rules: (a) => ({
+    action: 'SET_BUCKET_FILE_RULES',
+    params: {
+      bucketName: a.bucketName,
+      ...(a.allowedTypes !== undefined ? { allowedTypes: a.allowedTypes } : {}),
+      ...(a.maxFileSizeMb !== undefined ? { maxFileSizeMb: a.maxFileSizeMb } : {}),
+    },
+  }),
   // ── set_rls: the four commands arrive as top-level arguments ───────────────
   //
   // Flat `select`/`insert`/`update`/`delete` rather than a nested `commands`
@@ -2040,6 +2091,12 @@ export const TOOL_TO_ACTION: Record<string, (args: any) => AIAction> = {
     params: { operations: a.operations, dryRun: !!a.dryRun },
   }),
   enable_teams: () => ({ action: 'ENABLE_TEAMS', params: {} }),
+  create_sql_function: (a) => ({ action: 'CREATE_SQL_FUNCTION', params: { sql: a.sql } }),
+  set_function_grants: (a) => ({ action: 'SET_FUNCTION_GRANTS', params: { sql: a.sql } }),
+  drop_sql_function: (a) => ({
+    action: 'DROP_SQL_FUNCTION',
+    params: { name: a.name, argTypes: Array.isArray(a.argTypes) ? a.argTypes : null, ifExists: a.ifExists === true },
+  }),
   send_push: (a) => ({ action: 'SEND_PUSH', params: a }),
   rotate_webhook_secret: (a) => ({ action: 'ROTATE_WEBHOOK_SECRET', params: { triggerName: a.triggerName, triggerId: a.triggerId } }),
   drop_table: (a) => ({ action: 'DROP_TABLE', params: { tableName: a.tableName } }),
@@ -2111,6 +2168,7 @@ export const TOOL_TO_ACTION: Record<string, (args: any) => AIAction> = {
   reset_end_user_password: (a) => ({ action: 'RESET_PASSWORD', params: { userId: a.userId, email: a.email } }),
   block_end_user: (a) => ({ action: 'BLOCK_USER', params: { userId: a.userId, email: a.email } }),
   unblock_end_user: (a) => ({ action: 'UNBLOCK_USER', params: { userId: a.userId, email: a.email } }),
+  delete_end_user: (a) => ({ action: 'DELETE_USER', params: { userId: a.userId, email: a.email } }),
   disable_oauth_provider: (a) => ({ action: 'DISABLE_PROVIDER', params: { provider: a.provider } }),
   remove_permission: (a) => ({ action: 'REMOVE_PERMISSION', params: { tableName: a.tableName } }),
 
@@ -2562,6 +2620,21 @@ export async function dispatchTool(
   const staged = await stageOnBranchInstead(name, args, ctx, title)
   if (staged) return staged
 
+  // ── enable_teams with a branchId: built on that preview branch ─────────────
+  // Its tables as the branch's migration and its rules staged for the merge,
+  // from any door (lib/branches/teams-branch.ts). Production is untouched.
+  if (name === 'enable_teams' && typeof args.branchId === 'string' && args.branchId.trim()) {
+    const { stageTeamsOnBranch } = await import('@/lib/branches/teams-branch')
+    const { currentAttribution } = await import('@/lib/changes/attribution')
+    ctx.onToolEvent?.({ phase: 'start', tool: name as ToolName, title: `${title} on a preview branch` })
+    const r = await stageTeamsOnBranch(ctx.projectId, args.branchId.trim(), {
+      userId: ctx.userId ?? '',
+      apiKeyId: ctx.apiKeyId ?? currentAttribution()?.apiKeyId ?? null,
+    })
+    ctx.onToolEvent?.({ phase: r.ok ? 'done' : 'fail', tool: name as ToolName, title, detail: r.summary })
+    return { ok: r.ok, summary: r.summary, ...(r.code ? { code: r.code } : {}), ...(r.data ? { data: r.data } : {}) }
+  }
+
   // ── A rule without a branch goes on production's tables ───────────────────
   // set_rls and add_rls sent without a branchId install on production. Asked
   // for a table only an open branch has (or an EXISTS reading one), the rule
@@ -2582,7 +2655,13 @@ export async function dispatchTool(
       // person approves (lib/branches/build-branch.ts).
       if (ctx.buildBranch) return await buildOnBranch(name, args, ctx, title)
       const refusal = branchRequired(`${name}${args.tableName ? ` on "${String(args.tableName)}"` : ''}`)
-      return { ok: false, summary: `${refusal.error} ${refusal.hint}`, code: refusal.code }
+      // Teams are not SQL an agent writes: they have a branch form of their own.
+      const hint = name === 'enable_teams'
+        ? 'Create one with branch { "action": "create", "name": "teams" }, then send auth { "action": "enable_teams", ' +
+          '"branchId": "<id>" }: the teams tables and their rules are built there, test them through the branch\'s ' +
+          'preview endpoint, then branch { "action": "merge", "branchId": "<id>" } to request the merge.'
+        : refusal.hint
+      return { ok: false, summary: `${refusal.error} ${hint}`, code: refusal.code }
     }
     // Its access rules and function code wait for a person: the exact call is
     // parked, and a person's approval runs it verbatim, without this flag.
@@ -2745,11 +2824,11 @@ export async function dispatchTool(
         '',
         '## 5. Operations that need a human (and how to get them done)',
         '- These never execute directly. Ask for them with their domain tool and the exact call is parked for a human on the project\'s Autonomy page: `deploy { action: "deploy" }`, `deploy { action: "rollback" }`, `functions { action: "delete" }`, `storage { action: "delete_bucket" }`, `connect { action: "revoke_api_key" }` and the others each tool\'s description marks. The response carries an `approval` id; poll `check_approval { id }` until it reports executed or rejected. Once approved, the call you sent runs verbatim.',
-        '- Dropping a table or column, truncating a table and discarding a branch have no domain action: describe them to `backend_chat`, which parks them the same way.',
+        '- To drop a table, send `apply_migration` a lone `DROP TABLE <name>`; to drop a column, `ALTER TABLE <name> DROP COLUMN <column>` (on a protected production, on a branch you then merge). Either waits for a person before it reaches production, and uses no AI credits. `branch { action: "discard", branchId }` drops a branch at once. Truncating a table has no tool of its own: describe it to `backend_chat`, which parks it the same way.',
         '- The operation DOES happen — a human just confirms it first. You can request it; you cannot approve it.',
         '- **Every change is governed**, whoever made it: Backenly takes a checkpoint first, applies it, then runs protected verification you cannot skip or change. A change that fails verification is recovered automatically when that is provably lossless, and otherwise waits for a person. The `change` in an apply_migration response says which (its status is healthy, recovered, awaiting approval or needing a person), with the reason.',
         '- `deploy { action: "changes" }` lists changes and how each ended. To ask for the state before one, `deploy { action: "revert_change", changeId }`: a person approves it, and sees exactly what it would set aside first. You cannot run or approve a restore yourself.',
-        '- A migration on production applies completely or not at all. If a statement fails after others ran, those are rolled back automatically: `applied` in the response is what is live, `rolledBack` is what ran and was undone. Fix the failing statement and send the whole migration again.',
+        '- A migration stops at the first statement that fails. On production, Backenly then restores the state before it when that loses nothing: `rolledBack` lists what was undone, so fix the failing statement and send the whole migration again. Otherwise what ran stays in effect (`applied`) and a person decides: do not replay it. On a branch nothing is undone: fix the failing statement and send only `remaining`.',
         '',
         '## 6. Ship',
         '- `read_backend_state { section: "readiness" }` first — the behavioural + security scorecard, with the exact blockers. Publishing runs this gate anyway and refuses on blockers, so reading it first saves a round trip.',
@@ -2846,6 +2925,82 @@ export async function dispatchTool(
       })
     }
 
+    // ── Read: the live row-level security rules ────────────────────────────
+    // read_backend_state's rules section. It listed Backenly's registry of the
+    // rules it installed, described from the template's name, and was cut at
+    // 800 characters in the middle of a rule with no word of the rest: "30
+    // rules", 9 shown, the last stopping at "EXISTS (…", and a public_read
+    // table with no owner column described as written "only by the owner (via
+    // user_id)" (production audit, 2026-12-05). It now reads pg_policies and
+    // shows whole rules, then how many more there are.
+    if (name === 'list_permissions') {
+      const { listLivePolicies } = await import('@/lib/mcp/schema-introspection')
+      const live = await listLivePolicies(ctx.projectId)
+      const said = (raw: string | null, editable: string | null): string | null => {
+        if (raw == null) return null
+        const text = raw.trim()
+        if (/^\(*true\)*$/i.test(text)) return 'anyone'
+        if (/^\(*false\)*$/i.test(text)) return 'no one'
+        if (editable) return editable
+        return /service_role/i.test(text) ? 'server keys only' : text
+      }
+      const words = (p: (typeof live.policies)[number]): string => {
+        const target = said(p.using, p.editableUsing)
+        const write = said(p.withCheck, p.editableCheck)
+        // PostgreSQL: SELECT and DELETE read only USING, INSERT only WITH CHECK;
+        // UPDATE and ALL hold new rows to USING when they have no WITH CHECK.
+        const parts =
+          p.command === 'INSERT' ? [`may write: ${write ?? 'anyone'}`]
+          : p.command === 'SELECT' || p.command === 'DELETE' ? [`may target: ${target ?? 'anyone'}`]
+          : [`may target: ${target ?? 'anyone'}`, `may write: ${write ?? target ?? 'anyone'}`]
+        const roles = p.roles.length && !(p.roles.length === 1 && p.roles[0] === 'public') ? ` to ${p.roles.join(', ')}` : ''
+        return `${p.command}${roles}${p.permissive ? '' : ' (restrictive)'} — ${parts.join(' — ')}`
+      }
+      const policies = live.policies.map((p) => ({
+        tableName: p.table,
+        policyName: p.name,
+        operation: p.command,
+        role: p.roles.join(', '),
+        roles: p.roles,
+        permissive: p.permissive,
+        using: p.using,
+        withCheck: p.withCheck,
+        editableUsing: p.editableUsing,
+        editableCheck: p.editableCheck,
+        description: words(p),
+      }))
+      const off = live.tables.filter((t) => !t.rlsEnabled).map((t) => t.table)
+      const offLine = off.length ? `\nRow security is off on ${off.join(', ')}.` : ''
+      if (policies.length === 0) {
+        return finalize({
+          ok: true,
+          summary: `No row-level security rules yet.${offLine}\n\nTry: *"Users can only see their own posts"* — Backenly enforces it at the database level.`,
+          data: { policies, tables: live.tables },
+        })
+      }
+      const ruled = new Set(policies.map((p) => p.tableName)).size
+      const head =
+        `🔒 **Row-level security: ${policies.length} rule${policies.length === 1 ? '' : 's'} on ${ruled} table${ruled === 1 ? '' : 's'}.** ` +
+        `Server (service-role) keys pass every rule Backenly installs.${offLine}\n\n`
+      // Whole rules only, as many as fit, then how many more and where they are.
+      const BUDGET = 2400
+      const lines: string[] = []
+      let length = head.length
+      for (const p of policies) {
+        const line = `🔒 **${p.tableName}** ${p.description}`
+        if (length + line.length + 1 > BUDGET) break
+        lines.push(line)
+        length += line.length + 1
+      }
+      const rest = policies.slice(lines.length)
+      const restTables = new Set(rest.map((p) => p.tableName)).size
+      const more = rest.length
+        ? `\n… and ${rest.length} more rule${rest.length === 1 ? '' : 's'} on ${restTables} table${restTables === 1 ? '' : 's'}: ` +
+          'data.policies lists every rule, and get_table_schema { tableName } shows one table\'s.'
+        : ''
+      return finalize({ ok: true, summary: `${head}${lines.join('\n')}${more}`, data: { policies, tables: live.tables } })
+    }
+
     // ── Read: REST APIs derived from the LIVE catalog (auto-exposure) ──────
     // Every exposed table HAS a full REST API — the API surface is a projection
     // of the schema, never a separate ApiDefinition record that can drift. Was:
@@ -2884,7 +3039,7 @@ export async function dispatchTool(
       return finalize({
         ok: true,
         summary: clip(
-          `🚀 **Your APIs (${apis.length}):**\n\n${lines}\n\nEvery table is served at \`/api/v2/${ctx.projectId}/<table>\`, ` +
+          `🚀 **${restTablesInWords(apis.length)}:**\n\n${lines}\n\nEvery table is served at \`/api/v2/${ctx.projectId}/<table>\`, ` +
           `in PostgREST's grammar. \`/api/v1/${ctx.projectId}/db/<table>\` is deprecated, kept for existing apps.`,
         ),
         data: { apis },
@@ -4646,6 +4801,7 @@ export function humanTitle(name: string, args: Record<string, unknown>): string 
     case 'set_bucket_public': return `Making ${args.bucketName ?? 'bucket'} ${args.isPublic ? 'public' : 'private'}`
     case 'set_bucket_policy': return `Setting ${args.bucketName ?? 'bucket'} access policy to ${args.policy ?? '…'}`
     case 'set_bucket_uploads': return `Setting who may upload into ${args.bucketName ?? 'bucket'} to ${args.uploads ?? '…'}`
+    case 'set_bucket_file_rules': return `Setting which files ${args.bucketName ?? 'bucket'} takes`
     case 'delete_bucket': return `Deleting bucket ${args.bucketName ?? ''}`.trim()
     case 'delete_file': return `Deleting file ${args.path ?? ''}`.trim()
     case 'connect_frontend': return `Connecting frontend ${args.url ?? ''}`.trim()
@@ -4666,6 +4822,7 @@ export function humanTitle(name: string, args: Record<string, unknown>): string 
     case 'reset_end_user_password': return `Resetting password for ${args.email ?? args.userId ?? 'user'}`
     case 'block_end_user': return `Blocking user ${args.email ?? args.userId ?? ''}`.trim()
     case 'unblock_end_user': return `Unblocking user ${args.email ?? args.userId ?? ''}`.trim()
+    case 'delete_end_user': return `Deleting user ${args.email ?? args.userId ?? ''}`.trim()
     case 'disable_oauth_provider': return `Disabling ${args.provider ?? 'OAuth'} sign-in`
     case 'remove_permission': return `Removing RLS from ${args.tableName ?? ''}`.trim()
     case 'create_api_key': return `Creating API key${args.description ? `: ${args.description}` : ''}`

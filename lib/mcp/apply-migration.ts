@@ -25,7 +25,8 @@
  */
 
 import { workspaceRawClient } from '@/lib/data-plane/regional'
-import { loneTableDrop, MigrationParseError, parseMigration, type PlannedAction } from '@/lib/mcp/migration-parser'
+import { loneTableDrop, MigrationParseError, parseMigration, splitStatements, type PlannedAction } from '@/lib/mcp/migration-parser'
+import type { FunctionDrop, FunctionRefusal } from '@/lib/sql-functions/statements'
 
 export interface MigrationRefusal {
   ok: false
@@ -33,6 +34,8 @@ export interface MigrationRefusal {
   error: string
   hint?: string
   statement?: string
+  /** The SQLSTATE PostgreSQL itself raises for the same statement, when it would refuse it too. */
+  sqlstate?: string
   applied: []
 }
 
@@ -169,6 +172,24 @@ export async function existingTables(projectId: string, schema: string, names: s
 }
 
 /**
+ * The columns the named tables have now, by table, each with its type, read
+ * where existingTables reads. checkPlan holds a migration's ADD COLUMN to them.
+ */
+export async function existingColumns(projectId: string, schema: string, tables: string[]): Promise<Map<string, Map<string, string>>> {
+  const out = new Map<string, Map<string, string>>()
+  if (tables.length === 0) return out
+  const db = await workspaceRawClient(projectId)
+  const found = await db.$queryRaw<Array<{ table_name: string; column_name: string; data_type: string }>>`
+    SELECT table_name, column_name, data_type FROM information_schema.columns
+    WHERE table_schema = ${schema} AND table_name = ANY(${tables})`
+  for (const r of found) {
+    if (!out.has(r.table_name)) out.set(r.table_name, new Map())
+    out.get(r.table_name)!.set(r.column_name, r.data_type)
+  }
+  return out
+}
+
+/**
  * A drop or retype Backenly refuses by rule, refused before anything runs so it
  * is answered like any other refused statement: nothing applied, nothing
  * recorded. The primary key is that rule, as a constraint or as a column: a
@@ -271,6 +292,51 @@ const EXTENSIONS_STAY = ' The extensions it installed stay installed: an extensi
 const tableOf = (p: { args: Record<string, unknown> }) => String(p.args.tableName ?? '')
 
 /** Every table a plan names. */
+/**
+ * A project's own SQL functions in a migration (lib/sql-functions/): each
+ * CREATE FUNCTION and GRANT/REVOKE EXECUTE read with PostgreSQL's own parser
+ * before anything runs, so a refused one refuses the whole migration and
+ * nothing is applied; and none at all where the project's database does not
+ * have the helpers yet (scripts/sql/sql-functions.sql).
+ */
+export async function refusedSqlFunctionSteps(projectId: string, planned: PlannedAction[]): Promise<MigrationRefusal | null> {
+  const steps = planned.filter((p) => p.tool === 'create_sql_function' || p.tool === 'set_function_grants')
+  if (steps.length === 0) return null
+  const { readCreateFunction, readFunctionGrant } = await import('@/lib/sql-functions/statements')
+  for (const step of steps) {
+    const sql = String(step.args.sql ?? '')
+    const read = step.tool === 'create_sql_function' ? await readCreateFunction(sql) : await readFunctionGrant(sql)
+    if (!read.ok) {
+      const r = read as FunctionRefusal
+      return { ok: false, code: r.code, error: `${r.error} Nothing was applied.`, hint: r.hint, statement: step.source, applied: [] }
+    }
+  }
+  const { sqlFunctionsAvailable } = await import('@/lib/sql-functions/role')
+  if (!(await sqlFunctionsAvailable(projectId))) {
+    const { SQL_FUNCTIONS_UNAVAILABLE, SQL_FUNCTIONS_UNAVAILABLE_MESSAGE } = await import('@/lib/sql-functions/execute')
+    return { ok: false, code: SQL_FUNCTIONS_UNAVAILABLE, error: `${SQL_FUNCTIONS_UNAVAILABLE_MESSAGE} Nothing was applied.`, statement: steps[0].source, applied: [] }
+  }
+  return null
+}
+
+/**
+ * `DROP FUNCTION <name>(<types>)` sent to apply_migration on its own: the drop
+ * a person is asked for (app/api/mcp/tool/route.ts), as DROP TABLE is. Null
+ * `drop` for anything else, which runs as a migration and is refused there
+ * like every destructive statement.
+ */
+export async function functionDropRequest(sql: string): Promise<{ ok: true; drop?: FunctionDrop } | MigrationRefusal> {
+  const { isLoneFunctionDrop, readFunctionDrop } = await import('@/lib/sql-functions/statements')
+  const statements = splitStatements(sql)
+  if (!isLoneFunctionDrop(statements)) return { ok: true }
+  const read = await readFunctionDrop(statements[0])
+  if (!read.ok) {
+    const r = read as FunctionRefusal
+    return { ok: false, code: r.code, error: `${r.error} Nothing was changed.`, hint: r.hint, statement: statements[0], applied: [] }
+  }
+  return { ok: true, drop: (read as { ok: true; drop: FunctionDrop }).drop }
+}
+
 export function tablesNamed(planned: PlannedAction[]): string[] {
   return [...new Set(planned.map(tableOf).filter(Boolean))]
 }
@@ -304,21 +370,34 @@ export async function createdTableReviewNotes(
  * CREATE TABLE IF NOT EXISTS leaves it as it is and says so; a statement on a
  * table that does not exist is refused.
  *
+ * ADD COLUMN is held to the columns a table has, as PostgreSQL holds it: a
+ * column that is there is refused with Postgres's own words (42701), and
+ * ADD COLUMN IF NOT EXISTS leaves it, its default and its constraints as they
+ * are and says so. The executor skipped the first and said "Added", leaving
+ * the column's old type, and refused the second with a raw 42701 (production
+ * audit, 2026-12-05). `columns` is what existingColumns read; a column added,
+ * dropped or renamed earlier in the same migration counts, and a table the
+ * migration creates is left to the executor, which checks again when it runs.
+ *
  * `where` names the target in messages: "in this project", "on branch \"x\"".
  */
 export function checkPlan(
   planned: PlannedAction[],
   existing: Set<string>,
   where = 'in this project',
+  columns: Map<string, Map<string, string>> = new Map(),
 ): { ok: true; planned: PlannedAction[]; notes: string[] } | MigrationRefusal {
   const willExist = new Set(existing)
   const skipped = new Set<string>()
   const notes: string[] = []
+  // Each table's columns as the migration goes, with the type a column had
+  // before it ran ('' for one this migration adds).
+  const has = new Map([...columns].map(([t, cols]) => [t, new Map(cols)]))
   for (const step of planned) {
     const table = tableOf(step)
     if (!table || skipped.has(step.source)) continue
     if (step.tool === 'create_table') {
-      if (!willExist.has(table)) { willExist.add(table); continue }
+      if (!willExist.has(table)) { willExist.add(table); has.delete(table); continue }
       if (!/^\s*create\s+table\s+if\s+not\s+exists\b/i.test(step.source)) {
         return {
           ok: false,
@@ -342,6 +421,42 @@ export function checkPlan(
         statement: step.source,
         hint: `Check the name with read_backend_state { section: "tables" }, or create it first with CREATE TABLE ${table} (…).`,
         applied: [],
+      }
+    }
+    const cols = has.get(table)
+    if (!cols) continue
+    if (step.tool === 'add_column') {
+      const column = step.args.column as { name?: unknown; type?: unknown; sqlType?: unknown } | undefined
+      const name = typeof column?.name === 'string' ? column.name : ''
+      if (!name) continue
+      if (!cols.has(name)) { cols.set(name, ''); continue }
+      if (step.args.ifNotExists === true) {
+        // Skip the statement and everything it expanded into (an inline CHECK).
+        skipped.add(step.source)
+        notes.push(`${table} already has a column ${name}; ADD COLUMN IF NOT EXISTS left it unchanged.`)
+        continue
+      }
+      const now = cols.get(name)
+      const declared = typeof column?.sqlType === 'string' ? column.sqlType : typeof column?.type === 'string' ? column.type : ''
+      return {
+        ok: false,
+        code: 'COLUMN_EXISTS',
+        sqlstate: '42701',
+        error: `column "${name}" of relation "${table}" already exists, so "${step.source}" cannot run. Nothing was applied.`,
+        statement: step.source,
+        hint:
+          `${now ? `${table}.${name} is ${now} now. ` : ''}` +
+          `${declared ? `To change its type, ALTER TABLE ${table} ALTER COLUMN ${name} TYPE ${declared}. ` : ''}` +
+          `To keep it as it is, leave the statement out or write ADD COLUMN IF NOT EXISTS. get_table_schema shows what ${table} has now.`,
+        applied: [],
+      }
+    }
+    if (step.tool === 'drop_column') cols.delete(String(step.args.columnName ?? ''))
+    if (step.tool === 'rename_column') {
+      const from = String(step.args.oldName ?? '')
+      if (cols.has(from)) {
+        cols.set(String(step.args.newName ?? ''), cols.get(from)!)
+        cols.delete(from)
       }
     }
   }
@@ -383,6 +498,11 @@ export async function runPlan(
     applied.push({ statement: step.source, tool: step.tool, summary: result.summary })
   }
   const statements = countStatements(applied.map((a) => a.statement))
+  // Every statement left as it was (IF NOT EXISTS on what is there): said as such,
+  // not as "Applied 0 statements".
+  if (applied.length === 0) {
+    return { ok: true, summary: notes.length ? `Nothing changed: ${notes.join(' ')}` : 'Nothing changed.', applied, notes }
+  }
   return {
     ok: true,
     summary:
@@ -565,10 +685,14 @@ export async function applyMigrationToMain(
       step.args = { ...step.args, approvedEndpoints: opts.approvedEndpoints[table] ?? [] }
     }
   }
-  const existing = await existingTables(projectId, opts.workspaceSchema, tablesNamed(planned))
-  const checked = checkPlan(planned, existing)
+  const named = tablesNamed(planned)
+  const existing = await existingTables(projectId, opts.workspaceSchema, named)
+  const checked = checkPlan(planned, existing, undefined, await existingColumns(projectId, opts.workspaceSchema, named))
   if (!checked.ok) return checked as MigrationRefusal
-  const refused = (await refusedDrop(projectId, opts.workspaceSchema, planned)) ?? (await refusedExtension(projectId, planned))
+  const refused =
+    (await refusedDrop(projectId, opts.workspaceSchema, planned)) ??
+    (await refusedExtension(projectId, planned)) ??
+    (await refusedSqlFunctionSteps(projectId, planned))
   if (refused) return refused
   const ok = checked as Extract<typeof checked, { ok: true }>
   // Checked first, so what a person is asked to approve is a migration that

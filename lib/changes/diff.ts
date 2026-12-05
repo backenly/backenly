@@ -15,7 +15,7 @@
  */
 
 import type { CatalogSnapshot, ColumnState, ObjectState, TableState } from './catalog'
-import { apiGrantsRemoved, sameObject, sameTable } from './catalog'
+import { apiGrantsRemoved, sameCallers, sameObject, sameTable } from './catalog'
 import { isKeptInRegion } from './digest'
 import type { TableChange } from './types'
 
@@ -90,7 +90,8 @@ function diffObjects(
     if (a && !b) out.push({ kind: 'added', object: a.kind, before: null, after: id, details: [`${NOUN[a.kind]} created`] })
     else if (b && !a) out.push({ kind: 'removed', object: b.kind, before: id, after: null, details: [`${NOUN[b.kind]} removed`] })
     else if (a && b && !sameObject(a, b)) {
-      out.push({ kind: 'modified', object: a.kind, before: id, after: id, details: [`${NOUN[a.kind]} definition changed`] })
+      const what = a.definition !== b.definition ? 'definition changed' : !sameCallers(a, b) ? 'owner or callers changed' : 'definition changed'
+      out.push({ kind: 'modified', object: a.kind, before: id, after: id, details: [`${NOUN[a.kind]} ${what}`] })
     }
   }
   return out

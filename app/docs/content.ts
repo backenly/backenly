@@ -168,7 +168,7 @@ export const DOC_SECTIONS: DocSection[] = [
       },
       {
         title: 'Every table gets an API',
-        body: '`/api/v1/{projectId}/db/{table}` lists, creates, reads, updates and deletes rows, with filters, sorting and pagination. There is no generate step and nothing to keep in sync.',
+        body: '`/api/v2/{projectId}/{table}` lists, creates, reads, updates and deletes rows in PostgREST’s grammar: filters with operators, ordering, `limit` and `offset`, a total with `Prefer: count=exact`, and related rows in the same request. There is no generate step and nothing to keep in sync. The older `/api/v1/{projectId}/db/{table}` is deprecated and kept for existing apps.',
       },
       {
         title: 'The rules run in the database',
@@ -191,10 +191,10 @@ await backend.tasks.create({ title: 'Ship onboarding', status: 'todo' })`,
     },
     notes: [
       'A request without a signed-in user’s token reads zero rows from a protected table instead of failing. If a list is unexpectedly empty, check the `X-User-Token` header before the data.',
-      'Every table Backenly creates gets `id`, `"createdAt"`, `"updatedAt"` and `deleted_at`. Rows with a `deleted_at` time are left out of API reads unless the request asks for `include_deleted=true`.',
+      'Every table Backenly creates gets `id`, `"createdAt"`, `"updatedAt"` and `deleted_at`. The SDK’s `delete()` sets `deleted_at` instead of removing the row. App users never see a row with a `deleted_at` time, through any API. With a server key, `/db` leaves those rows out unless the request asks for `include_deleted=true`, the SDK leaves them out unless its `where` names `deleted_at`, and `/api/v2` returns them: add `deleted_at=is.null` to leave them out.',
       'Dropping a table or a column never runs straight from your agent. It waits in the [Autonomy](/docs/autonomy) review queue until a person approves it.',
       'To write the access rules yourself, as on Supabase, choose "Security managed by your migrations" in [Settings](/docs/settings). Your SQL migrations, run over the project’s read-write database connection, then write the grants, policies and column defaults, and Backenly changes none of them: a new table gets no grants of Backenly’s, no policy comes from a template, no owner column gets a default, and its checks report what they find instead of repairing it. `apply_migration` does not run on such a project, because it adds Backenly’s own columns to every table it creates. Turning it on changes nothing that exists; Backenly’s own tables, `users` and the ones starting with `_`, stay closed to the REST API either way.',
-      'Your own PostgreSQL functions can be called at `/rpc/{function}` (`backend.rpc()` in the SDK) once RPC is turned on in [Settings](/docs/settings), under Security. It is off by default. A function runs as the signed-in user who calls it, in one transaction, and its `EXECUTE` grants decide who may call it. Server-side logic that is not SQL runs as a [Function](/docs/functions).',
+      'Your agent creates your own PostgreSQL functions with `apply_migration` (`CREATE FUNCTION`), and the app calls them at `/rpc/{function}` (`backend.rpc()` in the SDK) once RPC is turned on in [Settings](/docs/settings), under Security. It is off by default. Each call is one transaction. A function runs as your project\'s function role, so it reaches only this project\'s tables, and the caller\'s row rules apply to what it reads and writes. Signed-in users may call it, and signed-out callers once a `GRANT EXECUTE … TO anon` names them. Keep secrets out of a function\'s body. Server-side logic that is not SQL runs as a [Function](/docs/functions).',
     ],
   },
   {
@@ -252,7 +252,7 @@ await backend.auth.signIn({ email, password })
       'Verification, password reset, magic link and sign-in code emails can go out through your own SMTP server with your own templates. A test send in the console confirms the settings actually deliver.',
       'For an app people use on their phones, turn on email codes: the email carries a six-digit code to type into the app (`/auth/otp`, then `/auth/otp/verify`), so signing in never leaves it.',
       'For an app whose team creates the accounts, turn off “Allow new sign-ups” in the console. Sign-up is then refused for everyone, and your server creates, changes, blocks and deletes accounts at `/auth/admin/users` with a service-role key.',
-      'Each sign-in is a session your app can list and end: `backend.auth.listSessions()` shows the user’s devices, `revokeSession(id)` signs one out, and `logout({ scope: "others" })` signs out every other device. Blocking a user ends all of theirs. A session lasts 30 days unless the console sets another lifetime.',
+      'Each sign-in is a session your app can list and end: `backend.auth.listSessions()` shows the user’s devices, `revokeSession(id)` signs one out, and `logout({ scope: "others" })` signs out every other device. Blocking a user ends all of theirs. A session has no time limit unless you set one in the console (1 to 365 days); each token lasts 7 days, and refreshing renews it.',
       'In SQL, `backenly_jwt_claim(\'sub\')` is the signed-in user, and `backenly_session_is_live()` is true only while that user’s session is still signed in, so a policy or a function can refuse a write from a device that has signed out.',
       'The `users` table is managed here and is never served at `/db/users`, because it holds password hashes.',
     ],
@@ -268,9 +268,9 @@ await backend.auth.signIn({ email, password })
     metaDescription:
       'Storage for your app: buckets for user uploads, private files with expiring links, public files with stable URLs, image resizing, and file-type rules.',
     why:
-      'A database is built for rows of text and numbers, not for a 4 MB photo or a 200-page PDF. Putting files in tables makes every query slower and every backup larger. Storage gives files their own home, organised in buckets, and your database keeps only each file’s path. Private files are read through links that expire, so a file meant for one person does not end up public.',
+      'A database is built for rows of text and numbers, not for a 4 MB photo or a 200-page PDF. Putting files in tables makes every query slower and every backup larger. Storage gives files their own home, organised in buckets, and your database keeps only each file’s id. Private files are read through links that expire, so a file meant for one person does not end up public.',
     examples: [
-      'A user uploads a profile photo. The app stores it in an avatars bucket and saves its path on the user’s profile row.',
+      'A user uploads a profile photo. The app stores it in an avatars bucket and saves its id on the user’s profile row.',
       'A shop shows product photos to every visitor from a public bucket.',
       'An invoicing app keeps PDFs private and gives each customer a download link that expires.',
       'A marketplace converts uploaded photos to WebP at a fixed width so pages load faster.',
@@ -278,7 +278,7 @@ await backend.auth.signIn({ email, password })
     how: [
       {
         title: 'Your agent creates a bucket',
-        body: 'A bucket is a folder with its own rules. It is private unless you make it public, and it can limit which file types it accepts.',
+        body: 'A bucket is a folder with its own rules. It is private unless you make it public, it can limit which file types it accepts, and only your server uploads into it unless you ask for your app’s users to.',
       },
       {
         title: 'Your app uploads the file',
@@ -294,13 +294,13 @@ await backend.auth.signIn({ email, password })
       },
     ],
     prompts: [
-      'Create a private avatars bucket that only accepts images, and store each user’s photo path on their profile.',
+      'Create a private avatars bucket that only accepts images, and store each user’s photo id on their profile.',
       'Create a public bucket for the product photos in the shop’s catalogue.',
     ],
     code: {
       label: 'From your app',
       language: 'js',
-      code: `const { path, url } = await backend.storage.upload(file, \`avatars/\${userId}.jpg\`, {
+      code: `const { id, name, url } = await backend.storage.upload(file, \`avatars/\${userId}.jpg\`, {
   bucket: 'avatars',
   format: 'webp',
   width: 512,
@@ -308,9 +308,11 @@ await backend.auth.signIn({ email, password })
     },
     notes: [
       'Uploads come from your app. Your agent manages buckets and links, but does not upload files itself.',
+      'A bucket your agent creates takes uploads only from your server, with a service-role key. For uploads from the browser, as above, ask your agent for a bucket that signed-in users upload to (uploads `signed_in`), or change it in the console under Storage, then the bucket, then Upload access. Anyone else is refused with `UPLOADS_SERVER_ONLY`.',
+      'An upload that names no bucket, as the SDK’s `upload(file)` does unless told, goes to a bucket named `default`, which the first such upload creates: private, taking uploads from any signed-in user of your app, and files up to 10 MB of jpg, png, gif, webp, pdf, txt and csv.',
       'Deleting a file or a bucket from your agent waits for a person to approve it in the console.',
-      'An upload with `exact: true` is stored under exactly its path or refused with `FILE_EXISTS`: never renamed, never replaced. It can carry the file’s SHA-256, and different bytes are refused.',
-      'A private file’s link lasts an hour unless the app asks for another time, from 10 seconds to 7 days. Your server can sign up to 100 files at once at `/storage/sign`, for example a submission’s photos for 60 seconds.',
+      'An upload with `exact: true` is stored under exactly its path or refused with 409, code `CONFLICT` and reason `FILE_EXISTS`: never renamed, never replaced. It can carry the file’s SHA-256, and different bytes are refused.',
+      'A private file’s link lasts an hour unless the app asks for another time: from 10 seconds to 7 days where files are kept on the server’s own disk, and up to 24 hours on S3 storage, Backenly Cloud included. On Backenly Cloud a link for a project kept in another region is signed by S3 and can end sooner, when the server credentials that signed it expire. The answer’s `expiresAt` says when each link ends. Your server can sign up to 100 files at once at `/storage/sign`, for example a submission’s photos for 60 seconds.',
       'How much you can store depends on your plan. See [Pricing](/pricing).',
     ],
   },
@@ -357,7 +359,7 @@ await backend.auth.signIn({ email, password })
     notes: [
       'Runs are counted per month, and the allowance depends on your plan. See [Pricing](/pricing).',
       'Turning a function off stops its trigger without deleting it. Deleting one from your agent waits for a person to approve it.',
-      'There are no SQL functions (`rpc()`). Logic that would live in a stored procedure runs here instead.',
+      'SQL functions are created with `apply_migration` and called with `rpc()`; see [Database](/docs/database). Logic that calls other services or uses secrets runs here instead.',
     ],
   },
   {
@@ -403,6 +405,9 @@ await backend.auth.signIn({ email, password })
       label: 'From your app',
       language: 'js',
       code: `const unsubscribe = backend.realtime.subscribe('messages', (event) => {
+  // The stream's own events reach this callback too.
+  if (event.type === 'connected') return
+  if (event.type === 'error') return showOffline(event.message)
   // event.type is 'insert', 'update' or 'delete'
   render(event)
 })`,
@@ -758,6 +763,7 @@ export function isFromBackenly(rawBody, signatureHeader, secret) {
     },
     notes: [
       'Delivery is at least once. `X-Webhook-Delivery` stays the same when a retry re-sends an event, so use it to discard duplicates.',
+      'On Backenly Cloud, webhooks are part of the Pro plan: on Free you can’t add, edit, test or turn on an endpoint, or send a delivery again. You can still see, turn off and delete the endpoints a project already has, and they keep receiving events. A self-hosted install has no plan limit.',
       'Send test makes a real signed request and shows what your receiver answered.',
       'The `users` table has no row events. Use `auth.user.created` for sign-ups; its payload never includes the password hash.',
       'Webhooks tell your own services about changes. To call a provider such as Stripe or Resend from your backend, use [Integrations](/docs/integrations).',
@@ -797,6 +803,10 @@ export function isFromBackenly(rawBody, signatureHeader, secret) {
         body: 'Each key has a role: Admin for server-side code only, Write to read and change data, Read only, or Client for frontend apps. Every key for the project is listed here, including keys created for coding agents.',
       },
       {
+        title: 'Rate limits',
+        body: 'API requests have no per-request fee on any plan, and each key has a rate limit. A server key (Admin, or any key with the service role) allows its plan’s rate per minute: 60 on Free, 1,000 on Pro and 2,000 on Enterprise, or 1,000 on a self-hosted install. You can set it lower, and on Backenly Cloud as high as the plan allows. Any other key is limited per visitor instead: 300 requests every 10 seconds from each address, or the rate you set, per address. A coding agent’s key or connection allows 600 requests an hour. Sign-in, sign-up, password resets and email codes for your app’s users are limited per address, and so are presence updates. Past a limit the API answers 429 with a Retry-After header.',
+      },
+      {
         title: 'Access',
         body: 'Who can open the project comes from your organization’s members. The Access tab shows them, and you manage members from the organization’s Members page.',
       },
@@ -805,7 +815,7 @@ export function isFromBackenly(rawBody, signatureHeader, secret) {
     notes: [
       'A key is shown once, when you create it. Backenly stores only a hash, so a lost key cannot be recovered: create a new one and revoke the old one.',
       'Revoking a key takes effect immediately, for every app and script using it.',
-      'Deleting a project is permanent.',
+      'Deleting a project stops its API at once. You can restore it from Recently deleted on the Projects page for 7 days; after that its database, tables, end users, files and change history are removed for good.',
     ],
   },
 ]

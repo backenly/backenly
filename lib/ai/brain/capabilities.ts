@@ -58,7 +58,7 @@ export const PLATFORM_SURFACE_MAP = `WHERE THINGS LIVE IN THE PRODUCT (use these
 Org level (/app): Projects · Usage (credits, DB/storage, invocations, API requests this cycle) · Members (invite teammates, roles) · Billing & Credits (plan, credit history, invoices, upgrades) · Account Settings.
 Project level (/app/projects/<id>), one sidebar:
 - Overview — agent status, the Backend health advisor (Re-scan, severity filters, fix buttons), observability strip, change journal.
-- Database — tables + data browser. The ONLY place backend reality gets created (through the user's connected coding agent or the table UI).
+- Database — tables + data browser. The ONLY place backend reality gets created (through the user's connected coding agent or the table UI). The project's own SQL functions are created by a coding agent with apply_migration (CREATE FUNCTION; on a branch when production is protected, reaching production through the approved merge) and called by the app at /rpc/{name} once RPC is on in Settings. Each runs as the project's function role, so the caller's row rules apply; signed-in users may call it, signed-out callers only once a GRANT names anon. Dropping one waits for a person.
 - APIs — the generated REST contract, every endpoint governed and versioned.
 - Auth & Users — end-user list, sign-in methods (email/password, OAuth, magic links, email verification), RLS policies, branded email templates.
 - Storage · Functions · Realtime · Integrations (connector keys).
@@ -209,6 +209,12 @@ export const TOOL_CAPABILITIES: Capability[] = [
     name: 'Set who may upload into a bucket',
     what: 'Set who may upload into a bucket: signed_in (any signed-in end-user of the app, each changing only their own files), listed:<table>.<column> (only the end-users with a row in that table, such as listed:admins.user_id) or server_only (only the app\'s server, with a service-role key). A new bucket is server_only unless created with another rule.',
     tool: 'set_bucket_uploads',
+  },
+  {
+    id: 'set_bucket_file_rules',
+    name: 'Set which files a bucket takes',
+    what: 'Set the MIME types a bucket takes (image/* for a family, [] for any) and its largest file in MB. A bucket made without saying takes files up to 10 MB of jpg, png, gif, webp, pdf, txt and csv. Executable files are refused whatever the rules say.',
+    tool: 'set_bucket_file_rules',
   },
   {
     id: 'list_buckets',
@@ -589,6 +595,12 @@ export const TOOL_CAPABILITIES: Capability[] = [
     name: 'Block an end-user (destructive)',
     what: 'Invalidate an end-user\'s sessions and prevent sign-in. Reversible via dashboard. Requires confirmation.',
     tool: 'block_end_user',
+  },
+  {
+    id: 'delete_end_user',
+    name: 'Delete an end-user (destructive)',
+    what: 'Delete an end-user\'s account and end their sessions (resolved by email or userId). Cannot be undone. Requires approval.',
+    tool: 'delete_end_user',
   },
   {
     id: 'unblock_end_user',

@@ -23,7 +23,7 @@ import { z } from 'zod'
 import { mcpGuard, recordMcpCall, refuseIfReadOnly, type McpGuardAuth } from '@/lib/mcp/guard'
 import { corsHeaders, optionsResponse } from '@/lib/mcp/cors'
 import { catalogByName, STATE_SECTIONS, BRANCH_ACTIONS, isReadOnlyTool } from '@/lib/mcp/catalog'
-import { dispatchTool, isDestructiveTool, READ_ONLY_TOOLS } from '@/lib/ai/brain/tools'
+import { dispatchTool, isDestructiveTool, isReadOnlyCall } from '@/lib/ai/brain/tools'
 import { dbQuery, dbInsert, dbUpdate, dbDelete } from '@/lib/mcp/runtime-db'
 import { dbErrorBody } from '@/lib/db/query-errors'
 import { parseMcpBody } from '@/lib/mcp/request-body'
@@ -41,7 +41,6 @@ import {
 import { prisma } from '@/lib/db/prisma'
 import { workspaceSchemaName } from '@/lib/security/workspace-schema'
 import { createTokenScope, runInTokenScope } from '@/lib/ai/token-meter'
-import { createHash } from 'crypto'
 import { DOCS_MAX_CHARS } from '@/lib/mcp/docs-limit'
 import { AGENT_DOCS_URL, AGENT_DOC_TOPICS, agentDocPublicPath, resolveDocTopic } from '@/lib/mcp/agent-docs'
 import { readPublicDoc as readPublicFile } from '@/lib/mcp/public-docs'
@@ -348,10 +347,12 @@ async function handleCall(request: NextRequest, auth: McpGuardAuth, startedAt: n
       filename = 'backenly.openapi.json'
     }
 
-    // A content hash, so "regenerate and diff" is one comparison rather than a
-    // read of the whole file. This is what makes drift DETECTABLE instead of
-    // merely fixable.
-    const schemaHash = createHash('sha256').update(source).digest('hex').slice(0, 16)
+    // A hash of the schema itself (lib/typegen/schema-hash.ts), so "has the
+    // schema changed since I generated?" is one comparison. It was taken over
+    // the generated text, which carries the time it was generated, and changed
+    // on every call.
+    const { schemaHash: hashOfSchema } = await import('@/lib/typegen/schema-hash')
+    const schemaHash = hashOfSchema(schema)
 
     const summary = schema.tables.length
       ? `Generated ${format === 'openapi' ? 'an OpenAPI 3.1 spec' : 'TypeScript types'} for ` +
@@ -537,6 +538,15 @@ async function handleCall(request: NextRequest, auth: McpGuardAuth, startedAt: n
       // unreadable statement is. Before the protection check, because a drop
       // that waits for a person is what protected production asks for
       // (lib/branches/protection.ts).
+      // One DROP FUNCTION and nothing else waits for a person the same way.
+      const { functionDropRequest } = await import('@/lib/mcp/apply-migration')
+      const fnAsked = await functionDropRequest(sql)
+      if (fnAsked.ok === false) {
+        const refusal = fnAsked as MigrationRefusal
+        recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 400, tool, error: refusal.code })
+        return withCors(NextResponse.json(jsonSafe(refusal), { status: 400 }))
+      }
+      if (fnAsked.drop) return withCors(await parkFunctionDrop(auth, fnAsked.drop, startedAt))
       const asked = tableDropRequest(sql)
       if (asked.ok === false) {
         const refusal = asked as MigrationRefusal
@@ -818,7 +828,10 @@ async function handleCall(request: NextRequest, auth: McpGuardAuth, startedAt: n
   }
 
   const heavy = HEAVY_TOOLS.has(dispatchName)
-  const isMutation = !READ_ONLY_TOOLS.has(dispatchName as any)
+  // Judged per call, as the brain's loop judges it (isReadOnlyCall): readiness
+  // with autoFix installs rules, generates the JWT secret and switches
+  // functions off, and was recorded as a read.
+  const isMutation = !isReadOnlyCall(dispatchName, dispatchArgs)
 
   // ── Charge half of the credit contract ────────────────────────────────────
   //
@@ -1300,6 +1313,84 @@ async function parkTableDrop(
         `Dropping ${danger.target} needs a person's approval and is waiting on the project's Autonomy page.${rows} ` +
         `Nothing has changed yet. No AI credits were used.`,
       data: { tableName, rowCount: danger.rowCount, reversible: danger.reversible },
+      approval: {
+        id: row.id,
+        status: 'pending',
+        poll: `check_approval with { "id": "${row.id}" }`,
+        note:
+          'The drop runs once a person approves it, and not before. Tell your human it is waiting, then poll ' +
+          'check_approval every 15-30s until it is executed, rejected, failed or expired (24h). Do not send it again meanwhile.',
+      },
+      needsUser: true,
+      timing: { ms: Date.now() - startedAt, heavy: false },
+    })
+  } catch (err) {
+    return notQueued(auth, callLabel, startedAt, err)
+  }
+}
+
+/**
+ * `DROP FUNCTION <name>(<types>)` sent to apply_migration on its own: queued
+ * for a person's approval as the exact call `drop_sql_function`, which is
+ * destructive (lib/ai/brain/tools.ts): apps calling the function at /rpc/{name}
+ * stop working. Approving runs it as one governed change, which restoring
+ * puts back. A function that is not there, or is not one of the project's
+ * own, is answered now and nothing is queued.
+ */
+async function parkFunctionDrop(
+  auth: McpGuardAuth,
+  drop: { name: string; argTypes: string[] | null; ifExists: boolean },
+  startedAt: number,
+): Promise<NextResponse> {
+  const callLabel = 'apply_migration'
+  try {
+    const { sqlFunctionsAvailable } = await import('@/lib/sql-functions/role')
+    const { projectFunctionToDrop, SQL_FUNCTIONS_UNAVAILABLE, SQL_FUNCTIONS_UNAVAILABLE_MESSAGE } = await import('@/lib/sql-functions/execute')
+    if (!(await sqlFunctionsAvailable(auth.projectId))) {
+      recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 400, tool: callLabel, error: SQL_FUNCTIONS_UNAVAILABLE })
+      return NextResponse.json({ ok: false, code: SQL_FUNCTIONS_UNAVAILABLE, error: SQL_FUNCTIONS_UNAVAILABLE_MESSAGE, applied: [] }, { status: 400 })
+    }
+    const found = await projectFunctionToDrop(auth.projectId, drop.name, drop.argTypes)
+    if (!found.ok) {
+      const miss = found as { result: { code?: string; message: string }; missing?: boolean }
+      if (miss.missing && drop.ifExists) {
+        recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 200, tool: callLabel, mutation: false, summary: 'nothing to drop' })
+        return NextResponse.json({
+          ok: true,
+          summary: `There is no function ${drop.name} in this project, so there is nothing to drop. Nothing changed, and nothing waits for approval.`,
+          applied: [],
+          timing: { ms: Date.now() - startedAt, heavy: false },
+        })
+      }
+      recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 400, tool: callLabel, error: miss.result.code })
+      return NextResponse.json(
+        { ok: false, code: miss.result.code, error: `${miss.result.message} Nothing was changed, and nothing waits for approval.`, applied: [] },
+        { status: 400 },
+      )
+    }
+    const ok = found as { ok: true; signature: string }
+    const toolArgs = { name: drop.name, ...(drop.argTypes ? { argTypes: drop.argTypes } : {}) }
+    const { describeApproval } = await import('@/lib/mcp/approval-describe')
+    const danger = await describeApproval(auth.projectId, 'drop_sql_function', { ...toolArgs, signature: ok.signature })
+    const { createApprovalRequest } = await import('@/lib/mcp/approvals')
+    const row = await createApprovalRequest({
+      projectId: auth.projectId,
+      userId: auth.userId,
+      apiKeyId: auth.keyId,
+      message:
+        `Requested by an agent over MCP: drop ${danger.target}. It waits for a person because apps calling ` +
+        `/rpc/${drop.name} stop working once it is gone; restoring the change in History puts it back.`,
+      danger: { tool: 'drop_sql_function', target: danger.target, rowCount: null, reversible: danger.reversible },
+      toolArgs,
+    })
+    recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 200, tool: callLabel, mutation: false, summary: `awaiting approval ${row.id}` })
+    return NextResponse.json({
+      ok: true,
+      status: 'awaiting_approval',
+      summary:
+        `Dropping ${danger.target} needs a person's approval and is waiting on the project's Autonomy page: apps ` +
+        `calling /rpc/${drop.name} stop working once it is gone. Nothing has changed yet. No AI credits were used.`,
+      data: { function: drop.name, signature: ok.signature, reversible: danger.reversible },
       approval: {
         id: row.id,
         status: 'pending',

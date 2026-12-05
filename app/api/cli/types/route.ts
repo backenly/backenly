@@ -14,17 +14,19 @@ export const dynamic = 'force-dynamic'
  *   format=openapi → OpenAPI 3.0 spec (application/json)
  *   format=openapi&branch=<id> → that preview branch's data API instead
  *
- * Every response carries X-Backenly-Schema-Hash — a stable content hash of the
- * generated dts. `backenly diff` compares it against the local artifact to
- * detect contract drift in CI without downloading anything twice.
+ * Every response carries X-Backenly-Schema-Hash, a hash of the schema itself
+ * (lib/typegen/schema-hash.ts): the same while the schema is unchanged, in
+ * every format. It was taken over the generated text, which carries the time
+ * it was generated, so it changed on every call. `backenly diff` compares the
+ * generated text itself, without its generated-at line.
  */
 
-import crypto from 'crypto'
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db/prisma'
 import { mcpGuard, recordMcpCall } from '@/lib/mcp/guard'
 import { readWorkspaceSchema } from '@/lib/typegen/schema-reader'
 import { generateTypes } from '@/lib/typegen/type-generator'
+import { schemaHash as hashOfSchema } from '@/lib/typegen/schema-hash'
 import { generateTypedClient } from '@/lib/typegen/client-generator'
 import { generateOpenApiSpec } from '@/lib/typegen/openapi-generator'
 import { projectApiOrigin } from '@/lib/data-plane/regional'
@@ -78,7 +80,7 @@ export async function GET(request: NextRequest) {
   try {
     const schema = await readWorkspaceSchema(auth.projectId)
     const types = generateTypes(schema)
-    const schemaHash = crypto.createHash('sha256').update(types.source).digest('hex').slice(0, 16)
+    const schemaHash = hashOfSchema(schema)
 
     const baseHeaders = {
       'X-Backenly-Generated': schema.generatedAt,

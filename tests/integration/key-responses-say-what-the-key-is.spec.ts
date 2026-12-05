@@ -134,8 +134,9 @@ describe('reading keys', () => {
 
     // A browser key is counted per address, at the burst brake until its owner sets a rate.
     expect(byId.get(browserId)).toMatchObject({ kind: 'publishable', clientWindow: { limit: 300, windowSeconds: 10, perAddress: true } })
-    // A service key one server holds is counted against itself.
-    expect(byId.get(serviceId)).toMatchObject({ kind: 'service', clientWindow: { limit: 1000, windowSeconds: 3600, perAddress: false } })
+    // A service key one server holds is counted against itself, at its plan's
+    // rate per minute: 1,000 here, where no plan sets a ceiling (lib/quota/kernel.ts).
+    expect(byId.get(serviceId)).toMatchObject({ kind: 'service', clientWindow: { limit: 1000, windowSeconds: 60, perAddress: false } })
     // The runtime counts an admin-role Default Key per address too (lib/security/shared-key.ts).
     expect(byId.get(legacyId)).toMatchObject({ kind: 'server', clientWindow: { perAddress: true } })
   })

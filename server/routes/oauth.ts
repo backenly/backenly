@@ -6,6 +6,7 @@ import { resolveJwtSecret } from '@/lib/services/jwtSecretManager'
 import { WorkspaceOAuthService } from '@/lib/services/workspaceOAuth'
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
 import {
+  changeUsersTable,
   ensureAuthUsersTable,
   introspectAuthUsersTable,
   buildUserInsert,
@@ -539,16 +540,31 @@ async function handleOAuthCallback(req: Request, res: Response) {
     // The project's database, in its region, where ensureAuthUsersTable just
     // brought the table to the contract.
     const db = await workspaceRawClient(projectId)
-    await db.$executeRawUnsafe(
-      `ALTER TABLE "${schemaName}"."users"
-         ADD COLUMN IF NOT EXISTS oauth_provider TEXT,
-         ADD COLUMN IF NOT EXISTS oauth_id TEXT,
-         ADD COLUMN IF NOT EXISTS avatar_url TEXT`,
-    )
+    // Only what is missing, as one governed change (changeUsersTable): these
+    // ran as ALTERs on every provider sign-in, each taking the table's lock,
+    // and a column they added was reported as a change made outside the
+    // governed pipeline.
+    const needsColumns = !['oauth_provider', 'oauth_id', 'avatar_url'].every((c) => baseSchema.columns.has(c))
     // OAuth users have no password — the credential column must be nullable.
-    await db.$executeRawUnsafe(
-      `ALTER TABLE "${schemaName}"."users" ALTER COLUMN "${baseSchema.passwordColumn}" DROP NOT NULL`,
-    ).catch(() => {})
+    const passwordRequired =
+      baseSchema.columnMeta.find((c) => c.column_name === baseSchema.passwordColumn)?.is_nullable === 'NO'
+    if (needsColumns || passwordRequired) {
+      await changeUsersTable(projectId, schemaName, 'Let users sign in with a provider', async () => {
+        if (needsColumns) {
+          await db.$executeRawUnsafe(
+            `ALTER TABLE "${schemaName}"."users"
+               ADD COLUMN IF NOT EXISTS oauth_provider TEXT,
+               ADD COLUMN IF NOT EXISTS oauth_id TEXT,
+               ADD COLUMN IF NOT EXISTS avatar_url TEXT`,
+          )
+        }
+        if (passwordRequired) {
+          await db.$executeRawUnsafe(
+            `ALTER TABLE "${schemaName}"."users" ALTER COLUMN "${baseSchema.passwordColumn}" DROP NOT NULL`,
+          ).catch(() => {})
+        }
+      })
+    }
 
     const schema = await introspectAuthUsersTable(projectId)
 

@@ -21,6 +21,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { notifyProjectChannel } from '@/lib/realtime/channels'
 import { regionErrorResponse } from '@/lib/api/v1/errors'
+import { readJsonObject } from '@/lib/api/v1/json-body'
 import { v1ApiMiddleware } from '@/lib/api/v1/middleware'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
 
@@ -39,10 +40,12 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
 
   const { projectId } = params
 
-  try {
-    const body = await request.json()
-    const { channel, payload = {} } = body
+  // A body that is not a JSON object is the caller's to fix (lib/api/v1/json-body.ts).
+  const read = await readJsonObject(request)
+  if ('response' in read) return read.response
+  const { channel, payload = {} } = read.body
 
+  try {
     if (!channel || typeof channel !== 'string') {
       return NextResponse.json({ error: 'channel is required' }, { status: 400 })
     }
@@ -74,7 +77,10 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
 
     return NextResponse.json({ success: true })
   } catch (err: any) {
-    return regionErrorResponse(err) ?? NextResponse.json({ error: 'Broadcast failed' }, { status: 500 })
+    const regionRefusal = regionErrorResponse(err)
+    if (regionRefusal) return regionRefusal
+    console.error('[Broadcast] NOTIFY failed', { projectId, error: err?.message })
+    return NextResponse.json({ error: 'Broadcast failed' }, { status: 500 })
   }
 }
 

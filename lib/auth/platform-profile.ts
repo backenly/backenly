@@ -7,6 +7,19 @@
 
 import { prisma } from '@/lib/db/postgres'
 import { readAvatarUrl } from '@/lib/auth/avatar'
+import { getProjectResolver } from '@/lib/edition'
+
+/**
+ * The projects the person can open, as the Projects page lists them: the
+ * edition's access rule (getProjectResolver().accessibleProjectsWhere, the
+ * rule GET /api/projects lists with), without a project waiting out its days
+ * in Recently deleted. Counting the account's own projects included those and
+ * left out every team project the person works in.
+ */
+async function openableProjectCount(userId: string): Promise<number> {
+  const access = await getProjectResolver().accessibleProjectsWhere(userId)
+  return prisma.project.count({ where: { AND: [access, { deletedAt: null }] } })
+}
 
 export async function platformProfile(userId: string) {
   const userDetails = await prisma.user.findUnique({
@@ -57,7 +70,7 @@ export async function platformProfile(userId: string) {
     createdAt: userDetails.createdAt,
     lastLogin: userDetails.lastLogin,
     tier: userDetails.tier,
-    projectsCount: userDetails.projects.length,
+    projectsCount: await openableProjectCount(userDetails.id),
     // The Google account's own photo, or null: the console shows initials.
     // Read apart from the user so a missing table cannot fail this request.
     avatarUrl: await readAvatarUrl(userDetails.id),

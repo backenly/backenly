@@ -177,7 +177,7 @@ const AFTER: CellItem[] = [
     body: (
       <>
         From Supabase, most supabase-js code keeps working: import <Code>createClient</Code> from <Code>@backenly/sdk/supabase</Code>{' '}
-        instead, and pass it your Backenly project URL and key. Calls to <Code>rpc()</Code> are the exception. From Firebase, the
+        instead, and pass it your Backenly project URL and key. Calls to <Code>rpc()</Code> work once your agent has recreated your SQL functions. From Firebase, the
         app’s SDK calls change; your coding agent can make that change for you.
       </>
     ),

@@ -17,7 +17,8 @@ let gate: Promise<void> = Promise.resolve()
 let release: () => void = () => {}
 
 jest.mock('@/lib/services/end-user-auth-email', () => ({
-  getAuthEmailContext: async () => ({ magicLinksEnabled: true }),
+  // A verification link goes out only while sign-in requires a verified email.
+  getAuthEmailContext: async () => ({ magicLinksEnabled: true, requireEmailVerification: true }),
   sendEndUserPasswordResetEmail: async (_p: string, email: string) => {
     await gate
     sends.push({ kind: 'reset', email })

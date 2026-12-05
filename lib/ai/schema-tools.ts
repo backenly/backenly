@@ -61,15 +61,10 @@ export async function describeTable(projectId: string, tableName: string): Promi
     )
     if (columns.length === 0) return null
 
+    // One row per column pair, from pg_constraint (lib/db/foreign-keys.ts).
+    const { foreignKeysSql } = await import('@/lib/db/foreign-keys')
     const fkRows = await (db.$queryRawUnsafe<any[]>(
-      `SELECT kcu.column_name, ccu.table_name AS referenced_table
-       FROM information_schema.table_constraints tc
-       JOIN information_schema.key_column_usage kcu
-         ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
-       JOIN information_schema.constraint_column_usage ccu
-         ON tc.constraint_name = ccu.constraint_name AND tc.table_schema = ccu.table_schema
-       WHERE tc.constraint_type = 'FOREIGN KEY'
-         AND tc.table_schema = $1 AND kcu.table_name = $2`,
+      `SELECT column_name, foreign_table_name AS referenced_table FROM (${foreignKeysSql('table')}) fk`,
       postgresSchema, tableName
     ) as Promise<any[]>).catch((err: any) => { console.error('[SchemaTools] FK query failed:', err); return [] as any[] })
 

@@ -124,7 +124,6 @@ jest.mock('@/lib/ai/semantic-domain-analyzer', () => ({
 }))
 
 jest.mock('@/lib/ai/build-runtime/domain-business-logic', () => ({
-  shouldAutoGenerateCheckout: jest.fn().mockReturnValue(false),
   shouldAutoGenerateAdmin: jest.fn().mockReturnValue(false),
   shouldAutoGenerateAdminFromTables: jest.fn().mockReturnValue(false),
 }))

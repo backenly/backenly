@@ -3,7 +3,7 @@ export const dynamic = 'force-dynamic'
 import { NextRequest, NextResponse } from 'next/server'
 import { consume, AUTH_LIMITS, clientIp } from '@/lib/security/auth-rate-limit'
 import { throttledV1Response } from '@/lib/security/rate-limit-response'
-import { forgotEndUserPassword } from '@/lib/services/end-user-auth-flows'
+import { forgotEndUserPassword, PASSWORD_RESET_SENT_MESSAGE } from '@/lib/services/end-user-auth-flows'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
 
 /**
@@ -51,10 +51,10 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     AUTH_LIMITS.endUserRecover.ip.windowMs,
   )
   if (!targetLimit.allowed) {
-    // Still a 200-shaped answer. This route deliberately returns the same
-    // response for known and unknown addresses, and a 429 that only appeared
-    // for real accounts would undo that.
-    return NextResponse.json({ success: true }, { status: 200 })
+    // The answer every address gets, and nothing is sent. This route
+    // deliberately returns the same response for known and unknown addresses,
+    // and a 429 that only appeared for real accounts would undo that.
+    return NextResponse.json({ data: { message: PASSWORD_RESET_SENT_MESSAGE } }, { status: 200 })
   }
 
   const result = await forgotEndUserPassword(params.projectId, email)

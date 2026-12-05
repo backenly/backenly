@@ -1,7 +1,7 @@
 export const dynamic = 'force-dynamic'
 
 import { NextRequest, NextResponse } from 'next/server'
-import { consume, AUTH_LIMITS, clientIp } from '@/lib/security/auth-rate-limit'
+import { consume, AUTH_LIMITS, clientIp, endUserResetKey } from '@/lib/security/auth-rate-limit'
 import { throttledV1Response } from '@/lib/security/rate-limit-response'
 import { resetEndUserPassword } from '@/lib/services/end-user-auth-flows'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
@@ -18,13 +18,13 @@ import { recordedV1 } from '@/lib/traffic/recorded-v1'
 async function handlePOST(request: NextRequest, props: { params: Promise<{ projectId: string }> }) {
   const params = await props.params;
 
-  // Throttled per IP AND per project. This surface had no rate limiting of any
-  // kind, while the platform's own recovery routes are limited via AUTH_LIMITS.
-  // Keyed on both so one project under attack cannot lock out recovery for a
-  // different project behind the same egress address.
+  // Throttled per IP AND per project, so one project under attack cannot lock
+  // out recovery for a different project behind the same egress address. Its
+  // own budget, with forgot-password's numbers: sharing forgot-password's let
+  // a few link requests use up the tries to use the link.
   const ip = clientIp(request)
   const limit = await consume(
-    `v1:endUserRecover:${params.projectId}:${ip}`,
+    endUserResetKey(params.projectId, ip),
     AUTH_LIMITS.endUserRecover.ip.limit,
     AUTH_LIMITS.endUserRecover.ip.windowMs,
   )

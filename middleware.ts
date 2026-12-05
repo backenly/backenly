@@ -291,9 +291,10 @@ async function handleCORS(request: NextRequest): Promise<NextResponse | null> {
   // belong on BOTH runtimes: nginx routes /api/v1/* through Express but the
   // Next-owned v1 surfaces answer here, and a header allow-list that differs
   // between the two doors is exactly how a fix lands on one and not the other.
-  // See the long note in server/app.ts for what their absence did.
+  // See the long note in server/app.ts for what their absence did. `apikey`
+  // and `X-Client-Info` are what supabase-js sends on every request to /api/v2.
   const allowedHeaders = isSdkRoute
-    ? 'Content-Type, Authorization, X-Requested-With, X-User-Id, X-Project-Id, X-User-Token, x-api-key, Prefer, Range, Range-Unit, Accept-Profile, Content-Profile'
+    ? 'Content-Type, Authorization, X-Requested-With, X-User-Id, X-Project-Id, X-User-Token, x-api-key, apikey, X-Client-Info, Prefer, Range, Range-Unit, Accept-Profile, Content-Profile'
     : 'Content-Type, Authorization, X-Requested-With'
   /** Response headers cross-origin JavaScript is permitted to read. */
   const exposedHeaders = 'Content-Range, Content-Location, Location, Range-Unit, Preference-Applied, X-Backenly-Environment, Retry-After, Deprecation, Link'

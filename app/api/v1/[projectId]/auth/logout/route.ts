@@ -5,6 +5,7 @@ import { logoutEndUser, parseLogoutScope } from '@/lib/services/end-user-auth-fl
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
 import { inAuthEnvironment } from '@/lib/branches/next-auth-environment'
 import { carriesInternalToken } from '@/lib/security/platform-probe'
+import { sentEndUserToken } from '@/lib/security/end-user-bearer'
 
 /**
  * POST /v1/{projectId}/auth/logout   { scope?: "local" | "others" | "global" }
@@ -28,12 +29,14 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
   } catch {
     // No body — still succeed (idempotent logout)
   }
-  const authHeader = request.headers.get('authorization')
-  const rawToken: string | null = authHeader?.startsWith('Bearer ')
-    ? authHeader.substring(7)
-    : typeof body?.token === 'string'
-      ? body.token
-      : null
+  // Wherever the client put it, as /auth/me and /auth/sessions read it: the
+  // SDK sends X-User-Token, and a token sent only there used to be missed, so
+  // the answer said signed out while the session kept working.
+  const rawToken = sentEndUserToken({
+    authorization: request.headers.get('authorization'),
+    bodyToken: body?.token,
+    userTokenHeader: request.headers.get('x-user-token'),
+  })
   // Read from the URL itself: a standard Request, which the route is also
   // handed, has no nextUrl.
   const scope = parseLogoutScope(body?.scope ?? new URL(request.url).searchParams.get('scope'))

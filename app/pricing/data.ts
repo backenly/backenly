@@ -93,7 +93,7 @@ export function plansFor(published: boolean): Plan[] {
         { text: `${PRO_INCLUDED.fileGib} GB file storage`, note: then('file_bytes') },
         { text: '3,000 AI credits a month' },
         { text: `${PRO_INCLUDED.fnRuns / 1_000_000}M function runs a month`, note: then('fn_runs') },
-        { text: 'Event triggers, outbound webhooks and custom domains' },
+        { text: 'Event triggers and outbound webhooks' },
         { text: '5 team seats with project-level access' },
         { text: 'Restore points kept for 30 days' },
         { text: '30 days of logs and email support' },
@@ -155,7 +155,7 @@ export function comparisonGroups(published: boolean): MatrixGroup[] {
       title: 'Database',
       rows: [
         { label: 'Postgres database', hint: 'Shared by every project on your account', cells: ['512 MB', metered('db_bytes'), 'Custom'] },
-        { label: 'API requests', hint: 'No cap and no per-request fee on any plan', cells: ['Unlimited', 'Unlimited', 'Unlimited'] },
+        { label: 'API requests', hint: 'No per-request fee on any plan. Each key has a rate limit, listed in the docs under Settings', cells: ['Unlimited', 'Unlimited', 'Unlimited'] },
         { label: 'Daily backups', cells: ['7 days kept', '7 days kept', '7 days kept'] },
         { label: 'Direct Postgres access and pg_dump export', cells: [true, true, true] },
         // How long a change's restore point is kept follows log retention
@@ -199,7 +199,6 @@ export function comparisonGroups(published: boolean): MatrixGroup[] {
         { label: 'Function runs', cells: ['10,000 per month', metered('fn_runs'), 'Custom'] },
         { label: 'Event triggers', cells: [false, 'Unlimited', 'Unlimited'] },
         { label: 'Outbound webhooks', cells: [false, true, true] },
-        { label: 'Custom domains', cells: [false, true, true] },
       ],
     },
     {
@@ -260,7 +259,7 @@ export const PRICING_FAQ = [
   },
   {
     q: 'Does driving the backend from my coding agent cost credits?',
-    a: 'Almost never. It depends on which tool your agent calls. The typed MCP tools (create_table, add_column, set_rls, generate_types, run_query and the rest) compile straight to SQL with no model call, so they are free on every plan: your agent supplies the reasoning and you pay your own provider. The exception is the natural-language tools, backend_chat and generate_function, where Backenly runs its own model for you. Those use credits, and you are billed only the tokens the call used. An agent that sticks to the typed tools uses no credits.',
+    a: 'Almost never. It depends on which tool your agent calls. The typed MCP tools (apply_migration, set_rls, db_insert, run_query, generate_types and the rest) compile straight to SQL with no model call, so they are free on every plan: your agent supplies the reasoning and you pay your own provider. The exceptions are backend_chat and the functions tool when Backenly writes the code for you (its create and schedule actions), where Backenly runs its own model. Those use credits, and you are billed only the tokens the call used. An agent that sticks to the typed tools uses no credits.',
   },
   {
     q: 'Does self-healing spend my credits?',

@@ -40,6 +40,8 @@ import { listUserSessions, revokeUserSessions } from '@/lib/auth/end-user-sessio
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
 import {
   buildUserInsert,
+  changeUsersTable,
+  endUserEmailTaken,
   ensureAuthUsersTable,
   introspectAuthUsersTable,
   userIdCast,
@@ -49,7 +51,7 @@ import { CHECK_ACCOUNT_SQL, isCheckAccountAddress } from '@/lib/services/check-a
 import { canAcceptNewEndUser } from '@/lib/quota/kernel'
 import { emitEndUserCreated } from '@/lib/services/end-user-auth-events'
 import { isDeliverableAddress } from '@/lib/email/address'
-import { ensureEmailVerifiedColumn, type AuthFlowResult } from '@/lib/services/end-user-auth-flows'
+import { addEmailVerifiedColumn, type AuthFlowResult } from '@/lib/services/end-user-auth-flows'
 import type { AuthEnvironment } from '@/lib/branches/auth-environment'
 import { postgresWords, sqlStateOf } from '@/lib/db/existing-rows'
 
@@ -159,12 +161,28 @@ const UPDATE_INPUT = z
   })
   .strict()
 
+/** The fields an account takes, for a refusal that names one it does not. */
+const ACCOUNT_FIELDS = 'email, password, name, role, emailVerified, blocked and metadata'
+
+/**
+ * A refused body, in sentences: "Nothing was changed: email must be a valid
+ * email address. isAdmin is not a field this API takes (it takes …)." Each
+ * field's own message already names the field and ends its sentence.
+ */
 function invalid(error: z.ZodError): AuthFlowResult {
   const fields = error.flatten().fieldErrors
   const unknownKeys = error.issues.flatMap((issue) => (issue.code === 'unrecognized_keys' ? issue.keys : []))
-  const parts = Object.entries(fields).map(([field, messages]) => `${field}: ${(messages ?? []).join(' ')}`)
-  if (unknownKeys.length > 0) parts.push(`not a field this API takes: ${unknownKeys.join(', ')}`)
-  return err('VALIDATION_ERROR', `Nothing was changed. ${parts.join('; ')}.`, 400, { fields })
+  const sentences = Object.values(fields).flatMap((messages) => messages ?? [])
+  if (unknownKeys.length > 0) {
+    const named = unknownKeys.length === 1 ? `${unknownKeys[0]} is not a field` : `${listed(unknownKeys)} are not fields`
+    sentences.push(`${named} this API takes (it takes ${ACCOUNT_FIELDS}).`)
+  }
+  return err('VALIDATION_ERROR', `Nothing was changed: ${sentences.join(' ')}`, 400, { fields })
+}
+
+/** "a", "a and b", "a, b and c". */
+function listed(items: string[]): string {
+  return items.length <= 1 ? (items[0] ?? '') : `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`
 }
 
 // ─── Reading ──────────────────────────────────────────────────────────────────
@@ -212,8 +230,10 @@ function metadataOf(value: unknown): Record<string, unknown> {
 async function ensureMetadataColumn(ctx: AdminContext, schema: AuthUsersSchema): Promise<AuthUsersSchema> {
   if (schema.columns.has('metadata')) return schema
   const db = await workspaceRawClient(ctx.projectId)
-  await db.$executeRawUnsafe(
-    `ALTER TABLE "${ctx.env.schemaName}"."users" ADD COLUMN IF NOT EXISTS "metadata" JSONB DEFAULT '{}'::jsonb`,
+  // As one governed change, so Backenly's own drift check does not report it
+  // as a change made outside the governed pipeline (changeUsersTable).
+  await changeUsersTable(ctx.projectId, ctx.env.schemaName, 'Add metadata to users', () =>
+    db.$executeRawUnsafe(`ALTER TABLE "${ctx.env.schemaName}"."users" ADD COLUMN IF NOT EXISTS "metadata" JSONB DEFAULT '{}'::jsonb`),
   )
   return introspectAuthUsersTable(ctx.projectId, ctx.env.schemaName)
 }
@@ -303,6 +323,13 @@ export async function adminCreateUser(ctx: AdminContext, raw: unknown): Promise<
   try {
     let schema = await ensureAuthUsersTable(ctx.projectId, { email: input.email }, ctx.env.schemaName)
 
+    // One account per address, whatever its capitals: the table's own unique
+    // key compares exact spellings, and an account made before addresses were
+    // stored lowercased may hold `Ana@…`.
+    if (await endUserEmailTaken(ctx.projectId, ctx.env.schemaName, input.email)) {
+      return err('CONFLICT', 'An account with this email already exists.', 409)
+    }
+
     // A new account is subject to the account's monthly active users cap, as
     // a sign-up is. A preview branch's users are test users and are not.
     if (!ctx.env.branch) {
@@ -313,7 +340,7 @@ export async function adminCreateUser(ctx: AdminContext, raw: unknown): Promise<
     }
 
     if (verified !== undefined && !schema.columns.has('email_verified')) {
-      await ensureEmailVerifiedColumn(ctx.projectId, ctx.env.schemaName)
+      await addEmailVerifiedColumn(ctx.projectId, ctx.env.schemaName)
       schema = await introspectAuthUsersTable(ctx.projectId, ctx.env.schemaName)
     }
     if (meta !== undefined) schema = await ensureMetadataColumn(ctx, schema)
@@ -386,7 +413,7 @@ export async function adminListUsers(
     if (schema.columns.has('deleted_at')) where.push('"deleted_at" IS NULL')
     if (emailFilter) {
       values.push(emailFilter)
-      where.push(`"email" = $${values.length}`)
+      where.push(`lower("email") = lower($${values.length})`)
     }
     const whereSql = `WHERE ${where.join(' AND ')}`
     const order = schema.createdAtColumn ? `"${schema.createdAtColumn}" DESC, "id"` : '"id"'
@@ -457,10 +484,13 @@ export async function adminUpdateUser(ctx: AdminContext, userId: unknown, raw: u
       (input.name !== undefined && !schema.hasName)
     if (missing) schema = await ensureAuthUsersTable(ctx.projectId, { email: null }, ctx.env.schemaName)
     if (verified !== undefined && !schema.columns.has('email_verified')) {
-      await ensureEmailVerifiedColumn(ctx.projectId, ctx.env.schemaName)
+      await addEmailVerifiedColumn(ctx.projectId, ctx.env.schemaName)
       schema = await introspectAuthUsersTable(ctx.projectId, ctx.env.schemaName)
     }
     if (meta !== undefined) schema = await ensureMetadataColumn(ctx, schema)
+    if (input.email !== undefined && (await endUserEmailTaken(ctx.projectId, ctx.env.schemaName, input.email, userId))) {
+      return err('CONFLICT', 'An account with this email already exists.', 409)
+    }
 
     const sets: string[] = []
     const values: unknown[] = []
@@ -598,7 +628,7 @@ export async function adminDeleteUser(ctx: AdminContext, userId: unknown): Promi
     if (address) {
       for (const table of ['_magic_links', '_password_resets']) {
         await db
-          .$executeRawUnsafe(`DELETE FROM "${ctx.env.schemaName}"."${table}" WHERE email = $1 AND used_at IS NULL`, address)
+          .$executeRawUnsafe(`DELETE FROM "${ctx.env.schemaName}"."${table}" WHERE lower(email) = lower($1) AND used_at IS NULL`, address)
           .catch(() => {})
       }
     }

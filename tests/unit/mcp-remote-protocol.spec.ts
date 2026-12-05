@@ -74,10 +74,10 @@ jest.mock('@/lib/mcp/auth', () => {
         return { success: false, status: 401, code: 'INVALID_TOKEN', error: 'The access token is invalid or expired.' }
       }
       if (bearer === 'Bearer refreshed' || key === 'read-write-test-credential') {
-        return { success: true, projectId: 'p1', userId: 'u1', keyId: 'k1', readOnly: false }
+        return { success: true, projectId: 'p1', userId: 'u1', keyId: 'k1', readOnly: false, via: bearer ? 'oauth' : 'key' }
       }
       if (key === 'read-only-test-credential') {
-        return { success: true, projectId: 'p1', userId: 'u1', keyId: 'k2', readOnly: true }
+        return { success: true, projectId: 'p1', userId: 'u1', keyId: 'k2', readOnly: true, via: 'key' }
       }
       return { success: false, status: 401, code: 'NO_AUTH', error: 'Missing x-api-key header or Bearer token.' }
     }),
@@ -220,7 +220,9 @@ describe.each<Era>(['legacy', 'modern'])('remote endpoint, %s era', (era) => {
       expect(tools).toEqual(mcpTools(true))
       expect(tools.length).toBeLessThan(mcpTools(false).length)
       expect(tools.every((t) => t.annotations?.readOnlyHint === true)).toBe(true)
-      expect(ro.getInstructions()).toBe(buildMcpInstructions('Demo', mcpTools(true).length))
+      // A read-only key is told what it can read, never to build (production audit, 2026-12-05).
+      expect(ro.getInstructions()).toBe(buildMcpInstructions('Demo', mcpTools(true).length, { readOnly: true, via: 'key' }))
+      expect(ro.getInstructions()).not.toMatch(/apply_migration|set_rls|db_insert/)
     } finally {
       await ro.close()
     }

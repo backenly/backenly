@@ -36,6 +36,8 @@ export class BackenlyClient {
   private apiKey: string | null = null
   private userToken: string | null = null
   private bootstrapPromise: Promise<string> | null = null
+  /** The one token refresh in flight, shared by every request that met an expired token at once. */
+  private refreshing: Promise<boolean> | null = null
 
   // Cached module instances (lazy)
   private tableClientCache: Record<string, TableClient<any>> = {}
@@ -357,18 +359,7 @@ export class BackenlyClient {
     if (!this.apiKey && !options?.skipAuth) {
       await this.ensureApiKey()
     }
-
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
-    if (this.apiKey && !options?.skipAuth) headers['x-api-key'] = this.apiKey
-    if (this.userToken && !options?.skipAuth) headers['X-User-Token'] = this.userToken
-    if (options?.headers) {
-      Object.entries(options.headers as Record<string, string>).forEach(
-        ([key, value]) => { headers[key] = value },
-      )
-    }
-
-    const { skipAuth: _skipAuth, ...fetchOptions } = options ?? {}
-    return fetch(`${this.apiUrl}${endpoint}`, { ...fetchOptions, headers })
+    return this.fetchWithSession(endpoint, options)
   }
 
   async request(endpoint: string, options?: RequestInit & { skipAuth?: boolean }): Promise<any> {
@@ -379,6 +370,92 @@ export class BackenlyClient {
       await this.ensureApiKey()
     }
 
+    try {
+      const response = await this.fetchWithSession(endpoint, options)
+
+      if (!response.ok) {
+        // The HTTP status rides along into BackenlyError. Without it the SDK
+        // silently dropped status from every error, making 401s
+        // indistinguishable from 500s in caller catch blocks.
+        throw await errorFromResponse(response)
+      }
+
+      return response.json()
+    } catch (error) {
+      throw normalizeError(error)
+    }
+  }
+
+  /**
+   * Send a request with the saved end-user token, and recover once when the
+   * server refuses that token.
+   *
+   * The server answers 401 USER_TOKEN_EXPIRED for an expired session token and
+   * 401 INVALID_USER_TOKEN for one that is not a session of this project, before
+   * it runs anything, so sending the request again never repeats a write. An
+   * expired token is refreshed once (POST /auth/refresh-token) and the request
+   * sent again with the new one. A token that cannot be refreshed, or is not
+   * valid, is forgotten (the saved copy too) and the request is sent again
+   * signed out, which is what it got before the server said so. Any other
+   * answer, a signed-out session (SESSION_NOT_VALID) included, comes back as it
+   * was. A request that names its own X-User-Token or Authorization header is
+   * left alone.
+   */
+  private async fetchWithSession(
+    endpoint: string,
+    options?: RequestInit & { skipAuth?: boolean },
+  ): Promise<Response> {
+    const sentToken = options?.skipAuth ? null : this.userToken
+    const first = await this.send(endpoint, options)
+    if (first.status !== 401 || !sentToken || namesOwnUserToken(options?.headers)) return first
+
+    const code = await refusalCode(first)
+    if (code !== 'USER_TOKEN_EXPIRED' && code !== 'INVALID_USER_TOKEN') return first
+
+    if (code === 'USER_TOKEN_EXPIRED' && (await this.refreshUserToken(sentToken))) {
+      return this.send(endpoint, options)
+    }
+    // Signed out: forget the token, unless someone signed in or out meanwhile.
+    if (this.userToken === sentToken) this.setUserToken(null)
+    return this.send(endpoint, options)
+  }
+
+  /**
+   * Renew `token` once, for requests the server refused with
+   * USER_TOKEN_EXPIRED. Requests that meet the same expired token together
+   * share one refresh. True when a new token is saved, or the token has
+   * already changed since; false when the refresh is refused or fails.
+   */
+  private refreshUserToken(token: string): Promise<boolean> {
+    if (this.userToken !== token) return Promise.resolve(this.userToken !== null)
+    if (!this.refreshing) {
+      this.refreshing = (async () => {
+        try {
+          const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+          if (this.apiKey) headers['x-api-key'] = this.apiKey
+          const response = await fetch(`${this.apiUrl}/api/v1/${this.projectId}/auth/refresh-token`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ token }),
+          })
+          if (!response.ok) return false
+          const body = (await response.json().catch(() => null)) as any
+          const next = body?.data?.token ?? body?.token
+          if (typeof next !== 'string' || next.length === 0) return false
+          if (this.userToken === token) this.setUserToken(next)
+          return true
+        } catch {
+          return false
+        }
+      })().finally(() => {
+        this.refreshing = null
+      })
+    }
+    return this.refreshing
+  }
+
+  /** One fetch with the project's key and the end-user token as they are now. */
+  private send(endpoint: string, options?: RequestInit & { skipAuth?: boolean }): Promise<Response> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
     }
@@ -413,23 +490,26 @@ export class BackenlyClient {
       )
     }
 
-    try {
-      const { skipAuth: _skipAuth, ...fetchOptions } = options ?? {}
-      const response = await fetch(`${this.apiUrl}${endpoint}`, {
-        ...fetchOptions,
-        headers,
-      })
-
-      if (!response.ok) {
-        // The HTTP status rides along into BackenlyError. Without it the SDK
-        // silently dropped status from every error, making 401s
-        // indistinguishable from 500s in caller catch blocks.
-        throw await errorFromResponse(response)
-      }
-
-      return response.json()
-    } catch (error) {
-      throw normalizeError(error)
-    }
+    const { skipAuth: _skipAuth, ...fetchOptions } = options ?? {}
+    return fetch(`${this.apiUrl}${endpoint}`, {
+      ...fetchOptions,
+      headers,
+    })
   }
+}
+
+/** Whether the caller set its own end-user token on this request. */
+function namesOwnUserToken(headers: RequestInit['headers'] | undefined): boolean {
+  if (!headers) return false
+  return Object.keys(headers as Record<string, string>).some((name) => {
+    const lower = name.toLowerCase()
+    return lower === 'x-user-token' || lower === 'authorization'
+  })
+}
+
+/** The `code` of an error answer, read from a copy so the answer itself stays readable. */
+async function refusalCode(response: Response): Promise<string | undefined> {
+  const body = (await response.clone().json().catch(() => null)) as any
+  const code = body?.code ?? body?.error?.code
+  return typeof code === 'string' ? code : undefined
 }

@@ -6,20 +6,17 @@ export interface Project {
   description?: string | null
   userId: string
   projectStatus?: 'PRIVATE' | 'DEPLOYING' | 'LIVE' | 'FAILED'
+  /** Why the last publish failed; null once a publish succeeds. */
+  deploymentError?: string | null
   deployedAt?: Date | string | null
   environment: 'development' | 'staging' | 'production'
   apiUrlDev?: string | null
   apiUrlStaging?: string | null
   apiUrlProd?: string | null
-  apiRequests: number
-  avgLatency: number
-  errorCount: number
   storageUsed: number
   storageLimit: number // P0: Storage quota limit
   maxFileSize: number // P0: Max individual file size
   maxFilesPerBucket: number // P1: Max files per bucket limit
-  activeUsers: number
-  lastMetricsUpdate?: Date | null
   createdAt: Date
   updatedAt: Date
   /** Set while the project is paused for inactivity. Never set on a self-hosted deployment. */
@@ -75,12 +72,7 @@ export interface Project {
     totalFunctions: number
     totalTables: number
     totalWorkspaces: number
-    apiRequests: number
-    avgLatency: number
-    errorCount: number
     storageUsed: number
-    activeUsers: number
-    lastMetricsUpdate?: Date | null
   }
 }
 
@@ -186,6 +178,27 @@ export async function createProject(projectData: CreateProjectData): Promise<Pro
   return data.data
 }
 
+/**
+ * Said on `window` when a project's own fields change in this tab (a rename in
+ * Settings), with the project as the route answered it. The top bar stays
+ * mounted across a project's pages and reads its project once, so it listens
+ * for this rather than showing the old name until a reload.
+ */
+export const PROJECT_CHANGED_EVENT = 'backenly:project-changed'
+
+/** Keep what the caches hold in step with a changed project, then say it changed. */
+function noteProjectChanged(project: Project): void {
+  const kept = projectCache.get(project.id)
+  if (kept) projectCache.set(project.id, { data: { ...kept.data, ...project }, time: kept.time })
+  for (const [key, entry] of listCache) {
+    if (!entry.data.some((p) => p.id === project.id)) continue
+    listCache.set(key, { data: entry.data.map((p) => (p.id === project.id ? { ...p, ...project } : p)), time: entry.time })
+  }
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent<Project>(PROJECT_CHANGED_EVENT, { detail: project }))
+  }
+}
+
 export async function updateProject(id: string, projectData: UpdateProjectData): Promise<Project> {
   const response = await fetch(`/api/projects/${id}`, {
     method: 'PUT',
@@ -194,6 +207,7 @@ export async function updateProject(id: string, projectData: UpdateProjectData):
   })
   const data = await response.json()
   if (!data.success) throw new Error(data.error || 'Failed to update project')
+  noteProjectChanged(data.data as Project)
   return data.data
 }
 
@@ -248,6 +262,11 @@ export interface SecurityModeState {
   mode: SecurityMode
   /** Whether the project's database says the same; null when it cannot say. */
   databaseAgrees: boolean | null
+  /**
+   * Whether the project's database can take customer-managed security; false
+   * until it has taken the release that adds it, null when it cannot be asked.
+   */
+  available?: boolean | null
 }
 
 export async function getSecurityModeSetting(id: string): Promise<SecurityModeState> {
@@ -263,6 +282,10 @@ export interface RpcSettingState {
   customerManaged: boolean
   /** On when switched on, and always for a customer-managed project. */
   effective: boolean
+  /** Whether this project's database can hold functions; the switch cannot be turned on where it cannot. */
+  available?: boolean
+  /** Why it cannot, in words for the page. */
+  unavailableReason?: string
 }
 
 export async function getRpcSetting(id: string): Promise<RpcSettingState> {

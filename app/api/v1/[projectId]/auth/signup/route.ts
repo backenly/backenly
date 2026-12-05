@@ -19,7 +19,7 @@ import crypto from 'crypto'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
 import { emitEndUserCreated } from '@/lib/services/end-user-auth-events'
 import { getAuthEmailContext } from '@/lib/services/end-user-auth-email'
-import { ensureEmailVerifiedColumn, requestEmailVerification } from '@/lib/services/end-user-auth-flows'
+import { addEmailVerifiedColumn, requestEmailVerification, VERIFY_BEFORE_SIGN_IN_MESSAGE } from '@/lib/services/end-user-auth-flows'
 import { resolveJwtSecret } from '@/lib/services/jwtSecretManager'
 import { startSessionFor } from '@/lib/auth/end-user-session'
 import { SIGNUP_CLOSED_CODE, SIGNUP_CLOSED_MESSAGE, signUpsAllowed } from '@/lib/services/end-user-signup-policy'
@@ -67,7 +67,7 @@ async function signUp(request: NextRequest, projectId: string, env: AuthEnvironm
     const mayBeProbe = carriesInternalToken(request)
     if (!mayBeProbe) {
       const limit = await admitSignupRequest(projectId, ip)
-      if (!limit.allowed) return throttledV1Response(limit)
+      if (!limit.allowed) return throttledV1Response(limit, 'RATE_LIMITED')
     }
 
     // Validate project exists. Existence and the signing secret are all this
@@ -100,7 +100,7 @@ async function signUp(request: NextRequest, projectId: string, env: AuthEnvironm
     const probe = mayBeProbe && isPlatformProbe(request, email)
     if (mayBeProbe && !probe) {
       const limit = await admitSignupRequest(projectId, ip)
-      if (!limit.allowed) return throttledV1Response(limit)
+      if (!limit.allowed) return throttledV1Response(limit, 'RATE_LIMITED')
     }
 
     // A project whose team creates its accounts (lib/services/end-user-signup-policy.ts):
@@ -139,12 +139,14 @@ async function signUp(request: NextRequest, projectId: string, env: AuthEnvironm
     // The answer is the existence oracle, so it is budgeted before it is looked
     // up, and given back when the address turns out to be free.
     const check = probe ? null : await admitExistenceCheck(projectId, ip)
-    if (check?.denied) return throttledV1Response(check.denied)
+    if (check?.denied) return throttledV1Response(check.denied, 'RATE_LIMITED')
     const existing = await executeWithUserContext<any>(
       projectId,
       '',
       true,
-      `SELECT id FROM "${schemaName}"."users" WHERE email = $1 LIMIT 1`,
+      // Whatever its capitals: an account made before addresses were stored
+      // lowercased may hold `Ana@…`, and this sign-up's `ana@…` is the same address.
+      `SELECT id FROM "${schemaName}"."users" WHERE lower(email) = lower($1) LIMIT 1`,
       [email],
     )
 
@@ -167,14 +169,16 @@ async function signUp(request: NextRequest, projectId: string, env: AuthEnvironm
 
     // Email verification is the project's choice (ProjectAuthConfig, off by
     // default). A project that never turned it on is left exactly as it was: no
-    // column added, no email sent. One that did gets the column BEFORE this
-    // insert, because ensureEmailVerifiedColumn grandfathers rows that exist
-    // when it first adds the column, and this new account must not be one.
-    // Never on a preview branch: the emailed link carries no key, so it could
-    // not say which branch it belongs to (SKIPPED_ON_BRANCH_SIGNUP).
+    // column added, no email sent. One that did has the column from the switch
+    // that turned it on; a project that turned it on before the switch added
+    // it gets it here, BEFORE this insert, as a governed change, because
+    // adding it grandfathers rows that exist at that moment and this new
+    // account must not be one. Never on a preview branch: the emailed link
+    // carries no key, so it could not say which branch it belongs to
+    // (SKIPPED_ON_BRANCH_SIGNUP).
     const requireVerification =
       !isInternalTest && !env.branch && (await getAuthEmailContext(projectId)).requireEmailVerification
-    if (requireVerification) await ensureEmailVerifiedColumn(projectId, schemaName)
+    if (requireVerification) await addEmailVerifiedColumn(projectId, schemaName)
 
     const hashedPassword = await hashPassword(password)
     const displayName = name || email.split('@')[0]
@@ -190,6 +194,11 @@ async function signUp(request: NextRequest, projectId: string, env: AuthEnvironm
       username: email.split('@')[0],
       password: hashedPassword,
       password_hash: hashedPassword,
+      // Where the table records verification: verified unless the project
+      // requires it, as Supabase records an address confirmed at sign-up while
+      // confirmation is off. Written false, a sign-up while verification was
+      // off was locked out the day the project turned it on.
+      email_verified: !requireVerification,
     })
 
     // INSERT under service-role so RLS policies (own_rows, public_read, etc.)
@@ -200,22 +209,30 @@ async function signUp(request: NextRequest, projectId: string, env: AuthEnvironm
 
     const user = created[0]
 
-    // Signed with the RESOLVED secret, as every verifier reads it. Provisioning
-    // stores the secret encrypted (JWTSecretManager.getOrCreateSecret), and this
-    // route signed with the stored ciphertext, so a sign-up token verified
-    // nowhere: the data plane served its holder as anonymous and refresh
-    // refused it, until the user signed in again. A branch session is signed
-    // with the branch's own secret, derived from that one, so it cannot be
-    // presented to production (lib/branches/auth-environment.ts).
-    const { token } = await startSessionFor({
-      projectId,
-      env,
-      projectSecret: resolveJwtSecret(jwtSecret),
-      user: { id: user.id, email: user.email, role: user.role },
-      method: 'password',
-      userAgent: request.headers.get('user-agent'),
-      ip,
-    })
+    // While sign-in requires a verified email, the new account gets no session:
+    // the person verifies from the emailed link, then signs in. Supabase's
+    // signUp answers the same way while email confirmation is on (a user and no
+    // session). A session here let an unverified account read and write as
+    // itself, and renew its token for good, while sign-in refused it.
+    //
+    // Otherwise signed with the RESOLVED secret, as every verifier reads it.
+    // Provisioning stores the secret encrypted (JWTSecretManager.getOrCreateSecret),
+    // and this route signed with the stored ciphertext, so a sign-up token
+    // verified nowhere: the data plane served its holder as anonymous and
+    // refresh refused it, until the user signed in again. A branch session is
+    // signed with the branch's own secret, derived from that one, so it cannot
+    // be presented to production (lib/branches/auth-environment.ts).
+    const session = requireVerification
+      ? null
+      : await startSessionFor({
+          projectId,
+          env,
+          projectSecret: resolveJwtSecret(jwtSecret),
+          user: { id: user.id, email: user.email, role: user.role },
+          method: 'password',
+          userAgent: request.headers.get('user-agent'),
+          ip,
+        })
 
     // Production side effects. None of them runs for a preview branch, whose
     // response lists what it skipped: functions and webhooks are production
@@ -245,8 +262,17 @@ async function signUp(request: NextRequest, projectId: string, env: AuthEnvironm
 
     // 201, as the runtime's signup answers and the contract probe expects: the
     // two implementations of one endpoint must not disagree on success (#147).
+    // The account exists either way; without a session, the person is told to
+    // verify the address and then sign in.
+    if (!session) {
+      return createSuccessResponse(
+        { user, token: null, emailVerificationRequired: true, message: VERIFY_BEFORE_SIGN_IN_MESSAGE },
+        undefined,
+        201,
+      )
+    }
     return createSuccessResponse(
-      { user, token, ...(env.branch ? { skippedOnBranch: SKIPPED_ON_BRANCH_SIGNUP } : {}) },
+      { user, token: session.token, ...(env.branch ? { skippedOnBranch: SKIPPED_ON_BRANCH_SIGNUP } : {}) },
       undefined,
       201,
     )

@@ -214,3 +214,48 @@ describe.each(Object.keys(runtimes) as Array<keyof typeof runtimes>)('%s runtime
     expect(await onlineUserIds()).not.toContain(alice)
   }, 60_000)
 })
+
+// A body that is not JSON is the caller's to fix: 400, the same words from both
+// runtimes, and never the JSON parser's own message. The Next route answered
+// 500 with the parser's text (production audit 2026-12-05, S8).
+describe('a presence body that is not JSON', () => {
+  type Raw = (method: 'POST' | 'DELETE', body: string) => Promise<{ status: number; body: any }>
+  const raw: Record<'express' | 'next', Raw> = {
+    express: async (method, body) => {
+      const res = await fetch(`${base}/api/v1/${projectId}/presence`, {
+        method,
+        headers: { 'content-type': 'application/json', 'x-api-key': serviceKey },
+        body,
+      })
+      return { status: res.status, body: await res.json().catch(() => ({})) }
+    },
+    next: async (method, body) => {
+      const req = new NextRequest(`http://test.local/api/v1/${projectId}/presence`, {
+        method,
+        headers: { 'content-type': 'application/json', 'x-api-key': serviceKey },
+        body,
+      })
+      const handler = method === 'POST' ? nextJoin : nextLeave
+      const res = await handler(req, { params: Promise.resolve({ projectId }) })
+      return { status: res.status, body: await res.json().catch(() => ({})) }
+    },
+  }
+
+  it.each(['express', 'next'] as const)('%s: a malformed join answers 400 and says the body is not JSON', async (name) => {
+    const out = await raw[name]('POST', '{bad json')
+    expect(out.status).toBe(400)
+    expect(out.body).toMatchObject({ error: 'The request body is not valid JSON.', code: 'BAD_REQUEST' })
+  }, 60_000)
+
+  it.each(['express', 'next'] as const)('%s: a join whose body is JSON but not an object answers 400', async (name) => {
+    const out = await raw[name]('POST', 'null')
+    expect(out.status).toBe(400)
+    expect(JSON.stringify(out.body)).not.toMatch(/Cannot read|properties of null/)
+  }, 60_000)
+
+  it.each(['express', 'next'] as const)('%s: a leave whose body is null, with no userId anywhere, answers 400', async (name) => {
+    const out = await raw[name]('DELETE', 'null')
+    expect(out.status).toBe(400)
+    expect(JSON.stringify(out.body)).not.toMatch(/Cannot read|properties of null/)
+  }, 60_000)
+})

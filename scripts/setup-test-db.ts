@@ -77,6 +77,8 @@ try {
       input: [
         'CREATE EXTENSION IF NOT EXISTS pg_stat_statements;',
         'CREATE EXTENSION IF NOT EXISTS pgstattuple;',
+        // Database size leaves out reusable space (lib/usage/db-storage.ts).
+        'CREATE EXTENSION IF NOT EXISTS pg_freespacemap;',
       ].join('\n'),
       stdio: ['pipe', 'ignore', 'pipe'],
       env: { ...process.env, DATABASE_URL: TEST_DATABASE_URL, DIRECT_URL: TEST_DATABASE_URL },

@@ -10,7 +10,9 @@ import { prisma } from '@/lib/db'
 import { processImage, mimeToExtension } from '@/lib/storage/image-processor'
 import { assertQuotaAvailable, QuotaExceededError } from '@/lib/services/storageQuota'
 import { isUploadRejected, MAX_BUFFERED_UPLOAD_BYTES } from '@/lib/storage/upload-policy'
+import { uploadRefusalCode } from '@/lib/storage/file-rules'
 import { exactObjectName } from '@/lib/storage/object-claims'
+import { objectName } from '@/lib/storage/object-name'
 import path from 'path'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
 import { apiUploader } from '@/lib/storage/uploader'
@@ -97,7 +99,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     }
     const file = formData.get('file') as File | null
     const bucketName = (formData.get('bucket') as string | null) || 'default'
-    const filePath = (formData.get('path') as string | null) || ''
+    const sentPath = (formData.get('path') as string | null) || ''
     // A file follows its bucket unless the upload says otherwise: absent, the
     // bucket's access policy decides (clampIsPublic). Reading absent as false
     // made every file uploaded into a Public bucket private, with expiring links.
@@ -107,15 +109,20 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     if (!file) {
       return createErrorResponse(ErrorCodes.BAD_REQUEST, 'Missing required field: file', 400)
     }
-    if (!filePath) {
+    if (!sentPath) {
       return createErrorResponse(ErrorCodes.BAD_REQUEST, 'Missing required field: path', 400)
     }
     // An exact name is checked, never rewritten: an app that names a file by
-    // its content finds it under exactly that name.
+    // its content finds it under exactly that name. Any other name is kept as
+    // sent, in any script, and refused when it cannot be read back as the
+    // folders and name it seems to be (lib/storage/object-name.ts).
     const exact = formData.get('exact') === 'true'
+    const checked = exact ? exactObjectName(sentPath) : objectName(sentPath)
+    if (typeof checked !== 'string') {
+      return createErrorResponse(ErrorCodes.BAD_REQUEST, checked.message, 400, { reason: checked.code })
+    }
+    const filePath = checked
     if (exact) {
-      const checked = exactObjectName(filePath)
-      if (typeof checked !== 'string') return createErrorResponse(ErrorCodes.BAD_REQUEST, checked.message, 400)
       const qs = request.nextUrl.searchParams
       if (qs.has('width') || qs.has('height') || qs.has('format') || qs.has('quality')) {
         return createErrorResponse(ErrorCodes.BAD_REQUEST, 'An exact upload is stored as sent: image processing would change its bytes and name.', 400)
@@ -147,7 +154,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       const limitMB = GLOBAL_MAX_FILE_SIZE_BYTES / (1024 * 1024)
       const fileMB = (file.size / (1024 * 1024)).toFixed(1)
       return createErrorResponse(
-        'FILE_TOO_LARGE',
+        ErrorCodes.FILE_TOO_LARGE,
         `File size (${fileMB} MB) exceeds the ${limitMB} MB a single upload may carry. Use a multipart upload for larger files.`,
         413
       )
@@ -251,6 +258,11 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     return createSuccessResponse({
       id: fileRecord.id,
       bucket: bucketRecord.name,
+      // The name the file got in its bucket: what /storage/sign's `paths`
+      // and a listing's `prefix` take. Without `exact`, a name another file
+      // holds gets a number (photo_1.png), and this says which. `path` is the
+      // storage key, kept as it was.
+      name: fileRecord.name,
       path: fileRecord.path,
       url: fileRecord.url,
       size: Number(fileRecord.size),
@@ -261,8 +273,9 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       isPublic: clampIsPublic(isPublic, (bucketRecord as any).accessPolicy),
     })
   } catch (error: any) {
+    // The account's storage is the plan's limit (lib/services/storageQuota.ts).
     if (error instanceof QuotaExceededError) {
-      return createErrorResponse(ErrorCodes.FORBIDDEN, error.message, 413)
+      return createErrorResponse(ErrorCodes.PLAN_LIMIT_EXCEEDED, error.message, 413)
     }
 
     // A refusal of the upload itself (lib/storage/upload-policy.ts) carries its
@@ -270,13 +283,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     // missed any refusal worded differently and would have mislabelled a real
     // failure that happened to contain "exceeds".
     if (isUploadRejected(error)) {
-      const code =
-        error.status === 404 ? ErrorCodes.NOT_FOUND
-        : error.status === 403 ? ErrorCodes.FORBIDDEN
-        : error.status === 409 ? ErrorCodes.CONFLICT
-        : error.status === 413 ? ErrorCodes.PLAN_LIMIT_EXCEEDED
-        : ErrorCodes.VALIDATION_ERROR
-      return createErrorResponse(code, error.message, error.status, { reason: error.code })
+      return createErrorResponse(uploadRefusalCode(error), error.message, error.status, { reason: error.code })
     }
 
     console.error('Storage upload error:', error)

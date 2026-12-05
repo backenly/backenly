@@ -153,6 +153,9 @@ BEGIN
     IF NOT pg_has_role('backenly_app', 'pg_read_all_stats', 'USAGE') THEN
       problems := problems || 'backenly_app needs the privileges of pg_read_all_stats to read the statements PostgREST runs'::text;
     END IF;
+    IF NOT pg_has_role('backenly_app', 'pg_stat_scan_tables', 'USAGE') THEN
+      problems := problems || 'backenly_app needs the privileges of pg_stat_scan_tables to read the free space map'::text;
+    END IF;
   END IF;
 
   -- ── The application role every installed grant goes to ────────────────────
@@ -383,7 +386,8 @@ BEGIN
     SELECT * FROM (VALUES
       ('pg_stat_statements', 'SELECT 1 FROM pg_stat_statements LIMIT 1'),
       ('pgstattuple',        'SELECT 1 FROM pgstattuple(''pg_class'') LIMIT 1'),
-      ('vector',             'SELECT ''[1,2,3]''::vector IS NOT NULL AS ok')
+      ('vector',             'SELECT ''[1,2,3]''::vector IS NOT NULL AS ok'),
+      ('pg_freespacemap',    'SELECT 1 FROM pg_freespace(''pg_class'') LIMIT 1')
     ) AS x(name, probe)
   LOOP
     SELECT n.nspname INTO installed_in

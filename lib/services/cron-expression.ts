@@ -14,7 +14,9 @@
  *   - matchesCronExpression(expr, date)  UTC match supporting *, steps,
  *                                 ranges, stepped ranges and comma lists.
  *                                 parseInt('1-5') is 1, so the old matcher ran
- *                                 "0 9 * * 1-5" on Mondays only.
+ *                                 "0 9 * * 1-5" on Mondays only. Day of month
+ *                                 and day of week combine as cron combines
+ *                                 them: either one, when both are restricted.
  *
  * All times are UTC — the five fields are matched against the UTC clock, and
  * every message shown to a user or agent should say so.
@@ -86,17 +88,26 @@ export function matchesCronExpression(expr: string, now: Date): boolean {
 
   const values = [now.getUTCMinutes(), now.getUTCHours(), now.getUTCDate(), now.getUTCMonth() + 1, now.getUTCDay()]
 
+  const matched: boolean[] = []
   for (let i = 0; i < 5; i++) {
     const ranges = parsePart(parts[i], FIELD_BOUNDS[i])
     if (!ranges) return false
     // Sunday is 0 on the clock but may be written 7 in the expression.
-    const matched =
+    matched.push(
       i === 4 && values[i] === 0
         ? partMatches(ranges, 0) || partMatches(ranges, 7)
-        : partMatches(ranges, values[i])
-    if (!matched) return false
+        : partMatches(ranges, values[i]),
+    )
   }
-  return true
+  const [minute, hour, dayOfMonth, month, dayOfWeek] = matched
+  // The day, as cron reads it (cronie, src/cron.c find_jobs): when either day
+  // field starts with "*" (a step such as "*/2" included), both must match;
+  // when both are restricted, a day that matches either one fires. So
+  // "0 9 1 * 1" runs on the 1st of every month and on every Monday, not only
+  // on Mondays that fall on the 1st.
+  const eitherStarred = parts[2].startsWith('*') || parts[4].startsWith('*')
+  const day = eitherStarred ? dayOfMonth && dayOfWeek : dayOfMonth || dayOfWeek
+  return minute && hour && month && day
 }
 
 /** "at 14:30", "at 2:30pm", "at 9am", "at 21" → { hour, minute }, else null. */

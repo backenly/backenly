@@ -13,6 +13,7 @@ import { clampIsPublic } from '@/lib/storage/access-policy'
 import { apiUploader } from '@/lib/storage/uploader'
 import { keepFileNames, storedFileName } from '@/lib/storage/file-names'
 import { createClaimedRow, exactObjectName, fileExistsError, mustNotOverwrite, nameHeld } from '@/lib/storage/object-claims'
+import { objectName, storageKeyName } from '@/lib/storage/object-name'
 import { isUploadRejected } from '@/lib/storage/upload-policy'
 
 /** A SHA-256 as S3 takes it in x-amz-checksum-sha256: 32 bytes, base64. */
@@ -58,7 +59,8 @@ const SIGNED_URL_TTL_SECONDS = parseInt(
  *   contentLength: number,   // file size in bytes
  *   bucket?: string,         // default: "videos". It must exist, unless the call
  *                            // comes from a service-role key, which creates it.
- *   path?: string,           // optional path prefix inside bucket
+ *   path?: string,           // optional folder inside the bucket: the file's name is
+ *                            // path + "/" + filename, kept as given (lib/storage/object-name.ts)
  *   isPublic?: boolean,      // default: the bucket's access policy
  *   exact?: boolean,         // the file's name is exactly path + "/" + filename, claimed
  *                            // now: 409 FILE_EXISTS if another file holds it or is being
@@ -179,28 +181,30 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     const isPublic = clampIsPublic(requestedPublic, bucketRecord.accessPolicy)
 
     // ── Build storage path ────────────────────────────────────────────────
-    const safeFilename = filename.replace(/[^a-zA-Z0-9._\-]/g, '_')
     const uploadId = crypto.randomUUID()
-    const prefix = pathPrefix.replace(/^\/+|\/+$/g, '')
+    const prefix = typeof pathPrefix === 'string' ? pathPrefix.replace(/^\/+|\/+$/g, '') : ''
 
-    // The file's name in the bucket. Exact: the folder and file name as given,
-    // checked rather than rewritten. Otherwise the cleaned file name, as before.
-    let objectName = safeFilename
-    if (exact) {
-      const checked = exactObjectName(prefix ? `${prefix}/${filename}` : filename)
-      if (typeof checked !== 'string') return createErrorResponse(ErrorCodes.BAD_REQUEST, checked.message, 400)
-      objectName = checked
+    // The file's name in the bucket: the folder and file name as given,
+    // path + "/" + filename, checked rather than rewritten, as the form
+    // upload keeps it (lib/storage/object-name.ts). Exact names keep their
+    // stricter rule. The name used to be the file name alone with every other
+    // character replaced by "_", so `qa/u1` + `my photo é.png` was stored as
+    // `my_photo__.png`.
+    const asked = prefix ? `${prefix}/${filename}` : filename
+    const checked = exact ? exactObjectName(asked) : objectName(asked)
+    if (typeof checked !== 'string') {
+      return createErrorResponse(ErrorCodes.BAD_REQUEST, checked.message, 400, { reason: checked.code })
     }
+    const objectNameInBucket = checked
     // An exact upload, or a bucket that refuses overwrites, claims its name
     // now, so a second signer for it is refused before anything is sent.
     const noOverwrite = mustNotOverwrite(bucketRecord, exact)
-    // The path is recorded on the platform row, so a regional project's folder
-    // and file name appear in it only as stand-ins (lib/storage/file-names.ts).
-    const storagePath = [
-      prefix ? await storedFileName(context.projectId, prefix) : '',
-      uploadId,
-      await storedFileName(context.projectId, safeFilename),
-    ].filter(Boolean).join('/')
+    // The key under the bucket: unique by its upload id, ending in the file
+    // name cleaned to what a key carries. The folders stay in the name, not in
+    // the key. The path is recorded on the platform row, so a regional
+    // project's file name appears in it only as a stand-in
+    // (lib/storage/file-names.ts).
+    const storagePath = [uploadId, await storedFileName(context.projectId, storageKeyName(objectNameInBucket))].join('/')
 
     const expiresAt = new Date(Date.now() + SIGNED_URL_TTL_SECONDS * 1000)
 
@@ -245,7 +249,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
         // undownloadable. The real download URL is minted at confirm-upload
         // time via getFileUrl, so we no longer store a bogus amazonaws.com URL.
         const fileId = crypto.randomUUID()
-        const stored = await keepFileNames(context.projectId, fileId, { name: objectName, originalName: '' })
+        const stored = await keepFileNames(context.projectId, fileId, { name: objectNameInBucket, originalName: '' })
         const createRow = (db: Pick<typeof prisma, 'storageFile'>) => db.storageFile.create({
           data: {
             id: fileId,
@@ -273,7 +277,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
         let fileRecord: Awaited<ReturnType<typeof createRow>>
         try {
           fileRecord = noOverwrite
-            ? await createClaimedRow(bucketRecord.id, stored.name, objectName, (tx) => createRow(tx))
+            ? await createClaimedRow(bucketRecord.id, stored.name, objectNameInBucket, (tx) => createRow(tx))
             : await createRow(prisma)
         } catch (claimErr) {
           if (isUploadRejected(claimErr)) return createErrorResponse(ErrorCodes.CONFLICT, claimErr.message, 409)
@@ -287,7 +291,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
           method: 'PUT',
           maxBytes: MAX_SIGNED_UPLOAD_BYTES,
           storagePath,
-          name: objectName,
+          name: objectNameInBucket,
           headers: { 'Content-Type': contentType, ...(checksumSha256 ? { 'x-amz-checksum-sha256': checksumSha256 } : {}) },
           instructions: 'PUT the file directly to uploadUrl with the headers listed in "headers". No authentication header needed. Then call POST /storage/confirm-upload with the fileId.',
         })
@@ -302,8 +306,8 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     // This is NOT production-grade for large files but works in dev/staging.
     // A name that must not be written over is refused now when it is taken;
     // the upload then claims it under its lock (POST /storage/upload, exact).
-    if (noOverwrite && (await nameHeld(prisma, bucketRecord.id, await storedFileName(context.projectId, objectName)))) {
-      return createErrorResponse(ErrorCodes.CONFLICT, fileExistsError(objectName).message, 409)
+    if (noOverwrite && (await nameHeld(prisma, bucketRecord.id, await storedFileName(context.projectId, objectNameInBucket)))) {
+      return createErrorResponse(ErrorCodes.CONFLICT, fileExistsError(objectNameInBucket).message, 409)
     }
     const oneTimeToken = crypto.randomBytes(32).toString('hex')
     const tokenExpiry = expiresAt.toISOString()
@@ -324,12 +328,12 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       method: 'POST',
       maxBytes: MAX_SIGNED_UPLOAD_BYTES,
       storagePath,
-      name: objectName,
+      name: objectNameInBucket,
       // What the upload sends with it: the file's name, exact when it must not
       // be written over, whether it is public, and the checksum it was signed with.
       fields: {
         bucket: bucketName,
-        path: objectName,
+        path: objectNameInBucket,
         ...(exact ? { exact: 'true' } : {}),
         isPublic: String(isPublic),
         ...(checksumSha256 ? { checksumSha256 } : {}),
