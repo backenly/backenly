@@ -766,6 +766,20 @@ export function planRestore(input: PlanInput): RestorePlan {
             `PERFORM public.backenly_sqlfn_adopt(${literal(schema)}, ${literal(o.name)}); END IF; END $bkn$`,
           `Give function ${o.identity} back to the project's function role.`,
         )
+        // And the callers it had: the hand-over gives the default ones.
+        if (o.grants) {
+          const fn = literal(`${qualified(schema, o.name)}(${o.identity.slice(o.name.length + 1, -1)})`)
+          const may = new Set(o.grants.filter((g) => g.privilege === 'EXECUTE').map((g) => g.grantee))
+          const calls = ['anon', 'authenticated', 'service_role']
+            .map((role) => `PERFORM public.backenly_sqlfn_set_execute(${fn}::regprocedure, ${literal(role)}, ${may.has(role)});`)
+            .join(' ')
+          add(
+            PHASE.CREATE_FUNCTIONS + 0.02,
+            `DO $bkn$ BEGIN IF to_regprocedure('public.backenly_sqlfn_set_execute(regprocedure,text,boolean)') IS NOT NULL THEN ` +
+              `${calls} END IF; END $bkn$`,
+            `Give function ${o.identity} back the callers it had.`,
+          )
+        }
       }
     } else if (o.kind === 'type') {
       add(PHASE.CREATE_TYPES, o.definition, `Re-create type ${o.name}.`)
