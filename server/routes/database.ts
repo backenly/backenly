@@ -12,6 +12,7 @@ import { whereConditions } from '@/lib/api/v1/where'
 import type { QueryContext } from '@/lib/db/query-errors'
 import { columnTypes } from '@/lib/mcp/runtime-db'
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
+import { LegacyDataRefusedError, legacyDataRefusal, unforcedTableRefusal } from '@/lib/api/v1/customer-managed-data'
 import { resolveEndUserFromToken } from '../lib/end-user-identity'
 import { applyIncludes, UnknownRelationError } from '@/lib/services/relational-include'
 import { workspaceTableExists } from '@/lib/mcp/schema-introspection'
@@ -144,6 +145,12 @@ function sendRefusal(res: Response, error: unknown, context: QueryContext | unde
 
 router.post('/:projectId/database/query', asyncRoute(v1AuthMiddleware), asyncRoute(async (req: Request, res: Response) => {
   const ctx = req.v1Context!
+  // A project whose security its migrations manage: service-role keys only (lib/api/v1/customer-managed-data.ts).
+  const ownRules = await legacyDataRefusal(ctx.projectId, !!ctx.apiKey?.serviceRole)
+  if (ownRules) {
+    res.status(ownRules.status).json({ success: false, error: ownRules.message, code: ownRules.code })
+    return
+  }
 
   if (!checkPermission(res, ctx, ['read', 'admin'])) return
   if (!checkCapability(res, ctx, '/database')) return
@@ -177,6 +184,12 @@ router.post('/:projectId/database/query', asyncRoute(v1AuthMiddleware), asyncRou
     // stops instantly. Was: prisma.table.findFirst (a metadata copy that drifts).
     if (!(await workspaceTableExists(ctx.projectId, tableName))) {
       sendError(res, ErrorCodes.NOT_FOUND, `Table '${table}' not found in this project`, 404)
+      return
+    }
+    // Row-level security on but not forced: its policies would not apply here (lib/api/v1/customer-managed-data.ts).
+    const unforced = await unforcedTableRefusal(ctx.projectId, !!ctx.apiKey?.serviceRole, tableName)
+    if (unforced) {
+      res.status(unforced.status).json({ success: false, error: unforced.message, code: unforced.code })
       return
     }
 
@@ -214,6 +227,11 @@ router.post('/:projectId/database/query', asyncRoute(v1AuthMiddleware), asyncRou
       limit, page: Math.floor(offset / limit), total, hasMore: offset + rows.length < total,
     })
   } catch (error: any) {
+    // A related table an include named that does not force row-level security (relational-include.ts).
+    if (error instanceof LegacyDataRefusedError) {
+      res.status(error.status).json({ success: false, error: error.message, code: error.code })
+      return
+    }
     if (error instanceof UnknownRelationError) {
       sendError(res, ErrorCodes.VALIDATION_ERROR, error.message, 400, {
         relation: error.relation, table: error.table, available: error.available,
@@ -230,6 +248,12 @@ router.post('/:projectId/database/query', asyncRoute(v1AuthMiddleware), asyncRou
 
 router.post('/:projectId/database/insert', asyncRoute(v1AuthMiddleware), asyncRoute(async (req: Request, res: Response) => {
   const ctx = req.v1Context!
+  // A project whose security its migrations manage: service-role keys only (lib/api/v1/customer-managed-data.ts).
+  const ownRules = await legacyDataRefusal(ctx.projectId, !!ctx.apiKey?.serviceRole)
+  if (ownRules) {
+    res.status(ownRules.status).json({ success: false, error: ownRules.message, code: ownRules.code })
+    return
+  }
 
   if (!checkPermission(res, ctx, ['write', 'admin'])) return
   if (!checkCapability(res, ctx, '/database')) return
@@ -256,6 +280,12 @@ router.post('/:projectId/database/insert', asyncRoute(v1AuthMiddleware), asyncRo
     // stops instantly. Was: prisma.table.findFirst (a metadata copy that drifts).
     if (!(await workspaceTableExists(ctx.projectId, tableName))) {
       sendError(res, ErrorCodes.NOT_FOUND, `Table '${table}' not found in this project`, 404)
+      return
+    }
+    // Row-level security on but not forced: its policies would not apply here (lib/api/v1/customer-managed-data.ts).
+    const unforced = await unforcedTableRefusal(ctx.projectId, !!ctx.apiKey?.serviceRole, tableName)
+    if (unforced) {
+      res.status(unforced.status).json({ success: false, error: unforced.message, code: unforced.code })
       return
     }
 
@@ -293,6 +323,12 @@ router.post('/:projectId/database/insert', asyncRoute(v1AuthMiddleware), asyncRo
 
 router.post('/:projectId/database/update', asyncRoute(v1AuthMiddleware), asyncRoute(async (req: Request, res: Response) => {
   const ctx = req.v1Context!
+  // A project whose security its migrations manage: service-role keys only (lib/api/v1/customer-managed-data.ts).
+  const ownRules = await legacyDataRefusal(ctx.projectId, !!ctx.apiKey?.serviceRole)
+  if (ownRules) {
+    res.status(ownRules.status).json({ success: false, error: ownRules.message, code: ownRules.code })
+    return
+  }
 
   if (!checkPermission(res, ctx, ['write', 'admin'])) return
   if (!checkCapability(res, ctx, '/database')) return
@@ -319,6 +355,12 @@ router.post('/:projectId/database/update', asyncRoute(v1AuthMiddleware), asyncRo
     // stops instantly. Was: prisma.table.findFirst (a metadata copy that drifts).
     if (!(await workspaceTableExists(ctx.projectId, tableName))) {
       sendError(res, ErrorCodes.NOT_FOUND, `Table '${table}' not found in this project`, 404)
+      return
+    }
+    // Row-level security on but not forced: its policies would not apply here (lib/api/v1/customer-managed-data.ts).
+    const unforced = await unforcedTableRefusal(ctx.projectId, !!ctx.apiKey?.serviceRole, tableName)
+    if (unforced) {
+      res.status(unforced.status).json({ success: false, error: unforced.message, code: unforced.code })
       return
     }
 
@@ -370,6 +412,12 @@ router.post('/:projectId/database/update', asyncRoute(v1AuthMiddleware), asyncRo
 
 router.post('/:projectId/database/delete', asyncRoute(v1AuthMiddleware), asyncRoute(async (req: Request, res: Response) => {
   const ctx = req.v1Context!
+  // A project whose security its migrations manage: service-role keys only (lib/api/v1/customer-managed-data.ts).
+  const ownRules = await legacyDataRefusal(ctx.projectId, !!ctx.apiKey?.serviceRole)
+  if (ownRules) {
+    res.status(ownRules.status).json({ success: false, error: ownRules.message, code: ownRules.code })
+    return
+  }
 
   if (!checkPermission(res, ctx, ['write', 'admin'])) return
   if (!checkCapability(res, ctx, '/database')) return
@@ -396,6 +444,12 @@ router.post('/:projectId/database/delete', asyncRoute(v1AuthMiddleware), asyncRo
     // stops instantly. Was: prisma.table.findFirst (a metadata copy that drifts).
     if (!(await workspaceTableExists(ctx.projectId, tableName))) {
       sendError(res, ErrorCodes.NOT_FOUND, `Table '${table}' not found in this project`, 404)
+      return
+    }
+    // Row-level security on but not forced: its policies would not apply here (lib/api/v1/customer-managed-data.ts).
+    const unforced = await unforcedTableRefusal(ctx.projectId, !!ctx.apiKey?.serviceRole, tableName)
+    if (unforced) {
+      res.status(unforced.status).json({ success: false, error: unforced.message, code: unforced.code })
       return
     }
 
