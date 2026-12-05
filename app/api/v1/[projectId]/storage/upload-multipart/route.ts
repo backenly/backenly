@@ -27,6 +27,48 @@ const MAX_ASSEMBLED_BYTES = parseInt(
 )
 // Maximum individual chunk size (10 MB)
 const MAX_CHUNK_BYTES = 10 * 1024 * 1024
+// S3 takes parts of 5 MiB to 5 GiB, except the last, which may be smaller
+// (https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html). With the
+// 10 MB cap above, every part of an S3 upload but its last is 5 to 10 MiB.
+const MIN_S3_PART_BYTES = 5 * 1024 * 1024
+
+const PART_SIZE_RULE = 'Every part except the last must be at least 5 MiB (5,242,880 bytes) and at most 10 MiB; the last may be smaller.'
+
+/**
+ * What completing an S3 multipart upload answers when S3 refuses it
+ * (CompleteMultipartUpload's errors: EntityTooSmall, InvalidPart,
+ * InvalidPartOrder, NoSuchUpload, MalformedXML), and whether the upload is
+ * over. Nothing caught these, so every one left the route as an empty 500 and
+ * the upload stayed "uploading" (production audit, 2026-12-05, S9). Anything
+ * else S3 answers is its own trouble: 503, try again, the upload kept as it is.
+ */
+function completeRefusal(err: unknown): { status: 400 | 409 | 503; code: string; message: string; reason: string; over: boolean } {
+  const name = String((err as { name?: unknown; Code?: unknown } | null)?.name ?? (err as { Code?: unknown } | null)?.Code ?? '')
+  switch (name) {
+    case 'EntityTooSmall':
+      return {
+        status: 400, code: ErrorCodes.BAD_REQUEST, reason: 'PART_TOO_SMALL', over: true,
+        message: `S3 refused the parts: one before the last is smaller than 5 MiB. ${PART_SIZE_RULE} This upload has been aborted; start a new one with larger parts.`,
+      }
+    case 'InvalidPart':
+    case 'InvalidPartOrder':
+    case 'MalformedXML':
+      return {
+        status: 400, code: ErrorCodes.BAD_REQUEST, reason: 'INVALID_PARTS', over: false,
+        message: 'S3 could not match the parts list to the uploaded parts. Send every part you uploaded, each with the ETag its upload answered, in ascending part order. The upload is still open.',
+      }
+    case 'NoSuchUpload':
+      return {
+        status: 409, code: ErrorCodes.CONFLICT, reason: 'UPLOAD_NOT_OPEN', over: true,
+        message: 'This upload is no longer open in storage: it was aborted or it expired. Start a new one.',
+      }
+    default:
+      return {
+        status: 503, code: ErrorCodes.SERVICE_UNAVAILABLE, reason: 'STORAGE_UNAVAILABLE', over: false,
+        message: 'Storage could not complete the upload right now. Try completing it again in a moment.',
+      }
+  }
+}
 
 // uploadId comes from the URL; without validation it can be `../../etc/...`
 // and path.join() won't confine it. We accept ONLY UUIDs (the form we mint).
@@ -80,6 +122,7 @@ function notTheUploader(fileRecord: { uploadedBy: string | null }, caller: Calle
  *
  * 1. INITIATE  POST ?action=initiate  → returns { uploadId }
  * 2. UPLOAD    PUT  ?action=upload&uploadId=...&partNumber=1&totalParts=N  → upload chunk
+ *              (at most 10 MB; with S3, every part but the last at least 5 MiB)
  * 3. COMPLETE  POST ?action=complete&uploadId=...&totalParts=N  → assemble + store
  *
  * Abort: DELETE ?uploadId=...  — cleans up temp chunks.
@@ -360,6 +403,16 @@ async function handleUploadChunk(request: NextRequest, uploadId: string, partNum
 
   // S3: upload part via pre-signed URL (fileRecord already fetched above)
   if (process.env.STORAGE_DRIVER === 's3' && isS3Configured()) {
+    // S3 refuses to complete an upload with a part before the last under
+    // 5 MiB: said at the part, not after every part is sent.
+    if (partNumber < totalParts && chunkBuffer.length < MIN_S3_PART_BYTES) {
+      return createErrorResponse(
+        ErrorCodes.BAD_REQUEST,
+        `Part ${partNumber} of ${totalParts} is ${chunkBuffer.length.toLocaleString('en-US')} bytes. ${PART_SIZE_RULE}`,
+        400,
+        { reason: 'PART_TOO_SMALL' },
+      )
+    }
     if (fileRecord) {
       const meta: any = fileRecord.metadata || {}
       try {
@@ -431,8 +484,11 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
     } catch {
       return createErrorResponse(ErrorCodes.BAD_REQUEST, 'Body must be { parts: [{ partNumber, etag }] }', 400)
     }
+    if (!Array.isArray(etags) || etags.length === 0) {
+      return createErrorResponse(ErrorCodes.BAD_REQUEST, 'Body must be { parts: [{ partNumber, etag }] }, one entry for each part uploaded.', 400)
+    }
 
-    const { CompleteMultipartUploadCommand } = await import('@aws-sdk/client-s3')
+    const { CompleteMultipartUploadCommand, AbortMultipartUploadCommand } = await import('@aws-sdk/client-s3')
     const s3 = getS3Client()
     const { bucket: s3Bucket } = getS3Config()
     const completeCmd = new CompleteMultipartUploadCommand({
@@ -441,7 +497,21 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
       UploadId: meta.s3UploadId,
       MultipartUpload: { Parts: etags.map(p => ({ PartNumber: p.partNumber, ETag: p.etag })) },
     })
-    const completed = await s3.send(completeCmd)
+    let completed: { ETag?: string }
+    try {
+      completed = await s3.send(completeCmd)
+    } catch (err: unknown) {
+      const refusal = completeRefusal(err)
+      console.warn(`[Multipart] S3 refused to complete upload ${uploadId}: ${refusal.reason}`, (err as { message?: string } | null)?.message)
+      // An upload that can no longer complete ends as an abort does: S3 told
+      // to drop the parts, the tracking row and its name gone.
+      if (refusal.over) {
+        await s3.send(new AbortMultipartUploadCommand({ Bucket: s3Bucket, Key: meta.s3Key, UploadId: meta.s3UploadId })).catch(() => null)
+        await prisma.storageFile.delete({ where: { id: fileRecord.id } }).catch(() => null)
+        await forgetFileNames(projectId, [fileRecord.id]).catch(() => {})
+      }
+      return createErrorResponse(refusal.code, refusal.message, refusal.status, { reason: refusal.reason })
+    }
 
     // Real, resolvable URL — `path` equals the S3 key so getFileUrl presigns
     // (or returns the public CDN URL for) the exact assembled object. The old

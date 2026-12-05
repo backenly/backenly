@@ -2878,3 +2878,9 @@ tests/integration/storage-file-listing.spec.ts
 # and a presigned S3 link's end no later than the credentials that signed it.
 # Needs a real Postgres for the file rows.
 tests/integration/storage-link-expiry.spec.ts
+# Completing a multipart upload that S3 refuses says why: parts under 5 MiB
+# answer 400 and the upload is aborted, a wrong parts list answers 400 and the
+# upload stays open, an upload S3 no longer has answers 409, S3 trouble 503;
+# a part under 5 MiB before the last is refused when it is sent. S3's answers
+# stubbed; needs a real Postgres for the tracking rows.
+tests/integration/storage-multipart-complete-errors.spec.ts
