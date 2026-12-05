@@ -680,8 +680,12 @@ export class PostgresService {
     // a uuid, date, time or numeric column ("column is of type uuid but
     // expression is of type text", 42804). The console sends a reference to
     // another row, a date and a time as strings, so none of them could be saved.
-    const { castTarget, coerceValue } = await import('@/lib/mcp/runtime-db')
-    const typeOf = new Map(columns.map((c: ColumnInfo) => [c.name, c.type]))
+    // The types are columnTypes', as for updateRow: it names an enum column's
+    // own type, where the structure above says only USER-DEFINED.
+    const { castTarget, coerceValue, columnTypes } = await import('@/lib/mcp/runtime-db')
+    const typeOf = await columnTypes(projectId, schema, tableName).catch(
+      () => new Map(columns.map((c: ColumnInfo) => [c.name, c.type])),
+    )
     const keys = Object.keys(dataWithDefaults)
     const columnList = keys.map((col) => quoteIdent(col))
     const values = keys.map((col) => coerceValue(typeOf.get(col), dataWithDefaults[col]))

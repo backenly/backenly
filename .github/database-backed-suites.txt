@@ -960,6 +960,10 @@ tests/integration/project-activity-clock.spec.ts
 # because the single-tenant resolver rightly refuses a database of many projects.
 tests/integration/mcp-domain-operations.spec.ts
 tests/integration/dbtools-secret-redaction.spec.ts
+
+# An enum column takes a value through the MCP data tools and the Database page:
+# the shared cast table casts it to its own type. Real enum type and tables.
+tests/integration/enum-columns-bind-as-their-type.spec.ts
 tests/integration/overview-truthful-counts.spec.ts
 
 # Sandbox function runs lost every ctx.log line, after a success and after a
