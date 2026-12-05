@@ -26,7 +26,7 @@ import { ProjectsHome } from '@/components/projects/ProjectsHome'
 const project = (id: string, name: string) => ({
   id, name, description: null, userId: 'u1', projectStatus: 'PRIVATE', environment: 'production',
   region: 'ap-south-1', lastActivityAt: null, createdAt: '2026-11-16T00:00:00Z', updatedAt: '2026-11-16T00:00:00Z',
-  metrics: { totalFunctions: 0, totalTables: 0, totalWorkspaces: 1, apiRequests: 0, avgLatency: 0, errorCount: 0, storageUsed: '0', activeUsers: 0 },
+  metrics: { totalFunctions: 0, totalTables: 0, totalWorkspaces: 1, storageUsed: '0' },
 })
 
 let live = [project('p1', 'todo-list')]

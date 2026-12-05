@@ -172,3 +172,56 @@ describe('PUT /api/projects/[id]', () => {
     expect(JSON.stringify(body)).not.toContain(SECRET)
   }, 60_000)
 })
+
+/**
+ * The project routes answered apiRequests, avgLatency and errorCount (and
+ * activeUsers, lastMetricsUpdate) from Project columns nothing ever writes, so
+ * every project read 0 requests however much traffic it served, and
+ * totalFunctions was hard-coded to 0 (production audit 2026-12-05, D15). The
+ * never-written fields are gone and totalFunctions counts the functions.
+ */
+describe('the usage GET /api/projects and GET /api/projects/[id] answer', () => {
+  const NEVER_WRITTEN = ['apiRequests', 'avgLatency', 'errorCount', 'activeUsers', 'lastMetricsUpdate']
+  const savedEdition = process.env.BACKENLY_EDITION
+
+  beforeAll(async () => {
+    // The listing below needs an edition that lists an account's projects.
+    process.env.BACKENLY_EDITION = 'cloud'
+    for (const name of ['send-receipt', 'nightly-digest']) {
+      await prisma.aiFunction.create({
+        data: { projectId, name, description: name, generatedCode: 'return null', triggerType: 'manual' },
+      })
+    }
+  })
+
+  afterAll(async () => {
+    if (savedEdition === undefined) delete process.env.BACKENLY_EDITION
+    else process.env.BACKENLY_EDITION = savedEdition
+    await prisma.aiFunction.deleteMany({ where: { projectId } }).catch(() => {})
+  })
+
+  const expectUsage = (project: any) => {
+    expect(project.metrics.totalFunctions).toBe(2)
+    for (const field of NEVER_WRITTEN) {
+      expect(project[field]).toBeUndefined()
+      expect(project.metrics[field]).toBeUndefined()
+    }
+  }
+
+  it('the single project counts its functions and carries no never-written usage', async () => {
+    const { GET } = await import('@/app/api/projects/[id]/route')
+    const res: any = await GET(req('GET') as any, {} as any)
+    expect(res.status).toBe(200)
+    expectUsage((await res.json()).data)
+  }, 60_000)
+
+  it('the list does the same for each project', async () => {
+    const { GET } = await import('@/app/api/projects/route')
+    const request = { ...req('GET'), url: 'http://localhost:3000/api/projects', nextUrl: new URL('http://localhost:3000/api/projects') }
+    const res: any = await GET(request as any, {} as any)
+    expect(res.status).toBe(200)
+    const listed = (await res.json()).data.find((p: any) => p.id === projectId)
+    expect(listed).toBeDefined()
+    expectUsage(listed)
+  }, 60_000)
+})
