@@ -583,6 +583,11 @@ __tests__/database/read-query-connection.test.ts
 # standard_conforming_strings off cannot turn a checked literal into SQL.
 __tests__/database/run-query-catalog-guard.test.ts
 
+# Every snippet the SQL tab offers runs on a table of the project, through the
+# console guard and the real bkn_ro_ role, including a table whose name needs
+# quotes. Two read the PostgreSQL catalogs, which the read-only path refuses.
+__tests__/database/sql-workspace-snippets.test.ts
+
 # Function SQL ran on the app's own connection, whose role owns every platform
 # table and workspace schema, so generated function code could read public.users
 # or another tenant's tables; claims filter rows, not schemas. It now logs in as
