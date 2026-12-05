@@ -208,7 +208,15 @@ export async function evaluateAccountAlerts(billingAccountId: string, now: Date 
 
   for (const axis of OVERAGE_AXES) {
     const a = limits.axes[axis]
-    if (a.included === null || a.included <= 0) continue
+    // No quota on this axis (Enterprise, or a plan without that limit): there
+    // is nothing to be over, so a stretch recorded under an earlier plan ends
+    // here. Left in place, it restricted the account GRACE_DAYS after it began,
+    // on a plan with no limit to be over.
+    if (a.included === null) {
+      if (GRACE_AXES.includes(axis)) await setOverState(billingAccountId, axis, false, now)
+      continue
+    }
+    if (a.included <= 0) continue
 
     const pct = (a.used / a.included) * 100
     const levels: string[] = INCLUDED_LEVELS.filter((l) => pct >= l).map(String)
