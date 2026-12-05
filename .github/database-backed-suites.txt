@@ -2842,3 +2842,8 @@ tests/integration/sql-function-role.spec.ts
 # a branch's schema only; DROP FUNCTION waits for a person and its restore
 # brings the function back under the function role. Needs a real Postgres.
 tests/integration/sql-functions-apply-migration.spec.ts
+# The change ledger keeps a project function's owner and callers: a change to
+# who may call it is a change in History that restoring undoes, a dropped
+# function comes back with the callers it had, and a snapshot restore hands it
+# back to the project's function role with its grants. Needs a real Postgres.
+tests/integration/ledger-function-owners-and-grants.spec.ts
