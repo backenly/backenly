@@ -390,10 +390,17 @@ function GraceNotices({ axes, graceDays }: { axes: AxisDescription[]; graceDays:
           a.axis === 'db_bytes'
             ? 'the data API is read-only (reads and deletes still work)'
             : 'files are not served to your end users (API responses are never cut)'
+        // Deleting rows does not bring database storage back under: the size
+        // measured is the size on disk, and PostgreSQL keeps deleted rows'
+        // space for the table to reuse (lib/usage/db-storage.ts).
+        const lifts =
+          a.axis === 'db_bytes'
+            ? 'That lifts within minutes of the limit being raised. Deleting rows usually does not lower the measured size, because PostgreSQL keeps that space for the table to reuse.'
+            : 'That lifts within minutes of the limit being raised, or when the month resets.'
         return (
           <KitNote key={a.axis} tone="warn" icon={AlertTriangle} title={`${label} is over the plan`}>
             {g.restricted
-              ? `Over since ${fmtDay(g.overSince, { utc: true })}. The ${graceDays}-day grace period ended on ${fmtDay(g.graceEndsAt, { utc: true })}, so ${effect}. That lifts within minutes of usage coming back under the plan.`
+              ? `Over since ${fmtDay(g.overSince, { utc: true })}. The ${graceDays}-day grace period ended on ${fmtDay(g.graceEndsAt, { utc: true })}, so ${effect}. ${lifts}`
               : `Over since ${fmtDay(g.overSince, { utc: true })}. If it is still over on ${fmtDay(g.graceEndsAt, { utc: true })}, ${effect}.`}
           </KitNote>
         )
