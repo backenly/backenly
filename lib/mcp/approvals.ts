@@ -1031,6 +1031,15 @@ export async function runApprovedCall(
           `Nothing was applied. Raise the request again once whatever it asks for is in place.`,
       }
     }
+    // A governed change Backenly restored and verified is known to have left
+    // nothing behind, and its summary says so (lib/ai/minimal-executor.ts):
+    // adding "not known" contradicted it (production audit, 2026-12-04).
+    if (result.code === 'CHANGE_RECOVERED') {
+      return {
+        status: 'failed',
+        summary: `${result.summary}\n\nNothing from the approved call is in effect. Fix what failed before raising it again.`,
+      }
+    }
     // Not "nothing was applied": a deploy, a merge or a data migration can stop
     // part-way, and nothing here can tell which of its steps took effect.
     return {

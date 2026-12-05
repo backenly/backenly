@@ -3340,13 +3340,17 @@ export async function executeAction(
     if (change?.recovery) {
       // It ran, failed protected verification or failed part-way, and Backenly
       // acted on that. The caller hears what is true now, not "success".
+      // A run that failed keeps its own reason: the summary and the recovery
+      // say what is true now, and only the executor knows why it stopped. It
+      // comes last, so a long reason is what a clip shortens.
       const failing = change.verification?.checks.find((c) => c.outcome === 'contradicted')
+      const reason = result.success ? '' : String(result.message || result.error || '').trim()
       return {
         ...result,
         success: false,
-        message:
-          `${change.summary}: ${failing ? `failed production verification (${failing.label.toLowerCase()}: ${failing.detail}). ` : 'failed part-way. '}` +
-          change.recovery.explanation,
+        message: failing
+          ? `${change.summary}: failed production verification (${failing.label.toLowerCase()}: ${failing.detail}). ${change.recovery.explanation}`
+          : `${change.summary}. It failed part-way. ${change.recovery.explanation}` + (reason ? ` What failed: ${reason}` : ''),
         error: `CHANGE_${change.status.toUpperCase()}`,
         code: `CHANGE_${change.status.toUpperCase()}`,
         change: { id: change.id, seq: change.seq, status: change.status },
