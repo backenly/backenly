@@ -154,6 +154,7 @@ export type ToolName =
   // Auth lifecycle
   | 'reset_end_user_password'
   | 'block_end_user'
+  | 'delete_end_user'
   | 'unblock_end_user'
   | 'remove_permission'
   // IAM (platform API keys)
@@ -251,6 +252,8 @@ export const DESTRUCTIVE_TOOLS: ReadonlySet<ToolName> = new Set<ToolName>([
   'merge_branch',
   // Affects end-users / data exposure
   'block_end_user',
+  // Deletes an end-user's account and ends their sessions; nothing keeps it
+  'delete_end_user',
   'remove_permission',
   // Breaks live sign-in flow for end-users using this provider
   'disable_oauth_provider',
@@ -1488,6 +1491,9 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
   fn('block_end_user',
     'DESTRUCTIVE. Block an end-user — their existing JWT tokens stop working immediately and they cannot sign in. Reversible via unblock_end_user. Requires confirmation.',
     { userId: { type: 'string' }, email: { type: 'string' } }),
+  fn('delete_end_user',
+    'DESTRUCTIVE. Delete an end-user\'s account and end their sessions; the account cannot be put back. Refused while rows of the app\'s tables still reference the user (delete those first, or block the user instead). Accepts either userId or email. Requires approval.',
+    { userId: { type: 'string' }, email: { type: 'string' } }),
   fn('unblock_end_user',
     'Lift a block previously set by block_end_user — the user can sign in again. Accepts either userId or email.',
     { userId: { type: 'string' }, email: { type: 'string' } }),
@@ -2111,6 +2117,7 @@ export const TOOL_TO_ACTION: Record<string, (args: any) => AIAction> = {
   reset_end_user_password: (a) => ({ action: 'RESET_PASSWORD', params: { userId: a.userId, email: a.email } }),
   block_end_user: (a) => ({ action: 'BLOCK_USER', params: { userId: a.userId, email: a.email } }),
   unblock_end_user: (a) => ({ action: 'UNBLOCK_USER', params: { userId: a.userId, email: a.email } }),
+  delete_end_user: (a) => ({ action: 'DELETE_USER', params: { userId: a.userId, email: a.email } }),
   disable_oauth_provider: (a) => ({ action: 'DISABLE_PROVIDER', params: { provider: a.provider } }),
   remove_permission: (a) => ({ action: 'REMOVE_PERMISSION', params: { tableName: a.tableName } }),
 
@@ -4666,6 +4673,7 @@ export function humanTitle(name: string, args: Record<string, unknown>): string 
     case 'reset_end_user_password': return `Resetting password for ${args.email ?? args.userId ?? 'user'}`
     case 'block_end_user': return `Blocking user ${args.email ?? args.userId ?? ''}`.trim()
     case 'unblock_end_user': return `Unblocking user ${args.email ?? args.userId ?? ''}`.trim()
+    case 'delete_end_user': return `Deleting user ${args.email ?? args.userId ?? ''}`.trim()
     case 'disable_oauth_provider': return `Disabling ${args.provider ?? 'OAuth'} sign-in`
     case 'remove_permission': return `Removing RLS from ${args.tableName ?? ''}`.trim()
     case 'create_api_key': return `Creating API key${args.description ? `: ${args.description}` : ''}`

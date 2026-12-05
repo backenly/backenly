@@ -591,6 +591,12 @@ export const TOOL_CAPABILITIES: Capability[] = [
     tool: 'block_end_user',
   },
   {
+    id: 'delete_end_user',
+    name: 'Delete an end-user (destructive)',
+    what: 'Delete an end-user\'s account and end their sessions (resolved by email or userId). Cannot be undone. Requires approval.',
+    tool: 'delete_end_user',
+  },
+  {
     id: 'unblock_end_user',
     name: 'Unblock an end-user',
     what: 'Lift a block so the end-user can sign in again (resolved by email or userId).',

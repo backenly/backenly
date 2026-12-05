@@ -91,7 +91,7 @@ export interface AIAction {
     | 'SET_ENV_VAR' | 'LIST_ENV_VARS' | 'DELETE_ENV_VAR'
     // Auth
     | 'ENABLE_AUTH' | 'ADD_PROVIDER' | 'DISABLE_PROVIDER'
-    | 'LIST_USERS' | 'BLOCK_USER' | 'UNBLOCK_USER' | 'RESET_PASSWORD'
+    | 'LIST_USERS' | 'BLOCK_USER' | 'UNBLOCK_USER' | 'DELETE_USER' | 'RESET_PASSWORD'
     // IAM (API Keys)
     | 'CREATE_KEY' | 'REVOKE_KEY' | 'ROTATE_KEY' | 'SET_KEY_PERMISSIONS' | 'LIST_KEYS'
     // Monitoring
@@ -2421,6 +2421,13 @@ export async function validateAction(
       preview = `Unblock user ${action.params.email || action.params.userId}`
       break
 
+    case 'DELETE_USER':
+      if (!action.params.userId && !action.params.email) {
+        errors.push('User ID or email is required')
+      }
+      preview = `Delete user ${action.params.email || action.params.userId}`
+      break
+
     case 'RESET_PASSWORD':
       // 🎯 Entity resolution: Accept email or userId
       if (!action.params.userId && !action.params.email) {
@@ -3877,6 +3884,9 @@ async function executeSingleAction(
 
       case 'BLOCK_USER':
         return await executeBlockUser(action.params, projectId)
+
+      case 'DELETE_USER':
+        return await executeDeleteUser(action.params, projectId)
 
       case 'UNBLOCK_USER':
         return await executeUnblockUser(action.params, projectId)
@@ -8686,6 +8696,41 @@ async function endUserIdByEmail(projectId: string, schemaName: string, email: st
   const { resolveEndUserByEmail } = await import('@/lib/services/end-user-auth-table')
   const { user } = await resolveEndUserByEmail<{ id: unknown }>(projectId, schemaName, email, '"id"')
   return user ? String(user.id) : null
+}
+
+/**
+ * AUTH: Delete an end-user's account — the admin users API's own delete
+ * (lib/services/end-user-admin.ts adminDeleteUser), so both remove an account
+ * the same way: the row, its sessions, its unused links and resets, and a 409
+ * while rows of the app's tables still reference the user. A destructive tool
+ * (DESTRUCTIVE_TOOLS): it runs only when a person approves the call.
+ * Production's users, as block_user acts on.
+ */
+async function executeDeleteUser(params: any, projectId: string): Promise<ExecutionResult> {
+  const { userId, email } = params
+  if (!userId && !email) return { success: false, message: 'userId or email is required' }
+  const schemaName = `workspace_${projectId}`
+  const named = String(email || userId)
+  try {
+    // By email: the account the address names, whatever its capitals, as block_user finds it.
+    const id = userId ? String(userId) : await endUserIdByEmail(projectId, schemaName, String(email))
+    if (!id) return { success: false, message: `User "${named}" not found in this project` }
+
+    const { adminDeleteUser } = await import('@/lib/services/end-user-admin')
+    const { mainAuthEnvironment } = await import('@/lib/branches/auth-environment')
+    const result = await adminDeleteUser({ projectId, env: mainAuthEnvironment(projectId) }, id)
+    if (result.status === 200) {
+      return {
+        success: true,
+        message: `Deleted the account of ${named} and ended their sessions.`,
+        data: { deleted: true, userId: id },
+      }
+    }
+    const message: string = result.body?.error?.message ?? 'The user could not be deleted.'
+    return { success: false, message: result.status === 404 ? `User "${named}" not found in this project` : message, error: message }
+  } catch (error: any) {
+    return { success: false, message: `Failed to delete user: ${error.message}`, error: error.message }
+  }
 }
 
 /**
