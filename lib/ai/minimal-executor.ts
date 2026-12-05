@@ -84,6 +84,7 @@ export interface AIAction {
     // Storage
     | 'CREATE_BUCKET' | 'DELETE_BUCKET' | 'UPLOAD_FILE' | 'LIST_FILES' | 'LIST_BUCKETS' | 'DELETE_FILE' | 'GENERATE_SIGNED_URL' | 'SET_BUCKET_PUBLIC' | 'SET_BUCKET_POLICY'
     | 'SET_BUCKET_UPLOADS'
+    | 'SET_BUCKET_FILE_RULES'
     // Connect Frontend
     | 'CONNECT_FRONTEND' | 'DISCONNECT_FRONTEND' | 'LIST_CONNECTED_APPS'
     // Deploy
@@ -1647,6 +1648,7 @@ STORAGE:
 - SET_BUCKET_PUBLIC - Make bucket public/private
 - SET_BUCKET_POLICY - Set a bucket's access policy (public_read | cdn_cacheable | private | owner_only)
 - SET_BUCKET_UPLOADS - Set who may upload into a bucket (signed_in: any signed-in user of the app | server_only: only the app's server)
+- SET_BUCKET_FILE_RULES - Set which files a bucket takes (allowedTypes: MIME types, type/* for a family, [] for any; maxFileSizeMb)
 - LIST_BUCKETS - List all storage buckets
 - UPLOAD_FILE - Upload file to bucket
 - LIST_FILES - List files in bucket
@@ -2293,6 +2295,16 @@ export async function validateAction(
         errors.push('uploads is required (signed_in | server_only)')
       }
       preview = `Set who may upload into bucket "${action.params.bucketName}" to ${action.params.uploads}`
+      break
+
+    case 'SET_BUCKET_FILE_RULES':
+      if (!action.params.bucketName) {
+        errors.push('Bucket name is required')
+      }
+      if (action.params.allowedTypes === undefined && action.params.maxFileSizeMb === undefined) {
+        errors.push('allowedTypes or maxFileSizeMb is required')
+      }
+      preview = `Set which files bucket "${action.params.bucketName}" takes`
       break
 
     case 'DELETE_BUCKET':
@@ -3303,7 +3315,7 @@ const GOVERNED_ACTIONS = new Set<AIAction['action']>([
   // only, so the change lock is never held while a model is answering:
   // CREATE_AI_FUNCTION, FIX_AI_FUNCTION, CREATE_CRON_JOB, GENERATE_FUNCTION,
   // GENERATE_DOMAIN_LOGIC.
-  'CREATE_BUCKET', 'SET_BUCKET_PUBLIC', 'SET_BUCKET_POLICY', 'SET_BUCKET_UPLOADS', 'DELETE_BUCKET', 'FIX_STORAGE',
+  'CREATE_BUCKET', 'SET_BUCKET_PUBLIC', 'SET_BUCKET_POLICY', 'SET_BUCKET_UPLOADS', 'SET_BUCKET_FILE_RULES', 'DELETE_BUCKET', 'FIX_STORAGE',
   'DELETE_AI_FUNCTION', 'TOGGLE_AI_FUNCTION', 'DELETE_CRON_JOB',
   'ROTATE_WEBHOOK_SECRET', 'SET_ENV_VAR', 'DELETE_ENV_VAR',
   'CREATE_KEY', 'REVOKE_KEY', 'ROTATE_KEY', 'SET_KEY_PERMISSIONS', 'SET_RATE_LIMIT', 'REMOVE_RATE_LIMIT',
@@ -3801,6 +3813,9 @@ async function executeSingleAction(
 
       case 'SET_BUCKET_UPLOADS':
         return await executeSetBucketUploads(action.params, projectId)
+
+      case 'SET_BUCKET_FILE_RULES':
+        return await executeSetBucketFileRules(action.params, projectId)
 
       case 'LIST_BUCKETS':
         return await executeListBuckets(projectId)
@@ -7133,10 +7148,15 @@ async function executeCreateBucket(params: any, projectId: string): Promise<Exec
   const uploads = uploadAccess.isUploadRule(requestedUploads) ? requestedUploads : uploadAccess.NEW_BUCKET_UPLOADS
   const listRefusal = await uploadListRefusal(uploads, projectId)
   if (listRefusal) return listRefusal
+  // Which files it takes (lib/storage/file-rules.ts): the defaults unless the
+  // call says. A rule that is not one is refused before anything is made.
+  const fileRules = await import('@/lib/storage/file-rules')
+  const askedRules = fileRules.fileRuleColumns({ allowedTypes: params.allowedTypes, maxFileSizeMb: params.maxFileSizeMb })
+  if ('error' in askedRules) return { success: false, message: `Nothing was created. ${askedRules.error}`, error: 'INVALID_FILE_RULES' }
 
   try {
     const { storageService } = await import('@/lib/services/storage')
-    const bucket = await storageService.createBucket(bucketName, projectId, isPublic, uploads)
+    const bucket = await storageService.createBucket(bucketName, projectId, isPublic, uploads, askedRules.columns)
 
     // ── Phase: Atomic create+verify ───────────────────────────────────────────
     // Always read back from DB to confirm the bucket actually exists.
@@ -7144,7 +7164,7 @@ async function executeCreateBucket(params: any, projectId: string): Promise<Exec
     const { prisma: prismaVerify } = await import('@/lib/db')
     const verified = await prismaVerify.storageBucket.findFirst({
       where: { name: bucketName, projectId },
-      select: { id: true, name: true, isPublic: true, accessPolicy: true, uploadPolicy: true },
+      select: { id: true, name: true, isPublic: true, accessPolicy: true, uploadPolicy: true, allowedMimeTypes: true, allowedExtensions: true, maxFileSizeBytes: true },
     })
 
     if (!verified) {
@@ -7185,6 +7205,9 @@ async function executeCreateBucket(params: any, projectId: string): Promise<Exec
     // Who may upload, also read back: an agent building profile photos learns
     // here that it must ask for signed_in, before the app's first upload fails.
     const verifiedUploads = uploadAccess.uploadRuleOf(verified.uploadPolicy)
+    // Which files it takes, read back: a bucket made without saying takes the
+    // defaults, and an agent learns them here rather than from a refused upload.
+    const verifiedRules = fileRules.rulesOf(verified)
     const message = [
       `Done — created \`${bucketName}\` bucket.`,
       '',
@@ -7192,6 +7215,7 @@ async function executeCreateBucket(params: any, projectId: string): Promise<Exec
       `✓ Storage bucket: \`${bucketName}\``,
       `✓ Visibility: ${visibilityLabel}`,
       `✓ Uploads: ${verifiedUploads}`,
+      `✓ Takes: ${fileRules.rulesWords(verifiedRules)}${askedRules.given ? '' : ' (the defaults; storage { action: "set_file_rules" } changes them)'}`,
       '✓ Verified in database',
       '',
       uploadAccess.whoMayUpload(bucketName, verifiedUploads),
@@ -7212,6 +7236,7 @@ async function executeCreateBucket(params: any, projectId: string): Promise<Exec
         isPublic: verified.isPublic,
         accessPolicy: verified.accessPolicy,
         uploads: verifiedUploads,
+        rules: verifiedRules,
         verified: true,
       },
       artifacts: { buckets: [bucketName] },
@@ -7255,6 +7280,30 @@ async function executeCreateBucket(params: any, projectId: string): Promise<Exec
                 'storage { "action": "set_policy" }.',
               error: 'BUCKET_VISIBILITY_MISMATCH',
               data,
+            }
+          }
+          // Which files it takes, likewise compared only when the call said.
+          if (askedRules.given) {
+            const full = await prismaCheck.storageBucket.findUnique({
+              where: { id: existing.id },
+              select: { allowedMimeTypes: true, allowedExtensions: true, maxFileSizeBytes: true },
+            })
+            const now = full ? fileRules.rulesOf(full) : null
+            const asked = askedRules.columns
+            const same =
+              now !== null &&
+              (asked.allowedMimeTypes === undefined ||
+                (JSON.stringify([...asked.allowedMimeTypes].sort()) === JSON.stringify([...now.allowedTypes].sort()) && now.allowedExtensions.length === 0)) &&
+              (asked.maxFileSizeBytes === undefined || Number(asked.maxFileSizeBytes) === now.maxFileSizeBytes)
+            if (!same) {
+              return {
+                success: false,
+                message:
+                  `Bucket "${bucketName}" already exists and takes ${now ? fileRules.rulesWords(now) : 'other files'}; this call asked for other file rules. ` +
+                  'Nothing changed. To change them, call storage { "action": "set_file_rules" }.',
+                error: 'BUCKET_FILE_RULES_MISMATCH',
+                data: { ...data, ...(now ? { rules: now } : {}) },
+              }
             }
           }
           // Who may upload is compared only when the call said: one that did
@@ -7433,11 +7482,54 @@ async function executeSetBucketUploads(params: any, projectId: string): Promise<
 }
 
 /**
+ * STORAGE: Set which files a bucket takes: its MIME types (`type/*` families,
+ * [] for any) and its largest file (lib/storage/file-rules.ts). A change in
+ * History like the bucket's other settings, restored with them
+ * (lib/changes/resources/storage.ts).
+ */
+async function executeSetBucketFileRules(params: any, projectId: string): Promise<ExecutionResult> {
+  const { bucketName } = params
+  if (!bucketName) return { success: false, message: 'Bucket name is required' }
+
+  const { fileRuleColumns, rulesOf, rulesWords } = await import('@/lib/storage/file-rules')
+  const asked = fileRuleColumns({ allowedTypes: params.allowedTypes, maxFileSizeMb: params.maxFileSizeMb })
+  if ('error' in asked) return { success: false, message: `Nothing changed. ${asked.error}`, error: 'INVALID_FILE_RULES' }
+  if (!asked.given) {
+    return { success: false, message: 'Nothing changed. Send allowedTypes (MIME types, image/* for a family, [] for any), maxFileSizeMb, or both.', error: 'INVALID_FILE_RULES' }
+  }
+
+  try {
+    const { prisma } = await import('@/lib/db')
+    const bucket = await prisma.storageBucket.findFirst({ where: { name: bucketName, projectId } })
+    if (!bucket) return { success: false, message: `Bucket "${bucketName}" not found. Run LIST_BUCKETS to see the buckets in this project.` }
+
+    // Read back, so the answer reports what uploads will meet, not the request.
+    // history: GOVERNED_ACTIONS (SET_BUCKET_FILE_RULES)
+    const updated = await prisma.storageBucket.update({
+      where: { id: bucket.id },
+      data: asked.columns,
+      select: { allowedMimeTypes: true, allowedExtensions: true, maxFileSizeBytes: true },
+    })
+    const rules = rulesOf(updated)
+    return {
+      success: true,
+      message:
+        `Bucket "${bucketName}" now takes ${rulesWords(rules)}, from the next upload. ` +
+        'Executable files are refused whatever the rules say, and so is a file whose extension claims another type.',
+      data: { bucketName, rules },
+    }
+  } catch (error: any) {
+    return { success: false, message: `Failed to set which files the bucket takes: ${error.message}`, error: error.message }
+  }
+}
+
+/**
  * STORAGE: List Buckets
  */
 async function executeListBuckets(projectId: string): Promise<ExecutionResult> {
   try {
     const { storageService } = await import('@/lib/services/storage')
+    const { rulesWords } = await import('@/lib/storage/file-rules')
     const buckets = await storageService.listBuckets(projectId)
 
     if (buckets.length === 0) {
@@ -7453,7 +7545,7 @@ async function executeListBuckets(projectId: string): Promise<ExecutionResult> {
       // the two disagreed on buckets whose policy was changed elsewhere, and
       // this read-back is how an agent confirms a set_public took effect.
       const enforcedPublic = b.accessPolicy === 'public_read' || b.accessPolicy === 'cdn_cacheable'
-      return `• **${b.name}** — ${b.fileCount} file${b.fileCount !== 1 ? 's' : ''} · ${enforcedPublic ? 'public' : 'private'} (${b.accessPolicy}) · uploads: ${b.uploads}`
+      return `• **${b.name}** — ${b.fileCount} file${b.fileCount !== 1 ? 's' : ''} · ${enforcedPublic ? 'public' : 'private'} (${b.accessPolicy}) · uploads: ${b.uploads} · takes ${rulesWords(b.rules)}`
     }).join('\n')
 
     // StorageBucket carries BigInt columns (storageUsed / maxFileSize). Left raw,

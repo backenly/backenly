@@ -33,6 +33,7 @@ import {
   getBucketsWithCaveat,
   getFiles,
   getStorageStats,
+  updateBucketFileRules,
   updateBucketPolicy,
   updateBucketUploads,
   uploadFile,
@@ -53,6 +54,7 @@ import { FirstRun } from '@/components/console/FirstRun'
 import { FOCUS_INSET, RULE } from '@/components/console/tokens'
 import { BucketPolicyDialog } from './BucketPolicyDialog'
 import { BucketUploadsDialog } from './BucketUploadsDialog'
+import { BucketFileRulesDialog } from './BucketFileRulesDialog'
 import { BucketsRail } from './BucketsRail'
 import { FileDrawer } from './FileDrawer'
 import { FilesPane } from './FilesPane'
@@ -335,6 +337,7 @@ export function StorageWorkbench({ projectId: projectIdProp }: { projectId?: str
   // ── Who can read a bucket, and who can upload to it ────────────────────────
   const [policyTarget, setPolicyTarget] = useState<StorageBucket | null>(null)
   const [uploadsTarget, setUploadsTarget] = useState<StorageBucket | null>(null)
+  const [fileRulesTarget, setFileRulesTarget] = useState<StorageBucket | null>(null)
 
   // ── Uploading ──────────────────────────────────────────────────────────────
   const quota = quotaOf(usedBytes ?? 0, limit)
@@ -518,6 +521,7 @@ export function StorageWorkbench({ projectId: projectIdProp }: { projectId?: str
                   onDeleteBucket={() => bucket && setBucketToDelete(bucket)}
                   onEditPolicy={() => bucket && setPolicyTarget(bucket)}
                   onEditUploads={() => bucket && setUploadsTarget(bucket)}
+                  onEditFileRules={() => bucket && setFileRulesTarget(bucket)}
                   onBack={() => setPane('buckets')}
                   actionError={actionError}
                   onDismissError={() => setActionError(null)}
@@ -636,6 +640,19 @@ export function StorageWorkbench({ projectId: projectIdProp }: { projectId?: str
           onSave={async (uploads) => {
             await updateBucketUploads(uploadsTarget.id, uploads)
             setUploadsTarget(null)
+            await refresh()
+          }}
+        />
+      )}
+
+      {fileRulesTarget && (
+        <BucketFileRulesDialog
+          bucketName={fileRulesTarget.name}
+          rules={fileRulesTarget.rules}
+          onClose={() => setFileRulesTarget(null)}
+          onSave={async (change) => {
+            await updateBucketFileRules(fileRulesTarget.id, change)
+            setFileRulesTarget(null)
             await refresh()
           }}
         />

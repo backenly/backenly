@@ -8,6 +8,8 @@ export interface StorageBucket {
   accessPolicy?: string
   /** Who may upload into it: 'signed_in' | 'listed:<table>.<column>' | 'server_only' (lib/storage/upload-access.ts). */
   uploads?: string
+  /** Which files it takes (lib/storage/file-rules.ts): MIME types (empty for any), extensions from before, the largest file. */
+  rules?: { allowedTypes: string[]; allowedExtensions: string[]; maxFileSizeBytes: number; maxFileSizeMb: number }
   fileCount?: number
   totalSize?: number // BigInt converted to number for JSON
 }
@@ -133,6 +135,23 @@ export async function updateBucketUploads(bucketId: string, uploads: string): Pr
   const res = await apiRequest<{ bucket: StorageBucket }>(`/api/storage/buckets/${bucketId}`, {
     method: 'PATCH',
     body: JSON.stringify({ uploads }),
+  })
+  return res.bucket
+}
+
+/**
+ * Change which files a bucket takes: `allowedTypes` (MIME types, `image/*`
+ * for a family, [] for any) and `maxFileSizeMb`. Only what is sent changes;
+ * sending the types also empties the bucket's extension list. It applies from
+ * the next upload.
+ */
+export async function updateBucketFileRules(
+  bucketId: string,
+  change: { allowedTypes?: string[]; maxFileSizeMb?: number },
+): Promise<StorageBucket> {
+  const res = await apiRequest<{ bucket: StorageBucket }>(`/api/storage/buckets/${bucketId}`, {
+    method: 'PATCH',
+    body: JSON.stringify(change),
   })
   return res.bucket
 }
