@@ -175,7 +175,7 @@ describe('the four emailed links', () => {
     const before = mailbox().length
     await sendEndUserPasswordResetEmail(projectId, 'reader@example.test', 'reset-token', ctx)
     const html = mailbox()[before].html
-    expect(html).toContain('https://app.example.test?backenly_reset_token=reset-token')
+    expect(html).toContain('https://app.example.test/?backenly_reset_token=reset-token')
     expect(html).not.toContain('/auth/reset?token=')
   })
 
