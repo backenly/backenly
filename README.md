@@ -570,7 +570,7 @@ Then describe what you want. The SDK is for the app you ship:
 const backend = new BackenlyClient({ projectId, apiKey })
 await backend.auth.signUp({ email, password })
 await backend.posts.create({ title: 'Hello' })
-await backend.posts.list({ filter: { published: true } })
+await backend.posts.list({ where: { published: true } })
 ```
 
 ## Repository layout
