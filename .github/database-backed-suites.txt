@@ -2976,3 +2976,7 @@ tests/integration/rules-section-reads-live-policies.spec.ts
 # on one line after the keys in use; data.keys keeps every key. Real rows,
 # through the MCP route.
 tests/integration/ended-preview-keys-one-line.spec.ts
+# A deleted project stops counting toward its account's quotas the moment it is
+# deleted (users, database, files), a usage read does not measure it again, and
+# a restored one counts again: real projects, readings and active users.
+tests/integration/usage-deleted-projects-not-counted.spec.ts

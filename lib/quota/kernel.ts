@@ -43,7 +43,7 @@ import { prisma } from '@/lib/db/prisma'
 import { endUserPseudonym, quotesKeptHere } from '@/lib/data-plane/residency'
 import { accountOfUser, getAccountEntitlements } from '@/lib/entitlements'
 import { isCheckAccountAddress } from '@/lib/services/check-accounts'
-import { accountOf, accountProjectsWhere } from '@/lib/usage/account'
+import { accountOf, liveAccountProjectsWhere } from '@/lib/usage/account'
 import { recordUsage } from '@/lib/usage/ledger'
 import { recordQuotaWarning } from '@/lib/usage/alerts'
 import { effectiveCap } from '@/lib/usage/overage'
@@ -119,9 +119,9 @@ async function accountEntitlements(projectId: string): Promise<{ accountId: stri
   return { accountId, ent }
 }
 
-/** Distinct end users this month across every project that bills to the account. */
+/** Distinct end users this month across every project that bills to the account, deleted ones left out. */
 async function accountMau(accountId: string, month: string): Promise<number> {
-  return prisma.projectActiveUser.count({ where: { month, project: accountProjectsWhere(accountId) } })
+  return prisma.projectActiveUser.count({ where: { month, project: liveAccountProjectsWhere(accountId) } })
 }
 
 /**
@@ -256,7 +256,7 @@ export async function enforceRealtimeConnection(
       // The billing account's projects, read from the account. This is not an
       // access decision (the connection was already authorized for this
       // project); it is which live streams share the account's quota.
-      const projects = await prisma.project.findMany({ where: accountProjectsWhere(accountId), select: { id: true } })
+      const projects = await prisma.project.findMany({ where: liveAccountProjectsWhere(accountId), select: { id: true } })
       const others = projects.map((p) => p.id).filter((id) => id !== projectId)
       existing += countProjects(others)
     }
@@ -343,7 +343,7 @@ export async function accountDbStorage(projectId: string): Promise<{ usedBytes: 
   return { usedBytes: await accountDbBytes(info.accountId), includedBytes: maxMb * MB }
 }
 
-/** Each of the account's projects' latest measured database size, summed, in bytes. */
+/** Each of the account's projects' latest measured database size, summed, in bytes. A deleted project is left out. */
 async function accountDbBytes(accountId: string): Promise<number> {
   const rows = await prisma.$queryRaw<Array<{ mb: number | null }>>`
     SELECT COALESCE(SUM(latest."dbStorageUsedMb"), 0)::float8 AS mb
@@ -351,7 +351,7 @@ async function accountDbBytes(accountId: string): Promise<number> {
       SELECT DISTINCT ON (u."projectId") u."dbStorageUsedMb"
       FROM "project_usage" u
       JOIN "projects" p ON p."id" = u."projectId"
-      WHERE COALESCE(p."organizationId", p."userId") = ${accountId}
+      WHERE COALESCE(p."organizationId", p."userId") = ${accountId} AND p."deletedAt" IS NULL
       ORDER BY u."projectId", u."month" DESC
     ) latest`
   return Math.round((rows[0]?.mb ?? 0) * MB)
