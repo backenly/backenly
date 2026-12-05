@@ -35,6 +35,10 @@ export async function GET(request: NextRequest) {
   // Production unless a branch is asked for; scoped by projectId as well, so
   // another project's branch id reads nothing.
   const where: any = { projectId: auth.projectId, branchId: params.get('branch')?.trim() || null }
+  // The project's own traffic only, as Monitoring reads it: runtime paths never
+  // start with /api/, and Backenly's own calls written here before (the
+  // dashboard assistant's questions, POST /api/ai/chat) are not the project's.
+  where.NOT = { path: { startsWith: '/api/' } }
   if (status === '4xx') where.statusCode = { gte: 400, lt: 500 }
   else if (status === '5xx') where.statusCode = { gte: 500 }
   else if (status && /^\d{3}$/.test(status)) where.statusCode = parseInt(status, 10)

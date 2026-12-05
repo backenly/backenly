@@ -1,22 +1,28 @@
 /**
  * Per-user limits on the AI routes.
  *
- * Each allowed request is an ApiRequestLog row under the route's path, so every
- * instance counts the same requests. Every other surface counts with
- * lib/security/auth-rate-limit `consume()`.
+ * Counted in the deployment's rate-limit store (lib/security/auth-rate-limit
+ * `consume()`, lib/security/rate-limit-backend.ts: a shared Redis where the
+ * deployment runs more than one instance, this process's memory where it runs
+ * one), as every other limit is.
+ *
+ * Each allowed request used to be written as an ApiRequestLog row under the
+ * route's path, so every instance counted the same requests. That table is the
+ * project's own traffic: Monitoring, Logs and `backenly logs` read it, so every
+ * question to the dashboard assistant showed there as "POST /api/ai/chat ->
+ * 200" wherever a reader did not leave /api/ paths out.
  */
 
-import { prisma } from '@/lib/db/prisma'
+import { consume } from '@/lib/security/auth-rate-limit'
 
 // ---------------------------------------------------------------------------
-// AI Route Rate Limiter (database-backed, multi-instance safe)
+// AI Route Rate Limiter
 //
-// AI endpoints hit OpenAI and are the most expensive calls in the system.
-// We record each allowed request in ApiRequestLog so all Vercel instances
-// share the same counter.  Limits fire before any OpenAI call.
+// AI endpoints call a model and are the most expensive calls in the system.
+// Limits fire before any model call.
 // ---------------------------------------------------------------------------
 
-const AI_WINDOW_MS = 60_000 // 1-minute sliding window
+const AI_WINDOW_MS = 60_000 // 1-minute window
 
 // Limits per user per minute
 const AI_CHAT_LIMIT          = 20  // chat route   — model inference + DB reads
@@ -24,54 +30,29 @@ const AGENT_EXECUTION_LIMIT  = 10  // autonomous agent: schema writes + integrat
 const SCHEMA_WRITE_LIMIT     = 15  // table/column mutations
 const INTEGRATION_SETUP_LIMIT = 5  // integration executor calls (expensive, has side-effects)
 
-async function dbWindowCheck(
-  userId: string,
-  projectId: string,
-  path: string,
-  limit: number,
-): Promise<RateLimitResult> {
-  const now = Date.now()
-  const windowStart = new Date(now - AI_WINDOW_MS)
-  const resetAt = now + AI_WINDOW_MS
-
-  try {
-    const count = await prisma.apiRequestLog.count({
-      where: { userId, path, timestamp: { gte: windowStart } },
-    })
-
-    if (count >= limit) {
-      return {
-        allowed: false,
-        limit,
-        remaining: 0,
-        resetAt,
-        retryAfter: Math.ceil(AI_WINDOW_MS / 1000),
-      }
-    }
-
-    // Record this request so other instances see it in their counts
-    await prisma.apiRequestLog.create({
-      data: { projectId, userId, method: 'POST', path, statusCode: 200, duration: 0 },
-    })
-
-    return { allowed: true, limit, remaining: limit - count - 1, resetAt }
-  } catch (error) {
-    // Fail open on DB error — never block legitimate users due to infra issues
-    console.error('[AI Rate Limit] DB error, failing open:', error)
-    return { allowed: true, limit, remaining: limit, resetAt }
+async function windowCheck(userId: string, route: string, limit: number): Promise<RateLimitResult> {
+  const result = await consume(`ai-route:${route}:${userId}`, limit, AI_WINDOW_MS)
+  if (result.outcome === 'store_unavailable') {
+    // Fail open, as this limiter always has: a store outage must not stop the assistant.
+    console.error('[AI Rate Limit] the rate-limit store is unavailable; failing open')
+    return { allowed: true, limit, remaining: limit, resetAt: Date.now() + AI_WINDOW_MS }
   }
+  if (!result.allowed) {
+    return { allowed: false, limit, remaining: 0, resetAt: result.resetAt, retryAfter: result.retryAfter }
+  }
+  return { allowed: true, limit, remaining: result.remaining, resetAt: result.resetAt }
 }
 
 /**
  * Rate-limit the AI chat endpoint by userId.
- * Async — await it before any OpenAI calls.
- * DB-backed so limits are shared across all server instances.
+ * Async — await it before any model call. `projectId` is the project asked
+ * about; the limit is the person's, across projects.
  */
 export async function enforceAiChatRateLimit(userId: string, projectId: string): Promise<RateLimitResult> {
   if (process.env.NODE_ENV === 'test' || process.env.ENGINE_MODE === 'integration') {
     return { allowed: true, limit: AI_CHAT_LIMIT, remaining: AI_CHAT_LIMIT, resetAt: Date.now() + AI_WINDOW_MS }
   }
-  return dbWindowCheck(userId, projectId, '/api/ai/chat', AI_CHAT_LIMIT)
+  return windowCheck(userId, '/api/ai/chat', AI_CHAT_LIMIT)
 }
 
 /**
@@ -82,7 +63,7 @@ export async function enforceAgentExecutionRateLimit(userId: string, projectId: 
   if (process.env.NODE_ENV === 'test' || process.env.ENGINE_MODE === 'integration') {
     return { allowed: true, limit: AGENT_EXECUTION_LIMIT, remaining: AGENT_EXECUTION_LIMIT, resetAt: Date.now() + AI_WINDOW_MS }
   }
-  return dbWindowCheck(userId, projectId, '/api/ai/agent', AGENT_EXECUTION_LIMIT)
+  return windowCheck(userId, '/api/ai/agent', AGENT_EXECUTION_LIMIT)
 }
 
 /**
@@ -93,7 +74,7 @@ export async function enforceIntegrationRateLimit(userId: string, projectId: str
   if (process.env.NODE_ENV === 'test' || process.env.ENGINE_MODE === 'integration') {
     return { allowed: true, limit: INTEGRATION_SETUP_LIMIT, remaining: INTEGRATION_SETUP_LIMIT, resetAt: Date.now() + AI_WINDOW_MS }
   }
-  return dbWindowCheck(userId, projectId, '/api/ai/integration', INTEGRATION_SETUP_LIMIT)
+  return windowCheck(userId, '/api/ai/integration', INTEGRATION_SETUP_LIMIT)
 }
 
 /**
@@ -103,7 +84,7 @@ export async function enforceSchemaWriteRateLimit(userId: string, projectId: str
   if (process.env.NODE_ENV === 'test' || process.env.ENGINE_MODE === 'integration') {
     return { allowed: true, limit: SCHEMA_WRITE_LIMIT, remaining: SCHEMA_WRITE_LIMIT, resetAt: Date.now() + AI_WINDOW_MS }
   }
-  return dbWindowCheck(userId, projectId, '/api/ai/schema', SCHEMA_WRITE_LIMIT)
+  return windowCheck(userId, '/api/ai/schema', SCHEMA_WRITE_LIMIT)
 }
 
 interface RateLimitResult {

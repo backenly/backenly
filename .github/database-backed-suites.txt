@@ -135,6 +135,10 @@ tests/integration/function-runs-queued.spec.ts
 # Real capture, queue, sandbox executor and run log.
 tests/integration/switched-off-functions-stay-off.spec.ts
 tests/integration/project-route-response-shape.spec.ts
+
+# The dashboard assistant's rate limit counts in the rate-limit store and writes
+# nothing to the project's request log; backenly logs leaves /api/ rows out.
+tests/integration/assistant-questions-not-traffic.spec.ts
 tests/integration/realtime-sse-slot-release.spec.ts
 
 # Connect auto-wiring does what its receipt lists: Stripe adds the payment
