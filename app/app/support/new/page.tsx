@@ -29,6 +29,7 @@ import { CLOUD_CONTROL_PLANE } from '@cloud/control-plane'
 import { useOrgHrefs } from '@cloud/org-routing'
 import { AlertTriangle } from 'lucide-react'
 import { OrgShell } from '@/components/shell/OrgShell'
+import { useScopedOrgId } from '@/components/shell/ConsoleChrome'
 import { Breadcrumbs, INPUT_BASE, KitButton, KitButtonLink, KitInput, KitSelect, PageHeader } from '@/components/inspector/kit'
 import { EDGE, PAGE_GUTTER, PAGE_WIDTH, PLATE, RULE, R_PANEL } from '@/components/console/tokens'
 import { getProjects, type Project } from '@/lib/api/projects'
@@ -85,14 +86,28 @@ function NewCaseForm() {
   const subjectRef = useRef<HTMLInputElement>(null)
   const messageRef = useRef<HTMLTextAreaElement>(null)
 
+  // The severities and the reply target are the plan of the account the case is
+  // about: the chosen project's organization, or the organization the console is
+  // scoped to. Read again whenever the project changes.
+  const scopedOrgId = useScopedOrgId()
   useEffect(() => {
-    listSupportTickets('open')
-      .then((r) => setLevel(r.level))
+    if (!projectId && scopedOrgId === undefined) return
+    let cancelled = false
+    listSupportTickets('open', projectId ? { projectId } : { orgId: scopedOrgId })
+      .then((r) => {
+        if (!cancelled) setLevel(r.level)
+      })
       .catch((e) => {
         if (e instanceof SupportApiError && e.status === 401) {
           router.push('/auth/login?redirect=/app/support/new')
         }
       })
+    return () => {
+      cancelled = true
+    }
+  }, [router, projectId, scopedOrgId])
+
+  useEffect(() => {
     getProjects()
       .then((list) => {
         setProjects(list)
@@ -100,7 +115,7 @@ function NewCaseForm() {
         setProjectId((p) => (p && !list.some((x) => x.id === p) ? '' : p))
       })
       .catch(() => setProjects([]))
-  }, [router])
+  }, [])
 
   const allowed = useMemo(() => new Set(level?.allowedSeverities ?? ['low', 'normal']), [level])
   const productionLocked = level !== null && level.allowedSeverities.length < SUPPORT_SEVERITIES.length
@@ -130,6 +145,7 @@ function NewCaseForm() {
         category,
         severity,
         projectId: projectId || null,
+        orgId: projectId ? null : (scopedOrgId ?? null),
       })
       router.push(`/app/support/${ticket.id}`)
     } catch (e) {
