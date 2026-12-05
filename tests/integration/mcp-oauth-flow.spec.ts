@@ -185,6 +185,8 @@ describe('MCP OAuth end to end', () => {
     const auth = await authenticateMcp(bearerReq(access_token))
     expect(auth.success).toBe(true)
     expect(auth.readOnly).toBe(true)
+    // Said so a refused write tells it to connect again, not to have a key issued.
+    expect(auth.via).toBe('oauth')
   })
 
   it('lets scope narrow a read-write connection, never widen it', async () => {
