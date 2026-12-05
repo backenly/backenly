@@ -154,6 +154,7 @@ async function authInfoFor(auth: McpAuthResult): Promise<AuthInfo> {
     projectId: auth.projectId!,
     userId: auth.userId!,
     readOnly: auth.readOnly === true,
+    ...(auth.via ? { via: auth.via } : {}),
     projectLabel: await projectLabel(auth.projectId!),
   }
   return {

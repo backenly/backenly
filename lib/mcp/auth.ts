@@ -38,6 +38,12 @@ export interface McpAuthResult {
   scope?: string
   /** Key was issued read-only: every mutating surface must refuse it. */
   readOnly?: boolean
+  /**
+   * How the caller connected: an OAuth connection a person approved on the
+   * consent screen, or an MCP key issued under Connect → Agents. Says how to
+   * get write access when a read-only one is refused.
+   */
+  via?: 'oauth' | 'key'
   error?: string
   code?: string
   status?: number
@@ -114,7 +120,8 @@ export async function authenticateMcp(request: NextRequest): Promise<McpAuthResu
   // and has no x-api-key at all.
   const authHeader = request.headers.get('authorization')
   if (authHeader?.startsWith('Bearer ')) {
-    return authenticateBearer(authHeader.slice(7).trim())
+    const result = await authenticateBearer(authHeader.slice(7).trim())
+    return result.success ? { ...result, via: 'oauth' } : result
   }
 
   const rawKey = request.headers.get('x-api-key')
@@ -199,6 +206,7 @@ export async function authenticateMcp(request: NextRequest): Promise<McpAuthResu
     keyId: record.id,
     scope: record.scope,
     readOnly: record.mcpReadOnly,
+    via: 'key',
   }
 }
 
