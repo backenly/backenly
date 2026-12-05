@@ -57,10 +57,10 @@ import {
 import { authRefusalStatus, getProjectIdFromAuth, refuseIfKeyLacksMethodPermission } from './dynamic'
 import { ENVIRONMENT_HEADER, environmentHeaderValue } from '@/lib/branches/key-scope'
 import { dataAnswerType } from '@/lib/security/data-answers'
+import { invalidTokenChallenge, isUserTokenRefusal } from '@/lib/security/user-token-rejection'
 import { enforceKeyRateLimit, enforceRateLimitByKeyId } from '../lib/auth'
 import { clientIpFromNodeRequest } from '@/lib/security/client-ip'
 import { asyncRoute } from '../lib/async-route'
-import { invalidTokenChallenge, isUserTokenRefusal } from '@/lib/security/user-token-rejection'
 import { touchProjectActivity } from '@/lib/projects/activity'
 import {
   isGrowingWrite,
