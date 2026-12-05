@@ -58,8 +58,12 @@ export interface AxisDescription {
   estimatedCents: number
   /** Estimated cost at the projected month-end quantity, in cents. */
   projectedCents: number
-  /** Database and egress only: the grace period after the cap is reached. */
-  grace: { overSince: string; graceEndsAt: string; restricted: boolean } | null
+  /**
+   * Database and egress only: the grace period after the cap is reached. For
+   * database storage, `sizeBasis` says whether deleting rows can bring usage
+   * back under (lib/usage/db-storage.ts).
+   */
+  grace: { overSince: string; graceEndsAt: string; restricted: boolean; sizeBasis?: 'reusable_excluded' | 'on_disk' } | null
   /**
    * Database storage only: when the oldest project reading in `used` was taken
    * (it is measured, not counted). Null for the counters, which are live, and
@@ -116,6 +120,10 @@ export async function describeAccountUsage(
       const r = await accountRestriction(billingAccountId, axis as RestrictedAxis, now)
       if (r.overSince && r.graceEndsAt) {
         grace = { overSince: r.overSince.toISOString(), graceEndsAt: r.graceEndsAt.toISOString(), restricted: r.restricted }
+        if (axis === 'db_bytes') {
+          const { accountDbSizeBasis } = await import('@/lib/usage/storage-on-read')
+          grace.sizeBasis = await accountDbSizeBasis(billingAccountId).catch(() => 'on_disk' as const)
+        }
       }
     }
     axes.push({

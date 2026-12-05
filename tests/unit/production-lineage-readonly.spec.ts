@@ -134,9 +134,10 @@ describe('platform extensions', () => {
   const extra = (row: Record<string, unknown>) =>
     diffSnapshots(EMPTY_SNAPSHOT, { ...EMPTY_SNAPSHOT, extensions: [row] }).filter(d => d.status === 'extra_in_right')
 
-  it('is a valid manifest that declares all three as required', () => {
+  it('is a valid manifest that declares all four as required', () => {
     expect(() => validateManifest(manifest)).not.toThrow()
     expect(requiredExtensions([manifest])).toEqual([
+      expect.objectContaining({ name: 'pg_freespacemap', required: true }),
       expect.objectContaining({ name: 'pg_stat_statements', required: true, serverPrerequisite: expect.stringContaining('shared_preload_libraries') }),
       expect.objectContaining({ name: 'pgstattuple', required: true }),
       expect.objectContaining({ name: 'vector', required: true }),
