@@ -24,7 +24,8 @@
  */
 
 import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3'
-import { UploadRejectedError, assertFileAllowed, assertFileSize, uploadExtension } from '@/lib/storage/upload-policy'
+import { UploadRejectedError, assertFileSize, uploadExtension } from '@/lib/storage/upload-policy'
+import { assertBucketAccepts, rulesOf, type FileRuleColumns } from '@/lib/storage/file-rules'
 import { cacheControlFor, clampIsPublic, policyAllowsPublic } from '@/lib/storage/access-policy'
 import { uploaderOf, type UploaderRecord } from '@/lib/storage/uploader'
 import { NEW_BUCKET_UPLOADS, uploadRuleOf, type UploadRule } from '@/lib/storage/upload-access'
@@ -151,11 +152,11 @@ export class S3StorageService implements StorageService {
   }
 
   /** One change in the project's history, whoever asks (lib/changes/resources/storage.ts). */
-  async createBucket(name: string, projectId: string, isPublic: boolean = false, uploads: UploadRule = NEW_BUCKET_UPLOADS) {
-    return governed(projectId, `Create bucket ${name}`, () => this.createBucketNow(name, projectId, isPublic, uploads))
+  async createBucket(name: string, projectId: string, isPublic: boolean = false, uploads: UploadRule = NEW_BUCKET_UPLOADS, rules: FileRuleColumns = {}) {
+    return governed(projectId, `Create bucket ${name}`, () => this.createBucketNow(name, projectId, isPublic, uploads, rules))
   }
 
-  private async createBucketNow(name: string, projectId: string, isPublic: boolean, uploads: UploadRule) {
+  private async createBucketNow(name: string, projectId: string, isPublic: boolean, uploads: UploadRule, rules: FileRuleColumns) {
     if (!projectId) {
       throw new Error('Project ID is required for tenant isolation')
     }
@@ -180,6 +181,9 @@ export class S3StorageService implements StorageService {
         accessPolicy: isPublic ? 'public_read' : 'private',
         // Who may upload into it, stated rather than left to the column's default.
         uploadPolicy: uploads,
+        // Which files it takes, when asked (lib/storage/file-rules.ts); the
+        // column defaults otherwise.
+        ...rules,
       },
     })
 
@@ -219,6 +223,8 @@ export class S3StorageService implements StorageService {
       accessPolicy: bucket.accessPolicy,
       // Who may upload into it (lib/storage/upload-access.ts).
       uploads: uploadRuleOf(bucket.uploadPolicy),
+      // Which files it takes (lib/storage/file-rules.ts).
+      rules: rulesOf(bucket),
       fileCount: bucket.files.length,
       totalSize: bucket.files.reduce((sum, file) => sum + file.size, BigInt(0)), // Keep as BigInt
     }))
@@ -322,8 +328,9 @@ export class S3StorageService implements StorageService {
       throw new UploadRejectedError('BUCKET_NOT_IN_PROJECT', 'Bucket does not belong to this project')
     }
 
-    // Type, extension and spoofing checks (lib/storage/upload-policy.ts, shared with the local driver)
-    assertFileAllowed(bucket, file)
+    // Type, extension and spoofing checks (lib/storage/upload-policy.ts, shared
+    // with the local driver), a bucket's `type/*` families included (lib/storage/file-rules.ts)
+    assertBucketAccepts(bucket, file)
     // Used below for versioned names and the stored object's Content-Type.
     const fileExt = uploadExtension(file.name)
     const detectedMimeType = file.mimeType || 'application/octet-stream'

@@ -38,7 +38,10 @@
  * beyond the action that takes it (2026-12-02). Then sign-in by emailed code:
  * emailCodesEnabled and emailCodeMinutes the same way, the email_code template
  * kind and its {{code}} in the template brief: 194 bytes on a read-write key
- * (2026-12-02).
+ * (2026-12-02). Then which files a bucket takes: storage's set_file_rules
+ * action and the allowedTypes and maxFileSizeMb arguments it shares with
+ * create_bucket (production audit S2), 311 bytes on a read-write key's list
+ * and 311 handed to the model, nothing on a read-only one (2026-12-05).
  */
 import { mcpTools } from '@/lib/mcp/protocol/remote-server'
 
@@ -52,16 +55,16 @@ const wire = (readOnly: boolean) => bytes({ tools: tools(readOnly) })
 const model = (readOnly: boolean) =>
   bytes({ tools: tools(readOnly).map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) })
 
-it('fits a read-write key’s tools/list in 31.21 KB', () => {
-  expect(wire(false)).toBeLessThanOrEqual(31_210)
+it('fits a read-write key’s tools/list in 31.52 KB', () => {
+  expect(wire(false)).toBeLessThanOrEqual(31_521)
 })
 
 it('fits a read-only key’s tools/list in 12.62 KB', () => {
   expect(wire(true)).toBeLessThanOrEqual(12_619)
 })
 
-it('hands the model at most 27.61 KB of tool definitions on a read-write key, and 10.22 KB on a read-only one', () => {
-  expect(model(false)).toBeLessThanOrEqual(27_610)
+it('hands the model at most 27.92 KB of tool definitions on a read-write key, and 10.22 KB on a read-only one', () => {
+  expect(model(false)).toBeLessThanOrEqual(27_921)
   expect(model(true)).toBeLessThanOrEqual(10_219)
 })
 

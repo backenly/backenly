@@ -9,6 +9,7 @@
 import { storageService } from './storage'
 import { FALLBACK_POLICY, normalisePolicy } from '@/lib/storage/access-policy'
 import { uploadRuleOf, type UploadRule } from '@/lib/storage/upload-access'
+import { rulesOf, type FileRulesView } from '@/lib/storage/file-rules'
 import { prisma } from '@/lib/db'
 
 export interface ProvisioningResult {
@@ -377,6 +378,8 @@ export async function listBucketsWithStatus(projectId: string): Promise<Array<{
   accessPolicy: string
   /** Who may upload into it (lib/storage/upload-access.ts). */
   uploads: UploadRule
+  /** Which files it takes (lib/storage/file-rules.ts). */
+  rules: FileRulesView
   status: 'ready' | 'pending' | 'error'
   canUpload: boolean
   fileCount: number
@@ -392,9 +395,9 @@ export async function listBucketsWithStatus(projectId: string): Promise<Array<{
     (
       await prisma.storageBucket.findMany({
         where: { projectId },
-        select: { id: true, accessPolicy: true, uploadPolicy: true },
+        select: { id: true, accessPolicy: true, uploadPolicy: true, allowedMimeTypes: true, allowedExtensions: true, maxFileSizeBytes: true },
       })
-    ).map(b => [b.id, { access: normalisePolicy(b.accessPolicy), uploads: uploadRuleOf(b.uploadPolicy) }]),
+    ).map(b => [b.id, { access: normalisePolicy(b.accessPolicy), uploads: uploadRuleOf(b.uploadPolicy), files: rulesOf(b) }]),
   )
 
   return buckets.map((bucket) => ({
@@ -404,6 +407,7 @@ export async function listBucketsWithStatus(projectId: string): Promise<Array<{
     accessPolicy: rules.get(bucket.id)?.access ?? FALLBACK_POLICY,
     // Read the same way: a bucket the read above missed shows the stricter rule.
     uploads: rules.get(bucket.id)?.uploads ?? uploadRuleOf(undefined),
+    rules: rules.get(bucket.id)?.files ?? bucket.rules,
     status: 'ready' as const,
     canUpload: true,
     fileCount: bucket.fileCount,
