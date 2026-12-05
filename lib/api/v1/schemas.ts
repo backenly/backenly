@@ -45,6 +45,9 @@ export const querySchema = z.object({
   // cursor-based pagination for large tables — use the value of the last row's `id` or sort column
   cursor: z.string().optional(),
   cursorColumn: z.string().optional(),
+  // Related rows to attach, following the table's foreign keys:
+  // { comments: true, author: { include: { … } } } (lib/services/relational-include.ts).
+  include: z.record(z.any()).optional(),
 })
 
 /**

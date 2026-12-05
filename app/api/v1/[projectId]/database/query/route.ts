@@ -3,7 +3,7 @@ export const dynamic = 'force-dynamic'
 import { NextRequest } from 'next/server'
 import { v1ApiMiddleware, requirePermission, requireCapability } from '@/lib/api/v1/middleware'
 import { createErrorResponse, createSuccessResponse, handleValidationError, ErrorCodes, regionErrorResponse, dataRefusalResponse } from '@/lib/api/v1/errors'
-import { legacyDataRefusal, unforcedTableRefusal } from '@/lib/api/v1/customer-managed-data'
+import { LegacyDataRefusedError, legacyDataRefusal, unforcedTableRefusal } from '@/lib/api/v1/customer-managed-data'
 import { querySchema, PAGINATION_DEFAULT_LIMIT, PAGINATION_MAX_LIMIT, unknownQueryFields, unknownQueryFieldsMessage } from '@/lib/api/v1/schemas'
 import { typedParams } from '@/lib/api/v1/typed-params'
 import { whereConditions } from '@/lib/api/v1/where'
@@ -13,6 +13,7 @@ import { workspaceRawClient } from '@/lib/data-plane/regional'
 import type { QueryContext } from '@/lib/db/query-errors'
 import { columnTypes } from '@/lib/mcp/runtime-db'
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
+import { applyIncludes, UnknownRelationError } from '@/lib/services/relational-include'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
 
 /**
@@ -214,7 +215,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       return handleValidationError((validation as { success: false; error: string; status: number }).error as any)
     }
 
-    const { table, select, where, orderBy, limit = 100, page } = validation.data
+    const { table, select, where, orderBy, limit = 100, page, include } = validation.data
     const offset = page !== undefined ? page * (limit ?? 100) : (validation.data.offset ?? 0)
     const tableName = table.toLowerCase()
 
@@ -281,6 +282,21 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       executeWithUserContext<any>(context.projectId, context.endUserId ?? '', context.apiKey.serviceRole, dataSql, bound.values, context.endUserRole ?? 'user', context.endUserClaims ?? null),
     ])
 
+    // Related rows, read as the caller like the page itself. The SDK sends this
+    // for list({ include }) and get(id, { include }); it was dropped here, so
+    // rows came back without their relations and a misspelt relation was not
+    // refused (production audit 2026-12-05). The runtime's copy applies it the
+    // same way (server/routes/database.ts).
+    if (include) {
+      await applyIncludes({
+        projectId: context.projectId,
+        tableName,
+        rows,
+        include,
+        rls: { userId: context.endUserId ?? '', isServiceRole: context.apiKey.serviceRole, role: context.endUserRole ?? 'user' },
+      })
+    }
+
     const total = countResult[0]?.count ?? 0
 
     return createSuccessResponse(
@@ -288,6 +304,16 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       { limit, page: Math.floor(offset / limit), total, hasMore: offset + rows.length < total }
     )
   } catch (error: any) {
+    // An include naming a relation the table does not have: 400 with the ones it has.
+    if (error instanceof UnknownRelationError) {
+      return createErrorResponse(ErrorCodes.VALIDATION_ERROR, error.message, 400, {
+        relation: error.relation, table: error.table, available: error.available,
+      })
+    }
+    // A related table that does not force row-level security (relational-include.ts).
+    if (error instanceof LegacyDataRefusedError) {
+      return createErrorResponse(error.code, error.message, error.status)
+    }
     const refused = dataRefusalResponse(error, refusal)
     if (refused) return refused
     console.error('Database query error:', error)
