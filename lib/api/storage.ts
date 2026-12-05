@@ -250,6 +250,28 @@ export async function deleteFiles(fileIds: string[]): Promise<void> {
   })
 }
 
+/**
+ * Storage against the plan's limit, as uploads are checked: the plan's
+ * storage is pooled across every project of the account, so `used` is all of
+ * them and `projectUsed` this one.
+ */
+export interface StorageQuota {
+  used: number
+  limit: number
+  projectUsed: number
+}
+
+export async function getStorageQuota(): Promise<StorageQuota> {
+  const res = await apiRequest<{ used?: string; limit?: string; projectUsed?: string }>('/api/storage/quota')
+  const used = Number(res?.used)
+  const limit = Number(res?.limit)
+  const projectUsed = Number(res?.projectUsed ?? 0)
+  if (!Number.isFinite(used) || !Number.isFinite(limit) || !Number.isFinite(projectUsed)) {
+    throw new Error('The storage quota could not be read.')
+  }
+  return { used, limit, projectUsed }
+}
+
 // Get storage stats
 export async function getStorageStats(projectId?: string): Promise<StorageStats> {
   const data: StatsResponse = await apiRequest<StatsResponse>('/api/storage/stats')
