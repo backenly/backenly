@@ -13378,6 +13378,21 @@ async function executeStoreIntegrationKey(params: any, projectId: string): Promi
   // is a known gap; a fabricated one is a lie in the vault.
   const webhookSecretPending = integrationId === 'stripe' && !webhookSecret
 
+  // A signing secret that cannot be this provider's is refused before anything
+  // is stored. The key used to be stored first and the secret refused after,
+  // so the answer said "not connected" while the key was connected.
+  if (webhookSecret) {
+    const { validateIntegrationKeyFormat } = await import('@/lib/services/integrationKeyStore')
+    const secretFormat = validateIntegrationKeyFormat(`${integrationId}_webhook_secret`, String(webhookSecret))
+    if ('error' in secretFormat) {
+      return {
+        success: false,
+        message: `**${integrationId} was not connected.** ${secretFormat.error}`,
+        error: 'INTEGRATION_KEY_FORMAT',
+      }
+    }
+  }
+
   try {
     const { storeIntegrationKey } = await import('@/lib/services/integrationKeyStore')
     const status = await storeIntegrationKey(projectId, integrationId, String(apiKey).trim())
@@ -13650,9 +13665,11 @@ async function executeStoreIntegrationKey(params: any, projectId: string): Promi
       })
     } catch { /* non-fatal — dashboard sync is best-effort */ }
 
-    const webhookUrl = webhookSecret
-      ? `\n\nWebhook URL: \`/api/v1/${projectId}/webhooks/${integrationId}\`\n\nConfigure this URL in your ${integrationId} dashboard to receive events.`
-      : ''
+    // Where this provider's webhooks are received and how they are checked,
+    // only for providers whose signatures the receiver checks the way they sign.
+    const { inboundWebhookUrl, receiverInstructions } = await import('@/lib/integrations/inbound-receiver')
+    const webhookUrl = await receiverInstructions(projectId, integrationId, { secretGiven: Boolean(webhookSecret) })
+    const stripeReceiver = webhookSecretPending ? await inboundWebhookUrl(projectId, 'stripe') : ''
 
     // Name the capability that is off, and say who has to do what. Stripe does
     // not let anyone register a webhook endpoint on a merchant's behalf, so this
@@ -13661,11 +13678,11 @@ async function executeStoreIntegrationKey(params: any, projectId: string): Promi
       ? [
           '',
           '⚠ **Webhook signature verification is NOT active.**',
-          `Backenly has no signing secret for Stripe, so \`/api/v1/${projectId}/webhooks/stripe\` will reject`,
+          `Backenly has no signing secret for Stripe, so \`${stripeReceiver}\` will reject`,
           'incoming events rather than trust an unverified payload.',
           '',
           'To finish: Stripe Dashboard → Developers → Webhooks → add endpoint',
-          `\`${process.env.NEXT_PUBLIC_APP_URL ?? 'https://backenly.com'}/api/v1/${projectId}/webhooks/stripe\``,
+          `\`${stripeReceiver}\``,
           'then send the signing secret (`whsec_…`) and Backenly will store it.',
           '',
           'Backenly cannot register the endpoint for you — Stripe has no API that allows it.',

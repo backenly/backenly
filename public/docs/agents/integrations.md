@@ -12,14 +12,14 @@ Call as `integrations { action: "<action>", … }`.
 | Action | What it does | Needs | Read-only key | Approval |
 | --- | --- | --- | --- | --- |
 | `list` | connected providers, masked keys and verification state | nothing | yes | no |
-| `capabilities` | the exact ctx.integrations methods each provider gives a function, and for Stripe its receiver URL and signing-secret state | nothing | yes | no |
+| `capabilities` | the exact ctx.integrations methods each provider gives a function, and the webhook receiver of Stripe, Resend and Twilio | nothing | yes | no |
 | `verify` | ask the provider again whether the stored key works | `integrationId` | no | no |
-| `connect` | store a provider key (Stripe also takes webhookSecret, OneSignal also takes appId, Resend/SendGrid also takes fromEmail) and wire the first functions, which Backenly's model writes | `integrationId` | no | no |
+| `connect` | store a provider key (Stripe and Resend also take webhookSecret, OneSignal also takes appId, Resend/SendGrid also takes fromEmail) and wire the first functions, which Backenly's model writes | `integrationId` | no | no |
 | `disconnect` | remove a provider key | `integrationId` | no | waits for a human |
 | `send_push` | a push notification through the connected OneSignal app | `message` | no | no |
 <!-- end generated -->
 
-`capabilities` is the authority for what a function can call: the exact `ctx.integrations.<id>` methods for each provider, and for Stripe the receiver URL and whether the signing secret is stored. It never returns a key.
+`capabilities` is the authority for what a function can call: the exact `ctx.integrations.<id>` methods for each provider, and for Stripe, Resend and Twilio the webhook receiver URL and how it checks requests (with whether the signing secret is stored, for Stripe and Resend). It never returns a key.
 
 ## Connecting a key
 
@@ -34,6 +34,8 @@ integrations { action: "connect", integrationId: "twilio", accountSid: "AC…", 
 OneSignal needs both values (Settings → Keys & IDs on onesignal.com); `send_push` refuses until both are stored and names what is missing. Twilio needs three values from the Twilio Console: the Account SID, the auth token, and the number SMS is sent from, as `accountSid`, `authToken` and `fromNumber` (or one `apiKey` of the form `AC…:auth-token:+15550001111`). A value without all three is refused, because a function cannot send SMS without them. Unknown integration ids are refused with the list of providers the runtime serves — a stored key under an id nothing looks up is a credential that exists and does nothing. Email is sent through Resend or SendGrid, so its key is connected as `resend` or `sendgrid`; `integrationId: "email"` stores a Resend (`re_…`) or SendGrid (`SG.…`) key as that provider and refuses any other.
 
 From the shell: `npx -y @backenly/cli@latest call integrations action=connect integrationId=stripe apiKey=sk_test_…`.
+
+Inbound webhooks reach `on_webhook` functions through the receiver `capabilities` names, and each provider's are checked the way it signs them. Stripe and Resend: with the endpoint's signing secret, passed as `webhookSecret` (`whsec_…`); until it is stored their events are refused. Twilio: with the auth token in its credential, so it takes no `webhookSecret`; set the receiver as the number's webhook (HTTP POST). Twilio's signature carries no time, so a function should treat `MessageSid` (`CallSid` for calls) as the request's identity and skip one it has already handled.
 
 The key is checked with the provider before it is stored: Stripe, Resend, OpenAI, Anthropic and Twilio are asked directly, and a key the provider rejects is refused rather than filed. PostHog project keys and webhook signing secrets cannot be checked by an API call and are stored as unverifiable, never reported as verified. `verify` asks the provider again about a stored key and records the answer. Backenly never invents a credential.
 

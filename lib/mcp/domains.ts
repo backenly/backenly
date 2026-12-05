@@ -167,15 +167,15 @@ export const DOMAIN_TOOLS: DomainTool[] = [
     openWorld: true,
     actions: {
       list: { tool: 'list_integration_keys', gloss: 'connected providers, masked keys and verification state' },
-      capabilities: { tool: 'list_integration_capabilities', gloss: 'the exact ctx.integrations methods each provider gives a function, and for Stripe its receiver URL and signing-secret state', brief: 'the methods each provider gives' },
+      capabilities: { tool: 'list_integration_capabilities', gloss: 'the exact ctx.integrations methods each provider gives a function, and the webhook receiver of Stripe, Resend and Twilio', brief: 'the methods each provider gives' },
       verify: { tool: 'verify_integration_key', gloss: 'ask the provider again whether the stored key works' },
-      connect: { tool: 'store_integration_key', gloss: 'store a provider key (Stripe also takes webhookSecret, OneSignal also takes appId, Resend/SendGrid also takes fromEmail) and wire the first functions, which Backenly\'s model writes', brief: 'also wires the first functions, written by Backenly\'s model' },
+      connect: { tool: 'store_integration_key', gloss: 'store a provider key (Stripe and Resend also take webhookSecret, OneSignal also takes appId, Resend/SendGrid also takes fromEmail) and wire the first functions, which Backenly\'s model writes', brief: 'also wires the first functions, written by Backenly\'s model' },
       disconnect: { tool: 'remove_integration_key', gloss: 'remove a provider key' },
       send_push: { tool: 'send_push', gloss: 'a push notification through the connected OneSignal app', brief: 'through OneSignal' },
     },
     argText: {
       integrationId: '', apiKey: '', label: '',
-      webhookSecret: 'Stripe: the whsec_… secret; events are rejected until it is stored.',
+      webhookSecret: 'Stripe or Resend: the whsec_… secret; events are refused until it is stored.',
       appId: 'OneSignal: the App ID.',
       fromEmail: 'Resend or SendGrid: a verified sender.',
     },
