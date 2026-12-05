@@ -67,6 +67,19 @@ export async function describeApproval(
         reversible: kept, // its rows move into the change's vault
         confirmPhrase: `Confirm — drop the ${tableName ?? ''} table`.trim(),
       }
+    case 'drop_sql_function': {
+      // One of the project's own SQL functions (lib/sql-functions/execute.ts),
+      // named with its argument types as the drop finds it. The change records
+      // its definition, so restoring it puts the function back.
+      const fn = str('signature') ?? `${str('name') ?? 'unknown'}(${Array.isArray(args.argTypes) ? args.argTypes.join(', ') : ''})`
+      return {
+        tool,
+        target: `the database function \`${fn}\``,
+        rowCount: null,
+        reversible: kept,
+        confirmPhrase: `Confirm — drop the function ${str('name') ?? ''}`.trim(),
+      }
+    }
     case 'truncate_table':
       return {
         tool,
