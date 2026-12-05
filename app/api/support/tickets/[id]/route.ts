@@ -35,7 +35,7 @@ export async function GET(request: NextRequest, props: { params: Promise<{ id: s
     resumeSupportFirstResponse(ticket)
     // The level only labels the page (the team's reply target); a case still
     // reads when entitlements cannot be had.
-    const level = await getSupportLevel(auth.userId).catch(() => null)
+    const level = await getSupportLevel(auth.userId, ticket).catch(() => null)
     return NextResponse.json({ ticket, level })
   } catch (err) {
     return supportErrorResponse(err)
