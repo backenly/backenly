@@ -254,7 +254,22 @@ export async function completeJob(id: string, result?: Record<string, any>) {
     jobId: id,
     type: job.type,
     attempts: job.attempts,
+    // What a link of a chained job reported (a backfill batch): whether it was
+    // the last, and the chain's totals. Picked field by field: a batch's
+    // cursor is a customer's key and has no place in a notice.
+    ...(typeof result?.done === 'boolean' ? { result: chainResult(result) } : {}),
   })
+}
+
+function chainResult(result: Record<string, any>): Record<string, unknown> {
+  const count = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
+  return {
+    done: result.done === true,
+    batches: count(result.batches),
+    scanned: count(result.scanned),
+    updated: count(result.updated),
+    ...(typeof result.refusal === 'string' ? { stopped: true } : {}),
+  }
 }
 
 /**
