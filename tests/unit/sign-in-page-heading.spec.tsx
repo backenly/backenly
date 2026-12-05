@@ -29,8 +29,19 @@ jest.mock('next/navigation', () => ({
 const LoginPage = require('@/app/auth/login/page').default
 const ForgotPasswordPage = require('@/app/auth/forgot-password/page').default
 
+/** Text with every tag removed, applied until nothing changes. */
+function textOf(html: string): string {
+  let text = html
+  let before: string
+  do {
+    before = text
+    text = text.replace(/<[^>]*>/g, '')
+  } while (text !== before)
+  return text.trim()
+}
+
 function headings(html: string): string[] {
-  return [...html.matchAll(/<h1[^>]*>([\s\S]*?)<\/h1>/g)].map((m) => m[1].replace(/<[^>]+>/g, '').trim())
+  return [...html.matchAll(/<h1[^>]*>([\s\S]*?)<\/h1>/g)].map((m) => textOf(m[1]))
 }
 
 describe('the first HTML of the sign-in pages', () => {
