@@ -2952,3 +2952,8 @@ tests/integration/storage-upload-answer-names.spec.ts
 # full quota 413 PLAN_LIMIT_EXCEEDED; the console's route checks what it is
 # sent. Real provisioned project, real executor; needs a real Postgres.
 tests/integration/storage-bucket-file-rules.spec.ts
+# The card of every call that waits for a person names what runs: the file and
+# its bucket, the env var's key, the provider, the end-user (looked up by id),
+# the table whose rules go, the frontend's origin, and why a function's delete
+# waits. Real rows for every lookup.
+tests/integration/approval-cards-name-what-runs.spec.ts

@@ -21,6 +21,7 @@ const VERBS: Record<string, string> = {
   delete_ai_function: 'Delete',
   delete_cron_job: 'Delete',
   remove_integration_key: 'Disconnect',
+  disconnect_frontend: 'Disconnect',
   delete_webhook: 'Delete',
   discard_branch: 'Discard',
   block_end_user: 'Block',
