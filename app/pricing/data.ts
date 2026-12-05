@@ -260,7 +260,7 @@ export const PRICING_FAQ = [
   },
   {
     q: 'Does driving the backend from my coding agent cost credits?',
-    a: 'Almost never. It depends on which tool your agent calls. The typed MCP tools (create_table, add_column, set_rls, generate_types, run_query and the rest) compile straight to SQL with no model call, so they are free on every plan: your agent supplies the reasoning and you pay your own provider. The exception is the natural-language tools, backend_chat and generate_function, where Backenly runs its own model for you. Those use credits, and you are billed only the tokens the call used. An agent that sticks to the typed tools uses no credits.',
+    a: 'Almost never. It depends on which tool your agent calls. The typed MCP tools (apply_migration, set_rls, db_insert, run_query, generate_types and the rest) compile straight to SQL with no model call, so they are free on every plan: your agent supplies the reasoning and you pay your own provider. The exceptions are backend_chat and the functions tool when Backenly writes the code for you (its create and schedule actions), where Backenly runs its own model. Those use credits, and you are billed only the tokens the call used. An agent that sticks to the typed tools uses no credits.',
   },
   {
     q: 'Does self-healing spend my credits?',
