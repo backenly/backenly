@@ -314,8 +314,6 @@ async function probeHealthz(projectId: string, base: string): Promise<ProbeResul
 
 /** Run every applicable probe for a project. Never throws. */
 export async function runContractVerification(projectId: string): Promise<ProbeResult[]> {
-  const base = probeOrigin()
-
   const project = await prisma.project.findUnique({
     where: { id: projectId },
     select: { anonKey: true, jwtSecret: true },
@@ -327,6 +325,33 @@ export async function runContractVerification(projectId: string): Promise<ProbeR
   // once an hour per project (lib/services/check-account-cleanup.ts).
   await sweepStaleCheckAccounts(projectId)
 
+  const probes = await applicableProbes(projectId, project, probeOrigin())
+  const settled = await Promise.allSettled([...probes.values()].map((probe) => probe()))
+  return settled
+    .filter((s): s is PromiseFulfilledResult<ProbeResult> => s.status === 'fulfilled')
+    .map(s => s.value)
+}
+
+/**
+ * Probe one surface of a project again, now: the contract sweep's re-check of
+ * a failure it would otherwise file against the tenant. Null when the project
+ * is gone or that surface is not probed for it. Never throws.
+ */
+export async function reprobeSurface(projectId: string, surface: ContractSurface): Promise<ProbeResult | null> {
+  const project = await prisma.project
+    .findUnique({ where: { id: projectId }, select: { anonKey: true, jwtSecret: true } })
+    .catch(() => null)
+  if (!project) return null
+  const probe = (await applicableProbes(projectId, project, probeOrigin()).catch(() => null))?.get(surface)
+  return probe ? probe() : null
+}
+
+/** The probes that apply to a project, by surface, each ready to run. */
+async function applicableProbes(
+  projectId: string,
+  project: { anonKey: string | null; jwtSecret: string | null },
+  base: string,
+): Promise<Map<ContractSurface, () => Promise<ProbeResult>>> {
   // Probe a real CRUD-exposable table — NOT the auth `users` table (managed via
   // /auth/*, intentionally 404 on /db/users) nor reserved plumbing. Probing
   // users produced a permanent false "contract_surface_broken" critical.
@@ -339,7 +364,8 @@ export async function runContractVerification(projectId: string): Promise<ProbeR
   })
   const firstTable = candidateTables.find(t => isCrudExposable(t.name)) ?? null
 
-  const probes: Promise<ProbeResult>[] = [probeHealthz(projectId, base)]
+  const probes = new Map<ContractSurface, () => Promise<ProbeResult>>()
+  probes.set('healthz', () => probeHealthz(projectId, base))
 
   // Auth is probed only where it is genuinely in use. The jwtSecret is seeded
   // at creation, so keying on it probed the auth surface of projects that had
@@ -348,20 +374,17 @@ export async function runContractVerification(projectId: string): Promise<ProbeR
   if (project.jwtSecret && project.jwtSecret.length >= 32) {
     const { getEndUserAuthUsage } = await import('@/lib/services/auth-status')
     const usage = await getEndUserAuthUsage(projectId).catch(() => null)
-    if (usage?.inUse) probes.push(probeAuth(projectId, base))
+    if (usage?.inUse) probes.set('auth', () => probeAuth(projectId, base))
   }
 
   // Key-authed probes need the anon key.
-  if (project.anonKey) {
-    probes.push(probeStorage(projectId, base, project.anonKey))
-    probes.push(probeFunctions(projectId, base, project.anonKey))
-    if (firstTable) probes.push(probeDb(projectId, base, project.anonKey, firstTable.name))
+  const anonKey = project.anonKey
+  if (anonKey) {
+    probes.set('storage', () => probeStorage(projectId, base, anonKey))
+    probes.set('functions', () => probeFunctions(projectId, base, anonKey))
+    if (firstTable) probes.set('db', () => probeDb(projectId, base, anonKey, firstTable.name))
   }
-
-  const settled = await Promise.allSettled(probes)
-  return settled
-    .filter((s): s is PromiseFulfilledResult<ProbeResult> => s.status === 'fulfilled')
-    .map(s => s.value)
+  return probes
 }
 
 // ── Who a failure belongs to ──────────────────────────────────────────────────
@@ -445,7 +468,8 @@ export interface ContractAttribution {
 export const FLEET_FAULT_MIN_PROJECTS = 2
 export const FLEET_FAULT_MIN_SHARE = 0.5
 
-function failureKey(r: ProbeResult): string {
+/** Two failures are the same failure when their surface and their status (or transport) match. */
+export function failureKey(r: ProbeResult): string {
   return `${r.surface}|${r.status ?? r.transport ?? 'unknown'}`
 }
 

@@ -181,16 +181,21 @@ function stubIngress(
     runtimeDown?: boolean
     /** The same 502, WITHOUT the forwarder's marker, for these projects. */
     unmarked502?: Set<string>
+    /** Told when a project's probe arrives, and when its answer has been sent. */
+    onRequest?: (projectId: string, surface: string) => void
+    onRespond?: (projectId: string, surface: string) => void
   } = {},
 ) {
   const server = http.createServer((req, res) => {
     const url = req.url ?? ''
+    const m = url.match(/^\/api\/v1\/([^/]+)\/([^/?]+)/)
+    if (m) fail.onRequest?.(m[1], m[2])
     const json = (status: number, body: unknown, headers: Record<string, string> = {}) => {
       res.writeHead(status, { 'Content-Type': 'application/json', ...headers })
       res.end(JSON.stringify(body))
+      if (m) fail.onRespond?.(m[1], m[2])
     }
     if (url.startsWith('/api/health')) return json(200, { healthy: true })
-    const m = url.match(/^\/api\/v1\/([^/]+)\/([^/?]+)/)
     if (!m) return json(404, { error: 'not found' })
     const [, projectId, surface] = m
     // Every runtime-served surface; storage is the web app's own.
@@ -508,6 +513,107 @@ describe('a platform fault is never filed against a tenant', () => {
 // ── Verifier accounts are never counted as people ────────────────────────────
 
 import { trackEndUserActive } from '@/lib/quota/kernel'
+
+// ── The sweep spreads its probes, and re-checks before blaming a tenant ─────
+
+describe('the contract sweep spreads its probes across the minute', () => {
+  // Probed five projects at a time, back to back from second 40, the sweep
+  // slowed every request the web process answered for as long as the fleet
+  // took (production QA, 2026-12-03: seconds 40-49).
+  const savedOrigin = process.env.CONTRACT_PROBE_ORIGIN
+  afterEach(() => {
+    if (savedOrigin === undefined) delete process.env.CONTRACT_PROBE_ORIGIN
+    else process.env.CONTRACT_PROBE_ORIGIN = savedOrigin
+  })
+
+  it('starts each project at its own moment across the window, never more than two at once', async () => {
+    const ps = [] as Array<{ userId: string; projectId: string }>
+    for (let i = 0; i < 8; i++) ps.push(await builtProject())
+    const first = new Map<string, number>()
+    const last = new Map<string, number>()
+    const ingress = await stubIngress({
+      onRequest: (id) => { if (!first.has(id)) first.set(id, Date.now()) },
+      onRespond: (id) => { last.set(id, Date.now()) },
+    })
+    process.env.CONTRACT_PROBE_ORIGIN = ingress.origin
+    try {
+      const result = await runContractSweep({ projectIds: ps.map(p => p.projectId), windowMs: 2_000 })
+      expect(result.processed).toBe(8)
+
+      const starts = [...first.values()].sort((a, b) => a - b)
+      // Eight starts a quarter of a second apart: the last is most of the
+      // window after the first, not a few milliseconds.
+      expect(starts[starts.length - 1] - starts[0]).toBeGreaterThanOrEqual(1_500)
+
+      // From each project's first probe arriving to its last answer: never
+      // more than two projects at once.
+      const edges = ps
+        .flatMap(p => [[first.get(p.projectId)!, 1], [last.get(p.projectId)!, -1]] as Array<[number, number]>)
+        .sort((a, b) => a[0] - b[0] || a[1] - b[1])
+      let inFlight = 0
+      let most = 0
+      for (const [, step] of edges) {
+        inFlight += step
+        most = Math.max(most, inFlight)
+      }
+      expect(most).toBeLessThanOrEqual(2)
+    } finally {
+      await ingress.close()
+      for (const p of ps) await dropProject(p)
+    }
+  }, 60_000)
+
+  it("calls a fault that reached only the last projects of the pass the platform's, once the re-check sees it everywhere", async () => {
+    // Storage breaks for everyone while the pass is under way: only the
+    // projects probed after that fail it, too few for the fleet share. The
+    // re-check probes one of them again beside projects that answered, at one
+    // moment, and finds them failing too.
+    const ps = [] as Array<{ userId: string; projectId: string }>
+    for (let i = 0; i < 6; i++) ps.push(await builtProject())
+    const storage = new Set<string>()
+    const seen = new Set<string>()
+    const ingress = await stubIngress({
+      storage,
+      onRequest: (id) => {
+        seen.add(id)
+        if (seen.size > 4) for (const p of ps) storage.add(p.projectId)
+      },
+    })
+    process.env.CONTRACT_PROBE_ORIGIN = ingress.origin
+    try {
+      const result = await runContractSweep({ projectIds: ps.map(p => p.projectId), windowMs: 1_200 })
+      expect(result.broken).toBe(0)
+      expect(result.platformFaults).toEqual(
+        expect.arrayContaining([expect.objectContaining({ kind: 'surface_failing_fleetwide', surface: 'storage' })]),
+      )
+      expect(
+        await prisma.healthFinding.count({ where: { projectId: { in: ps.map(p => p.projectId) }, type: 'contract_surface_broken' } }),
+      ).toBe(0)
+    } finally {
+      await ingress.close()
+      for (const p of ps) await dropProject(p)
+    }
+  }, 60_000)
+
+  it("leaves a failure that cleared by the re-check to no one", async () => {
+    // One project's storage fails once, then answers: a moment, not a fault.
+    const ps = [await builtProject(), await builtProject(), await builtProject()]
+    const storage = new Set<string>([ps[0].projectId])
+    const ingress = await stubIngress({
+      storage,
+      onRespond: (id, surface) => { if (id === ps[0].projectId && surface === 'storage') storage.delete(id) },
+    })
+    process.env.CONTRACT_PROBE_ORIGIN = ingress.origin
+    try {
+      const result = await runContractSweep({ projectIds: ps.map(p => p.projectId) })
+      expect(result.broken).toBe(0)
+      expect(result.platformFaults).toEqual([])
+    } finally {
+      await ingress.close()
+      for (const p of ps) await dropProject(p)
+    }
+  }, 60_000)
+})
 
 describe("synthetic probe sign-ins never count toward a customer's active users", () => {
   it("records a real end user and ignores the signed probe's own check account", async () => {

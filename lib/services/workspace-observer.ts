@@ -54,6 +54,10 @@ import {
   probePlatformIngress,
   attributeAcrossRegions,
   settleTenantContract,
+  reprobeSurface,
+  failureKey,
+  FLEET_FAULT_MIN_SHARE,
+  type ProbeResult,
   type ProjectProbeOutcome,
 } from '@/lib/services/contract-verifier'
 import { isDataPlaneOutage } from '@/lib/core/fix-actions'
@@ -191,6 +195,12 @@ export async function runContractSweep(options: {
    * then compares within this set only.
    */
   projectIds?: string[]
+  /**
+   * Spread the projects' starts over this long (lib/scheduler/paced.ts).
+   * Default: CONTRACT_SWEEP_WINDOW_MS for the fleet pass; none for a pass over
+   * named projects, which an operator or a test is waiting on.
+   */
+  windowMs?: number
 } = {}): Promise<{
   processed: number
   broken: number
@@ -233,17 +243,37 @@ export async function runContractSweep(options: {
     return { processed: 0, broken, errors, platformFaults }
   }
 
-  const CONCURRENCY = 5
+  // Each project's probes start at their own moment across the window, two
+  // projects at most at once. The probes enter the web process that answers
+  // every request, and five projects at a time, back to back from second 40,
+  // slowed every request it answered for as many seconds as the fleet took
+  // (production QA, 2026-12-03: seconds 40-49, /api/health/live at 195 ms
+  // against 70). Attribution still compares the projects of one pass, and a
+  // failure that would be filed against a tenant is re-checked at one moment
+  // against projects that answered (recheckTenantFailures), so spreading the
+  // probes never turns a short platform fault into tenant faults. Projects a
+  // pass could not start go first the next minute.
+  const { allSettledPaced } = await import('@/lib/scheduler/paced')
+  const windowMs = options.windowMs ?? (options.projectIds ? 0 : CONTRACT_SWEEP_WINDOW_MS)
   const outcomes: ProjectProbeOutcome[] = []
-  for (let i = 0; i < projects.length; i += CONCURRENCY) {
-    const batch = projects.slice(i, i + CONCURRENCY)
-    const settled = await Promise.allSettled(
-      batch.map(async (p) => ({ projectId: p.id, results: await runContractVerification(p.id) })),
-    )
-    for (const outcome of settled) {
-      if (outcome.status === 'fulfilled') outcomes.push(outcome.value)
-      else errors.push(String(outcome.reason?.message ?? outcome.reason))
-    }
+  const probed = await allSettledPaced(
+    projects,
+    async (p) => ({ projectId: p.id, results: await runContractVerification(p.id) }),
+    {
+      pass: options.projectIds ? 'contract-sweep-named' : 'contract-sweep',
+      key: (p) => p.id,
+      windowMs,
+      concurrency: CONTRACT_SWEEP_CONCURRENCY,
+    },
+  )
+  let notStarted = 0
+  for (const outcome of probed) {
+    if (outcome.status === 'fulfilled') outcomes.push(outcome.value)
+    else if (outcome.status === 'rejected') errors.push(String(outcome.reason?.message ?? outcome.reason))
+    else notStarted++
+  }
+  if (notStarted > 0) {
+    console.warn(`[ContractSweep] ${notStarted} of ${projects.length} projects not probed this minute; they go first in the next`)
   }
 
   // Faults are attributed fleet-wide and within each region, because each
@@ -260,6 +290,9 @@ export async function runContractSweep(options: {
   }
   const placed = outcomes.filter(o => regionOf.has(o.projectId))
   const attribution = attributeAcrossRegions(placed, id => regionOf.get(id) as CloudRegionId)
+  await recheckTenantFailures(attribution, placed, regionOf).catch((err: any) => {
+    errors.push(`[recheck] ${err?.message ?? String(err)}`)
+  })
 
   for (const f of attribution.platformFaults) {
     const fault: PlatformFaultReport = {
@@ -296,8 +329,10 @@ export async function runContractSweep(options: {
     }
   }
 
-  for (let i = 0; i < placed.length; i += CONCURRENCY) {
-    const batch = placed.slice(i, i + CONCURRENCY)
+  // Settling writes this pass's records: database work, a few projects at a time.
+  const SETTLE_CONCURRENCY = 5
+  for (let i = 0; i < placed.length; i += SETTLE_CONCURRENCY) {
+    const batch = placed.slice(i, i + SETTLE_CONCURRENCY)
     const settled = await Promise.allSettled(
       batch.map(async ({ projectId, results }) => {
         const findings = await settleTenantContract(
@@ -375,6 +410,87 @@ export async function runContractSweep(options: {
   }
 
   return { processed: placed.length, broken, errors, platformFaults }
+}
+
+/** How long the fleet pass spreads its projects' starts over: well inside the minute. */
+export const CONTRACT_SWEEP_WINDOW_MS = 45_000
+
+/** Projects probed at once by the contract sweep. Each sends four or five requests to this process. */
+export const CONTRACT_SWEEP_CONCURRENCY = 2
+
+/** Projects that answered a surface, probed again beside a failure on it (recheckTenantFailures). */
+const RECHECK_CONTROLS = 3
+
+/**
+ * Re-check, at one moment, every failure this pass would file against a tenant.
+ *
+ * The pass probes its projects across the minute, so a platform fault shorter
+ * than the pass shows on the projects probed while it lasted, which can be
+ * fewer than the fleet share and would then read as theirs. Each such failure
+ * is probed again on its project together with up to RECHECK_CONTROLS projects
+ * of the same region that answered that surface in this pass:
+ *   - the project answers now: it was a moment, not a fault, and is dropped;
+ *   - the controls fail the same way too, or nothing could connect: the
+ *     platform's, reported as such and settled for no one;
+ *   - only the project still fails: the tenant's, as before.
+ * With no project to compare against (one project in its region) the failure
+ * stays the tenant's, as attribution has always had it.
+ */
+async function recheckTenantFailures(
+  attribution: ReturnType<typeof attributeAcrossRegions>,
+  placed: ProjectProbeOutcome[],
+  regionOf: Map<string, CloudRegionId>,
+): Promise<void> {
+  if (attribution.tenantBroken.size === 0) return
+  const answered = new Map<string, string[]>()
+  for (const { projectId, results } of placed) {
+    for (const r of results) {
+      if (!r.ok) continue
+      const k = `${regionOf.get(projectId)}|${r.surface}`
+      answered.set(k, [...(answered.get(k) ?? []), projectId])
+    }
+  }
+  const markUnknown = (projectId: string, surface: ProbeResult['surface']) => {
+    const set = attribution.unknown.get(projectId) ?? new Set()
+    set.add(surface)
+    attribution.unknown.set(projectId, set)
+  }
+
+  for (const [projectId, failures] of [...attribution.tenantBroken]) {
+    const kept: ProbeResult[] = []
+    for (const failure of failures) {
+      const controls = (answered.get(`${regionOf.get(projectId)}|${failure.surface}`) ?? [])
+        .filter((id) => id !== projectId)
+        .slice(0, RECHECK_CONTROLS)
+      const [again, ...others] = await Promise.all([
+        reprobeSurface(projectId, failure.surface),
+        ...controls.map((id) => reprobeSurface(id, failure.surface)),
+      ])
+      if (!again || again.ok) continue
+      const sameFailure = others.filter((o) => o && !o.ok && failureKey(o) === failureKey(again)).length
+      const platform =
+        again.transport === 'unreachable' ||
+        (controls.length > 0 && sameFailure >= Math.max(1, Math.ceil(controls.length * FLEET_FAULT_MIN_SHARE)))
+      if (platform) {
+        markUnknown(projectId, failure.surface)
+        attribution.platformFaults.push({
+          kind: 'surface_failing_fleetwide',
+          surface: failure.surface,
+          status: again.status ?? (again.transport === 'timeout' ? 'timeout' : undefined),
+          projectIds: [projectId, ...controls],
+          probed: controls.length + 1,
+          detail:
+            `${failure.surface} failed with ${again.status ?? again.transport ?? 'no status'} on ${sameFailure + 1} of ` +
+            `${controls.length + 1} projects re-checked at one moment`,
+          ...(regionOf.get(projectId) ? { region: regionOf.get(projectId) } : {}),
+        })
+        continue
+      }
+      kept.push(failure)
+    }
+    if (kept.length > 0) attribution.tenantBroken.set(projectId, kept)
+    else attribution.tenantBroken.delete(projectId)
+  }
 }
 
 /**
