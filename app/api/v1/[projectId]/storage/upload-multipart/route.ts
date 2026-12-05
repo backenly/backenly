@@ -36,6 +36,40 @@ const MIN_S3_PART_BYTES = 5 * 1024 * 1024
 
 const PART_SIZE_RULE = 'Every part except the last must be at least 5 MiB (5,242,880 bytes) and at most 10 MiB; the last may be smaller.'
 
+/** The name S3 gives a refusal (the SDK's error name, its Code otherwise). */
+function s3ErrorName(err: unknown): string {
+  return String((err as { name?: unknown } | null)?.name ?? (err as { Code?: unknown } | null)?.Code ?? '')
+}
+
+/** UploadPart refusals that are the request's own mistake. */
+const PART_CLIENT_ERRORS = new Set(['InvalidArgument', 'EntityTooLarge', 'BadDigest', 'InvalidDigest', 'IncompleteBody', 'MissingContentLength'])
+
+/**
+ * What uploading one part answers when S3 refuses it (UploadPart's errors),
+ * and whether the upload is over. Every refusal was answered 500 with S3's own
+ * message. An upload S3 no longer has is over; a mistake in the part is the
+ * caller's to fix; anything else is S3's trouble, and the part can be sent again.
+ */
+function partRefusal(err: unknown, partNumber: number): { status: 400 | 409 | 503; code: string; message: string; reason: string; over: boolean } {
+  const name = s3ErrorName(err)
+  if (name === 'NoSuchUpload') {
+    return {
+      status: 409, code: ErrorCodes.CONFLICT, reason: 'UPLOAD_NOT_OPEN', over: true,
+      message: 'This upload is no longer open in storage: it was aborted, completed or it expired. Start a new one.',
+    }
+  }
+  if (PART_CLIENT_ERRORS.has(name)) {
+    return {
+      status: 400, code: ErrorCodes.BAD_REQUEST, reason: 'INVALID_PART', over: false,
+      message: `S3 refused part ${partNumber} (${name}). Send the part's bytes, whole, as the request body, with a partNumber from 1 to 10,000. The upload is still open.`,
+    }
+  }
+  return {
+    status: 503, code: ErrorCodes.SERVICE_UNAVAILABLE, reason: 'STORAGE_UNAVAILABLE', over: false,
+    message: `Storage could not take part ${partNumber} right now. Send it again in a moment.`,
+  }
+}
+
 /**
  * What completing an S3 multipart upload answers when S3 refuses it
  * (CompleteMultipartUpload's errors: EntityTooSmall, InvalidPart,
@@ -45,7 +79,7 @@ const PART_SIZE_RULE = 'Every part except the last must be at least 5 MiB (5,242
  * else S3 answers is its own trouble: 503, try again, the upload kept as it is.
  */
 function completeRefusal(err: unknown): { status: 400 | 409 | 503; code: string; message: string; reason: string; over: boolean } {
-  const name = String((err as { name?: unknown; Code?: unknown } | null)?.name ?? (err as { Code?: unknown } | null)?.Code ?? '')
+  const name = s3ErrorName(err)
   switch (name) {
     case 'EntityTooSmall':
       return {
@@ -424,8 +458,15 @@ async function handleUploadChunk(request: NextRequest, uploadId: string, partNum
           Body: chunkBuffer,
         }))
         return createSuccessResponse({ partNumber, etag: result.ETag, uploaded: chunkBuffer.length })
-      } catch (err: any) {
-        return createErrorResponse(ErrorCodes.INTERNAL_ERROR, `S3 part upload failed: ${err.message}`, 500)
+      } catch (err: unknown) {
+        const refusal = partRefusal(err, partNumber)
+        console.warn(`[Multipart] S3 refused part ${partNumber} of upload ${uploadId}: ${refusal.reason}`, (err as { message?: string } | null)?.message)
+        // An upload S3 no longer has ends as an abort does: its tracking row and name gone.
+        if (refusal.over) {
+          await prisma.storageFile.delete({ where: { id: fileRecord.id } }).catch(() => null)
+          await forgetFileNames(projectId, [fileRecord.id]).catch(() => {})
+        }
+        return createErrorResponse(refusal.code, refusal.message, refusal.status, { reason: refusal.reason })
       }
     }
   }

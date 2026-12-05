@@ -76,15 +76,18 @@ function s3Error(name: string, status: number) {
   return e
 }
 
-/** Run one step with S3 answering `complete` for CompleteMultipartUpload; returns the answer and the commands sent. */
-async function withS3<T>(complete: () => unknown, step: () => Promise<T>) {
+/**
+ * Run one step with S3 answering `complete` for CompleteMultipartUpload (and
+ * `part` for UploadPart); returns the answer and the commands sent.
+ */
+async function withS3<T>(complete: () => unknown, step: () => Promise<T>, part: () => unknown = () => ({ ETag: '"part"' })) {
   const { S3Client } = await import('@aws-sdk/client-s3')
   const sent: Array<{ name: string; input: any }> = []
   const send = jest.spyOn(S3Client.prototype, 'send').mockImplementation(async (cmd: any) => {
     const name = cmd?.constructor?.name
     sent.push({ name, input: cmd.input })
     if (name === 'CompleteMultipartUploadCommand') return complete()
-    if (name === 'UploadPartCommand') return { ETag: '"part"' }
+    if (name === 'UploadPartCommand') return part()
     return {}
   })
   try {
@@ -180,5 +183,45 @@ describe('a part under 5 MiB before the last', () => {
     const last = await withS3(() => ({}), () => putPart(up.uploadId, 2, 2, 1024))
     expect(last.result.status).toBe(200)
     expect(last.sent.map((c) => c.name)).toContain('UploadPartCommand')
+  }, 60_000)
+})
+
+/**
+ * Uploading a part S3 refuses says why, too: every refusal was answered 500
+ * with S3's own message.
+ */
+describe('a part S3 refuses', () => {
+  const MiB = 1024 * 1024
+  const noCompletion = () => ({})
+
+  it('an upload S3 no longer has: 409, and its row is gone', async () => {
+    const up = await openUpload()
+    const { result } = await withS3(noCompletion, () => putPart(up.uploadId, 2, 2, 1024), () => { throw s3Error('NoSuchUpload', 404) })
+    expect(result.status).toBe(409)
+    expect(result.body.error).toMatchObject({ code: 'CONFLICT', details: { reason: 'UPLOAD_NOT_OPEN' } })
+    expect(await statusOf(up.rowId)).toBe('gone')
+  }, 60_000)
+
+  it('a mistake in the part: 400, and the upload stays open', async () => {
+    const up = await openUpload()
+    const { result } = await withS3(noCompletion, () => putPart(up.uploadId, 1, 2, 5 * MiB), () => { throw s3Error('InvalidArgument', 400) })
+    expect(result.status).toBe(400)
+    expect(result.body.error).toMatchObject({ code: 'BAD_REQUEST', details: { reason: 'INVALID_PART' } })
+    expect(await statusOf(up.rowId)).toBe('uploading')
+  }, 60_000)
+
+  it('S3 having trouble: 503, send the part again, the upload kept', async () => {
+    const up = await openUpload()
+    const { result } = await withS3(noCompletion, () => putPart(up.uploadId, 2, 2, 1024), () => { throw s3Error('InternalError', 500) })
+    expect(result.status).toBe(503)
+    expect(result.body.error).toMatchObject({ code: 'SERVICE_UNAVAILABLE', details: { reason: 'STORAGE_UNAVAILABLE' } })
+    expect(await statusOf(up.rowId)).toBe('uploading')
+  }, 60_000)
+
+  it('never answers with S3’s own words', async () => {
+    const up = await openUpload()
+    const { result } = await withS3(noCompletion, () => putPart(up.uploadId, 2, 2, 1024), () => { throw s3Error('AccessDenied', 403) })
+    expect(result.status).toBe(503)
+    expect(JSON.stringify(result.body)).not.toContain('S3 says')
   }, 60_000)
 })
