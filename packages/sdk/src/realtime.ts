@@ -94,6 +94,9 @@ export type BroadcastCallback = (
   event: BroadcastEvent
 ) => void
 
+/** The stream's own events: it connected, or the server sent an error. */
+export type StreamStatusCallback = (event: ConnectedEvent | StreamErrorEvent) => void
+
 export type Unsubscribe = () => void
 
 // ── Internal subscription types ───────────────────────────────────────────────
@@ -118,6 +121,10 @@ export class RealtimeModule {
   private dbSubs: DBSubscription[] = []
   private presenceSubs: PresenceCallback[] = []
   private broadcastSubs: BroadcastSubscription[] = []
+  // Listeners to the stream's own events. They open no stream and keep none open.
+  private statusSubs: StreamStatusCallback[] = []
+  // The open stream's `connected` frame, until it errors or closes.
+  private connectedFrame: ConnectedEvent | null = null
 
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private reconnectAttempt = 0
@@ -219,6 +226,28 @@ export class RealtimeModule {
     return () => {
       this.broadcastSubs = this.broadcastSubs.filter((s) => s !== entry)
       this._maybeDisconnect()
+    }
+  }
+
+  // ── Stream status ──────────────────────────────────────────────────────────
+
+  /**
+   * Hear the stream's own events, `connected` and `error`, without subscribing
+   * to anything. It opens no stream and keeps none open: it reports on the
+   * stream this module's other subscriptions open. When that stream is already
+   * connected, the callback hears so at once (on the next microtask), since no
+   * new `connected` frame will come for it.
+   */
+  onStatus(callback: StreamStatusCallback): Unsubscribe {
+    this.statusSubs.push(callback)
+    const frame = this.connectedFrame
+    if (frame && this.es && this.es.readyState !== EventSource.CLOSED) {
+      void Promise.resolve().then(() => {
+        if (this.statusSubs.includes(callback) && this.connectedFrame === frame) callback(frame)
+      })
+    }
+    return () => {
+      this.statusSubs = this.statusSubs.filter((c) => c !== callback)
     }
   }
 
@@ -332,6 +361,7 @@ export class RealtimeModule {
     if (this.es && this.es.readyState !== EventSource.CLOSED) {
       this.es.close()
     }
+    this.connectedFrame = null
 
     this.currentFilter = neededFilter
 
@@ -357,6 +387,7 @@ export class RealtimeModule {
 
   private _openStream(neededFilter: string | undefined, ticket: string | null): void {
     if (this.es && this.es.readyState !== EventSource.CLOSED) this.es.close()
+    this.connectedFrame = null
     this.es = new EventSource(this._sseUrl(neededFilter, ticket))
 
     this.es.onmessage = (msg) => {
@@ -370,6 +401,7 @@ export class RealtimeModule {
     this.es.onerror = () => {
       this.es?.close()
       this.es = null
+      this.connectedFrame = null
       if (this.fatal) return
       if (this._hasSubscribers && !this.reconnectTimer) {
         const delay = this._backoffMs()
@@ -389,6 +421,7 @@ export class RealtimeModule {
     }
     this.es?.close()
     this.es = null
+    this.connectedFrame = null
     this.currentFilter = undefined
   }
 
@@ -419,7 +452,9 @@ export class RealtimeModule {
 
     if (type === 'connected') {
       this.reconnectAttempt = 0
+      this.connectedFrame = event as ConnectedEvent
     }
+    if (type === 'error') this.connectedFrame = null
 
     if (type === 'error' && this._isFatalError(event as StreamErrorEvent)) {
       // The server refused the stream for a non-transient reason. Stop
@@ -431,6 +466,13 @@ export class RealtimeModule {
         console.warn(`[Backenly Realtime] Stream closed permanently: ${(event as StreamErrorEvent).message}`)
       }
       this._disconnect()
+    }
+
+    // ── The stream's own events, to whoever listens for them ─────────────────
+    if (type === 'connected' || type === 'error') {
+      for (const cb of this.statusSubs) {
+        try { cb(event as ConnectedEvent | StreamErrorEvent) } catch {}
+      }
     }
 
     // ── Presence ─────────────────────────────────────────────────────────────
