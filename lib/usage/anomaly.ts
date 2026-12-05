@@ -17,6 +17,15 @@
  * the baseline) and ABSOLUTELY large (a floor per axis), so a quiet project
  * going from 3 requests to 40 is not an anomaly.
  *
+ * Monthly active users are judged by the month, not the day. Each end user is
+ * counted once a month, on their first activity of the month (lib/quota/
+ * kernel.ts), so the 1st carries every user who comes back each month and the
+ * days after it carry only newcomers. Against the median of fourteen late-month
+ * days, every busy project's 1st was a fivefold spike, every month. The users
+ * counted so far this month are compared with all of last month's instead:
+ * returning users can only bring this month back up to last month, so what
+ * crosses SPIKE_RATIO times it is real growth, on whichever day it happens.
+ *
  * Auto-resolves: the next evaluation whose day is back under RESOLVE_RATIO
  * times the baseline marks the open finding resolved. One finding type per
  * project and axis (`usage_anomaly_<axis>`), updated rather than duplicated
@@ -37,13 +46,18 @@ export const RESOLVE_RATIO = 2
 export const ANOMALY_FLOOR: Partial<Record<OverageAxis, number>> = {
   egress_bytes: 1024 ** 3, // 1 GB in a day
   fn_runs: 50_000,
-  mau: 1_000, // first-seen end users in a day
+  mau: 1_000, // monthly active users so far this month
 }
 
 const LABEL: Partial<Record<OverageAxis, string>> = {
   egress_bytes: 'egress',
   fn_runs: 'function runs',
-  mau: 'new monthly active users',
+  mau: 'monthly active users',
+}
+
+/** The first day of the month `monthsBack` months before `day`'s, in UTC. */
+function monthStart(day: Date, monthsBack: number): Date {
+  return new Date(Date.UTC(day.getUTCFullYear(), day.getUTCMonth() - monthsBack, 1))
 }
 
 function median(values: number[]): number {
@@ -88,7 +102,10 @@ export function judge(axis: OverageAxis, observed: number, history: number[]): {
  */
 export async function evaluateUsageAnomalies(day: Date = new Date(utcDay().getTime() - DAY_MS)): Promise<{ raised: number; resolved: number }> {
   const target = utcDay(day)
-  const from = new Date(target.getTime() - BASELINE_DAYS * DAY_MS)
+  const thisMonth = monthStart(target, 0)
+  const lastMonth = monthStart(target, 1)
+  // Far enough back for both baselines: fourteen days, and all of last month.
+  const from = new Date(Math.min(target.getTime() - BASELINE_DAYS * DAY_MS, lastMonth.getTime()))
   const axes = Object.keys(ANOMALY_FLOOR) as OverageAxis[]
   const sources = egressSources()
 
@@ -115,9 +132,21 @@ export async function evaluateUsageAnomalies(day: Date = new Date(utcDay().getTi
   const dayIso = target.toISOString().slice(0, 10)
   for (const [key, points] of series) {
     const [projectId, axis] = key.split('\u0000') as [string, OverageAxis]
-    const observed = points.get(target.getTime()) ?? 0
+    const monthly = axis === 'mau'
+    let observed = 0
     const history: number[] = []
-    for (let i = 1; i <= BASELINE_DAYS; i++) history.push(points.get(target.getTime() - i * DAY_MS) ?? 0)
+    if (monthly) {
+      // So far this month, against all of last month (see the header).
+      let lastMonthTotal = 0
+      for (const [at, quantity] of points) {
+        if (at >= thisMonth.getTime() && at <= target.getTime()) observed += quantity
+        else if (at >= lastMonth.getTime() && at < thisMonth.getTime()) lastMonthTotal += quantity
+      }
+      history.push(lastMonthTotal)
+    } else {
+      observed = points.get(target.getTime()) ?? 0
+      for (let i = 1; i <= BASELINE_DAYS; i++) history.push(points.get(target.getTime() - i * DAY_MS) ?? 0)
+    }
     const v = judge(axis, observed, history)
     const type = `usage_anomaly_${axis}`
 
@@ -129,12 +158,18 @@ export async function evaluateUsageAnomalies(day: Date = new Date(utcDay().getTi
         : axis === 'egress_bytes'
           ? ' It did not go through the API: file downloads or direct storage links carried it.'
           : ''
+      const times = ratio >= 10 ? `${Math.round(ratio)}x` : `${ratio.toFixed(1)}x`
       const details = {
-        title: `${LABEL[axis]} ${ratio >= 10 ? `${Math.round(ratio)}x` : `${ratio.toFixed(1)}x`} its usual level on ${dayIso}`,
+        title: monthly
+          ? `${LABEL[axis]} ${times} last month's by ${dayIso}`
+          : `${LABEL[axis]} ${times} its usual level on ${dayIso}`,
         description:
-          `This project used ${fmt(axis, observed)} of ${LABEL[axis]} on ${dayIso}, against a usual ` +
-          `${fmt(axis, v.baseline)} a day (the median of the previous ${BASELINE_DAYS} days).${where} ` +
-          'If this was not expected, find what drove it before it runs into the plan limit or the spend limit.',
+          (monthly
+            ? `This project has ${fmt(axis, observed)} ${LABEL[axis]} this month through ${dayIso}, against ` +
+              `${fmt(axis, v.baseline)} in all of last month. Each end user counts once a month, on their first visit.`
+            : `This project used ${fmt(axis, observed)} of ${LABEL[axis]} on ${dayIso}, against a usual ` +
+              `${fmt(axis, v.baseline)} a day (the median of the previous ${BASELINE_DAYS} days).${where}`) +
+          ' If this was not expected, find what drove it before it runs into the plan limit or the spend limit.',
         source: 'usage_monitor',
         axis,
         day: dayIso,
