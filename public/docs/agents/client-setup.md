@@ -83,12 +83,12 @@ Two headers, and they are not interchangeable:
 
 The project key is not the MCP key this page set up. Create the app's own with `connect { action: "create_api_key", description: "web app" }`: publishable (`proj_live_…`), safe in a browser and bound by row-level security. A server-only service-role key (`svc_live_…`) is created by a person in Settings → API keys → New key → Admin; an agent asking for one is refused with `SERVICE_KEY_REQUIRES_HUMAN`. The runtime refuses an MCP key from anywhere (`MCP_KEY_IN_APP`) and a service-role key from a browser (`SERVICE_ROLE_IN_BROWSER`). Without an end-user's `X-User-Token` a publishable key only reads, so an app with no sign-in writes through a Backenly function or its own server.
 
-Data, two grammars over one engine:
+Data:
 
-- `/db/{table}`: `GET` (list, with filtering, sorting, pagination and search; `pagination.hasMore` always says whether more rows follow, and `pagination.total` is counted only when asked, with `?count=exact`), `POST` (create), `GET /db/{table}/{id}`, `PATCH /db/{table}/{id}` (`PUT` is accepted as the same update), `DELETE /db/{table}/{id}`.
-- `https://backenly.com/api/v2/{projectId}/{table}`: PostgREST's grammar: `?price=gte.100`, `?or=(a.eq.1,b.eq.2)`, `?order=createdAt.desc`, embedded resources such as `?select=*,author(*)`.
+- `https://backenly.com/api/v2/{projectId}/{table}` is the REST API, in PostgREST's grammar: `?price=gte.100`, `?or=(a.eq.1,b.eq.2)`, `?order=createdAt.desc`, `?limit=20&offset=40`, embedded resources such as `?select=*,author(*)`, and a total with `Prefer: count=exact`. A `PATCH` or `DELETE` names its rows with a filter or `/{id}`; one with neither is refused with 400 `21000` ("DELETE requires a WHERE clause"), and changes nothing.
+- `/db/{table}` is deprecated, kept for existing apps; every answer carries a `Deprecation` header and a `Link` to the same table on `/api/v2`. Its `GET` filters by equality only (`?status=paid`) and takes `sort` with `order` (`asc` or `desc`), `limit` (50 by default, at most 1000), `offset`, `page` (counting from 1), `cursor` (the previous page's `pagination.nextCursor`; a list with no `sort` is in `id` order), `select` (a list of columns), `count=exact` (counts `pagination.total`) and `include_deleted=true`. It has no search parameter: search with `/api/v2`'s `ilike` or `fts` operators. `pagination.hasMore` always says whether more rows follow. It also takes `POST` (create), `GET /db/{table}/{id}`, `PATCH /db/{table}/{id}` (`PUT` is accepted as the same update) and `DELETE /db/{table}/{id}`.
 
-REST endpoints are automatic: `/db/<table>` is live the moment a table exists. The end-user auth endpoints are in `auth`; the realtime transport is in `realtime`.
+REST endpoints are automatic: a table is live at `/api/v2/{projectId}/<table>` (and at the deprecated `/db/<table>`) the moment it exists. The end-user auth endpoints are in `auth`; the realtime transport is in `realtime`.
 
 ## SDK
 
