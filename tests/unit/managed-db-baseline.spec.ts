@@ -140,6 +140,7 @@ const FORWARD_MIGRATIONS = [
   '20261204140000_auth_sign_up_mode',
   '20261204150000_auth_email_codes',
   '20261204160000_project_rpc_enabled',
+  '20261204201000_webhook_failure_notice',
 ]
 
 describe('the assembled migration workspace', () => {

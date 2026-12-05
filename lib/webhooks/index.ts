@@ -25,6 +25,7 @@ import { emit } from '@/lib/events/bus'
 import { safeFetch, assertAllowedUrl, BlockedOutboundError } from '@/lib/security/outbound-guard'
 import { BODIES_ON_THE_ROW, REGIONAL_BODY_RETENTION_DAYS, regionalBodiesFor, type RegionalBodies } from '@/lib/data-plane/regional-bodies'
 import { WEBHOOK_EVENT_TYPES, isRowEventType, isWebhookEventType, type WebhookEventType } from './events'
+import { claimFailureNotice, endFailureNotice } from './outage'
 
 // ─── Retry schedule ───────────────────────────────────────────────────────────
 
@@ -198,6 +199,10 @@ export async function deliverSingleAttempt(
         answer,
         bodies,
       )
+      // The endpoint answers again: its outage, if one is open, is over (./outage.ts).
+      await endFailureNotice(webhookId).catch((err: any) =>
+        console.warn('[Webhooks] could not end the endpoint\'s failure notice', { webhookId, error: err?.message }),
+      )
       return {
         success: true,
         statusCode: response.status,
@@ -307,12 +312,20 @@ async function _scheduleRetry(
     })
 
     if (log?.webhook) {
+      // One notice, one email and one scan per outage, not per event: only the
+      // delivery that starts the outage says so (./outage.ts). Should the claim
+      // itself fail, the owner is told rather than not at all.
+      const firstOfOutage = await claimFailureNotice(log.webhookId).catch((err: any) => {
+        console.warn('[Webhooks] could not record the endpoint\'s failure notice', { webhookId: log.webhookId, error: err?.message })
+        return true
+      })
       emit('webhook.dead_letter', log.webhook.projectId, {
         webhookId: log.webhookId,
         logId,
         targetUrl: log.webhook.targetUrl,
         attempts: attemptNumber,
         error: lastResult.error,
+        firstOfOutage,
       })
     }
   } else {
