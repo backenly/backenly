@@ -803,6 +803,10 @@ export function isFromBackenly(rawBody, signatureHeader, secret) {
         body: 'Each key has a role: Admin for server-side code only, Write to read and change data, Read only, or Client for frontend apps. Every key for the project is listed here, including keys created for coding agents.',
       },
       {
+        title: 'Rate limits',
+        body: 'API requests have no per-request fee on any plan, and each key has a rate limit. A server key (Admin, or any key with the service role) allows its plan’s rate per minute: 60 on Free, 1,000 on Pro and 2,000 on Enterprise, or 1,000 on a self-hosted install. You can set it lower, and on Backenly Cloud as high as the plan allows. Any other key is limited per visitor instead: 300 requests every 10 seconds from each address, or the rate you set, per address. A coding agent’s key or connection allows 600 requests an hour. Sign-in, sign-up, password resets and email codes for your app’s users are limited per address, and so are presence updates. Past a limit the API answers 429 with a Retry-After header.',
+      },
+      {
         title: 'Access',
         body: 'Who can open the project comes from your organization’s members. The Access tab shows them, and you manage members from the organization’s Members page.',
       },

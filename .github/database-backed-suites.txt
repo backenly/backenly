@@ -2984,3 +2984,8 @@ tests/integration/usage-deleted-projects-not-counted.spec.ts
 # money paid in advance, before the confirmation is asked for, and the account
 # and its projects stay: real sessions and accounts.
 tests/integration/account-deletion-refuses-live-plan.spec.ts
+# A new server key gets its plan's rate per minute (1,000 a minute with no
+# plan), a browser key keeps the default that gives it the burst brake, a named
+# rate is kept, and the release step moves only server keys still on 1,000 an
+# hour: real sessions, projects and keys.
+tests/integration/server-key-default-rate.spec.ts
