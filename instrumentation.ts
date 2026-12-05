@@ -378,12 +378,13 @@ export async function register() {
       //
       // At second 40, and spread: each project's probes start at their own
       // moment over the next 45 seconds, two projects at most at once
-      // (runContractSweep, lib/scheduler/paced.ts). Probed five at a time back
-      // to back, the sweep slowed every request this process answered from
-      // second 40 for as long as the fleet took (production QA, 2026-12-03:
-      // seconds 40-49). A platform fault is still told from a tenant's: the
-      // pass compares its projects, and a failure that would be filed against
-      // a tenant is re-checked at one moment against projects that answered.
+      // (lib/services/workspace-observer.ts, lib/scheduler/paced.ts). Probed
+      // five at a time back to back, the sweep slowed every request this
+      // process answered from second 40 for as long as the fleet took
+      // (production QA, 2026-12-03: seconds 40-49). A platform fault is still
+      // told from a tenant's: the pass compares its projects, and a failure
+      // that would be filed against a tenant is re-checked at one moment
+      // against projects that answered.
       cron.schedule('40 * * * * *', async () => {
         const g = globalThis as any
         if (g.__contractSweepRunning) return
