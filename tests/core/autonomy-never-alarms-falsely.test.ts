@@ -547,6 +547,14 @@ jest.mock('@/lib/notifications/platform', () => {
   return { ...actual, createPlatformNotification: jest.fn(actual.createPlatformNotification) }
 })
 
+// The mail transport, replaced only by a test that sets it: everything else
+// in this file gets the real one (none configured, so mail is logged).
+let mockTransport: { sendMail: jest.Mock } | null = null
+jest.mock('@/lib/email/smtp-transport', () => {
+  const actual = jest.requireActual('@/lib/email/smtp-transport')
+  return { ...actual, buildEnvSmtpTransport: (nodemailer: unknown) => mockTransport ?? actual.buildEnvSmtpTransport(nodemailer) }
+})
+
 describe('the critical email tells the truth', () => {
   const send = platformNotifications.createPlatformNotification as unknown as jest.Mock
   const real = jest.requireActual('@/lib/notifications/platform').createPlatformNotification
@@ -646,6 +654,35 @@ describe('the critical email tells the truth', () => {
       expect(send).toHaveBeenCalledTimes(1)
     } finally {
       await prisma.notificationPreference.deleteMany({ where: { userId: p.userId } })
+      await dropProject(p)
+    }
+  })
+
+  it('tries the email again on the next pass when it was not sent, without a second in-app notice', async () => {
+    // The slot used to be claimed before sending and kept whatever happened,
+    // and the send error was swallowed: one mail failure silenced the
+    // project's critical alerts for a day.
+    const p = await builtProject()
+    send.mockImplementation(real)
+    mockTransport = { sendMail: jest.fn().mockRejectedValueOnce(new Error('421 4.7.0 try again later')).mockResolvedValue({}) }
+    const notices = () => prisma.platformNotification.count({ where: { userId: p.userId, type: 'health_alert' } })
+    try {
+      const confirmed = [{ finding: critical, firstDetectedAt: ago(CRITICAL_ALERT_CONFIRM_MS + 1000) }]
+      await notifyCritical(p.projectId, confirmed)
+      expect(mockTransport.sendMail).toHaveBeenCalledTimes(1)
+      expect(await notices()).toBe(1)
+
+      await notifyCritical(p.projectId, confirmed)
+      expect(mockTransport.sendMail).toHaveBeenCalledTimes(2)
+      expect(await notices()).toBe(1)
+
+      // Both went out: the day's window holds again.
+      await notifyCritical(p.projectId, confirmed)
+      expect(mockTransport.sendMail).toHaveBeenCalledTimes(2)
+      expect(await notices()).toBe(1)
+    } finally {
+      mockTransport = null
+      await prisma.platformNotification.deleteMany({ where: { userId: p.userId } })
       await dropProject(p)
     }
   })

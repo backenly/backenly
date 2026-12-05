@@ -1085,43 +1085,23 @@ export const CRITICAL_ALERT_CONFIRM_MS = 10 * 60 * 1000
 /** At most one health email per project in this window. */
 export const CRITICAL_ALERT_WINDOW_MS = 24 * 60 * 60 * 1000
 
-const ALERT_PREF_TYPE = 'alerting'
-const ALERT_PREF_KEY = 'last_critical_email'
-
 /**
- * Claim this project's alert slot, atomically.
+ * The project's alert slots, one per channel (lib/notifications/slots.ts).
  *
  * The old guard looked for a recent in-app notification and then inserted
  * one. That was a race (two scans in flight both passed the check), it
  * depended on the in-app row existing (an owner with in-app alerts off got an
  * email on every scan), and any unrelated `system` notice for the project
- * silenced a real outage. This is a compare-and-set on one row: the UPDATE only
- * matches while the last alert is older than the window, and Postgres lets
- * exactly one concurrent writer match.
+ * silenced a real outage. Each slot is a compare-and-set on one row, which
+ * exactly one concurrent writer wins.
+ *
+ * One slot per channel, because a claim is given back when its channel fails:
+ * the email slot used to be claimed before sending and kept whatever happened,
+ * so one mail failure silenced a project's critical alerts for a day. The
+ * email slot keeps the key the single slot had; the in-app one starts from it.
  */
-async function claimCriticalAlertSlot(projectId: string, now: Date): Promise<boolean> {
-  const where = { projectId_type_key: { projectId, type: ALERT_PREF_TYPE, key: ALERT_PREF_KEY } }
-  await prisma.projectPreference
-    .upsert({
-      where,
-      create: {
-        projectId, type: ALERT_PREF_TYPE, key: ALERT_PREF_KEY, value: '', confidence: 1,
-        lastSeen: new Date(0),
-      },
-      update: {},
-    })
-    .catch(() => {
-      /* a concurrent creator won; the conditional update below still decides */
-    })
-  const claimed = await prisma.projectPreference.updateMany({
-    where: {
-      projectId, type: ALERT_PREF_TYPE, key: ALERT_PREF_KEY,
-      lastSeen: { lt: new Date(now.getTime() - CRITICAL_ALERT_WINDOW_MS) },
-    },
-    data: { lastSeen: now, value: now.toISOString() },
-  })
-  return claimed.count === 1
-}
+const CRITICAL_EMAIL_SLOT = 'last_critical_email'
+const CRITICAL_NOTICE_SLOT = 'last_critical_notice'
 
 /**
  * Email the owner about criticals that are still theirs to deal with.
@@ -1155,7 +1135,13 @@ export async function notifyCritical(
     })
     if (!project?.userId) return
 
-    if (!(await claimCriticalAlertSlot(projectId, now))) return
+    const { claimProjectSlot, releaseProjectSlot, slotLastClaimed } = await import('@/lib/notifications/slots')
+    // Read before the email slot is claimed: an in-app slot created now starts
+    // from the last alert, which the single slot recorded for both channels.
+    const lastAlert = (await slotLastClaimed(projectId, CRITICAL_EMAIL_SLOT)) ?? new Date(0)
+    const email = await claimProjectSlot(projectId, CRITICAL_EMAIL_SLOT, CRITICAL_ALERT_WINDOW_MS, now)
+    const inApp = await claimProjectSlot(projectId, CRITICAL_NOTICE_SLOT, CRITICAL_ALERT_WINDOW_MS, now, lastAlert)
+    if (!email && !inApp) return
 
     const appUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://backenly.com'
     const count = confirmed.length
@@ -1165,8 +1151,9 @@ export async function notifyCritical(
     const issues = criticalAlertIssues(confirmed.map(o => o.finding))
     const firstDetectedAt = new Date(Math.min(...confirmed.map(o => o.firstDetectedAt.getTime())))
 
-    await createPlatformNotification({
+    const outcome = await createPlatformNotification({
       userId: project.userId,
+      channels: { inApp, email },
       type: 'health_alert',
       title: `${count} critical issue${count > 1 ? 's' : ''} in "${project.name}"`,
       body:
@@ -1184,8 +1171,20 @@ export async function notifyCritical(
         actionUrl: `${appUrl}/app/projects/${projectId}/autonomy`,
       },
     })
-  } catch {
+
+    // A channel that failed gives its claim back, so the next pass tries it
+    // again; the other channel keeps its claim and is not repeated.
+    if (email && outcome?.email === 'failed') {
+      await releaseProjectSlot(projectId, CRITICAL_EMAIL_SLOT, now)
+      console.warn(`[WorkspaceObserver] project=${projectId}: the critical-issue email was not sent; the next pass tries again`)
+    }
+    if (inApp && outcome?.inApp === 'failed') {
+      await releaseProjectSlot(projectId, CRITICAL_NOTICE_SLOT, now)
+      console.warn(`[WorkspaceObserver] project=${projectId}: the critical-issue notice was not saved; the next pass tries again`)
+    }
+  } catch (err: any) {
     // Non-fatal — notification failure must never break the observer loop
+    console.warn(`[WorkspaceObserver] project=${projectId}: critical alert not sent:`, err?.message ?? String(err))
   }
 }
 
