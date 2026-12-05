@@ -11,12 +11,27 @@
  * a filter. columnTypes now reports an enum column as its own type, quoted and
  * qualified, and the cast table casts to it.
  *
- * Real tables with a real enum type, through the MCP data tools.
+ * Real tables with a real enum type, through the MCP data tools and through
+ * the Database page's row routes (whose project-access wrapper is delegated,
+ * as in tests/integration/project-route-response-shape.spec.ts).
  */
 
 import { randomUUID } from 'crypto'
+
+let session = { userId: '', projectId: '' }
+jest.mock('@/lib/auth/route-protection', () => {
+  const actual = jest.requireActual('@/lib/auth/route-protection')
+  return {
+    ...actual,
+    withProjectAccess: (handler: any) => async (request: any, ctx: any = {}) =>
+      handler(request, { user: { userId: session.userId }, project: { id: session.projectId }, projectId: session.projectId, params: ctx.params }),
+  }
+})
+
 import { prisma } from '@/lib/db/prisma'
 import { dbInsert, dbQuery, dbUpdate } from '@/lib/mcp/runtime-db'
+import { POST as insertRow } from '@/app/api/database/rows/route'
+import { PUT as saveRow } from '@/app/api/database/rows/[rowId]/route'
 
 const DB_URL = process.env.TEST_DATABASE_URL
 
@@ -42,6 +57,7 @@ beforeAll(async () => {
   await raw(`CREATE TYPE "${schema}"."order_status" AS ENUM ('pending', 'shipped', 'delivered')`)
   await raw(`CREATE TABLE "${schema}"."orders" (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), status "${schema}"."order_status" NOT NULL, note text)`)
   await prisma.table.create({ data: { projectId, name: 'orders', schema } })
+  session = { userId, projectId }
 }, 60_000)
 
 afterAll(async () => {
@@ -68,5 +84,44 @@ describe('the MCP data tools', () => {
     await expect(dbInsert(projectId, { table: 'orders', row: { status: 'lost' } })).rejects.toThrow(
       'Column "status" takes one of the values its enum lists; "lost" is not one of them.',
     )
+  })
+})
+
+function req(method: string, url: string, body?: unknown): any {
+  return {
+    method,
+    url,
+    nextUrl: new URL(url),
+    headers: new Headers({ 'content-type': 'application/json' }),
+    cookies: { get: () => undefined },
+    json: async () => body ?? {},
+  }
+}
+
+describe('the Database page', () => {
+  it('inserts a row with an enum value and saves another', async () => {
+    const created: any = await insertRow(
+      req('POST', 'http://localhost:3000/api/database/rows', { type: 'postgresql', schema, table: 'orders', data: { status: 'pending', note: 'from the page' } }),
+    )
+    expect(created.status).toBe(201)
+    const row = (await created.json()).data
+    expect(row).toMatchObject({ status: 'pending' })
+
+    const url = `http://localhost:3000/api/database/rows/${row.id}?type=postgresql&table=orders&schema=${schema}`
+    const saved: any = await saveRow(req('PUT', url, { data: { status: 'delivered' } }))
+    expect(saved.status).toBe(200)
+    expect((await saved.json()).data).toMatchObject({ status: 'delivered' })
+  })
+
+  it('refuses a value the enum does not list with 400 and the column', async () => {
+    const res: any = await insertRow(
+      req('POST', 'http://localhost:3000/api/database/rows', { type: 'postgresql', schema, table: 'orders', data: { status: 'lost' } }),
+    )
+    expect(res.status).toBe(400)
+    expect(await res.json()).toMatchObject({
+      success: false,
+      column: 'status',
+      error: '"status" takes one of the values its enum lists, and "lost" is not one.',
+    })
   })
 })

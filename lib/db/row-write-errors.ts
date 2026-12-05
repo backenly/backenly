@@ -133,11 +133,15 @@ export function refusedRowWrite(error: unknown, write: RowWrite): RowWriteRefusa
     case '22P02':
     case '22007':
     case '42804': {
+      const received = structured.received ?? 'the value sent'
+      // A value an enum does not list (lib/db/query-errors.ts names the column).
+      if (structured.column && /invalid input value for enum/i.test(raw)) {
+        return refuse(`${q(structured.column)} takes one of the values its enum lists, and ${received} is not one.`, structured.column)
+      }
       if (structured.column && structured.expected) {
-        const received = structured.received ?? 'the value sent'
         return refuse(`${q(structured.column)} takes ${structured.expected} values, and ${received} is not one.`, structured.column)
       }
-      return refuse(structured.message)
+      return refuse(structured.message, structured.column)
     }
     case '23514': {
       const constraint = /violates check constraint "([^"]+)"/i.exec(raw)?.[1]
