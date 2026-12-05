@@ -25,7 +25,7 @@ import { branchIdForRequest, refuseBranchKeyOffDataPlane } from '@/lib/branches/
 import { refuseMisplacedKey } from '@/lib/security/key-placement'
 import { isRegionError } from '@/lib/data-plane/regional'
 import { isAuthorizationUnavailable } from '@/lib/auth-projection/read'
-import { misdirection } from '@/lib/data-plane/serving'
+import { MISDIRECTED_REDIRECT_HEADERS, misdirection } from '@/lib/data-plane/serving'
 import { DATA_ANSWER_HEADERS, isDataAnswerPath } from '@/lib/security/data-answers'
 
 const app = express()
@@ -197,7 +197,19 @@ app.use(['/api/v1/:projectId', '/api/v2/:projectId'], (req, res, next) => {
 app.use(['/api/v1/:projectId', '/api/v2/:projectId'], asyncRoute(async (req, res, next) => {
   const projectId = /^\/api\/v[12]\/([^/?#]+)/.exec(req.originalUrl)?.[1]
   if (projectId) {
-    const refusal = await misdirection(projectId, process.env.NEXT_PUBLIC_APP_URL || 'https://backenly.com')
+    // A person opening an emailed link for another region's project is sent
+    // on to its region (EMAILED_LINK_PAGES); everything else is refused.
+    const url = new URL(req.originalUrl, 'http://runtime.internal')
+    const refusal = await misdirection(projectId, process.env.NEXT_PUBLIC_APP_URL || 'https://backenly.com', process.env, {
+      method: req.method,
+      pathname: url.pathname,
+      search: url.search,
+      host: req.get('x-forwarded-host')?.split(',')[0] ?? req.get('host'),
+    })
+    if (refusal?.location) {
+      res.set(MISDIRECTED_REDIRECT_HEADERS).redirect(refusal.status, refusal.location)
+      return
+    }
     if (refusal) {
       res.status(refusal.status).json(refusal.body)
       return

@@ -16,6 +16,14 @@ const mockStates: Array<{ kind: string; reason?: string | null; pausedAt?: Date 
 const mockUnsubscribe = jest.fn()
 
 jest.mock('@/lib/traffic/recorded-v1', () => ({ recordedV1: (handler: any) => handler }))
+// The project's security mode, per project: managed unless a test says otherwise
+// (lib/realtime/visibility.ts reads it through securityModeOrUnknown).
+const mockModes: Record<string, string> = {}
+jest.mock('@/lib/security/security-mode', () => ({
+  ...jest.requireActual('@/lib/security/security-mode'),
+  securityModeOrUnknown: jest.fn(async (projectId: string) => mockModes[projectId] ?? 'managed'),
+}))
+
 jest.mock('@/lib/api/v1/middleware', () => ({ v1ApiMiddleware: jest.fn() }))
 jest.mock('@/lib/realtime/ticket-auth', () => ({ redeemRealtimeTicketParam: jest.fn(async () => ({ ok: true })) }))
 jest.mock('@/lib/realtime/listener-hub', () => ({
@@ -32,10 +40,10 @@ import { GET } from '@/app/api/v1/[projectId]/realtime/route'
 const PROJECT = '11111111-2222-4333-8444-555555555555'
 const decoder = new TextDecoder()
 
-async function open() {
+async function open(projectId = PROJECT) {
   const res: Response = await (GET as any)(
-    new NextRequest(`http://localhost:3000/api/v1/${PROJECT}/realtime?ticket=t`),
-    { params: Promise.resolve({ projectId: PROJECT }) },
+    new NextRequest(`http://localhost:3000/api/v1/${projectId}/realtime?ticket=t`),
+    { params: Promise.resolve({ projectId }) },
   )
   return collector(res.body!.getReader())
 }
@@ -119,4 +127,37 @@ it('keeps a stream whose project still serves, or whose state cannot be read', a
   expect(first.done || second.done).toBe(false)
   expect(mockUnsubscribe).not.toHaveBeenCalled()
   await stream.cancel()
+})
+
+it('opens a stream, and keeps it open at its re-checks, while the mode cannot be read', async () => {
+  // Unreadable from the start, so no earlier answer stands in for it, and past
+  // the minute any definite answer would: only a definite customer-managed
+  // mode refuses, at the opening or at a re-check.
+  const UNREADABLE = '55555555-6666-4777-8888-999999999999'
+  mockModes[UNREADABLE] = 'unknown'
+  const stream = await open(UNREADABLE)
+  expect((await stream.drain()).text).toContain('"type":"connected"')
+
+  for (let recheck = 0; recheck < 3; recheck++) {
+    jest.advanceTimersByTime(25_000)
+    const after = await stream.drain()
+    expect(after.text).not.toContain('"type":"error"')
+    expect(after.done).toBe(false)
+  }
+  expect(mockUnsubscribe).not.toHaveBeenCalled()
+  await stream.cancel()
+})
+
+it('ends a stream whose project was switched to manage its own security after it opened', async () => {
+  // A project of its own: the shared checker keeps a project's mode for a few seconds.
+  const SWITCHED = '44444444-5555-4666-8777-888888888888'
+  const stream = await open(SWITCHED)
+  expect((await stream.drain()).text).toContain('"type":"connected"')
+
+  mockModes[SWITCHED] = 'customer'
+  jest.advanceTimersByTime(25_000)
+  const after = await stream.drain()
+  expect(after.text).toContain('"code":"REALTIME_NOT_AVAILABLE"')
+  expect(after.done).toBe(true)
+  expect(mockUnsubscribe).toHaveBeenCalledTimes(1)
 })
