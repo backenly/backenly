@@ -2859,3 +2859,9 @@ tests/integration/legacy-data-routes-customer-managed.spec.ts
 # Backenly's own tables and customer-managed projects alone. Needs a real
 # Postgres for the catalog and the premise role.
 __tests__/database/template-rules-force-row-security.test.ts
+# A file's name may be in any script: the S3 driver stores `café.png`,
+# `✓.png` and `日本.png` (its metadata header carries the name
+# percent-encoded, measured on the wire at a stand-in for S3 on 127.0.0.1),
+# and a download is saved under its own name (RFC 6266 filename*). Needs a
+# real Postgres for the file rows.
+tests/integration/storage-non-ascii-names.spec.ts
