@@ -42,6 +42,7 @@ import {
   planMigration,
   refusedDrop,
   refusedExtension,
+  refusedSqlFunctionSteps,
   runPlan,
   tablesNamed,
   type MigrationOutcome,
@@ -96,7 +97,10 @@ export async function applyBranchMigration(
   const checked = checkPlan(planned, existing, `on branch "${branch.name}"`)
   if (!checked.ok) return checked as MigrationRefusal
   const { workspaceSchemaName } = await import('@/lib/security/workspace-schema')
-  const refused = (await refusedDrop(projectId, workspaceSchemaName(projectId), planned)) ?? (await refusedExtension(projectId, planned))
+  const refused =
+    (await refusedDrop(projectId, workspaceSchemaName(projectId), planned)) ??
+    (await refusedExtension(projectId, planned)) ??
+    (await refusedSqlFunctionSteps(projectId, planned))
   if (refused) return refused
   const ok = checked as Extract<typeof checked, { ok: true }>
 

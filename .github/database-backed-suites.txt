@@ -2832,3 +2832,13 @@ tests/integration/storage-objects.spec.ts
 # name; the app keeps one random name per project and drops it with the
 # project's logins. Needs a real Postgres for roles, grants and event triggers.
 tests/integration/sql-function-role.spec.ts
+# A project's own SQL functions created with apply_migration, two projects on
+# one database: SECURITY DEFINER owned by the project's function role with
+# search_path pinned; called as the REST API calls them (a NOSUPERUSER session
+# switched to authenticated with the caller's claims) they read what the
+# caller's row rules allow, reach nothing of the other project's even after
+# rewriting their own claims, and cannot switch role; agent-written SECURITY
+# clauses and built-in names refused; EXECUTE to anon only by name; created on
+# a branch's schema only; DROP FUNCTION waits for a person and its restore
+# brings the function back under the function role. Needs a real Postgres.
+tests/integration/sql-functions-apply-migration.spec.ts

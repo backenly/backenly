@@ -1860,6 +1860,22 @@ function translateStatement(stmt: string): PlannedAction[] {
 
   if (/^create\s+extension\b/i.test(s)) return translateCreateExtension(s)
 
+  // A project's own SQL functions (lib/sql-functions/). Read with PostgreSQL's
+  // own parser before anything runs (refusedSqlFunctionSteps in
+  // lib/mcp/apply-migration.ts), so a clause Backenly writes itself, a
+  // language it does not run, or a name in another schema is refused with the
+  // whole migration, and nothing is applied.
+  if (/^create\s+(or\s+replace\s+)?function\b/i.test(s)) return [{ tool: 'create_sql_function', args: { sql: s }, source: s }]
+  if (/^(grant|revoke)\b[\s\S]*?\bon\s+function\b/i.test(s)) return [{ tool: 'set_function_grants', args: { sql: s }, source: s }]
+  if (/^create\s+(or\s+replace\s+)?procedure\b/i.test(s)) {
+    throw new MigrationParseError(
+      'CREATE PROCEDURE is not supported: the app calls functions at /rpc/{name}.',
+      'PROCEDURE_NOT_SUPPORTED',
+      'Write it as CREATE FUNCTION name(args) RETURNS void LANGUAGE plpgsql AS $$ … $$.',
+      s,
+    )
+  }
+
   // Neither door offers these (lib/services/extensions.ts): an extension is
   // shared by every project on the database, and Backenly cannot show what a
   // DROP would take from them.
@@ -1892,7 +1908,11 @@ function translateStatement(stmt: string): PlannedAction[] {
         ? `Send DROP TABLE <name> to apply_migration on its own, on production: it is queued for a person's approval ` +
           `without using AI credits, and you get an approval id to poll with check_approval. It cannot be a step ` +
           `among a migration's others, or run on a branch.`
-        : `Describe the operation via backend_chat — it is parked in the project's Review Queue for human approval, and you get an approval id to poll with check_approval.`,
+        : /^drop\s+function\b/i.test(s)
+          ? `Send DROP FUNCTION <name>(<argument types>) to apply_migration on its own, on production: it waits for ` +
+            `a person's approval, and you get an approval id to poll with check_approval. It cannot be a step among ` +
+            `a migration's others, or run on a branch.`
+          : `Describe the operation via backend_chat — it is parked in the project's Review Queue for human approval, and you get an approval id to poll with check_approval.`,
       s,
     )
   }
@@ -1932,8 +1952,6 @@ function translateStatement(stmt: string): PlannedAction[] {
       what === 'trigger' ? `Describe the trigger via backend_chat — Backenly models it as a governed trigger with a rollback path.`
       : what === 'type' ? `Enums are not modelled as Postgres types. Use a text column with a CHECK: ` +
         `\`status text NOT NULL CHECK (status IN ('a','b'))\` — apply_migration applies that CHECK.`
-      : what === 'function' ? `Application logic runs as a Backenly function: functions { action: "deploy_code" } with code you wrote, ` +
-        `or functions { action: "create" } for Backenly's model to write it. For a database function, describe it via backend_chat.`
       : `Describe what you need via backend_chat.`,
       s,
     )
