@@ -21,6 +21,7 @@ scripts/lib/db-admin.sh
 scripts/sql/postgrest-schema-registry.sql
 scripts/sql/postgrest-ddl-sync.sql
 scripts/sql/function-roles.sql
+scripts/sql/sql-functions.sql
 scripts/sql/schema-drift-events.sql
 scripts/sql/regional-bodies.sql
 scripts/sql/auth-projection.sql

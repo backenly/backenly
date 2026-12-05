@@ -101,6 +101,7 @@ import { confirmPropagation, type Propagation } from '@/lib/auth-projection/conf
 import { dropOrRetireSchemas, scheduleSchemaDrop } from '@/lib/postgrest/retire-schema'
 import {
   dropLogins,
+  isSqlFunctionRole,
   loginsRetirable,
   projectLoginNames,
   recordRetiredLogins,
@@ -292,10 +293,14 @@ async function sweepOrphanedProjectRows(tx: Tx, projectId: string): Promise<void
 }
 
 /** The login roles the project's credentials name, read from the platform database. */
-async function credentialRoleNames(db: Pick<Tx, 'databaseCredential'>, projectId: string): Promise<string[]> {
-  return (await db.databaseCredential.findMany({ where: { projectId }, select: { roleName: true } })).map(
+async function credentialRoleNames(db: Pick<Tx, 'databaseCredential' | 'project'>, projectId: string): Promise<string[]> {
+  const credentials = (await db.databaseCredential.findMany({ where: { projectId }, select: { roleName: true } })).map(
     (r) => r.roleName,
   )
+  // Not a credential, but dropped with them: the role the project's own SQL
+  // functions run as, whose random name only the project row keeps.
+  const project = await db.project.findUnique({ where: { id: projectId }, select: { sqlFunctionRole: true } })
+  return project?.sqlFunctionRole ? [...credentials, project.sqlFunctionRole] : credentials
 }
 
 /**
@@ -408,7 +413,11 @@ async function dropProjectSchemasAndLogins(
   const { dropped, retired } = await dropOrRetireSchemas(tx, schemas, { retire: await loginsRetirable(tx, logins) })
   await dropRealtimeChannels(tx, projectId, schemas)
   if (retired.length > 0) {
-    return { dropped, retiredSchemas: retired, retiredLogins: [], pendingLogins: await retireLogins(tx, logins) }
+    // The function role cannot log in, so it is not retired to wait for the
+    // schemas' later drop: it goes now, with the functions it owns there.
+    const functionRoles = logins.filter(isSqlFunctionRole)
+    const retiredNow = functionRoles.length > 0 ? await dropLogins(tx, functionRoles) : []
+    return { dropped, retiredSchemas: retired, retiredLogins: retiredNow, pendingLogins: await retireLogins(tx, logins) }
   }
   return { dropped, retiredSchemas: [], retiredLogins: await dropLogins(tx, logins), pendingLogins: [] }
 }
