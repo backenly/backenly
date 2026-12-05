@@ -7508,7 +7508,7 @@ async function executeSetBucketFileRules(params: any, projectId: string): Promis
   try {
     const { prisma } = await import('@/lib/db')
     const bucket = await prisma.storageBucket.findFirst({ where: { name: bucketName, projectId } })
-    if (!bucket) return { success: false, message: `Bucket "${bucketName}" not found. Run LIST_BUCKETS to see the buckets in this project.` }
+    if (!bucket) return { success: false, message: `Bucket "${bucketName}" not found. read_backend_state { section: "buckets" } lists the buckets in this project.` }
 
     // Read back, so the answer reports what uploads will meet, not the request.
     // history: GOVERNED_ACTIONS (SET_BUCKET_FILE_RULES)
