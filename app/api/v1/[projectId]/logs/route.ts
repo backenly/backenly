@@ -3,8 +3,7 @@ export const dynamic = 'force-dynamic'
 import { NextRequest } from 'next/server'
 import { v1ApiMiddleware, requirePermission, requireCapability } from '@/lib/api/v1/middleware'
 import { createErrorResponse, createSuccessResponse, ErrorCodes } from '@/lib/api/v1/errors'
-import { getLogsSchema } from '@/lib/api/v1/schemas'
-import { validateQueryParams } from '@/lib/validation/schemas'
+import { logsWhere, readLogsQuery } from '@/lib/api/v1/logs-query'
 import { prisma } from '@/lib/db'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
 
@@ -33,36 +32,14 @@ async function handleGET(request: NextRequest, props: { params: Promise<{ projec
       return capabilityCheck
     }
 
-    const searchParams = request.nextUrl.searchParams
-    const type = searchParams.get('type') as any
-    const severity = searchParams.get('severity') as any
-    const limit = parseInt(searchParams.get('limit') || '100', 10)
-    const offset = parseInt(searchParams.get('offset') || '0', 10)
-    const startTime = searchParams.get('startTime')
-    const endTime = searchParams.get('endTime')
-
-    // Build where clause
-    const where: any = {
-      projectId: context.projectId,
+    // A parameter that cannot be read answers 400 naming it (lib/api/v1/logs-query.ts).
+    const reading = readLogsQuery((name) => request.nextUrl.searchParams.get(name))
+    if (reading.refusal) {
+      const { message, parameter } = reading.refusal
+      return createErrorResponse(ErrorCodes.VALIDATION_ERROR, message, 400, { parameter })
     }
-
-    if (type) {
-      where.type = type
-    }
-
-    if (severity) {
-      where.severity = severity
-    }
-
-    if (startTime || endTime) {
-      where.createdAt = {}
-      if (startTime) {
-        where.createdAt.gte = new Date(startTime)
-      }
-      if (endTime) {
-        where.createdAt.lte = new Date(endTime)
-      }
-    }
+    const { limit, offset } = reading.query
+    const where = logsWhere(context.projectId, reading.query)
 
     // Fetch logs
     const [logs, total] = await Promise.all([

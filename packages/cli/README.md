@@ -9,6 +9,7 @@ npx @backenly/cli link --project <PROJECT_ID> --key <SCOPED_KEY>
 npx @backenly/cli status           # tables, endpoints, functions at a glance
 npx @backenly/cli schema           # every table, column, type, FK relationship
 npx @backenly/cli types --client   # generate backenly.types.ts + typed client
+npx @backenly/cli types --out src/backenly.types.ts   # the types where your app imports them; --out - prints them
 npx @backenly/cli openapi          # download the OpenAPI 3.0 spec
 npx @backenly/cli logs --follow    # tail live request logs
 npx @backenly/cli query "select count(*) from posts"   # read-only SQL, workspace-scoped
@@ -39,7 +40,7 @@ Exits `1` when your committed `backenly.types.ts` no longer matches the live sch
 
 - **Zero dependencies, no build step** — fast `npx` cold starts, safe for agent loops.
 - **Governed, not raw.** `call` and `chat` reach exactly what MCP reaches: schema changes are translated into governed actions, and destructive operations return an approval id and wait for a human on the project's Autonomy page.
-- Keys are scoped and revocable; `link` stores them in `.backenly/config.json` and gitignores the directory. `BACKENLY_API_KEY` / `BACKENLY_API_URL` env vars are also honored.
+- Keys are scoped and revocable; `link` stores them in `.backenly/config.json` and adds `.backenly/` to `.gitignore`, creating the file when the repo has none. `BACKENLY_API_KEY` / `BACKENLY_API_URL` env vars are also honored.
 - Agent docs: https://backenly.com/llms.txt · installable skill: https://backenly.com/skill.md
 
 MIT © Backenly

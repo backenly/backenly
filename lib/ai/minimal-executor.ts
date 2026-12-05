@@ -154,7 +154,6 @@ export interface AIAction {
     // Aggregate stats endpoint (GAP: custom aggregate queries)
     | 'GENERATE_AGGREGATE_API'
     // Cart → Order transactional checkout flow
-    | 'GENERATE_CHECKOUT_FLOW'
     // Health check endpoint
     | 'GENERATE_HEALTH_CHECK'
     // Domain business logic — generates real TypeScript code for lifecycle flows (Issue 7)
@@ -2596,10 +2595,6 @@ export async function validateAction(
         : 'Generate aggregate stats endpoint'
       break
 
-    case 'GENERATE_CHECKOUT_FLOW':
-      preview = 'Generate cart → order checkout flow with transactional order creation'
-      break
-
     case 'GENERATE_HEALTH_CHECK':
       preview = 'Generate project health check endpoint at /healthz'
       break
@@ -4163,8 +4158,6 @@ async function executeSingleAction(
         return await executeGenerateAggregateApi(action.params, projectId)
 
       // ========== CHECKOUT FLOW ===========
-      case 'GENERATE_CHECKOUT_FLOW':
-        return await executeGenerateCheckoutFlow(projectId)
 
       // ========== HEALTH CHECK ===========
       case 'GENERATE_HEALTH_CHECK':
@@ -14103,34 +14096,6 @@ async function executeGenerateAggregateApi(params: any, projectId: string): Prom
     }
   } catch (error: any) {
     return { success: false, message: `Failed to generate aggregate API: ${error.message}`, error: error.message }
-  }
-}
-
-/**
- * GENERATE_CHECKOUT_FLOW
- * Registers cart + checkout ApiDefinitions so the UI displays them.
- * The actual routes are already live at /v1/{projectId}/cart/* and /v1/{projectId}/checkout.
- */
-async function executeGenerateCheckoutFlow(projectId: string): Promise<ExecutionResult> {
-  try {
-    const routes = [
-      { path: '/cart',               ops: { get: true, delete: true }, description: 'In-memory cart (GET current cart, DELETE to clear)' },
-      { path: '/cart/items',         ops: { create: true },            description: 'Add item to cart (POST { productId, quantity })' },
-      { path: '/cart/items/:productId', ops: { update: true, delete: true }, description: 'Update or remove a specific cart item' },
-      { path: '/cart/clear',         ops: { delete: true },            description: 'Clear all cart items' },
-      { path: '/checkout',           ops: { create: true },            description: 'Convert cart to order (POST { customerName?, customerEmail?, shippingAddress? })' },
-    ]
-
-    // Routes are file-based — no DB registration needed
-    return {
-      success: true,
-      message: `Checkout flow ready.\n\nCart endpoints:\n- GET  /cart\n- POST /cart/items   { productId, quantity }\n- PATCH /cart/items/:productId   { quantity }\n- DELETE /cart/items/:productId\n- DELETE /cart/clear\n\nCheckout:\n- POST /checkout   { customerName?, customerEmail?, shippingAddress? }\n\nAll endpoints live at /api/v1/${projectId}/<path>`,
-      artifacts: {
-        apis: routes.map(r => ({ method: 'POST', path: r.path })),
-      },
-    }
-  } catch (error: any) {
-    return { success: false, message: `Failed to generate checkout flow: ${error.message}`, error: error.message }
   }
 }
 

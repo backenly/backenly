@@ -16,7 +16,7 @@ const backend = createClient({
   apiKey: process.env.BACKENLY_CLIENT_KEY!,
 })
 
-const { data } = await backend.from('posts').select().eq('published', true).order('created_at', { ascending: false })
+const { data } = await backend.from('posts').select().eq('published', true).order('createdAt', { ascending: false })
 ```
 
 `apiKey` is a client (publishable) key: Settings → API keys → New key → Client
@@ -93,6 +93,25 @@ await admin.auth.admin.deleteUser(user.id)
 
 For an app whose team creates the accounts, turn off "Allow new sign-ups" in
 the console: sign-up is then refused, and only your server creates accounts.
+
+## Reading many rows
+
+`list()` returns one page: up to `limit` rows, 100 unless you say, at most 1,000.
+`page()` also says how many rows match, whether more follow and where the next
+page starts, and `listAll()` reads every matching row, a page at a time:
+
+```ts
+import { createTypedClient } from '@backenly/sdk'
+import type { Database } from './backenly.types'
+
+const backend = createTypedClient<Database>({ projectId, apiKey })
+const first = await backend.posts.page({ limit: 50 }) // { data, total, hasMore, limit, page: 1, nextCursor }
+const second = await backend.posts.page({ limit: 50, page: 2 })
+const all = await backend.posts.listAll({ where: { published: true } })
+```
+
+`listAll()` throws `RESULT_TOO_LARGE` instead of returning part of the rows when more
+than 10,000 match; pass `max` to allow more, or read page by page.
 
 ## Database functions
 
@@ -245,7 +264,7 @@ to 100 files by id, or by name in the bucket, with a service-role key.
 ## Typed clients
 
 ```bash
-npx @backenly/cli types > src/backenly.types.ts
+npx @backenly/cli types --out src/backenly.types.ts
 ```
 
 Or, from an agent with MCP configured, call `generate_types`.

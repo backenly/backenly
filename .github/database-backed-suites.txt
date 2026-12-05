@@ -512,6 +512,10 @@ __tests__/database/constraint-picker.test.ts
 # the ANSWERS were right, so this pins the answers AND the tenant scoping, with
 # a second project holding more rows of every severity.
 __tests__/database/logs-explorer-query.test.ts
+# GET /api/v1/{projectId}/logs on both servers: a limit, offset or time that
+# cannot be read answers 400 naming it (it answered 500), a limit above 1000 is
+# read as 1000. Needs a real Postgres for the project, its key and its logs.
+tests/integration/logs-query-parameters.spec.ts
 
 # The credential split. The application used to connect as POSTGRES_USER, which
 # initdb creates as a SUPERUSER - and superusers bypass RLS, including FORCE
@@ -2090,6 +2094,30 @@ tests/integration/project-creation-order.spec.ts
 # runtime's. Each server's insert answer is pinned. Real tables behind both
 # servers are the property, so it needs a real Postgres.
 tests/integration/sdk-data-routes.spec.ts
+# /database/query pages the same through Next GET, Next POST and the runtime:
+# 100 rows by default and up to 1,000, page counted from 1, a cursor that walks
+# every row once (a timestamp to the microsecond), and the SDK's page() and
+# listAll(). Needs a real Postgres for the tables, indexes and rows.
+tests/integration/database-query-paging.spec.ts
+# A write the table's row-level security refuses answers 401 (no signed-in user,
+# with how to sign in) or 403 (signed in) on /database/insert and /update, through
+# both servers, as /db does. Needs a real Postgres and a NOSUPERUSER login, which
+# row-level security does not exempt.
+tests/integration/database-refusals-by-row-rules.spec.ts
+# The retired built-in cart and checkout: every route answers 410 GONE with what
+# to build instead to a valid key, and 401 without one. Needs a real Postgres
+# for the project and its key.
+tests/integration/retired-cart-checkout.spec.ts
+# GET /stats/summary counts as the caller (a service-role key every order, the
+# publishable key alone only what the rules give anyone), sorts recent orders by
+# "createdAt", and answers null for a figure whose column is missing. Needs a real
+# Postgres and a NOSUPERUSER login, which row-level security does not exempt.
+tests/integration/stats-summary-counts.spec.ts
+# /database/query attaches the related rows include names, on both servers: a
+# foreign key's row as an object, the rows pointing back as a list, a relation
+# the table lacks refused 400 naming the ones it has. Needs a real Postgres for
+# the tables, their foreign keys and their uuid keys.
+tests/integration/database-query-include.spec.ts
 
 # presence.join() rejects with the server's code when a presence route refuses
 # it: PRESENCE_TOKEN_REQUIRED before sign-in, PRESENCE_IDENTITY_MISMATCH for a
