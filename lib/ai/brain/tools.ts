@@ -1574,7 +1574,7 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
       authToken: { type: 'string', description: 'Twilio: auth token.' },
       fromNumber: { type: 'string', description: 'Twilio: number SMS is sent from, e.g. +15550001111.' },
       label: { type: 'string', description: 'Optional human label, e.g. "Stripe live key".' },
-      webhookSecret: { type: 'string', description: 'Stripe only: the endpoint signing secret (whsec_…). Until it is stored, the Stripe receiver rejects every event.' },
+      webhookSecret: { type: 'string', description: 'Stripe or Resend: the endpoint signing secret (whsec_…). Until it is stored, that provider\'s receiver refuses every event. Twilio needs none: its requests are checked with the auth token.' },
       appId: { type: 'string', description: 'OneSignal only: the App ID, sent with the REST API key. Push stays off until both are stored.' },
       fromEmail: { type: 'string', description: 'Resend / SendGrid only: verified sender email address (e.g. "noreply@yourdomain.com"). Defaults "from" for ctx.integrations.email.send().' },
     },
