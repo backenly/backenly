@@ -67,7 +67,7 @@ async function signUp(request: NextRequest, projectId: string, env: AuthEnvironm
     const mayBeProbe = carriesInternalToken(request)
     if (!mayBeProbe) {
       const limit = await admitSignupRequest(projectId, ip)
-      if (!limit.allowed) return throttledV1Response(limit)
+      if (!limit.allowed) return throttledV1Response(limit, 'RATE_LIMITED')
     }
 
     // Validate project exists. Existence and the signing secret are all this
@@ -100,7 +100,7 @@ async function signUp(request: NextRequest, projectId: string, env: AuthEnvironm
     const probe = mayBeProbe && isPlatformProbe(request, email)
     if (mayBeProbe && !probe) {
       const limit = await admitSignupRequest(projectId, ip)
-      if (!limit.allowed) return throttledV1Response(limit)
+      if (!limit.allowed) return throttledV1Response(limit, 'RATE_LIMITED')
     }
 
     // A project whose team creates its accounts (lib/services/end-user-signup-policy.ts):
@@ -139,7 +139,7 @@ async function signUp(request: NextRequest, projectId: string, env: AuthEnvironm
     // The answer is the existence oracle, so it is budgeted before it is looked
     // up, and given back when the address turns out to be free.
     const check = probe ? null : await admitExistenceCheck(projectId, ip)
-    if (check?.denied) return throttledV1Response(check.denied)
+    if (check?.denied) return throttledV1Response(check.denied, 'RATE_LIMITED')
     const existing = await executeWithUserContext<any>(
       projectId,
       '',

@@ -25,6 +25,7 @@ import {
   requestMagicLink,
   verifyMagicLink,
   VERIFY_BEFORE_SIGN_IN_MESSAGE,
+  PASSWORD_RESET_SENT_MESSAGE,
   type AuthFlowResult,
 } from '@/lib/services/end-user-auth-flows'
 import {
@@ -64,7 +65,7 @@ import { admitSigninAttempt, admitSigninRequest } from '@/lib/security/end-user-
 import { admitExistenceCheck, admitSignupRequest } from '@/lib/security/end-user-signup-limit'
 import { carriesInternalToken, isPlatformProbe } from '@/lib/security/platform-probe'
 import { throttleDecision } from '@/lib/security/rate-limit-decision'
-import { AUTH_LIMITS, consume, type RateLimitResult } from '@/lib/security/auth-rate-limit'
+import { AUTH_LIMITS, consume, endUserResetKey, type RateLimitResult } from '@/lib/security/auth-rate-limit'
 import { platformLimiterStore } from '@/lib/security/shared-key-rate'
 import {
   RESET_PAGE_HEADERS,
@@ -80,11 +81,12 @@ const router = Router()
 const RESERVED_ADDRESS = 'This email address is reserved. Sign up with another one.'
 
 /**
- * A throttled sign-in, answered exactly as the Next route answers it: 429 for
- * a budget that ran out, 503 when the limiter's store cannot be reached.
+ * A throttled end-user auth request, answered exactly as the Next routes answer
+ * it: 429 RATE_LIMITED, the documented code, for a budget that ran out, 503
+ * when the limiter's store cannot be reached.
  */
 function sendThrottled(res: Response, result: RateLimitResult) {
-  const d = throttleDecision(result)
+  const d = throttleDecision(result, 'RATE_LIMITED')
   res.set(d.headers)
   sendError(res, d.code, d.message, d.status)
 }
@@ -113,40 +115,23 @@ async function authEnvironment(req: Request, res: Response): Promise<AuthEnviron
 // enforces regardless of project config. The schemas and their words are the
 // web tier's own (lib/api/v1/schemas.ts), so a body is refused the same way here.
 
-// In-memory IP throttle for the emailed end-user flows below (recovery,
-// verification, magic links). The address is the one lib/security/client-ip.ts
-// resolves. Each project also has API-key rate limiting on /api/v1/* but these
-// run BEFORE the project's API-key gate, so they need their own brake.
-//
-// Sign-up and sign-in are not throttled here: they use the same policies and
-// store as the Next routes (lib/security/end-user-signup-limit.ts and
-// end-user-signin-limit.ts), so the two implementations of one endpoint cannot
-// hold two different limits again.
-const ipBuckets = new Map<string, { count: number; resetAt: number }>()
+// Every throttle here uses the same policies, keys and store as the Next
+// routes of the same paths (lib/security/auth-rate-limit.ts and the end-user
+// sign-up and sign-in limits), so the two implementations of one endpoint
+// cannot hold two different limits. The emailed flows (recovery, verification,
+// magic links) used to count in this process's memory, ten an hour, against
+// Next's five per fifteen minutes in the shared store. The address is the one
+// lib/security/client-ip.ts resolves.
 function ipFrom(req: Request): string {
   return clientIpFromNodeRequest(req) ?? 'unknown'
 }
-function throttle(key: string, policy: { limit: number; windowMs: number }): { allowed: boolean; retryAfter: number } {
-  const now = Date.now()
-  const b = ipBuckets.get(key)
-  if (!b || b.resetAt <= now) {
-    ipBuckets.set(key, { count: 1, resetAt: now + policy.windowMs })
-    return { allowed: true, retryAfter: 0 }
-  }
-  if (b.count >= policy.limit) {
-    return { allowed: false, retryAfter: Math.ceil((b.resetAt - now) / 1000) }
-  }
-  b.count++
-  return { allowed: true, retryAfter: 0 }
-}
-// GC the map periodically.
-if (typeof setInterval !== 'undefined') {
-  setInterval(() => {
-    const now = Date.now()
-    for (const [k, b] of Array.from(ipBuckets.entries())) {
-      if (b.resetAt < now) ipBuckets.delete(k)
-    }
-  }, 60_000).unref?.()
+
+/** One of the shared budgets: false once the refusal is sent. */
+async function admitted(res: Response, key: string, policy: { limit: number; windowMs: number }): Promise<boolean> {
+  const result = await consume(key, policy.limit, policy.windowMs)
+  if (result.allowed) return true
+  sendThrottled(res, result)
+  return false
 }
 
 /**
@@ -552,8 +537,6 @@ function tokenFrom(req: Request, bodyKeys: string[] = ['token']): string | null 
   return null
 }
 
-const FORGOT_LIMITS = { limit: 10, windowMs: 60 * 60 * 1000 }
-
 async function handleRefreshToken(req: Request, res: Response) {
   const env = await authEnvironment(req, res)
   if (!env) return
@@ -659,10 +642,16 @@ async function handleForgotPassword(req: Request, res: Response) {
   // IP rate limit — this endpoint can trigger emails, so it needs its own
   // brake against abuse (same pattern as signup/signin above).
   const ip = ipFrom(req)
-  const rl = throttle(`v1-forgot:${projectId}:${ip}`, FORGOT_LIMITS)
-  if (!rl.allowed) {
-    res.setHeader('Retry-After', String(rl.retryAfter))
-    sendError(res, ErrorCodes.RATE_LIMIT_EXCEEDED, 'Too many password reset requests. Try again later.', 429)
+  if (!(await admitted(res, `v1:endUserRecover:${projectId}:${ip}`, AUTH_LIMITS.endUserRecover.ip))) return
+  // And per TARGET address, as on the Next route: past it, the answer every
+  // address gets, and nothing is sent.
+  const target = await consume(
+    `v1:endUserRecover:target:${projectId}:${String(req.body?.email ?? '').trim().toLowerCase()}`,
+    AUTH_LIMITS.endUserRecover.ip.limit,
+    AUTH_LIMITS.endUserRecover.ip.windowMs,
+  )
+  if (!target.allowed) {
+    res.status(200).json({ data: { message: PASSWORD_RESET_SENT_MESSAGE } })
     return
   }
   const result = await forgotEndUserPassword(projectId, req.body?.email)
@@ -670,6 +659,8 @@ async function handleForgotPassword(req: Request, res: Response) {
 }
 
 async function handleResetPassword(req: Request, res: Response) {
+  // Its own budget, as on the Next route (endUserResetKey); this route had none.
+  if (!(await admitted(res, endUserResetKey(req.params.projectId, ipFrom(req)), AUTH_LIMITS.endUserRecover.ip))) return
   const result = await resetEndUserPassword(
     req.params.projectId,
     req.body?.token,
@@ -693,13 +684,13 @@ async function handleResetPage(req: Request, res: Response) {
 
 /**
  * POST /auth/reset — the hosted form's submission. Limited per address from
- * the same budget as Next's POST /auth/reset-password, so the form is not a
- * way around it.
+ * the same budget as POST /auth/reset-password, so the form is not a way
+ * around it.
  */
 async function handleResetForm(req: Request, res: Response) {
   const { projectId } = req.params
   const limit = await consume(
-    `v1:endUserRecover:${projectId}:${ipFrom(req)}`,
+    endUserResetKey(projectId, ipFrom(req)),
     AUTH_LIMITS.endUserRecover.ip.limit,
     AUTH_LIMITS.endUserRecover.ip.windowMs,
   )
@@ -722,25 +713,22 @@ async function handleVerifyEmail(req: Request, res: Response) {
 async function handleResendVerification(req: Request, res: Response) {
   const { projectId } = req.params
   const ip = ipFrom(req)
-  const rl = throttle(`v1-resend-verify:${projectId}:${ip}`, FORGOT_LIMITS)
-  if (!rl.allowed) {
-    res.setHeader('Retry-After', String(rl.retryAfter))
-    sendError(res, ErrorCodes.RATE_LIMIT_EXCEEDED, 'Too many verification emails requested. Try again later.', 429)
-    return
-  }
-  const result = await requestEmailVerification(projectId, req.body?.email)
+  if (!(await admitted(res, `v1:endUserResendVerify:${projectId}:${ip}`, AUTH_LIMITS.endUserRecover.ip))) return
+  // And per TARGET address, as on the Next route: past it the flow answers as
+  // it answers any address (verification off included) and sends nothing.
+  const target = await consume(
+    `v1:endUserResendVerify:target:${projectId}:${String(req.body?.email ?? '').trim().toLowerCase().slice(0, 320)}`,
+    AUTH_LIMITS.endUserRecover.ip.limit,
+    AUTH_LIMITS.endUserRecover.ip.windowMs,
+  )
+  const result = await requestEmailVerification(projectId, req.body?.email, { throttled: !target.allowed })
   res.status(result.status).json(result.body)
 }
 
 async function handleMagicLinkRequest(req: Request, res: Response) {
   const { projectId } = req.params
   const ip = ipFrom(req)
-  const rl = throttle(`v1-magic:${projectId}:${ip}`, FORGOT_LIMITS)
-  if (!rl.allowed) {
-    res.setHeader('Retry-After', String(rl.retryAfter))
-    sendError(res, ErrorCodes.RATE_LIMIT_EXCEEDED, 'Too many sign-in links requested. Try again later.', 429)
-    return
-  }
+  if (!(await admitted(res, `v1:endUserMagicLink:${projectId}:${ip}`, AUTH_LIMITS.endUserRecover.ip))) return
   // And per TARGET address, with the code request's numbers
   // (lib/services/end-user-email-codes.ts). Answered as a sent link, so the
   // limit says nothing about whether the address has an account.
