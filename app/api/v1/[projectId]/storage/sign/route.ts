@@ -89,7 +89,16 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       const bucket = await prisma.storageBucket.findFirst({ where: { projectId: context.projectId, name: bucketName }, select: { id: true } })
       if (bucket) {
         const storedNames = new Map<string, string>()
-        for (const p of paths) storedNames.set(await storedFileName(context.projectId, p), p)
+        for (const p of paths) {
+          storedNames.set(await storedFileName(context.projectId, p), p)
+          // A name is kept without leading slashes (lib/storage/object-name.ts),
+          // so a path asked with one still finds its file.
+          const bare = p.replace(/^\/+/, '')
+          if (bare && bare !== p) {
+            const key = await storedFileName(context.projectId, bare)
+            if (!storedNames.has(key)) storedNames.set(key, p)
+          }
+        }
         const rows = await prisma.storageFile.findMany({
           where: { bucketId: bucket.id, projectId: context.projectId, deletedAt: null, name: { in: [...storedNames.keys()] } },
           select: { id: true, name: true, metadata: true, createdAt: true },

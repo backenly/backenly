@@ -15,6 +15,7 @@ import { markStorageObjectDeleted, markStorageObjectRestored, recordStorageObjec
 import { NEW_BUCKET_UPLOADS, uploadRuleOf, type UploadRule } from '@/lib/storage/upload-access'
 import { STORED_FILES, likePattern } from '@/lib/storage/file-listing'
 import type { Prisma } from '@prisma/client'
+import { nameWithSuffix } from '@/lib/storage/object-name'
 
 /**
  * The thumbnail storage processing made for a file, or null. Processing writes
@@ -533,24 +534,22 @@ export class LocalStorageService implements StorageService {
           break
 
         case 'version': {
-          // Increment version number
+          // Increment version number. The name keeps its folders
+          // (lib/storage/object-name.ts): path.basename dropped them, so
+          // `qa/x/doc.pdf` became `doc_v2.pdf` in the bucket's root.
           version = existingFile.version + 1
-          const ext = path.extname(file.name)
-          const baseName = path.basename(file.name, ext)
-          finalFileName = `${baseName}_v${version}${ext}`
+          finalFileName = nameWithSuffix(file.name, `_v${version}`)
           break
         }
 
         case 'auto_rename':
         default: {
-          // Auto-rename with counter
-          const ext = path.extname(file.name)
-          const baseName = path.basename(file.name, ext)
+          // Auto-rename with counter, the folders kept.
           let counter = 1
           
           // Find next available name
           while (true) {
-            const candidateName = `${baseName}_${counter}${ext}`
+            const candidateName = nameWithSuffix(file.name, `_${counter}`)
             const exists = await prisma.storageFile.findFirst({
               where: {
                 bucketId,
