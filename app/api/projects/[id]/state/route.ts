@@ -11,6 +11,7 @@ import { canAccessProject } from '@/lib/edition/guard'
 import { workspaceRawClient } from '@/lib/data-plane/regional'
 import { generatedEndpointRoutes, isGeneratedEndpoint } from '@/lib/services/domain-endpoints'
 import { liveTableNames } from '@/lib/deployment/published-tables'
+import { surfaceOf } from '@/lib/api/api-surface'
 
 /**
  * GET /api/projects/[projectId]/state
@@ -204,19 +205,12 @@ export async function GET(request: NextRequest, props: { params: Promise<{ id: s
       }
     }
 
-    // Compute total individual HTTP method+path combos across all API definitions.
-    // This is what the API Builder page counts (164), as opposed to `apis.length`
-    // which counts resource groups (23). We return both so every page can display
-    // the correct number with a clear label.
-    // 5 methods per exposed resource - list, get, create, update, delete - the
-    // set the /db/* route registers. This summed a stored `endpoints` array
-    // that is never written, over a list that is always empty, so endpointCount
-    // was auth + functions and nothing else on every modern project.
-    let endpointCount = exposedResources.length * 5
-    // Built-in auth routes count only once auth is genuinely enabled
-    if (authEnabled) endpointCount += 6 // signup, signin, refresh-token, logout, forgot-password, reset-password
-    // AI functions each expose 1 callable route
-    endpointCount += functionCount
+    // What the API serves, counted as every surface counts it
+    // (lib/api/api-surface.ts): the tables on the REST API and the functions
+    // that answer HTTP. This answered endpointCount, five per table plus six
+    // for auth plus one per function of any trigger ("38 endpoints"), while the
+    // CLI and the agent said "6" for the same project.
+    const surface = surfaceOf(exposedResources.length, functionRows)
 
     // Extract capabilities (dynamic based on what's enabled)
     const capabilities = []
@@ -331,7 +325,8 @@ export async function GET(request: NextRequest, props: { params: Promise<{ id: s
       entities,
       liveTableCount,
       apis,
-      endpointCount,     // Total individual HTTP method+path combos (matches API Builder count)
+      restTableCount: surface.restTables,
+      httpFunctionCount: surface.httpFunctions,
       capabilities,
       hasContent,
       isLive,

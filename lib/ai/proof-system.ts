@@ -23,6 +23,7 @@ import { prisma } from '@/lib/db/prisma'
 import { isReservedWorkspaceTable } from '@/lib/security/workspace-schema'
 import { isLegacyAliasVaultId } from '@/lib/services/integrationKeyStore'
 import { workspaceRawClient } from '@/lib/data-plane/regional'
+import { restTablesInWords } from '@/lib/api/api-surface'
 
 /** The four commands a policy can govern — used to name the ones that are NOT covered. */
 const ALL_COMMANDS = ['SELECT', 'INSERT', 'UPDATE', 'DELETE'] as const
@@ -331,7 +332,7 @@ export function formatProof(proof: ProofBlock): string {
       // /api/v2 is the REST API; /db is deprecated, kept for existing apps
       // (lib/api/v1/deprecation.ts).
       lines.push(
-        `**APIs** · ${proof.apis.length} REST endpoints at /api/v2/{projectId}/<table>, in PostgREST's grammar ` +
+        `**APIs** · ${restTablesInWords(proof.apis.length)} at /api/v2/{projectId}/<table>, in PostgREST's grammar ` +
         `(automatic — every table is served from the catalog)`,
       )
       lines.push(tableNames.join(', '))
