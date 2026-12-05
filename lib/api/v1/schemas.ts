@@ -31,18 +31,25 @@ export const refreshTokenSchema = z.object({
 export const PAGINATION_DEFAULT_LIMIT = 20
 export const PAGINATION_MAX_LIMIT     = 100
 
+// /database/query's own, on both servers (lib/api/v1/query-paging.ts): the
+// runtime's values, /db's maximum, and what a Function's ctx.db.query takes.
+export const QUERY_DEFAULT_LIMIT = 100
+export const QUERY_MAX_LIMIT     = 1000
+
 // Database schemas
 export const querySchema = z.object({
   table: z.string().min(1).max(100),
   select: z.array(z.string()).optional(),
   where: z.record(z.any()).optional(),
   orderBy: z.record(z.enum(['asc', 'desc'])).optional(),
-  // limit: default 20, max 100 (enforced for all generated endpoints)
-  limit: z.number().int().min(1).max(PAGINATION_MAX_LIMIT).optional().default(PAGINATION_DEFAULT_LIMIT),
-  // offset and page are mutually exclusive — page is 0-indexed and takes precedence
+  // 100 rows unless the request says, at most 1,000, as the runtime's copy
+  // reads (lib/api/v1/query-paging.ts).
+  limit: z.number().int().min(1).max(QUERY_MAX_LIMIT).optional().default(QUERY_DEFAULT_LIMIT),
+  // page is 1-based and takes precedence over offset.
   offset: z.number().int().min(0).optional(),
-  page: z.number().int().min(0).optional(),
-  // cursor-based pagination for large tables — use the value of the last row's `id` or sort column
+  page: z.number().int().min(1).optional(),
+  // The nextCursor of the page before: its last row's value of cursorColumn
+  // (id unless named), a column whose values are unique and never empty.
   cursor: z.string().optional(),
   cursorColumn: z.string().optional(),
 })

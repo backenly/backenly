@@ -7,6 +7,7 @@ import { sendError, sendSuccess, ErrorCodes } from '../lib/response'
 import { z } from 'zod'
 import { refusedDataRequest } from '@/lib/api/v1/data-errors'
 import { unknownQueryFields, unknownQueryFieldsMessage } from '@/lib/api/v1/schemas'
+import { finishPage, planPage, QUERY_DEFAULT_LIMIT, QUERY_MAX_LIMIT, type Direction } from '@/lib/api/v1/query-paging'
 import { typedParams, type TypedParams } from '@/lib/api/v1/typed-params'
 import { whereConditions } from '@/lib/api/v1/where'
 import type { QueryContext } from '@/lib/db/query-errors'
@@ -79,8 +80,13 @@ const querySchema = z.object({
   table: z.string(),
   where: z.record(z.any()).optional(),
   orderBy: z.record(z.enum(['asc', 'desc', 'ASC', 'DESC'])).optional(),
-  limit: z.number().int().min(1).max(1000).default(100),
+  // Paged as the Next route pages (lib/api/v1/query-paging.ts): it took no
+  // page or cursor, and dropped both.
+  limit: z.number().int().min(1).max(QUERY_MAX_LIMIT).default(QUERY_DEFAULT_LIMIT),
   offset: z.number().int().min(0).default(0),
+  page: z.number().int().min(1).optional(),
+  cursor: z.string().optional(),
+  cursorColumn: z.string().optional(),
   // Relational includes: { comments: true, author: { include: { … } } }
   include: z.record(z.any()).optional(),
 })
@@ -199,7 +205,9 @@ router.post('/:projectId/database/query', asyncRoute(v1AuthMiddleware), asyncRou
     return
   }
 
-  const { table, where, orderBy, limit, offset, include } = parsed.data
+  const { table, where, orderBy, limit, page, cursor, cursorColumn, include } = parsed.data
+  // page is 1-based and takes precedence over offset.
+  const offset = page !== undefined ? (page - 1) * limit : parsed.data.offset
   const tableName = table.toLowerCase()
   const schemaName = `workspace_${ctx.projectId}`
   // What was bound, so a refusal can name its column.
@@ -228,32 +236,42 @@ router.post('/:projectId/database/query', asyncRoute(v1AuthMiddleware), asyncRou
     const types = await columnTypes(ctx.projectId, schemaName, tableName)
     const bound = typedParams(types)
     refusal = bound.context(tableName)
-    const whereClause = whereSql(where, bound, types)
+    const conditions = whereConditions(where, bound, types)
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : ''
 
-    let orderByClause = ''
-    if (orderBy && typeof orderBy === 'object') {
-      const parts = Object.entries(orderBy)
-        .filter(([col]) => /^[a-z_][a-z0-9_]*$/i.test(col))
-        .map(([col, dir]) => `"${col}" ${String(dir).toUpperCase() === 'DESC' ? 'DESC' : 'ASC'}`)
-      if (parts.length > 0) orderByClause = `ORDER BY ${parts.join(', ')}`
+    const requestedOrder: Array<[string, Direction]> = Object.entries(orderBy ?? {})
+      .filter(([col]) => /^[a-z_][a-z0-9_]*$/i.test(col))
+      .map(([col, dir]) => [col, String(dir).toUpperCase() === 'DESC' ? 'DESC' : 'ASC'])
+    const paging = await planPage({
+      projectId: ctx.projectId, schemaName, tableName, types, bound, limit, offset,
+      positioned: page !== undefined || offset > 0,
+      cursor, cursorColumn,
+      orderBy: requestedOrder,
+    })
+    if (paging.refusal) {
+      sendError(res, ErrorCodes.VALIDATION_ERROR, paging.refusal, 400)
+      return
     }
+    const plan = paging.plan
+    const pageConditions = plan.cursorCondition ? [...conditions, plan.cursorCondition] : conditions
+    const pageWhere = pageConditions.length > 0 ? `WHERE ${pageConditions.join(' AND ')}` : ''
 
+    // The count leaves the cursor out, so total counts every matching row.
     const countSql = `SELECT COUNT(*)::int AS count FROM "${schemaName}"."${tableName}" ${whereClause}`
-    const dataSql  = `SELECT * FROM "${schemaName}"."${tableName}" ${whereClause} ${orderByClause} LIMIT ${Number(limit)} OFFSET ${Number(offset)}`
+    const dataSql  = `SELECT *${plan.cursorSelect ? `, ${plan.cursorSelect}` : ''} FROM "${schemaName}"."${tableName}" ${pageWhere} ${plan.orderByClause} LIMIT ${plan.fetch} OFFSET ${plan.offset}`
 
-    const [countResult, rows] = await Promise.all([
-      executeWithUserContext<{ count: number }>(ctx.projectId, rls.userId, rls.isServiceRole, countSql, bound.values, rls.role),
+    const [countResult, read] = await Promise.all([
+      executeWithUserContext<{ count: number }>(ctx.projectId, rls.userId, rls.isServiceRole, countSql, bound.values.slice(0, plan.countValues), rls.role),
       executeWithUserContext<any>(ctx.projectId, rls.userId, rls.isServiceRole, dataSql, bound.values, rls.role),
     ])
+    const { rows, hasMore, nextCursor } = finishPage(read, plan, limit)
 
     if (include) {
       await applyIncludes({ projectId: ctx.projectId, tableName, rows, include, rls })
     }
 
     const total = countResult[0]?.count ?? 0
-    sendSuccess(res, { data: rows, count: total }, {
-      limit, page: Math.floor(offset / limit), total, hasMore: offset + rows.length < total,
-    })
+    sendSuccess(res, { data: rows, count: total }, { limit, page: plan.page, total, hasMore, nextCursor })
   } catch (error: any) {
     // A related table an include named that does not force row-level security (relational-include.ts).
     if (error instanceof LegacyDataRefusedError) {
