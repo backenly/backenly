@@ -191,6 +191,21 @@ export function ClientKeysPanel({ projectId: given }: { projectId?: string } = {
   }
 
   const canChange = role.canAdminister
+  // A preview key ends with its branch (merged or discarded) and never answers
+  // again. Each was listed as a row among the live keys, so after a session's
+  // branches the list read as if they were still in use (production audit,
+  // 2026-12-05). They are said on one line below the live keys instead; the
+  // API still returns every key.
+  const isEnded = (key: ApiKey) => !!key.branch && key.branch.status !== 'active'
+  const liveKeys = apiKeys.filter((key) => !isEnded(key))
+  const endedKeys = apiKeys.filter(isEnded)
+  const endedLine = endedKeys.length > 0 && (
+    <EmptyLine>
+      {endedKeys.length === 1 ? '1 preview key ended with its branch' : `${endedKeys.length} preview keys ended with their branches`}
+      {': '}
+      {endedKeys.map((key) => `${key.name} (${key.branch!.status})`).join(', ')}. They no longer answer.
+    </EmptyLine>
+  )
   let body
   if (load === 'loading') {
     body = <RowSkeleton rows={2} lead="none" />
@@ -207,67 +222,73 @@ export function ClientKeysPanel({ projectId: given }: { projectId?: string } = {
     )
   } else if (apiKeys.length === 0) {
     body = <EmptyLine>No API keys yet. An app, a script or a server uses one to call the API.</EmptyLine>
+  } else if (liveKeys.length === 0) {
+    body = (
+      <>
+        <EmptyLine>No API keys in use. An app, a script or a server uses one to call the API.</EmptyLine>
+        {endedLine}
+      </>
+    )
   } else {
     body = (
-      <RowList>
-        {apiKeys.map((key) => {
-          const ended = key.branch && key.branch.status !== 'active'
-          const soon = now !== null && !!key.expiresAt && new Date(key.expiresAt).getTime() - now < SOON_MS
-          return (
-            <Row
-              key={key.id}
-              lead="none"
-              title={
-                <p className={`flex min-w-0 flex-wrap items-center gap-x-[8px] gap-y-[4px] ${ROW_TITLE}`}>
-                  <span className="min-w-0 [overflow-wrap:anywhere]">{key.name}</span>
-                  <Tag>{ROLE_LABEL[key.role] ?? key.role}</Tag>
-                  {key.branch && (
-                    // A preview key answers only on its branch, and not at all once that branch is merged or discarded.
-                    <Tag tone={key.branch.status === 'active' ? 'warn' : 'neutral'} mono>
-                      Preview: {key.branch.name}
-                    </Tag>
-                  )}
-                </p>
-              }
-              actions={
-                canChange ? (
-                  <OverflowMenu
-                    label={`Actions for ${key.name}`}
-                    items={[{ label: 'Delete key', danger: true, onClick: () => setPendingDelete(key) }]}
-                  />
-                ) : undefined
-              }
-            >
-              <Facts>
-                <Fact>
-                  <code className="font-mono text-[11.5px] text-zinc-400">{key.keyPrefix}••••••••</code>
-                </Fact>
-                {key.serviceRole && <Fact strong>Service role: bypasses row security, servers only</Fact>}
-                <Fact>
-                  {/* Every user of an app sends a shared key, so its limit is each address's; the server says which (clientWindow). */}
-                  {key.clientWindow
-                    ? `${shortWindow(key.clientWindow)}${key.clientWindow.perAddress ? ' per address' : ''}`
-                    : shortWindow({ limit: key.rateLimit ?? 1000, windowSeconds: key.rateLimitWindow ?? 3600 })}
-                </Fact>
-                <Fact>{key.lastUsed ? <Time iso={key.lastUsed} prefix="Last used" /> : 'Never used'}</Fact>
-                <Fact>Created {formatTime(key.createdAt, 'date')}</Fact>
-                {ended ? (
-                  // Its branch was merged or discarded, and the key with it: no date to wait for.
-                  <Fact>Ended with branch</Fact>
-                ) : key.expiresAt ? (
-                  // The runtime refuses the key past this date; white once it is under 30 days out.
+      <>
+        <RowList>
+          {liveKeys.map((key) => {
+            const soon = now !== null && !!key.expiresAt && new Date(key.expiresAt).getTime() - now < SOON_MS
+            return (
+              <Row
+                key={key.id}
+                lead="none"
+                title={
+                  <p className={`flex min-w-0 flex-wrap items-center gap-x-[8px] gap-y-[4px] ${ROW_TITLE}`}>
+                    <span className="min-w-0 [overflow-wrap:anywhere]">{key.name}</span>
+                    <Tag>{ROLE_LABEL[key.role] ?? key.role}</Tag>
+                    {key.branch && (
+                      // A preview key answers only on its branch, and not at all once that branch is merged or discarded.
+                      <Tag tone={key.branch.status === 'active' ? 'warn' : 'neutral'} mono>
+                        Preview: {key.branch.name}
+                      </Tag>
+                    )}
+                  </p>
+                }
+                actions={
+                  canChange ? (
+                    <OverflowMenu
+                      label={`Actions for ${key.name}`}
+                      items={[{ label: 'Delete key', danger: true, onClick: () => setPendingDelete(key) }]}
+                    />
+                  ) : undefined
+                }
+              >
+                <Facts>
                   <Fact>
-                    <span className={soon ? 'font-medium text-zinc-50' : ''}>Expires {formatTime(key.expiresAt, 'date')}</span>
+                    <code className="font-mono text-[11.5px] text-zinc-400">{key.keyPrefix}••••••••</code>
                   </Fact>
-                ) : (
-                  <Fact>Never expires</Fact>
-                )}
-              </Facts>
-              {refusal?.id === key.id && <RefusedLine className="mt-[8px]">{refusal.message}</RefusedLine>}
-            </Row>
-          )
-        })}
-      </RowList>
+                  {key.serviceRole && <Fact strong>Service role: bypasses row security, servers only</Fact>}
+                  <Fact>
+                    {/* Every user of an app sends a shared key, so its limit is each address's; the server says which (clientWindow). */}
+                    {key.clientWindow
+                      ? `${shortWindow(key.clientWindow)}${key.clientWindow.perAddress ? ' per address' : ''}`
+                      : shortWindow({ limit: key.rateLimit ?? 1000, windowSeconds: key.rateLimitWindow ?? 3600 })}
+                  </Fact>
+                  <Fact>{key.lastUsed ? <Time iso={key.lastUsed} prefix="Last used" /> : 'Never used'}</Fact>
+                  <Fact>Created {formatTime(key.createdAt, 'date')}</Fact>
+                  {key.expiresAt ? (
+                    // The runtime refuses the key past this date; white once it is under 30 days out.
+                    <Fact>
+                      <span className={soon ? 'font-medium text-zinc-50' : ''}>Expires {formatTime(key.expiresAt, 'date')}</span>
+                    </Fact>
+                  ) : (
+                    <Fact>Never expires</Fact>
+                  )}
+                </Facts>
+                {refusal?.id === key.id && <RefusedLine className="mt-[8px]">{refusal.message}</RefusedLine>}
+              </Row>
+            )
+          })}
+        </RowList>
+        {endedLine}
+      </>
     )
   }
 
@@ -275,7 +296,7 @@ export function ClientKeysPanel({ projectId: given }: { projectId?: string } = {
     <Section
       id="api-keys"
       title="API keys"
-      count={load === 'ready' ? apiKeys.length : null}
+      count={load === 'ready' ? liveKeys.length : null}
       aside={
         canChange ? (
           <KitButton size="sm" onClick={() => setCreatingOpen(true)}>

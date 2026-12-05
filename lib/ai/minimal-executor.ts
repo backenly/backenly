@@ -7932,17 +7932,28 @@ async function executeListKeys(projectId: string): Promise<ExecutionResult> {
       }
     }
     
-    const keyList = keys.map(key => {
+    // A preview key ends with its branch (merged or discarded) and never
+    // answers again. Listed among the live keys, a session's ended preview keys
+    // read as if still in use (production audit, 2026-12-05): they are said on
+    // one line after the live ones. data.keys still has every key.
+    const isEnded = (key: (typeof keys)[number]) => !!key.branch && key.branch.status !== 'active'
+    const live = keys.filter((key) => !isEnded(key))
+    const ended = keys.filter(isEnded)
+    const keyList = live.map(key => {
       const age = Math.floor((Date.now() - new Date(key.createdAt).getTime()) / (1000 * 60 * 60 * 24))
       const lastUsed = key.lastUsed ? `(used ${Math.floor((Date.now() - new Date(key.lastUsed).getTime()) / (1000 * 60 * 60))}h ago)` : '(never used)'
-      // A preview key ends with its branch: say so, rather than list it as live.
-      const ended = key.branch && key.branch.status !== 'active' ? ` · ended with branch ${key.branch.name} (${key.branch.status})` : ''
-      return `🔑 **${key.name}** (${key.keyPrefix}...) - Created ${age}d ago ${lastUsed}${ended}`
+      return `🔑 **${key.name}** (${key.keyPrefix}...) - Created ${age}d ago ${lastUsed}`
     }).join('\n')
-    
+    const endedLine = ended.length
+      ? `${ended.length === 1 ? '1 preview key ended with its branch' : `${ended.length} preview keys ended with their branches`}: ` +
+        `${ended.map((key) => `${key.name} (${key.branch!.status})`).join(', ')}. They no longer answer.`
+      : ''
+
     return {
       success: true,
-      message: `🔑 **Your API Keys (${keys.length}):**\n\n${keyList}`,
+      message: live.length
+        ? `🔑 **Your API Keys (${live.length}):**\n\n${keyList}${endedLine ? `\n\n${endedLine}` : ''}`
+        : `No API keys in use.${endedLine ? ` ${endedLine}` : ''}`,
       data: { keys }
     }
   } catch (error: any) {
