@@ -228,6 +228,35 @@ export async function describeApproval(
     }
     case 'block_end_user':
       return { tool, target: `the end-user ${namedThing ?? ''} (they lose access immediately)`.trim(), rowCount: null, reversible: true, confirmPhrase: 'Confirm — block the user' }
+    case 'delete_end_user': {
+      // Named by the account's address: an id alone does not tell the person
+      // whose account goes. Looked up when the call names only the id.
+      const userId = str('userId')
+      let address = str('email')
+      if (!address && userId) {
+        try {
+          const { executeWithUserContext } = await import('@/lib/services/workspace-rls')
+          const rows = await executeWithUserContext<{ email: string | null }>(
+            projectId,
+            '',
+            true,
+            `SELECT "email" FROM "workspace_${projectId}"."users" WHERE "id"::text = $1 LIMIT 1`,
+            [userId],
+          )
+          address = rows[0]?.email ?? null
+        } catch { /* keep the id */ }
+      }
+      const who = address ?? (userId ? `with id ${userId}` : null)
+      return {
+        tool,
+        target: who
+          ? `the account of the end-user ${who} (their sessions end, and the account cannot be put back)`
+          : 'no end-user (the call names none)',
+        rowCount: null,
+        reversible: false,
+        confirmPhrase: 'Confirm — delete the user',
+      }
+    }
     case 'remove_permission':
       return { tool, target: 'a row-level security policy (data exposure may widen)', rowCount: null, reversible: true, confirmPhrase: 'Confirm — remove the permission' }
     case 'disable_oauth_provider':
