@@ -1,5 +1,5 @@
 import type { BackenlyClient } from './client.js'
-import type { AuthResponse, User } from './types.js'
+import type { AuthResponse, SignUpResponse, User } from './types.js'
 import { normalizeError, pathSegment } from './errors.js'
 import { AdminAuthModule, type EndUserSession } from './auth-admin.js'
 
@@ -32,17 +32,22 @@ export class AuthModule {
   }
 
   /**
-   * Register a new end-user.
+   * Register a new end-user, signed in at once.
+   *
+   * While the project requires a verified email, the account is created but
+   * not signed in: `token` is null and `emailVerificationRequired` is true.
+   * Tell the person to check their inbox; they sign in after verifying.
    *
    * @example
-   * const { user, token } = await backend.auth.signUp({ email, password })
+   * const { user, token, emailVerificationRequired } = await backend.auth.signUp({ email, password })
+   * if (emailVerificationRequired) showCheckYourInbox()
    */
-  async signUp(opts: { email: string; password: string; name?: string }): Promise<AuthResponse>
-  async signUp(email: string, password: string): Promise<AuthResponse>
+  async signUp(opts: { email: string; password: string; name?: string }): Promise<SignUpResponse>
+  async signUp(email: string, password: string): Promise<SignUpResponse>
   async signUp(
     emailOrOpts: string | { email: string; password: string; name?: string },
     password?: string
-  ): Promise<AuthResponse> {
+  ): Promise<SignUpResponse> {
     try {
       const body =
         typeof emailOrOpts === 'string'

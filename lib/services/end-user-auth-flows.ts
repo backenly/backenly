@@ -73,6 +73,22 @@ function err(code: string, message: string, status: number, details?: Record<str
   return { status, body: { error: { code, message, ...(details && { details }) } } }
 }
 
+/** Sign-in's answer to an account whose address is not verified yet, while the project requires it. */
+export const EMAIL_NOT_VERIFIED_MESSAGE =
+  'Please verify your email before signing in. Check your inbox for the verification link.'
+
+/** Sign-up's answer while sign-in requires a verified email: the account exists, with no session yet. */
+export const VERIFY_BEFORE_SIGN_IN_MESSAGE = 'Account created. Check your inbox for a link to verify your email, then sign in.'
+
+/**
+ * Whether the project requires a verified email at sign-in. Read where a
+ * session would be issued or renewed for an unverified account.
+ */
+async function requiresVerifiedEmail(projectId: string): Promise<boolean> {
+  const { getAuthEmailContext } = await import('@/lib/services/end-user-auth-email')
+  return (await getAuthEmailContext(projectId)).requireEmailVerification
+}
+
 /** How long past its expiry /auth/refresh-token still renews a session. */
 export const REFRESH_GRACE_SECONDS = 7 * 24 * 60 * 60
 
@@ -217,6 +233,7 @@ export async function refreshEndUserToken(
     if (schema.hasName) selectCols.push('name')
     if (schema.hasRole) selectCols.push('role')
     if (schema.hasIsBlocked) selectCols.push('is_blocked')
+    if (schema.columns.has('email_verified')) selectCols.push('email_verified')
 
     // Service-role read: the users table is FORCE RLS (service-role-only
     // policy), so a plain query would see zero rows and 401 every refresh. The
@@ -233,6 +250,13 @@ export async function refreshEndUserToken(
     const user = users[0]
     if (!user) return err('UNAUTHORIZED', 'User not found. Please sign in again.', 401)
     if (user.is_blocked) return err('FORBIDDEN', 'This account has been suspended.', 403)
+    // While sign-in requires a verified email, an unverified account's session
+    // is not renewed either, with sign-in's answer: a token issued before the
+    // address had to be verified would otherwise keep it signed in for good.
+    // Not on a preview branch, which cannot send the email that lifts it.
+    if (user.email_verified === false && !env.branch && (await requiresVerifiedEmail(projectId))) {
+      return err('FORBIDDEN', EMAIL_NOT_VERIFIED_MESSAGE, 403, { reason: 'EMAIL_NOT_VERIFIED' })
+    }
 
     let newToken: string
     if (payload.session_id !== undefined) {

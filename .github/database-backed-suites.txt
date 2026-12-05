@@ -2863,3 +2863,6 @@ __tests__/database/template-rules-force-row-security.test.ts
 # users API), never by resend, a link or a sign-up while verification is off.
 # Needs a real Postgres.
 tests/integration/email-verified-column-follows-the-setting.spec.ts
+# A sign-up while the project requires a verified email gets no session, and
+# refresh refuses an unverified account's session. Needs a real Postgres.
+tests/integration/verified-email-required-before-a-session.spec.ts
