@@ -545,6 +545,12 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
           'true: add exactly this column with exactly the flags given, inferring nothing from its name ' +
           '(no UNIQUE on email, no foreign key on *_id). apply_migration sets it for ADD COLUMN.',
       },
+      ifNotExists: {
+        type: 'boolean',
+        description:
+          'true: when the table already has a column of this name, leave it, its type and its constraints as they ' +
+          'are and say nothing changed. apply_migration sets it for ADD COLUMN IF NOT EXISTS.',
+      },
     },
     ['tableName', 'column']),
   fn('create_index',
