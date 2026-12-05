@@ -2859,3 +2859,6 @@ tests/integration/legacy-data-routes-customer-managed.spec.ts
 # Backenly's own tables and customer-managed projects alone. Needs a real
 # Postgres for the catalog and the premise role.
 __tests__/database/template-rules-force-row-security.test.ts
+# An agent's auth delete_user waits for a person, names the account by email on its card,
+# and deletes as the admin users API does. Needs a real Postgres.
+tests/integration/agents-can-delete-end-users.spec.ts
