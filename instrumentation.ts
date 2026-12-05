@@ -458,14 +458,14 @@ export async function register() {
           const { getFleetScheduler } = await import('./lib/edition')
           const loadedProjects = await getFleetScheduler().activeTargets()
 
-          const { allSettledPaced, skippedKeys } = await import('./lib/scheduler/paced')
+          const { allSettledPaced, skippedKeys, reportPassBehind } = await import('./lib/scheduler/paced')
           const key = (p: (typeof loadedProjects)[number]) => p.id
           const results = await allSettledPaced(
             loadedProjects,
             (p) => runAndStoreInfraIntelligence(p.id, p.userId ?? '').catch((err: any) =>
               console.error(`[InfraIntelligence] project=${p.id} error:`, err?.message)
             ),
-            { pass: 'infra-intelligence', key, isLeader: isSchedulerLeader },
+            { pass: 'infra-intelligence', key, isLeader: isSchedulerLeader, onBehind: reportPassBehind },
           )
           const skipped = skippedKeys(loadedProjects, results, key)
           if (skipped.length) {
@@ -594,12 +594,13 @@ export async function register() {
         // skipped, not run twice at once, and five run at most at once across
         // minutes; a minute that finds the last one still starting its projects
         // is skipped whole, so passes never pile up behind each other.
-        const { allSettledPaced, skippedKeys } = await import('./lib/scheduler/paced')
+        const { allSettledPaced, skippedKeys, reportPassBehind } = await import('./lib/scheduler/paced')
         const key = (p: (typeof activeProjects)[number]) => p.id
         const results = await allSettledPaced(activeProjects, (p) => runReconciler(p.id), {
           pass: 'autonomy-reconciler',
           key,
           isLeader: isSchedulerLeader,
+          onBehind: reportPassBehind,
         })
         let applied = 0
         let frozen = 0
