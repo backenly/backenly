@@ -94,6 +94,35 @@ function looksLikeV2Filter(value: string): boolean {
 }
 
 /**
+ * Bracket operator names other APIs use, as PostgREST spells them. A name not
+ * listed here still gets a refusal; it just cannot be turned into a request.
+ */
+const BRACKET_OPERATORS: Record<string, string> = {
+  eq: 'eq', ne: 'neq', neq: 'neq', gt: 'gt', gte: 'gte', lt: 'lt', lte: 'lte',
+  like: 'like', ilike: 'ilike',
+}
+
+/**
+ * A parameter Express's query parser read as an object: `price[gte]=1` arrives
+ * as `{ price: { gte: '1' } }`, `price[range][gte]=1` one level deeper. Returns
+ * the brackets and the value as the caller wrote them, or null for a plain
+ * value or a repeated one (an array of strings).
+ */
+function bracketParam(key: string, raw: unknown): { text: string; path: string[]; value: string } | null {
+  let node: unknown = Array.isArray(raw) ? raw[0] : raw
+  if (node === null || typeof node !== 'object') return null
+  const path: string[] = []
+  while (node !== null && typeof node === 'object') {
+    const first = Array.isArray(node) ? [String(path.length), node[0]] : Object.entries(node)[0]
+    if (!first) break
+    path.push(String(first[0]))
+    node = first[1]
+  }
+  const value = typeof node === 'string' ? node : ''
+  return { text: `${key}${path.map(p => `[${p}]`).join('')}=${value}`, path, value }
+}
+
+/**
  * Why a /db read written in /api/v2's grammar is refused, with the /api/v2
  * request that does what was asked, or null when the read is /db's own.
  *
@@ -108,6 +137,23 @@ export function v2GrammarIn(
   target: { projectId: string; table: string },
 ): string | null {
   const v2 = (q: string) => `/api/v2/${target.projectId}/${target.table}?${q}`
+  // Bracket parameters first, on every key: each check below reads a string,
+  // and an object made them throw, which answered 500 to a caller's mistake
+  // (production audit 2026-12-05, D10).
+  for (const [key, raw] of Object.entries(query)) {
+    const bracket = bracketParam(key, raw)
+    if (!bracket) continue
+    if (RESERVED_QUERY_PARAMS.has(key) || key === 'count') {
+      return `"${bracket.text}" is not /db syntax: ${key} takes one value (?${key}=${bracket.value || '…'}).`
+    }
+    const op = bracket.path.length === 1 ? BRACKET_OPERATORS[bracket.path[0].toLowerCase()] : undefined
+    return (
+      `"${bracket.text}" is not /db syntax. On /db a filter is an equality (?${key}=${bracket.value || '…'}); ` +
+      (op
+        ? `for operators, use ${v2(`${key}=${op}.${bracket.value}`)}.`
+        : `for operators, use /api/v2/${target.projectId}/${target.table} with PostgREST's grammar, such as ?${key}=gte.${bracket.value || '…'}.`)
+    )
+  }
   for (const [key, raw] of Object.entries(query)) {
     const value = firstValue(raw)
     if (value === undefined) continue
@@ -152,7 +198,9 @@ export function translateReadQuery(opts: TranslateReadOptions): TranslatedQuery 
     if (RESERVED_QUERY_PARAMS.has(key)) continue
     if (!IDENT.test(key)) continue
     const value = firstValue(rawValue)
-    if (value === undefined) continue
+    // A bracket parameter is refused before this runs (v2GrammarIn); an object
+    // is never a value to compare with.
+    if (typeof value !== 'string') continue
     // `count=exact` asks for a total (wantsExactCount); any other value of a
     // column named `count` is still a filter.
     if (key === 'count' && value === 'exact') continue
@@ -180,7 +228,7 @@ export function translateReadQuery(opts: TranslateReadOptions): TranslatedQuery 
 
   // Projection.
   const select = firstValue(query.select)
-  if (select) {
+  if (typeof select === 'string' && select) {
     const cols = select.split(',').map(c => c.trim()).filter(c => IDENT.test(c))
     if (cols.length > 0) parts.push(`select=${encodeURIComponent(cols.join(','))}`)
   }
