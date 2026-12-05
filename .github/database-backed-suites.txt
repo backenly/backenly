@@ -2885,3 +2885,6 @@ tests/integration/newest-reset-link-replaces-older-ones.spec.ts
 tests/integration/auth-throttles-answer-rate-limited.spec.ts
 # A first magic-link sign-in is held to the plan's monthly active users cap. Needs a real Postgres.
 tests/integration/magic-link-sign-up-checks-the-user-cap.spec.ts
+# Without an App URL the sign-in code email carries the code alone, and an older
+# link uses nothing up. Needs a real Postgres.
+tests/integration/code-email-link-needs-an-app-url.spec.ts
