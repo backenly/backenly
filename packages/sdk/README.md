@@ -250,7 +250,7 @@ to 100 files by id, or by name in the bucket, with a service-role key.
 ## Typed clients
 
 ```bash
-npx @backenly/cli types > src/backenly.types.ts
+npx @backenly/cli types --out src/backenly.types.ts
 ```
 
 Or, from an agent with MCP configured, call `generate_types`.
