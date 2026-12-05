@@ -64,6 +64,21 @@ export interface CreateNotificationInput {
   title: string
   body: string
   metadata?: Record<string, any>
+  /**
+   * The channels this call may use; both by default. A channel left out is
+   * skipped whatever the person's preference; one left in still follows it.
+   */
+  channels?: { inApp?: boolean; email?: boolean }
+}
+
+/**
+ * What became of each channel. `off`: the person turned the channel off for
+ * this type. `skipped`: the caller left the channel out. `no_address`: no email
+ * address on file. `failed`: it was tried and did not go through.
+ */
+export interface NotificationOutcome {
+  inApp: 'created' | 'off' | 'skipped' | 'failed'
+  email: 'sent' | 'off' | 'skipped' | 'no_address' | 'failed'
 }
 
 // ─── Preference helpers ───────────────────────────────────────────────────────
@@ -126,13 +141,14 @@ async function withProjectName(metadata: Record<string, any>): Promise<Record<st
   }
 }
 
+/** Whether the email went out (or, with no mail server configured, was logged). Never throws. */
 async function sendNotificationEmail(
   userEmail: string,
   type: PlatformNotificationType,
   title: string,
   body: string,
   metadata: Record<string, any>
-): Promise<void> {
+): Promise<boolean> {
   try {
     const { subject, html, text, replyTo, attachments } = buildNotificationEmail(type, title, body, await withProjectName(metadata))
     const from = process.env.SMTP_FROM || 'Backenly <noreply@backenly.com>'
@@ -149,8 +165,10 @@ async function sendNotificationEmail(
       console.log(`Body:    ${body}`)
       console.log(`========================================\n`)
     }
+    return true
   } catch (err: any) {
     console.warn('[PlatformNotification] Email send failed:', err?.message)
+    return false
   }
 }
 
@@ -161,38 +179,54 @@ async function sendNotificationEmail(
  *
  * Flow:
  *  1. Load channel prefs (default: both enabled).
- *  2. If inAppEnabled → insert DB record.
- *  3. If emailEnabled → look up user email and send templated email.
+ *  2. If inAppEnabled (and the caller allows in-app) → insert DB record.
+ *  3. If emailEnabled (and the caller allows email) → look up user email and
+ *     send templated email.
  *
- * Non-throwing — logs and continues so callers never crash.
+ * Non-throwing — logs and continues so callers never crash. Answers what
+ * became of each channel, so a caller that sends something once can tell a
+ * notice that went out from one that failed.
  */
-export async function createPlatformNotification(input: CreateNotificationInput): Promise<void> {
-  const { userId, type, title, body, metadata = {} } = input
+export async function createPlatformNotification(input: CreateNotificationInput): Promise<NotificationOutcome> {
+  const { userId, type, title, body, metadata = {}, channels = {} } = input
+  const outcome: NotificationOutcome = { inApp: 'skipped', email: 'skipped' }
 
   try {
     const prefs = await getChannelPrefs(userId, type)
 
     // --- In-app notification ---
-    if (prefs.inAppEnabled) {
-      try {
-        await prisma.platformNotification.create({
-          data: { userId, type, title, body, metadata },
-        })
-      } catch (err: any) {
-        console.warn('[PlatformNotification] DB insert failed:', err?.message)
+    if (channels.inApp !== false) {
+      if (!prefs.inAppEnabled) {
+        outcome.inApp = 'off'
+      } else {
+        try {
+          await prisma.platformNotification.create({
+            data: { userId, type, title, body, metadata },
+          })
+          outcome.inApp = 'created'
+        } catch (err: any) {
+          outcome.inApp = 'failed'
+          console.warn('[PlatformNotification] DB insert failed:', err?.message)
+        }
       }
     }
 
     // --- Email notification ---
-    if (prefs.emailEnabled) {
-      const userEmail = await getUserEmail(userId)
-      if (userEmail) {
-        await sendNotificationEmail(userEmail, type, title, body, metadata)
+    if (channels.email !== false) {
+      if (!prefs.emailEnabled) {
+        outcome.email = 'off'
+      } else {
+        const userEmail = await getUserEmail(userId)
+        if (!userEmail) outcome.email = 'no_address'
+        else outcome.email = (await sendNotificationEmail(userEmail, type, title, body, metadata)) ? 'sent' : 'failed'
       }
     }
   } catch (err: any) {
     console.warn('[PlatformNotification] createPlatformNotification error:', err?.message)
+    if (outcome.inApp === 'skipped' && channels.inApp !== false) outcome.inApp = 'failed'
+    if (outcome.email === 'skipped' && channels.email !== false) outcome.email = 'failed'
   }
+  return outcome
 }
 
 // ─── Convenience helpers ──────────────────────────────────────────────────────
