@@ -330,6 +330,14 @@ __tests__/services/realtime-enable-honesty.test.ts
 # (environment-independent mechanism pin), and the real row effects.
 __tests__/database/dashboard-row-writes-rls.test.ts
 
+# The Database page binds each value by its column's type: a reference, a date,
+# a time and a number sent as text are inserted and saved. Real routes and schema.
+tests/integration/database-row-values.spec.ts
+
+# A row the table cannot take answers 400, or 409 for a duplicate or a reference,
+# with the reason in the routes' shape: insert, save and delete. Real routes and schema.
+tests/integration/database-row-errors.spec.ts
+
 # A realtime change reaches a subscriber only if that subscriber could select
 # the row: a real own-rows policy, two end users, anonymous and service-role
 # subscribers, deletes reduced to the key, and a table without a primary key.
