@@ -268,10 +268,8 @@ describe("the stream's own frames", () => {
     await jest.advanceTimersByTimeAsync(60_000)
     await settle()
 
-    expect(statuses).toEqual([
-      ['SUBSCRIBED', undefined],
-      ['CHANNEL_ERROR', 'Realtime is not available to this key.'],
-    ])
+    // Refused before it connected: never SUBSCRIBED.
+    expect(statuses).toEqual([['CHANNEL_ERROR', 'Realtime is not available to this key.']])
     expect(FakeEventSource.opened).toHaveLength(1)
   })
 
