@@ -283,17 +283,26 @@ export async function applyIncludes(opts: {
     const softDelete = meta.columns.get(targetTable)?.has('deleted_at')
       ? `AND "deleted_at" IS NULL` : ''
 
+    // Each key is bound as its column's type (lib/api/v1/typed-params.ts).
+    // Bound as text, a key compared with a uuid column failed with "operator
+    // does not exist: uuid = text", so every include over a uuid foreign key
+    // answered 500 (production audit 2026-12-05).
+    const { typedParams } = await import('@/lib/api/v1/typed-params')
+    const { columnTypes } = await import('@/lib/mcp/runtime-db')
+    const keyTypes = await columnTypes(projectId, schemaName, targetTable)
+
     const related: any[] = []
     for (const group of chunk(parentValues, IN_CHUNK)) {
       if (related.length >= MAX_RELATED_ROWS) break
-      const placeholders = group.map((_, i) => `$${i + 1}`).join(', ')
+      const bound = typedParams(keyTypes)
+      const placeholders = group.map((value) => bound.bind(foreignKey, value)).join(', ')
       const sql =
         `SELECT * FROM "${schemaName}"."${targetTable}" ` +
         `WHERE "${foreignKey}" IN (${placeholders}) ${softDelete} ` +
         `LIMIT ${MAX_RELATED_ROWS - related.length}`
       const batch = await executeWithUserContext<any>(
         projectId,
-        rls.userId, rls.isServiceRole, sql, group, rls.role,
+        rls.userId, rls.isServiceRole, sql, bound.values, rls.role,
       )
       related.push(...batch)
     }

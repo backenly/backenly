@@ -2113,6 +2113,11 @@ tests/integration/retired-cart-checkout.spec.ts
 # "createdAt", and answers null for a figure whose column is missing. Needs a real
 # Postgres and a NOSUPERUSER login, which row-level security does not exempt.
 tests/integration/stats-summary-counts.spec.ts
+# /database/query attaches the related rows include names, on both servers: a
+# foreign key's row as an object, the rows pointing back as a list, a relation
+# the table lacks refused 400 naming the ones it has. Needs a real Postgres for
+# the tables, their foreign keys and their uuid keys.
+tests/integration/database-query-include.spec.ts
 
 # presence.join() rejects with the server's code when a presence route refuses
 # it: PRESENCE_TOKEN_REQUIRED before sign-in, PRESENCE_IDENTITY_MISMATCH for a

@@ -52,6 +52,9 @@ export const querySchema = z.object({
   // (id unless named), a column whose values are unique and never empty.
   cursor: z.string().optional(),
   cursorColumn: z.string().optional(),
+  // Related rows to attach, following the table's foreign keys:
+  // { comments: true, author: { include: { … } } } (lib/services/relational-include.ts).
+  include: z.record(z.any()).optional(),
 })
 
 /**
