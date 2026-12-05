@@ -48,6 +48,7 @@ import {
 import { checkExposure, type Operation } from '@/lib/postgrest/exposure'
 import { projectPostgrest } from '@/lib/data-plane/regional'
 import { stripUpstreamError } from '@/lib/postgrest/translate'
+import { namesRootRows, unfilteredWriteRefusal } from '@/lib/postgrest/unfiltered-writes'
 import { ensureSchemaRegistered } from '@/lib/postgrest/registration'
 import {
   isSchemaCacheRefusal,
@@ -223,6 +224,18 @@ router.all('/:projectId/*', asyncRoute(async (req: Request, res: Response) => {
     return res.status(exposure.status ?? 404).json({ error: exposure.error, code: exposure.code })
   }
 
+  const qs = req.originalUrl.includes('?') ? req.originalUrl.slice(req.originalUrl.indexOf('?') + 1) : ''
+
+  // A PATCH or DELETE that names no rows is refused, for every caller, with
+  // the answer Supabase's pg-safeupdate gives (400, 21000, "DELETE requires a
+  // WHERE clause"). PostgREST would change every row: an unfiltered DELETE with
+  // a server key emptied a table (production audit 2026-12-05, D1), and with a
+  // user token it reaches every row the table's policy lets that user delete.
+  // The /{id} segment names its row. lib/postgrest/unfiltered-writes.ts.
+  if ((req.method === 'PATCH' || req.method === 'DELETE') && !maybeId && !namesRootRows(qs)) {
+    return res.status(400).json(unfilteredWriteRefusal(req.method))
+  }
+
   const token = mintInternalToken(
     internalClaimsFor({
       projectId,
@@ -239,7 +252,6 @@ router.all('/:projectId/*', asyncRoute(async (req: Request, res: Response) => {
   // The query string is forwarded UNTOUCHED — that is the entire point of v2.
   // A single-record path segment becomes PostgREST's own `id=eq.<id>` filter
   // rather than a bespoke route shape.
-  const qs = req.originalUrl.includes('?') ? req.originalUrl.slice(req.originalUrl.indexOf('?') + 1) : ''
   const idFilter = maybeId ? `id=eq.${encodeURIComponent(maybeId)}` : ''
   const search = [idFilter, qs].filter(Boolean).join('&')
   const url = `${baseUrl.replace(/\/$/, '')}/${encodeURIComponent(table)}${search ? `?${search}` : ''}`
