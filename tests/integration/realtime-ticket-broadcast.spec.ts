@@ -129,3 +129,30 @@ describe('RT-11: broadcast enforces its payload cap for real', () => {
     expect(out.status).toBe(200)
   }, 60_000)
 })
+
+// A body that is not JSON is the caller's to fix: 400 with the runtime's words,
+// never a 500 "Broadcast failed" (production audit 2026-12-05, S8).
+describe('broadcast answers a body that is not JSON with 400', () => {
+  const postRaw = async (body: string) => {
+    const { POST } = await import('@/app/api/v1/[projectId]/broadcast/route')
+    const req = new NextRequest(`http://test.local/api/v1/${projectId}/broadcast`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': publicKey },
+      body,
+    })
+    const res = await POST(req, { params: Promise.resolve({ projectId }) })
+    return { status: res.status, body: await res.json().catch(() => ({})) }
+  }
+
+  it('a malformed body says it is not JSON', async () => {
+    const out = await postRaw('{"channel": "chat",')
+    expect(out.status).toBe(400)
+    expect(out.body).toMatchObject({ error: 'The request body is not valid JSON.', code: 'BAD_REQUEST' })
+  }, 60_000)
+
+  it('JSON that is not an object says what the body must be', async () => {
+    const out = await postRaw('null')
+    expect(out.status).toBe(400)
+    expect(out.body).toMatchObject({ error: 'The request body must be a JSON object.', code: 'BAD_REQUEST' })
+  }, 60_000)
+})
