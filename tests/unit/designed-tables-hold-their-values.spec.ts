@@ -20,7 +20,7 @@ import { initialStateFor } from '@/lib/ai/minimal-executor'
 
 /** What Backenly itself writes into a column a rule constrains, and who writes it. */
 const WRITTEN: Array<{ table: string; column: string; values: string[]; by: string }> = [
-  { table: 'orders', column: 'status', values: ['pending'], by: 'POST /checkout' },
+  { table: 'orders', column: 'status', values: ['pending'], by: 'the column default' },
   { table: 'orders', column: 'status', values: ['awaiting_payment'], by: 'POST /stripe/session' },
   { table: 'orders', column: 'status', values: ['paid', 'refunded'], by: 'the Stripe wiring' },
   { table: 'orders', column: 'status', values: ['paid', 'failed', 'refunded'], by: "the build's Stripe handler" },
