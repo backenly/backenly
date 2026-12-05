@@ -27,7 +27,7 @@ import { isRegionError, workspaceRawClient, type WorkspaceRawClient } from '@/li
 import { hashPassword } from '@/lib/auth/password'
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
 import { ensureAuthUsersTable, introspectAuthUsersTable, stampLastLogin, isReservedTestEmail, userIdCast, resolveEndUserByEmail } from '@/lib/services/end-user-auth-table'
-import { trackEndUserActive } from '@/lib/quota/kernel'
+import { canAcceptNewEndUser, trackEndUserActive } from '@/lib/quota/kernel'
 import { emitEndUserCreated } from '@/lib/services/end-user-auth-events'
 import { resolveJwtSecret } from '@/lib/services/jwtSecretManager'
 import { workspaceSchemaName } from '@/lib/security/workspace-schema'
@@ -1357,6 +1357,12 @@ export async function verifyMagicLink(projectId: string, tokenRaw: unknown): Pro
       if (!(await signUpsAllowed(projectId))) {
         return err('BAD_REQUEST', 'Invalid or expired link.', 400)
       }
+      // A first link is a sign-up, so a new account is held to the plan's
+      // monthly active users cap like every other way in (sign-up, email codes,
+      // OAuth and the admin users API); people who have an account keep
+      // signing in. This path alone skipped it.
+      const mau = await canAcceptNewEndUser(projectId)
+      if (!mau.allowed) return err('FORBIDDEN', mau.message ?? 'Sign-ups are temporarily unavailable for this app.', 403)
       // First sign-in: create the account with an unguessable password hash.
       const { buildUserInsert } = await import('@/lib/services/end-user-auth-table')
       const randomPassword = await hashPassword(crypto.randomBytes(32).toString('hex'))

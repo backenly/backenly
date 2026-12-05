@@ -2883,3 +2883,5 @@ tests/integration/newest-reset-link-replaces-older-ones.spec.ts
 # End-user auth limits answer RATE_LIMITED with the same budgets on both runtimes,
 # and using a reset link has its own budget. Needs a real Postgres.
 tests/integration/auth-throttles-answer-rate-limited.spec.ts
+# A first magic-link sign-in is held to the plan's monthly active users cap. Needs a real Postgres.
+tests/integration/magic-link-sign-up-checks-the-user-cap.spec.ts
