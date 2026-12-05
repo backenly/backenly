@@ -765,19 +765,25 @@ export async function issueEndUserPasswordReset(
     const token = crypto.randomBytes(32).toString('hex')
     const expiresAt = new Date(Date.now() + 60 * 60 * 1000) // 1 hour
 
-    // Invalidate any existing unused reset for this email
-    await db.$executeRawUnsafe(
-      `DELETE FROM "${schemaName}"."_password_resets" WHERE email = $1 AND used_at IS NULL`,
-      email,
-    )
-
-    await db.$executeRawUnsafe(
-      `INSERT INTO "${schemaName}"."_password_resets" (email, token, expires_at)
-       VALUES ($1, $2, $3)`,
-      email,
-      token,
-      expiresAt,
-    )
+    // The new link replaces every unused one for this address, in one
+    // transaction that holds a lock on the address: as two statements, two
+    // requests a moment apart (the work runs after each answer, so they
+    // overlap) both deleted before either inserted, and left two working
+    // links. Supabase keeps one recovery token per user the same way.
+    await db.$transaction([
+      db.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, `${schemaName}:password-reset:${email}`),
+      db.$executeRawUnsafe(
+        `DELETE FROM "${schemaName}"."_password_resets" WHERE email = $1 AND used_at IS NULL`,
+        email,
+      ),
+      db.$executeRawUnsafe(
+        `INSERT INTO "${schemaName}"."_password_resets" (email, token, expires_at)
+         VALUES ($1, $2, $3)`,
+        email,
+        token,
+        expiresAt,
+      ),
+    ])
 
     // Branded delivery: the email carries the app's name and links back to
     // the app's URL (ProjectAuthConfig), never to backenly.com.

@@ -2877,3 +2877,6 @@ tests/integration/users-table-changes-are-recorded.spec.ts
 # Logout signs out a token sent as X-User-Token, on both runtimes, and answers
 # 401 when no token was sent. Needs a real Postgres.
 tests/integration/logout-reads-x-user-token.spec.ts
+# A new password reset link replaces the older ones, also for requests at the same
+# moment. Needs a real Postgres.
+tests/integration/newest-reset-link-replaces-older-ones.spec.ts
