@@ -41,7 +41,7 @@ import { getDomainTool } from '@/lib/mcp/domains'
  * (production audit, 2026-12-05). It is refused there; deploy's readiness
  * action, a write door, still takes it.
  */
-const ASKS_A_READ_TO_WRITE = new Set(['autoFix'])
+export const ASKS_A_READ_TO_WRITE: ReadonlySet<string> = new Set(['autoFix'])
 
 /** What a call may carry: its label for messages, and the keys it takes. */
 export interface ToolArguments {
