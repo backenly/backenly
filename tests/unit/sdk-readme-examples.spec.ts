@@ -77,11 +77,15 @@ const GENERATED_TYPES = generateTypes({
 
 /**
  * What a reader brings to a snippet that does not define it: the client from
- * the quickstart, their credentials, a signed-in user, a picked file, and an
- * element to show it in. Nothing here stands in for the SDK.
+ * the quickstart, their server's service-role client from "Managing accounts",
+ * their credentials, a signed-in user, the code they typed, a row of their own,
+ * a picked file, and an element to show it in. Nothing here stands in for the SDK.
  */
 const READER = `
 declare const backend: import('@backenly/sdk').BackenlyClient
+declare const admin: import('@backenly/sdk').BackenlyClient
+declare const code: string
+declare const slotId: string
 declare const projectId: string
 declare const apiKey: string
 declare const email: string

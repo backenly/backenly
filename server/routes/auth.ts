@@ -13,6 +13,9 @@ import { sendError, sendSuccess, ErrorCodes } from '../lib/response'
 import {
   refreshEndUserToken,
   logoutEndUser,
+  parseLogoutScope,
+  listEndUserSessions,
+  revokeEndUserSession,
   currentEndUser,
   forgotEndUserPassword,
   resetEndUserPassword,
@@ -21,12 +24,29 @@ import {
   verifyEndUserEmail,
   requestMagicLink,
   verifyMagicLink,
+  type AuthFlowResult,
 } from '@/lib/services/end-user-auth-flows'
+import {
+  adminCreateUser,
+  adminDeleteUser,
+  adminGetUser,
+  adminListUserSessions,
+  adminListUsers,
+  adminRevokeUserSessions,
+  adminUpdateUser,
+  SERVICE_ROLE_REQUIRED_CODE,
+  SERVICE_ROLE_REQUIRED_MESSAGE,
+  type AdminContext,
+} from '@/lib/services/end-user-admin'
+import { checkCapability, v1AuthMiddleware } from '../lib/auth'
+import { requestEmailCode, throttleEmailSignIn, verifyEmailCode } from '@/lib/services/end-user-email-codes'
+import { codeLinkPage, submitCodeLink } from '@/lib/services/end-user-code-link-page'
 import { getAuthEmailContext } from '@/lib/services/end-user-auth-email'
+import { startSessionFor } from '@/lib/auth/end-user-session'
+import { SIGNUP_CLOSED_CODE, SIGNUP_CLOSED_MESSAGE, signUpsAllowed } from '@/lib/services/end-user-signup-policy'
 import { z } from 'zod'
 import { signInSchema, signUpSchema } from '@/lib/api/v1/schemas'
 import { describeIssues, plainErrorMap } from '@/lib/validation/plain-issues'
-import jwt from 'jsonwebtoken'
 import { JWTSecretManager, resolveJwtSecret } from '@/lib/services/jwtSecretManager'
 import { asyncRoute } from '../lib/async-route'
 import { touchProjectActivity } from '@/lib/projects/activity'
@@ -34,8 +54,6 @@ import { emitEndUserCreated } from '@/lib/services/end-user-auth-events'
 import { canAcceptNewEndUser, trackEndUserActive } from '@/lib/quota/kernel'
 import {
   resolveAuthEnvironment,
-  endUserTokenSecret,
-  endUserTokenClaims,
   SKIPPED_ON_BRANCH_SIGNUP,
   type AuthEnvironment,
 } from '@/lib/branches/auth-environment'
@@ -172,6 +190,16 @@ async function handleSignUp(req: Request, res: Response) {
       return
     }
 
+    // A project whose team creates its accounts (lib/services/end-user-signup-policy.ts):
+    // the same refusal for every address, before anything looks one up, so it
+    // says nothing about which addresses have accounts. Backenly's signed
+    // probe still signs up its check accounts, or the contract sweep would
+    // report the refusal as the project's sign-up being down.
+    if (!probe && !(await signUpsAllowed(projectId))) {
+      sendError(res, SIGNUP_CLOSED_CODE, SIGNUP_CLOSED_MESSAGE, 403)
+      return
+    }
+
     // Built-in auth works out of the box: the signing secret is provisioned
     // lazily on the first signup, exactly like the users table below. Before
     // this, a fresh project 503'd here ("Authentication is not configured")
@@ -270,16 +298,18 @@ async function handleSignUp(req: Request, res: Response) {
     const created = await executeWithUserContext<any>(projectId, '', true, plan.sql, plan.values)
     const user = created[0]
 
+    // A session of its own, as every sign-in starts one (lib/auth/end-user-sessions.ts).
     // A branch session is signed with the branch's own secret, so it cannot be
     // presented to production (lib/branches/auth-environment.ts).
-    const token = jwt.sign(
-      {
-        userId: user.id, email: user.email, projectId, role: user.role ?? 'user', jti: crypto.randomUUID(),
-        ...endUserTokenClaims(env.branch),
-      },
-      endUserTokenSecret(signingSecret, env.branch),
-      { expiresIn: '7d', algorithm: 'HS256' }
-    )
+    const { token } = await startSessionFor({
+      projectId,
+      env,
+      projectSecret: signingSecret,
+      user: { id: user.id, email: user.email, role: user.role },
+      method: 'password',
+      userAgent: req.get('user-agent') ?? null,
+      ip: ipFrom(req),
+    })
 
     // Production side effects. None of them runs for a preview branch, whose
     // response lists what it skipped: functions and webhooks are production
@@ -470,14 +500,17 @@ async function handleSignIn(req: Request, res: Response) {
       sendError(res, ErrorCodes.NOT_FOUND, 'Authentication is not configured for this project.', 503)
       return
     }
-    const token = jwt.sign(
-      {
-        userId: user.id, email: user.email, projectId, role: user.role ?? 'user', jti: crypto.randomUUID(),
-        ...endUserTokenClaims(env.branch),
-      },
-      endUserTokenSecret(resolveJwtSecret(project.jwtSecret), env.branch),
-      { expiresIn: '7d', algorithm: 'HS256' }
-    )
+    // A new session every time: its sign-in time is what "signed in within the
+    // last N minutes" rules read, so a sign-in never reuses one.
+    const { token } = await startSessionFor({
+      projectId,
+      env,
+      projectSecret: resolveJwtSecret(project.jwtSecret),
+      user: { id: user.id, email: user.email, role: user.role },
+      method: 'password',
+      userAgent: req.get('user-agent') ?? null,
+      ip: ipFrom(req),
+    })
     // Only a SUCCESSFUL sign-in counts: failed attempts are not use, and
     // counting them would let a credential-stuffing bot keep a project awake.
     void touchProjectActivity(projectId)
@@ -527,9 +560,47 @@ async function handleRefreshToken(req: Request, res: Response) {
 async function handleLogout(req: Request, res: Response) {
   const env = await authEnvironment(req, res)
   if (!env) return
-  const result = await logoutEndUser(req.params.projectId, tokenFrom(req), env, {
-    carriesProbeToken: carriesInternalToken({ headers: { get: (name: string) => req.get(name) ?? null } }),
-  })
+  // Supabase's scopes: local (this session, the default), others, global.
+  const scope = parseLogoutScope(req.body?.scope ?? req.query?.scope)
+  if (!scope) {
+    sendError(res, ErrorCodes.VALIDATION_ERROR, 'scope must be "local", "others" or "global".', 400)
+    return
+  }
+  const result = await logoutEndUser(
+    req.params.projectId,
+    tokenFrom(req),
+    env,
+    { carriesProbeToken: carriesInternalToken({ headers: { get: (name: string) => req.get(name) ?? null } }) },
+    scope,
+  )
+  res.status(result.status).json(result.body)
+}
+
+/**
+ * The signed-in user's token on the sessions routes: `Authorization: Bearer`,
+ * or `X-User-Token` as the SDK sends it on every request after sign-in, and as
+ * the Next.js routes of the same paths read it.
+ */
+function userTokenFrom(req: Request): string | null {
+  const bearer = tokenFrom(req, [])
+  if (bearer) return bearer
+  const header = req.get('x-user-token')
+  return header && header.trim() ? header.trim() : null
+}
+
+/** GET /auth/sessions: the signed-in user's live sessions, this one marked. */
+async function handleListSessions(req: Request, res: Response) {
+  const env = await authEnvironment(req, res)
+  if (!env) return
+  const result = await listEndUserSessions(req.params.projectId, userTokenFrom(req), env)
+  res.status(result.status).json(result.body)
+}
+
+/** DELETE /auth/sessions/:sessionId: sign out one of the signed-in user's own sessions. */
+async function handleRevokeSession(req: Request, res: Response) {
+  const env = await authEnvironment(req, res)
+  if (!env) return
+  const result = await revokeEndUserSession(req.params.projectId, userTokenFrom(req), req.params.sessionId, env)
   res.status(result.status).json(result.body)
 }
 
@@ -661,8 +732,70 @@ async function handleMagicLinkRequest(req: Request, res: Response) {
     sendError(res, ErrorCodes.RATE_LIMIT_EXCEEDED, 'Too many sign-in links requested. Try again later.', 429)
     return
   }
+  // And per TARGET address, with the code request's numbers
+  // (lib/services/end-user-email-codes.ts). Answered as a sent link, so the
+  // limit says nothing about whether the address has an account.
+  const target = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase().slice(0, 320) : ''
+  if (target && (await throttleEmailSignIn(projectId, target, ip, 'link'))) {
+    res.status(200).json({ data: { message: 'If that email is valid, a sign-in link has been sent.' } })
+    return
+  }
   const result = await requestMagicLink(projectId, req.body?.email)
   res.status(result.status).json(result.body)
+}
+
+/** POST /auth/otp: email a six-digit sign-in code and its link (lib/services/end-user-email-codes.ts). */
+async function handleEmailCodeRequest(req: Request, res: Response) {
+  const env = await authEnvironment(req, res)
+  if (!env) return
+  const result = await requestEmailCode(
+    req.params.projectId,
+    { email: req.body?.email, createUser: req.body?.createUser },
+    { ip: ipFrom(req), env },
+  )
+  if (result.throttled) {
+    sendThrottled(res, result.throttled)
+    return
+  }
+  res.status(result.status).json(result.body)
+}
+
+/** POST /auth/otp/verify: sign in with the emailed code; one neutral 400 for every failure. */
+async function handleEmailCodeVerify(req: Request, res: Response) {
+  const env = await authEnvironment(req, res)
+  if (!env) return
+  const result = await verifyEmailCode(
+    req.params.projectId,
+    // `token` is Supabase's name for the code in verifyOtp.
+    { email: req.body?.email, code: req.body?.code ?? req.body?.token },
+    { ip: ipFrom(req), env, userAgent: req.get('user-agent') ?? null },
+  )
+  if (result.throttled) {
+    sendThrottled(res, result.throttled)
+    return
+  }
+  res.status(result.status).json(result.body)
+}
+
+/** GET /auth/otp/link?token=…: the code email's link asks before it signs in (lib/services/end-user-code-link-page.ts). */
+async function handleCodeLinkPage(req: Request, res: Response) {
+  const page = await codeLinkPage(req.params.projectId, req.query.token)
+  res.set(page.headers)
+  res.status(page.status).type('html').send(page.html)
+}
+
+/** POST /auth/otp/link: sign in on this device, then back to the app. */
+async function handleCodeLinkSubmit(req: Request, res: Response) {
+  const page = await submitCodeLink(req.params.projectId, (req.body ?? {}) as Record<string, unknown>, {
+    ip: ipFrom(req),
+    userAgent: req.get('user-agent') ?? null,
+  })
+  res.set(page.headers)
+  if (page.redirect) {
+    res.redirect(303, page.redirect)
+    return
+  }
+  res.status(page.status).type('html').send(page.html)
 }
 
 async function handleMagicLinkVerify(req: Request, res: Response) {
@@ -740,11 +873,62 @@ async function handleMagicPage(req: Request, res: Response) {
   )
 }
 
+// ─── Admin users API (lib/services/end-user-admin.ts) ─────────────────────────
+
+/**
+ * What every admin users route checks after the key itself (v1AuthMiddleware:
+ * a valid key of this project, and a service-role key never from a browser):
+ * the key is a service-role key, it may use auth, and the environment it
+ * chose, production or its preview branch. Null once the refusal is sent.
+ */
+async function adminContext(req: Request, res: Response): Promise<AdminContext | null> {
+  const ctx = req.v1Context
+  if (!ctx?.apiKey.serviceRole) {
+    sendError(res, SERVICE_ROLE_REQUIRED_CODE, SERVICE_ROLE_REQUIRED_MESSAGE, 403)
+    return null
+  }
+  if (!checkCapability(res, ctx, '/auth')) return null
+  const env = await authEnvironment(req, res)
+  if (!env) return null
+  return { projectId: req.params.projectId, env }
+}
+
+/** A route of the admin users API: the gate above, then the operation, answered as it answers. */
+function adminRoute(work: (admin: AdminContext, req: Request) => Promise<AuthFlowResult>) {
+  return async (req: Request, res: Response) => {
+    const admin = await adminContext(req, res)
+    if (!admin) return
+    const result = await work(admin, req)
+    res.status(result.status).json(result.body)
+  }
+}
+
+const handleAdminCreate = adminRoute((admin, req) => adminCreateUser(admin, req.body))
+const handleAdminList = adminRoute((admin, req) =>
+  adminListUsers(admin, { page: req.query.page, perPage: req.query.perPage ?? req.query.per_page, email: req.query.email }),
+)
+const handleAdminGet = adminRoute((admin, req) => adminGetUser(admin, req.params.userId))
+const handleAdminUpdate = adminRoute((admin, req) => adminUpdateUser(admin, req.params.userId, req.body))
+const handleAdminDelete = adminRoute((admin, req) => adminDeleteUser(admin, req.params.userId))
+const handleAdminSessions = adminRoute((admin, req) => adminListUserSessions(admin, req.params.userId))
+const handleAdminSignOut = adminRoute((admin, req) => adminRevokeUserSessions(admin, req.params.userId))
+
+router.post('/:projectId/auth/admin/users', asyncRoute(v1AuthMiddleware), asyncRoute(handleAdminCreate))
+router.get('/:projectId/auth/admin/users', asyncRoute(v1AuthMiddleware), asyncRoute(handleAdminList))
+router.get('/:projectId/auth/admin/users/:userId', asyncRoute(v1AuthMiddleware), asyncRoute(handleAdminGet))
+router.patch('/:projectId/auth/admin/users/:userId', asyncRoute(v1AuthMiddleware), asyncRoute(handleAdminUpdate))
+router.put('/:projectId/auth/admin/users/:userId', asyncRoute(v1AuthMiddleware), asyncRoute(handleAdminUpdate))
+router.delete('/:projectId/auth/admin/users/:userId', asyncRoute(v1AuthMiddleware), asyncRoute(handleAdminDelete))
+router.get('/:projectId/auth/admin/users/:userId/sessions', asyncRoute(v1AuthMiddleware), asyncRoute(handleAdminSessions))
+router.delete('/:projectId/auth/admin/users/:userId/sessions', asyncRoute(v1AuthMiddleware), asyncRoute(handleAdminSignOut))
+
 // Primary routes
 router.post('/:projectId/auth/signup', asyncRoute(handleSignUp))
 router.post('/:projectId/auth/signin', asyncRoute(handleSignIn))
 router.post('/:projectId/auth/refresh-token', asyncRoute(handleRefreshToken))
 router.post('/:projectId/auth/logout', asyncRoute(handleLogout))
+router.get('/:projectId/auth/sessions', asyncRoute(meReadsFromAnAddress), asyncRoute(handleListSessions))
+router.delete('/:projectId/auth/sessions/:sessionId', asyncRoute(meReadsFromAnAddress), asyncRoute(handleRevokeSession))
 router.get('/:projectId/auth/me', asyncRoute(meReadsFromAnAddress), asyncRoute(handleMe))
 router.post('/:projectId/auth/verify-email', asyncRoute(handleVerifyEmail))
 router.get('/:projectId/auth/verify-email', asyncRoute(handleVerifyEmailPage))
@@ -752,6 +936,10 @@ router.post('/:projectId/auth/resend-verification', asyncRoute(handleResendVerif
 router.post('/:projectId/auth/magic-link', asyncRoute(handleMagicLinkRequest))
 router.post('/:projectId/auth/magic-link/verify', asyncRoute(handleMagicLinkVerify))
 router.get('/:projectId/auth/magic', asyncRoute(handleMagicPage))
+router.post('/:projectId/auth/otp', asyncRoute(handleEmailCodeRequest))
+router.post('/:projectId/auth/otp/verify', asyncRoute(handleEmailCodeVerify))
+router.get('/:projectId/auth/otp/link', asyncRoute(handleCodeLinkPage))
+router.post('/:projectId/auth/otp/link', asyncRoute(handleCodeLinkSubmit))
 router.post('/:projectId/auth/forgot-password', asyncRoute(handleForgotPassword))
 router.post('/:projectId/auth/reset-password', asyncRoute(handleResetPassword))
 router.get('/:projectId/auth/reset', asyncRoute(handleResetPage))

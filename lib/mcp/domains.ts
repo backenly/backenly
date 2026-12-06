@@ -77,16 +77,17 @@ export const DOMAIN_TOOLS: DomainTool[] = [
       unblock_user: { tool: 'unblock_end_user', gloss: 'let a blocked user sign in again' },
       enable_teams: { tool: 'enable_teams', gloss: 'organizations with members and roles' },
       email_settings: { tool: 'get_auth_email_settings', gloss: 'how verification and password-reset emails are sent, whether the last test worked, the templates, and the sign-in email policy' },
-      set_email_policy: { tool: 'set_auth_email_policy', gloss: 'the app name and URL auth emails link to, whether sign-in requires a verified email (needs a working sender first), and whether magic links are on (off until turned on; needs the app URL)' },
+      set_email_policy: { tool: 'set_auth_email_policy', gloss: 'the app name and URL auth emails link to, whether sign-in requires a verified email (needs a working sender first), whether magic links are on (off until turned on; needs the app URL), whether six-digit email codes are on (off until turned on; needs a working sender) and how many minutes one lasts, whether anyone may sign up, and how many days a session lasts' },
       set_smtp: { tool: 'set_auth_smtp', gloss: 'the SMTP server auth emails are sent through (the password is stored encrypted and never returned)' },
       test_smtp: { tool: 'test_auth_smtp', gloss: 'send one real test email and record whether it arrived at the server' },
       remove_smtp: { tool: 'remove_auth_smtp', gloss: 'remove the SMTP settings' },
-      set_email_template: { tool: 'set_auth_email_template', gloss: 'the app\'s own verification, password_reset or magic_link email; must include {{ctaUrl}}', brief: 'bodyHtml must include {{ctaUrl}}' },
+      set_email_template: { tool: 'set_auth_email_template', gloss: 'the app\'s own verification, password_reset, magic_link or email_code email; a link email must include {{ctaUrl}}, the email_code email {{code}}', brief: 'bodyHtml must include {{ctaUrl}} ({{code}} for email_code)' },
       reset_email_template: { tool: 'reset_auth_email_template', gloss: 'go back to the default for one of them' },
     },
     argText: {
       provider: 'The sign-in provider.', kind: 'Which email.',
       clientId: '', clientSecret: '', requireEmailVerification: '', magicLinksEnabled: '',
+      allowSignUps: '', sessionLifetimeDays: '', emailCodesEnabled: '', emailCodeMinutes: '',
       host: '', port: '', password: '', fromName: '', enabled: '', to: '',
       appName: '', appUrl: 'Where reset links land.', fromAddress: 'A verified sender.',
     },
@@ -123,7 +124,7 @@ export const DOMAIN_TOOLS: DomainTool[] = [
       '(draws AI credits); deploy_code stores code you wrote, exactly as written.',
     actions: {
       create: { tool: 'generate_function', gloss: 'a function from a plain-English spec, fired by sign-up, a table event, HTTP or manually' },
-      deploy_code: { tool: 'deploy_function_code', gloss: 'your own source: a route module for trigger http, a ctx sandbox body for every other trigger; replaces the code of a function with the same name', brief: 'replaces a function with the same name' },
+      deploy_code: { tool: 'deploy_function_code', gloss: 'your own source: a route module for trigger http, a ctx sandbox body for every other trigger; replaces the code of a function with the same name; with branchId, checked and staged for that preview branch\'s merge instead of deployed', brief: 'replaces a function with the same name' },
       list: { tool: 'list_ai_functions', gloss: 'every function with its trigger and on/off state' },
       get: { tool: 'get_ai_function', gloss: 'one function in full: its code, trigger, endpoint, state and last error' },
       invoke: { tool: 'invoke_ai_function', gloss: 'run it once now and get its answer, return value and log lines; a failure is reported, never auto-repaired' },
@@ -143,6 +144,7 @@ export const DOMAIN_TOOLS: DomainTool[] = [
       code: 'A route module for trigger "http" (helpers from @backenly/functions, answers with Response.json), a sandbox body for any other.',
       columns: 'on_update: run only when one of these changes.',
       schedule: '"every 15 minutes" or 5-field cron.',
+      branchId: 'A preview branch id: check the code and stage it there, for its merge.',
     },
   },
   {
@@ -317,12 +319,17 @@ export function needsApproval(target: string): boolean {
  * needsApproval for one call, asked by both doors (the MCP tool route and the
  * brain's gate). Deleting a function nothing calls, one switched off or not
  * run in 7 days, runs at once: History keeps its code, and restoring the
- * change brings it back (lib/services/ai-functions/delete-rule.ts). Every
- * other call answers as needsApproval does.
+ * change brings it back (lib/services/ai-functions/delete-rule.ts). On a
+ * protected production it waits for a person all the same: nothing an agent
+ * does alone changes the code production runs there, and a function idle for
+ * a week (a monthly job, a rarely fired row trigger) is still production's
+ * (lib/branches/protection.ts). Every other call answers as needsApproval does.
  */
 export async function approvalNeededFor(target: string, args: Record<string, unknown>, projectId: string): Promise<boolean> {
   if (!needsApproval(target)) return false
   if (target === 'delete_ai_function') {
+    const { isProductionProtected } = await import('@/lib/branches/protection')
+    if (await isProductionProtected(projectId)) return true
     const { deleteWaitsForPerson } = await import('@/lib/services/ai-functions/delete-rule')
     return deleteWaitsForPerson(projectId, args)
   }

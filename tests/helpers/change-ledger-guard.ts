@@ -3,9 +3,12 @@
  *
  * `prisma db push` builds test databases from the schema and knows nothing of
  * triggers, so a suite that relies on the guard (status edges, write-once
- * evidence, append-only events) installs exactly what the migration installs:
- * the section between its BEGIN and END markers, read from the file itself so
- * the test cannot drift from what ships.
+ * evidence, append-only events, immutable attribution) installs exactly what
+ * the migrations install: the section between their BEGIN and END markers,
+ * read from the files themselves so the test cannot drift from what ships.
+ * The ledger's migration installs the guard and a later one may replace part
+ * of it (20261203120000_merge_authorship keeps a merge's authorship), so every
+ * migration's section is run, oldest first, as a migrated database ran them.
  *
  * Multi-statement, so it goes over a plain pg client (Prisma prepares one
  * statement at a time). Serialised by an advisory lock, because suites run in
@@ -16,14 +19,26 @@ import fs from 'fs'
 import path from 'path'
 import { Client } from 'pg'
 
-const MIGRATION = 'prisma/migrations-canonical/20261018120000_backend_change_ledger/migration.sql'
+const CANONICAL = 'prisma/migrations-canonical'
+const INSTALLED_BY = '20261018120000_backend_change_ledger'
+const BEGIN = '-- BEGIN backend change guard'
+const END = '-- END backend change guard'
 
 export function changeLedgerGuardSql(): string {
-  const sql = fs.readFileSync(path.join(process.cwd(), MIGRATION), 'utf8')
-  const start = sql.indexOf('-- BEGIN backend change guard')
-  const end = sql.indexOf('-- END backend change guard')
-  if (start < 0 || end < 0) throw new Error(`${MIGRATION} has no backend change guard section`)
-  return sql.slice(start, end)
+  const dir = path.join(process.cwd(), CANONICAL)
+  const sections: Array<{ id: string; sql: string }> = []
+  for (const id of fs.readdirSync(dir).sort()) {
+    const file = path.join(dir, id, 'migration.sql')
+    if (!fs.existsSync(file)) continue
+    const sql = fs.readFileSync(file, 'utf8')
+    const start = sql.indexOf(BEGIN)
+    const end = sql.indexOf(END)
+    if (start < 0 && end < 0) continue
+    if (start < 0 || end < start) throw new Error(`${CANONICAL}/${id} has a malformed backend change guard section`)
+    sections.push({ id, sql: sql.slice(start, end) })
+  }
+  if (sections[0]?.id !== INSTALLED_BY) throw new Error(`${CANONICAL}/${INSTALLED_BY} has no backend change guard section`)
+  return sections.map((s) => s.sql).join('\n')
 }
 
 export async function installChangeLedgerGuard(): Promise<void> {

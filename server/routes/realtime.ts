@@ -24,7 +24,7 @@ import { Router, Request, Response, NextFunction } from 'express'
 import { v1AuthMiddleware } from '../lib/auth'
 import { listenerHub } from '@/lib/realtime/listener-hub'
 import { redeemRealtimeTicketParam } from '@/lib/realtime/ticket-auth'
-import { createVisibleEventQueue, type RealtimeChange, type RealtimeSubscriber } from '@/lib/realtime/visibility'
+import { createVisibleEventQueue, realtimeRefusal, type RealtimeChange, type RealtimeSubscriber } from '@/lib/realtime/visibility'
 import { mintSseTicket, SSE_TICKET_TTL_SECONDS } from '@/lib/realtime/sse-ticket'
 import { resolveJwtSecret } from '@/lib/services/jwtSecretManager'
 import { prisma } from '@/lib/db/prisma'
@@ -58,6 +58,7 @@ async function realtimeAuth(req: Request, res: Response, next: NextFunction) {
     projectId: req.params.projectId,
     endUserId: redeemed.claims?.endUserId ?? null,
     endUserRole: redeemed.claims?.endUserRole ?? null,
+    endUserClaims: redeemed.claims?.endUserClaims ?? null,
     serviceRole: !!redeemed.claims?.serviceRole,
   } satisfies RealtimeSubscriber
   next()
@@ -71,6 +72,7 @@ function subscriberFor(req: Request, res: Response): RealtimeSubscriber {
     projectId: req.params.projectId,
     endUserId: ctx.endUserId ?? null,
     endUserRole: ctx.endUserRole ?? null,
+    endUserClaims: ctx.endUserClaims ?? null,
     serviceRole: !!ctx.apiKey?.serviceRole,
   }
 }
@@ -108,9 +110,18 @@ router.get('/:projectId/realtime', asyncRoute(realtimeAuth), asyncRoute(async (r
   req.on('close', cleanup)
 
   try {
+    const subscriber = subscriberFor(req, res)
+    // A project whose security is managed by its own migrations sends its
+    // changes to service-role keys only (lib/realtime/visibility.ts).
+    const refused = await realtimeRefusal(subscriber)
+    if (refused) {
+      send(refused)
+      cleanup()
+      return
+    }
     // Each change only if this stream's identity could read the row, in order
     // (lib/realtime/visibility.ts).
-    const deliver = createVisibleEventQueue(subscriberFor(req, res), (change) => send(change))
+    const deliver = createVisibleEventQueue(subscriber, (change) => send(change))
     const result = await listenerHub.subscribe(projectId, (payload) => {
       if (!tableFilter || payload.table === tableFilter) {
         deliver(payload as RealtimeChange)
@@ -144,6 +155,15 @@ router.get('/:projectId/realtime', asyncRoute(realtimeAuth), asyncRoute(async (r
     // An `unavailable` answer keeps the stream: a lookup blip is not a pause.
     keepaliveTimer = setInterval(() => {
       if (closed) return
+      // And whether the project was switched to its own security since.
+      void realtimeRefusal(subscriber)
+        .then((refused) => {
+          if (refused && !closed) {
+            send(refused)
+            cleanup()
+          }
+        })
+        .catch(() => {})
       void getProjectServingState(projectId)
         .then(state => {
           if (closed) return
@@ -203,6 +223,7 @@ router.post('/:projectId/realtime/ticket', asyncRoute(v1AuthMiddleware), asyncRo
     keyId: ctx.apiKey?.id ?? null,
     endUserId: ctx.endUserId ?? null,
     endUserRole: ctx.endUserRole ?? null,
+    endUserClaims: ctx.endUserClaims ?? null,
     serviceRole: !!ctx.apiKey?.serviceRole,
   })
 

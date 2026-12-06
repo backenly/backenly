@@ -45,6 +45,7 @@ const EXPIRY_BY_KIND: Record<string, string> = {
   verification: '24 hours',
   password_reset: '1 hour',
   magic_link: '15 minutes',
+  email_code: '10 minutes',
 }
 
 export const POST = withAuth(async (request: NextRequest, { user, params }) => {
@@ -63,7 +64,7 @@ export const POST = withAuth(async (request: NextRequest, { user, params }) => {
   // Validated before rendering, so the preview cannot show something the save
   // would reject. A preview that works and a save that fails is a worse
   // experience than no preview.
-  const errors = validateTemplate(subject, bodyHtml)
+  const errors = validateTemplate(subject, bodyHtml, kind)
   if (errors.length > 0) {
     return NextResponse.json({ error: 'This template cannot be used', errors }, { status: 400 })
   }
@@ -76,6 +77,8 @@ export const POST = withAuth(async (request: NextRequest, { user, params }) => {
     // way to mint a working link.
     ctaUrl: 'https://example.com/auth-link-goes-here',
     expiry: EXPIRY_BY_KIND[kind] ?? '1 hour',
+    // A code email's code, as obviously an example as the link.
+    ...(kind === 'email_code' ? { code: '123456' } : {}),
   }
 
   return NextResponse.json({

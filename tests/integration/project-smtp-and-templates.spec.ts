@@ -587,7 +587,7 @@ describe('template validation refuses what would break or endanger', () => {
 
   it('every declared kind is a valid template kind', () => {
     // Guards against a kind being added to the schema and not to the sender.
-    expect([...TEMPLATE_KINDS].sort()).toEqual(['magic_link', 'password_reset', 'verification'])
+    expect([...TEMPLATE_KINDS].sort()).toEqual(['email_code', 'magic_link', 'password_reset', 'verification'])
   })
 })
 

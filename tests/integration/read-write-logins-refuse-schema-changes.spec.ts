@@ -600,8 +600,11 @@ describe('held by a definer that is not a superuser, as on Amazon RDS', () => {
 
   // REASSIGN OWNED hands objects only to a role the caller can SET ROLE to from
   // PostgreSQL 16.16 (CVE-2026-120146), and needed its privileges before. On RDS
-  // the definer holds ADMIN on the application's role and nothing more.
-  it('drops a read-write login, handing what it owned to an application role the definer only administers', async () => {
+  // the definer holds ADMIN on the roles it creates and nothing more. What the
+  // login owned goes to the project's owner role, never the application's: the
+  // application's role reaches every project's helpers, so a SECURITY DEFINER
+  // function the login owned would then have run with that reach.
+  it("drops a read-write login, handing what it owned to the project's owner role, never to the application's", async () => {
     const definer = `bkn_test_dropper_${hex}`
     const app = `bkn_test_rdsapp_${hex}`
     const login = `bkn_rw_${randomBytes(6).toString('hex')}`
@@ -625,9 +628,14 @@ describe('held by a definer that is not a superuser, as on Amazon RDS', () => {
 
       expect(await q(`SELECT public.backenly_direct_drop_role($1) AS gone`, [login])).toEqual([{ gone: true }])
       expect(await q(`SELECT 1 FROM pg_roles WHERE rolname = $1`, [login])).toEqual([])
+      // Made for it as the sync makes one when the login outlived it, and the
+      // application acts for it.
+      const owner = login.replace(/^bkn_rw_/, 'bkn_own_')
       expect(await q(`SELECT pg_get_userbyid(relowner) AS owner FROM pg_class WHERE oid = to_regclass($1)`, [`"${schema}".${table}`]))
-        .toEqual([{ owner: app }])
-      // What it granted itself to do this, it took back.
+        .toEqual([{ owner }])
+      expect(await q(`SELECT pg_has_role($1, $2, 'USAGE') AS u`, [app, owner])).toEqual([{ u: true }])
+      // What it granted itself to do this, it took back, and it never took the application's role.
+      expect(await q(`SELECT pg_has_role($1, $2, 'SET') AS s, pg_has_role($1, $2, 'USAGE') AS u`, [definer, owner])).toEqual([{ s: false, u: false }])
       expect(await q(`SELECT pg_has_role($1, $2, 'SET') AS s, pg_has_role($1, $2, 'USAGE') AS u`, [definer, app])).toEqual([{ s: false, u: false }])
     } finally {
       await q('ROLLBACK')

@@ -15,16 +15,15 @@ import { ensureAuthUsersTable, buildUserInsert, AuthNotProvisionedError } from '
 import { isCheckAccountAddress } from '@/lib/services/check-accounts'
 import { canAcceptNewEndUser, trackEndUserActive } from '@/lib/quota/kernel'
 import { sanitizeDiagnostic } from '@/lib/errors/diagnostic-sanitize'
-import jwt from 'jsonwebtoken'
 import crypto from 'crypto'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
 import { emitEndUserCreated } from '@/lib/services/end-user-auth-events'
 import { getAuthEmailContext } from '@/lib/services/end-user-auth-email'
 import { ensureEmailVerifiedColumn, requestEmailVerification } from '@/lib/services/end-user-auth-flows'
 import { resolveJwtSecret } from '@/lib/services/jwtSecretManager'
+import { startSessionFor } from '@/lib/auth/end-user-session'
+import { SIGNUP_CLOSED_CODE, SIGNUP_CLOSED_MESSAGE, signUpsAllowed } from '@/lib/services/end-user-signup-policy'
 import {
-  endUserTokenSecret,
-  endUserTokenClaims,
   SKIPPED_ON_BRANCH_SIGNUP,
   type AuthEnvironment,
 } from '@/lib/branches/auth-environment'
@@ -102,6 +101,15 @@ async function signUp(request: NextRequest, projectId: string, env: AuthEnvironm
     if (mayBeProbe && !probe) {
       const limit = await admitSignupRequest(projectId, ip)
       if (!limit.allowed) return throttledV1Response(limit)
+    }
+
+    // A project whose team creates its accounts (lib/services/end-user-signup-policy.ts):
+    // the same refusal for every address, before anything looks one up, so it
+    // says nothing about which addresses have accounts. Backenly's signed
+    // probe still signs up its check accounts, or the contract sweep would
+    // report the refusal as the project's sign-up being down.
+    if (!probe && !(await signUpsAllowed(projectId))) {
+      return createErrorResponse(SIGNUP_CLOSED_CODE, SIGNUP_CLOSED_MESSAGE, 403)
     }
 
     // The addresses of Backenly's own check accounts are signed up by its
@@ -199,14 +207,15 @@ async function signUp(request: NextRequest, projectId: string, env: AuthEnvironm
     // refused it, until the user signed in again. A branch session is signed
     // with the branch's own secret, derived from that one, so it cannot be
     // presented to production (lib/branches/auth-environment.ts).
-    const token = jwt.sign(
-      {
-        userId: user.id, email: user.email, projectId, role: user.role ?? 'user', jti: crypto.randomUUID(),
-        ...endUserTokenClaims(env.branch),
-      },
-      endUserTokenSecret(resolveJwtSecret(jwtSecret), env.branch),
-      { expiresIn: '7d' },
-    )
+    const { token } = await startSessionFor({
+      projectId,
+      env,
+      projectSecret: resolveJwtSecret(jwtSecret),
+      user: { id: user.id, email: user.email, role: user.role },
+      method: 'password',
+      userAgent: request.headers.get('user-agent'),
+      ip,
+    })
 
     // Production side effects. None of them runs for a preview branch, whose
     // response lists what it skipped: functions and webhooks are production

@@ -81,7 +81,16 @@ function policyLine(policy: AuthEmailPolicyView): string {
       ? `link back to ${policy.effectiveAppUrl}. `
       : 'have no app URL to link back to: password reset links open a page Backenly hosts, and magic links can be turned on once appUrl is set. ') +
     `Sign-in ${policy.requireEmailVerification ? 'requires' : 'does not require'} a verified email; ` +
-    `magic links are ${policy.magicLinksEnabled ? 'on' : 'off'}.`
+    `magic links are ${policy.magicLinksEnabled ? 'on' : 'off'}; ` +
+    (policy.allowSignUps
+      ? 'anyone may sign up; '
+      : 'sign-up is closed, so only the app\'s server creates accounts (service-role key, /auth/admin/users); ') +
+    (policy.sessionLifetimeDays !== null
+      ? `a session lasts ${policy.sessionLifetimeDays} day(s) however often it is refreshed; `
+      : "no session lifetime is set (none, or 30 days when the project's migrations manage its security); ") +
+    (policy.emailCodesEnabled
+      ? `six-digit email codes are on, each lasting ${policy.emailCodeMinutes} minutes.`
+      : 'six-digit email codes are off.')
   )
 }
 
@@ -99,27 +108,39 @@ export async function emailSettings(actor: EmailActor): Promise<EmailActionResul
     summary:
       `${senderLine(smtp, policy)} ${policy ? `${policyLine(policy)} ` : ''}` +
       `Templates: ${customised.length ? `customised ${customised.join(', ')}` : 'all defaults'}. ` +
-      `A template may use {{${templates.variables.join('}}, {{')}}}, and must include {{${templates.requiredVariables.join('}}, {{')}}}.`,
+      `A link email's template may use {{appName}}, {{email}}, {{ctaUrl}} and {{expiry}}, and must include {{${templates.requiredVariables.join('}}, {{')}}}; ` +
+      'the email_code template may also use {{code}}, and must include it.',
     data: { smtp, policy, ...templates },
   }
 }
 
 export async function setEmailPolicy(
   actor: EmailActor,
-  args: { appName?: unknown; appUrl?: unknown; requireEmailVerification?: unknown; magicLinksEnabled?: unknown },
+  args: {
+    appName?: unknown
+    appUrl?: unknown
+    requireEmailVerification?: unknown
+    magicLinksEnabled?: unknown
+    allowSignUps?: unknown
+    sessionLifetimeDays?: unknown
+    emailCodesEnabled?: unknown
+    emailCodeMinutes?: unknown
+  },
 ): Promise<EmailActionResult> {
   const denied = await refused(actor, 'write')
   if (denied) return denied
-  const input = Object.fromEntries(
-    (['appName', 'appUrl', 'requireEmailVerification', 'magicLinksEnabled'] as const)
-      .filter((k) => args[k] !== undefined)
-      .map((k) => [k, args[k]]),
-  )
+  const fields = [
+    'appName', 'appUrl', 'requireEmailVerification', 'magicLinksEnabled', 'allowSignUps', 'sessionLifetimeDays',
+    'emailCodesEnabled', 'emailCodeMinutes',
+  ] as const
+  const input: Record<string, unknown> = Object.fromEntries(fields.filter((k) => args[k] !== undefined).map((k) => [k, args[k]]))
+  // 0 takes the limit away: a tool argument cannot be null in every client.
+  if (input.sessionLifetimeDays === 0) input.sessionLifetimeDays = null
   if (Object.keys(input).length === 0) {
     return {
       ok: false,
       code: 'INVALID_ARGUMENT',
-      summary: 'Nothing to change: pass at least one of appName, appUrl, requireEmailVerification, magicLinksEnabled.',
+      summary: `Nothing to change: pass at least one of ${fields.join(', ')}.`,
     }
   }
   const result = await saveAuthEmailPolicy(actor.projectId, input)

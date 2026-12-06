@@ -347,8 +347,18 @@ export interface ToolDispatchContext {
   projectId: string
   /** Owner of the project — required for autonomy + audit-log writes. */
   userId?: string
-  /** The MCP key or OAuth connection making the call. Set by the MCP route only. */
+  /** The MCP key or OAuth connection making the call: the MCP tool route's, and the brain loop's on backend_chat. */
   apiKeyId?: string
+  /**
+   * Whose tool names this call's answer may send its reader to. 'brain' only
+   * for Backenly's own model (the brain loop, lib/ai/brain/agent.ts), whose
+   * tools are the ones in this file. Anyone else (a coding agent's typed call,
+   * apply_migration, a call a person approved and the agent reads back) has
+   * only the public MCP surface (lib/mcp/catalog.ts) and is told its calls:
+   * production QA (2026-12-02) found set_rls telling agents to "create it first
+   * with create_table", a tool no agent is offered.
+   */
+  vocabulary?: 'brain'
   /** Whether that caller is read-only, as the MCP guard decided it. */
   keyReadOnly?: boolean
   sessionToken?: string
@@ -721,7 +731,11 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     'the ones around it. Nothing else may read another table.\n' +
     'USING = rows the command may TARGET (select/update/delete); CHECK = rows it may PRODUCE (insert/update). ' +
     'Without `check`, an insert or update may produce anything the caller may target: state it whenever ' +
-    'writing is narrower than reading.',
+    'writing is narrower than reading.\n' +
+    'With `branchId` the rules are installed on that preview branch only and staged for its merge, which ' +
+    'replays them on production after the branch\'s schema once a person approves it. On a project whose ' +
+    'production is protected, set_rls without a branchId never changes production directly: backend_chat ' +
+    'stages it on its turn\'s preview branch, and a coding agent\'s own call waits for a person.',
     {
       tableName: { type: 'string', description: 'The table whose row-level security rules to set.' },
       select: {
@@ -752,6 +766,12 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
         description:
           'Who the rule is written for, recorded with it: `authenticated` (default) or `anon`. With `anon` only ' +
           '`select` is accepted: a signed-out caller never writes, so use a function for that.',
+      },
+      branchId: {
+        type: 'string',
+        description:
+          'A preview branch id: install the rules on that branch only and stage them for its merge. Production ' +
+          'is unchanged until a person approves the merge.',
       },
     },
     ['tableName']),
@@ -997,7 +1017,10 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     'Every other trigger takes a sandbox body: statements using ctx.db, ctx.http, ctx.log, ctx.integrations.<provider>, ctx.env.KEY and ctx.auth.createSession(userId), ' +
     'receiving `event`, optionally returning a value. The code is checked by the runtime that will run it and refused with the reason if it cannot run; ' +
     'keys written into it are refused. Deploying a name that exists replaces its code (History keeps the code it replaced). ' +
-    `Source is limited to 64 KB. Test it with invoke_ai_function and read runs with list_ai_function_logs.`,
+    `Source is limited to 64 KB. Test it with invoke_ai_function and read runs with list_ai_function_logs. ` +
+    'With `branchId` the code is checked the same way and staged on that preview branch, not deployed: functions do ' +
+    'not run on a branch, and the branch\'s merge deploys it to production once a person approves it. On a project ' +
+    'whose production is protected, a coding agent\'s deploy without a branchId waits for a person.',
     {
       name: { type: 'string', description: 'The function\'s name, as requested or as deployed (lowercase kebab-case).' },
       code: { type: 'string', description: 'The complete source: a route module for trigger "http", a sandbox body for every other trigger.' },
@@ -1020,6 +1043,12 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
       },
       functionId: { type: 'string', description: 'To replace a specific existing function; its name must match.' },
       description: { type: 'string', description: 'What the function does, as the Functions page shows it. Left out, a replaced function keeps its own.' },
+      branchId: {
+        type: 'string',
+        description:
+          'A preview branch id: check the code and stage it for that branch\'s merge instead of deploying it. A row ' +
+          'trigger\'s table may be one only the branch has.',
+      },
     },
     ['name', 'code', 'trigger']),
   // ── Monitoring: request log ───────────────────────────────────────────────
@@ -1040,7 +1069,7 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     {},
     []),
   fn('list_schema_changes',
-    'The change history: every governed change to the production backend, newest first, with its changeId and number, who made it (a coding agent, a person, Backenly autonomy), what it did, and how its lifecycle ended: applied and verified; recovered automatically after it stopped part-way or failed verification, with the reason; restored by a person; waiting for a person to approve its recovery; or needing attention. Also whether restoring the state before it is available. Every apply_migration, typed schema tool, approved drop and branch merge is recorded here, with the checkpoint taken before it. Side-effect free.',
+    'The change history: every governed change to the production backend, newest first, with its changeId and number, who made it (a coding agent, a person, Backenly autonomy; for a branch merge, the person who merged it, and in `merge` the branch and who wrote what it brought), what it did, and how its lifecycle ended: applied and verified; recovered automatically after it stopped part-way or failed verification, with the reason; restored by a person; waiting for a person to approve its recovery; or needing attention. Also whether restoring the state before it is available. Every apply_migration, typed schema tool, approved drop and branch merge is recorded here, with the checkpoint taken before it. Side-effect free.',
     { limit: { type: 'integer', minimum: 1, maximum: 50, description: 'How many changes, newest first (default 15).' } },
     []),
   fn('revert_schema_change',
@@ -1089,16 +1118,16 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     {},
     []),
   fn('set_auth_email_template',
-    'Replace the default verification, password_reset or magic_link email with the app\'s own subject and HTML. It must include {{ctaUrl}}; it may use {{appName}}, {{email}} and {{expiry}}.',
+    'Replace the default verification, password_reset, magic_link or email_code email with the app\'s own subject and HTML. A link email must include {{ctaUrl}}; the email_code email must include {{code}} and may include {{ctaUrl}}. Each may use {{appName}}, {{email}} and {{expiry}}.',
     {
-      kind: { type: 'string', enum: ['verification', 'password_reset', 'magic_link'] },
+      kind: { type: 'string', enum: ['verification', 'password_reset', 'magic_link', 'email_code'] },
       subject: { type: 'string' },
       bodyHtml: { type: 'string' },
     },
     ['kind', 'subject', 'bodyHtml']),
   fn('reset_auth_email_template',
     'Go back to Backenly\'s default template for one auth email.',
-    { kind: { type: 'string', enum: ['verification', 'password_reset', 'magic_link'] } },
+    { kind: { type: 'string', enum: ['verification', 'password_reset', 'magic_link', 'email_code'] } },
     ['kind']),
   fn('set_auth_email_policy',
     'Set what this project\'s auth emails say and when they are required. Pass only the fields to change. ' +
@@ -1110,6 +1139,15 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
       appUrl: { type: 'string', description: 'The app\'s base URL; password reset links land on it. Empty falls back to the published URL.' },
       requireEmailVerification: { type: 'boolean', description: 'Refuse sign-in until the address is verified.' },
       magicLinksEnabled: { type: 'boolean', description: 'Offer passwordless sign-in by emailed link. Off until turned on, and turning it on needs appUrl: the link signs the user in by sending them to the app there.' },
+      allowSignUps: { type: 'boolean', description: 'Whether anyone may create an account. Off, sign-up is refused and only the app\'s server creates accounts, with a service-role key on /auth/admin/users. On by default.' },
+      // The range is in the words and checked by the save, not in the schema: an
+      // MCP tool copies the schema, and every byte of it is in each tools/list.
+      sessionLifetimeDays: {
+        type: 'integer',
+        description: 'Days a session lasts however often it is refreshed, 1 to 365; 0 takes the limit away. Applies to sessions started from then on. With none set a session has no limit, or 30 days on a project whose migrations manage its security.',
+      },
+      emailCodesEnabled: { type: 'boolean', description: 'Offer sign-in with a six-digit code emailed to the user and typed into the app (POST /auth/otp, then /auth/otp/verify). Off until turned on, and turning it on needs a working sender.' },
+      emailCodeMinutes: { type: 'integer', description: 'Minutes an emailed code lasts, 5 to 15. Default 10.' },
     },
     []),
   fn('fix_backend',
@@ -1691,7 +1729,16 @@ export const TOOL_TO_ACTION: Record<string, (args: any) => AIAction> = {
   create_table: (a) => ({
     action: 'CREATE_TABLE',
     // `asWritten`: from SQL (lib/mcp/migration-parser.ts), so nothing is inferred.
-    params: { tableName: a.tableName, columns: a.columns, ...(a.asWritten === true ? { asWritten: true } : {}) },
+    params: {
+      tableName: a.tableName,
+      columns: a.columns,
+      ...(a.asWritten === true ? { asWritten: true } : {}),
+      // Backenly's pin on a merge a person approved (lib/branches/engine.ts):
+      // the endpoints, by name and code sha256, its card listed for this table.
+      // Never an agent's: the MCP door refuses it as an argument create_table
+      // does not take, and it can only make the call refuse.
+      ...(Array.isArray(a.approvedEndpoints) ? { approvedEndpoints: (a.approvedEndpoints as unknown[]).map(String) } : {}),
+    },
   }),
   add_column: (a) => ({
     action: 'ADD_COLUMN',
@@ -1745,7 +1792,17 @@ export const TOOL_TO_ACTION: Record<string, (args: any) => AIAction> = {
       ...(a.asWritten === true ? { asWritten: true } : {}),
     },
   }),
-  generate_api: (a) => ({ action: 'GENERATE_API', params: { tableName: a.tableName } }),
+  generate_api: (a) => ({
+    action: 'GENERATE_API',
+    params: {
+      tableName: a.tableName,
+      // Backenly's pin on a call it parked for a person on a protected
+      // production (lib/branches/live-change-request.ts): the endpoints, by name
+      // and code sha256, the card listed. Never an agent's: the MCP door refuses
+      // it as an argument generate_api does not take.
+      ...(Array.isArray(a.approvedEndpoints) ? { approvedEndpoints: (a.approvedEndpoints as unknown[]).map(String) } : {}),
+    },
+  }),
   enable_auth: () => ({ action: 'ENABLE_AUTH', params: {} }),
   // add_oauth_provider is NOT here — it has a dedicated dispatch branch in
   // dispatchTool() that handles the "no credentials yet → ask the user" flow.
@@ -1836,6 +1893,12 @@ export const TOOL_TO_ACTION: Record<string, (args: any) => AIAction> = {
       ...(a.commands && typeof a.commands === 'object' && !Array.isArray(a.commands)
         ? { commands: a.commands }
         : {}),
+      // Backenly's pin on a call it parked or staged with a card listing what a
+      // named template installs (lib/branches/live-change-request.ts,
+      // lib/branches/staged-steps.ts): the installer refuses, changing nothing,
+      // when the table resolves to another plan by the time it runs. Never an
+      // agent's: the MCP door refuses it as an argument add_rls does not take.
+      ...(typeof a.approvedPolicyPlan === 'string' ? { expectedPlan: a.approvedPolicyPlan } : {}),
     },
   }),
   sync_column: (a) => ({
@@ -2128,6 +2191,29 @@ const NEEDS_EXISTING_TABLE: ReadonlySet<string> = new Set([
 ])
 
 /**
+ * A tool an answer sends its reader to, as that reader calls it: the brain's
+ * own name for Backenly's model (ctx.vocabulary 'brain'), and otherwise the
+ * call a coding agent makes on the public MCP surface.
+ */
+function toolFor(ctx: Pick<ToolDispatchContext, 'vocabulary'>, brain: string, agent: string): string {
+  return ctx.vocabulary === 'brain' ? brain : agent
+}
+
+/**
+ * How the reader of a refusal creates a table that does not exist yet.
+ * `takesBranch`: the refused call takes a branchId (set_rls), so it can follow
+ * the table onto the branch it was made on.
+ */
+function createTableFirst(ctx: Pick<ToolDispatchContext, 'vocabulary'>, takesBranch = false): string {
+  return toolFor(
+    ctx,
+    ' If it is a new table, create it first with create_table.',
+    ' If it is a new table, create it first with apply_migration { sql: "CREATE TABLE …" } (with a branchId where ' +
+      `production is protected), then send this call again${takesBranch ? ', with that branchId if you used one' : ''}.`,
+  )
+}
+
+/**
  * Refuse a create_table of a table that exists, or a NEEDS_EXISTING_TABLE call
  * on one that does not, with the wording apply_migration uses. Reads the
  * catalog through the same helper apply_migration does, on the database in the
@@ -2136,8 +2222,9 @@ const NEEDS_EXISTING_TABLE: ReadonlySet<string> = new Set([
 async function tableExistencePreflight(
   name: string,
   args: Record<string, unknown>,
-  projectId: string,
+  ctx: Pick<ToolDispatchContext, 'projectId' | 'vocabulary'>,
 ): Promise<ToolResult | null> {
+  const { projectId } = ctx
   const raw = String(args.tableName ?? '').trim()
   // No name: the executor's own "table name is required" answers that.
   if (!raw) return null
@@ -2154,7 +2241,8 @@ async function tableExistencePreflight(
       code: 'TABLE_EXISTS',
       summary:
         `Table ${table} already exists, so create_table would change nothing. Nothing was created. ` +
-        `To add columns use add_column; get_table_schema shows what ${table} has now.`,
+        `To add columns use ${toolFor(ctx, 'add_column', 'apply_migration { sql: "ALTER TABLE … ADD COLUMN …" }')}; ` +
+        `get_table_schema shows what ${table} has now.`,
     }
   }
   if (NEEDS_EXISTING_TABLE.has(name) && !exists) {
@@ -2165,18 +2253,22 @@ async function tableExistencePreflight(
       summary:
         `There is no table ${table} in this project, so ${name} cannot run. Nothing was changed.` +
         (suggestion ? ` Did you mean ${suggestion}?` : '') +
-        ' If it is a new table, create it first with create_table.',
+        createTableFirst(ctx),
     }
   }
   return null
 }
 
-/** The calls that set a security rule. Both install it on production's tables. */
+/**
+ * The calls that set a security rule. Without a branchId both install it on
+ * production's tables; with one, set_rls stages it on that branch instead
+ * (stageOnBranchInstead), and this preflight never sees it.
+ */
 const RULE_TOOLS: ReadonlySet<string> = new Set(['set_rls', 'add_rls'])
 
 /**
  * Refuse a rule whose table, or a table its EXISTS reads, production does not
- * have: naming the open branch that has it, and the calls that get the rule on
+ * have: naming the open branch that has it, and how the rule gets on
  * (lib/branches/unmerged-tables.ts), or, where no branch has the table either,
  * as a table that does not exist, as the other schema calls say it. Null when
  * every table is on production, or when the catalog could not be read: then
@@ -2185,8 +2277,9 @@ const RULE_TOOLS: ReadonlySet<string> = new Set(['set_rls', 'add_rls'])
 async function ruleTablesPreflight(
   name: string,
   args: Record<string, unknown>,
-  projectId: string,
+  ctx: Pick<ToolDispatchContext, 'projectId' | 'vocabulary'>,
 ): Promise<ToolResult | null> {
+  const { projectId } = ctx
   const table = typeof args.tableName === 'string' ? args.tableName.trim() : ''
   // No name: the executor's own "table/tableName is required" answers that.
   if (!table) return null
@@ -2207,7 +2300,7 @@ async function ruleTablesPreflight(
       summary:
         `There is no table ${table} in this project, so ${name} cannot run. Nothing was changed.` +
         (suggestion ? ` Did you mean ${suggestion}?` : '') +
-        ' If it is a new table, create it first with create_table.',
+        createTableFirst(ctx, true),
     }
   }
   return null
@@ -2298,7 +2391,11 @@ function preflightValidate(
         return {
           ok: false,
           summary:
-            'create_table rejected: `users` is platform-managed — enable_auth creates and owns it. ' +
+            toolFor(
+              ctx,
+              'create_table rejected: `users` is platform-managed — enable_auth creates and owns it. ',
+              'A `users` table cannot be created: it is platform-managed — auth { action: "enable" } creates and owns it. ',
+            ) +
             'Create a `profiles` table for extra identity fields (name, role, avatar_url, …) with a unique user_id uuid column instead, ' +
             'and tell the user their users table maps to auth + profiles.',
         }
@@ -2306,6 +2403,8 @@ function preflightValidate(
       return null
     }
     case 'generate_function': {
+      // An agent reaches this through functions { action: "create" }.
+      const create = toolFor(ctx, 'generate_function', 'functions { action: "create" }')
       const validTriggers = ['on_signup', 'on_insert', 'on_update', 'on_delete', 'http', 'manual'] as const
       const rawTrigger = args.trigger === undefined || args.trigger === null ? '' : String(args.trigger).trim()
       const trigger = (rawTrigger || 'http').toLowerCase()
@@ -2315,9 +2414,11 @@ function preflightValidate(
           ok: false,
           code: 'INVALID_ARGUMENT',
           summary:
-            `generate_function rejected: unknown \`trigger\` "${rawTrigger}". ` +
+            `${create} rejected: unknown \`trigger\` "${rawTrigger}". ` +
             `Valid triggers are: ${validTriggers.join(' | ')}.` +
-            (soundsTimeBased ? ' For recurring or time-based work, use `create_cron_job` instead.' : ''),
+            (soundsTimeBased
+              ? ` For recurring or time-based work, use \`${toolFor(ctx, 'create_cron_job', 'functions { action: "schedule" }')}\` instead.`
+              : ''),
         }
       }
       const dbEvents = new Set(['on_insert', 'on_update', 'on_delete'])
@@ -2325,7 +2426,7 @@ function preflightValidate(
         return {
           ok: false,
           summary:
-            `generate_function(trigger="${trigger}") needs a \`table\` — the table whose row ` +
+            `${create} with trigger "${trigger}" needs a \`table\` — the table whose row ` +
             `${trigger.replace('on_', '')} events fire the function. Pass the table name, or use ` +
             `trigger="http" for a callable endpoint / trigger="on_signup" for a signup hook.`,
         }
@@ -2334,7 +2435,7 @@ function preflightValidate(
       if (desc.length < 12) {
         return {
           ok: false,
-          summary: 'generate_function needs a concrete `description` (≥12 chars) of what the function should do — name the tables and integrations it touches.',
+          summary: `${create} needs a concrete \`description\` (≥12 chars) of what the function should do — name the tables and integrations it touches.`,
         }
       }
       return null
@@ -2356,7 +2457,7 @@ function preflightValidate(
         summary: url
           ? `create_trigger(kind="webhook") needs an https:// \`webhookUrl\`, and "${url.slice(0, 200)}" is not one. Nothing was created.`
           : 'create_trigger(kind="webhook") needs a `webhookUrl` — the https:// endpoint each matching row is posted to. ' +
-            'Nothing was created. Pass it, or use create_webhook for a signed row webhook.',
+            `Nothing was created. Pass it, or use ${toolFor(ctx, 'create_webhook', 'webhooks { action: "create" }')} for a signed row webhook.`,
       }
     }
     default:
@@ -2372,11 +2473,70 @@ function preflightValidate(
 async function buildOnBranch(name: string, args: Record<string, unknown>, ctx: ToolDispatchContext, title: string): Promise<ToolResult> {
   const branch = ctx.buildBranch!
   ctx.onToolEvent?.({ phase: 'start', tool: name as ToolName, title: `${title} on a preview branch` })
-  const r = await branch.apply(name, args)
+  // Logged with this call's agent key, as a staged rule is (stageOnBranchInstead).
+  const r = await branch.apply(name, args, { apiKeyId: ctx.apiKeyId ?? null })
   const where = branch.current ? ` on preview branch "${branch.current.name}"` : ''
   ctx.onToolEvent?.({ phase: r.ok ? 'done' : 'fail', tool: name as ToolName, title: `${title}${where}`, detail: r.summary })
   if (r.ok && name === 'create_table' && typeof args.tableName === 'string') ctx.createdThisTurn?.add(args.tableName)
   return { ok: r.ok, summary: r.summary, ...(r.code ? { code: r.code } : {}), ...(r.data ? { data: r.data } : {}) }
+}
+
+/**
+ * A call staged on a preview branch instead of applied to production, or null
+ * when this call is not one: set_rls or deploy_code with a branchId (or
+ * add_rls, which backend_chat's plans send), and, on a protected production,
+ * backend_chat's set_rls and add_rls, which stage on its turn's branch so they
+ * ride the one merge a person approves (lib/branches/build-branch.ts). Its
+ * events name the branch, so nothing reads it as a change to production.
+ */
+async function stageOnBranchInstead(name: string, args: Record<string, unknown>, ctx: ToolDispatchContext, title: string): Promise<ToolResult | null> {
+  const { stepKindOf, branchIdOf, stageOnBranch } = await import('@/lib/branches/staged-steps')
+  const kind = stepKindOf(name)
+  if (!kind) return null
+  const branchId = branchIdOf(args)
+  let stage: (() => Promise<ToolResult>) | null = null
+  let where = 'a preview branch'
+  if (branchId) {
+    const { currentAttribution } = await import('@/lib/changes/attribution')
+    const who = { userId: ctx.userId ?? '', apiKeyId: ctx.apiKeyId ?? currentAttribution()?.apiKeyId ?? null }
+    stage = () => stageOnBranch(ctx.projectId, branchId, name, args, who)
+  } else if (ctx.agentSurface && ctx.buildBranch && kind === 'rls') {
+    const { isProductionProtected } = await import('@/lib/branches/protection')
+    if (!(await isProductionProtected(ctx.projectId))) return null
+    const branch = ctx.buildBranch
+    stage = () => branch.stage(name, args, { apiKeyId: ctx.apiKeyId ?? null })
+    if (branch.current) where = `preview branch "${branch.current.name}"`
+  }
+  if (!stage) return null
+  ctx.onToolEvent?.({ phase: 'start', tool: name as ToolName, title: `${title} on ${where}` })
+  const r = await stage()
+  const on = (r.data as { branch?: { name?: string } } | undefined)?.branch?.name
+  ctx.onToolEvent?.({ phase: r.ok ? 'done' : 'fail', tool: name as ToolName, title: `${title}${on ? ` on preview branch "${on}"` : ''}`, detail: r.summary })
+  return { ok: r.ok, summary: r.summary, ...(r.code ? { code: r.code } : {}), ...(r.data ? { data: r.data } : {}) }
+}
+
+/**
+ * An agent's change to a protected production's access rules or function code,
+ * parked for a person with its exact arguments (lib/branches/live-change-request.ts).
+ * Nothing on production changes; the answer names the request and the branch
+ * that would carry the change instead.
+ */
+async function parkLiveChangeCall(name: string, args: Record<string, unknown>, ctx: ToolDispatchContext, title: string): Promise<ToolResult> {
+  const { parkLiveChange } = await import('@/lib/branches/live-change-request')
+  const { currentAttribution } = await import('@/lib/changes/attribution')
+  const r = await parkLiveChange(
+    { projectId: ctx.projectId, userId: ctx.userId, apiKeyId: ctx.apiKeyId ?? currentAttribution()?.apiKeyId ?? null },
+    name,
+    { ...args },
+  )
+  ctx.onToolEvent?.({ phase: r.ok ? 'done' : 'fail', tool: name as ToolName, title: `${title}: waits for a person`, detail: r.summary })
+  return {
+    ok: r.ok,
+    summary: r.summary,
+    ...(r.code ? { code: r.code } : {}),
+    ...(r.needsUser ? { needsUser: true } : {}),
+    ...(r.data ? { data: r.data } : {}),
+  }
 }
 
 export async function dispatchTool(
@@ -2394,9 +2554,29 @@ export async function dispatchTool(
   const preflight = preflightValidate(name, args, ctx)
   if (preflight) return preflight
 
+  // ── Staged on a preview branch instead of applied ──────────────────────────
+  // set_rls and deploy_code with a branchId, from any door, and backend_chat's
+  // row security on a protected production: made on the branch and logged for
+  // its merge, which replays them on production after a person approves it
+  // (lib/branches/staged-steps.ts). Production is untouched.
+  const staged = await stageOnBranchInstead(name, args, ctx, title)
+  if (staged) return staged
+
+  // ── A rule without a branch goes on production's tables ───────────────────
+  // set_rls and add_rls sent without a branchId install on production. Asked
+  // for a table only an open branch has (or an EXISTS reading one), the rule
+  // was refused "not a table in this project. Tables available: ." (production
+  // QA, 2026-11-30). Refused here instead, before any change opens and before
+  // a protected production puts it to a person, naming the branch, and the
+  // set_rls with its branchId that stages the rule there for the merge.
+  if (RULE_TOOLS.has(name)) {
+    const refusal = await ruleTablesPreflight(name, args, ctx)
+    if (refusal) return refusal
+  }
+
   // ── Protected production: an agent changes the schema on a branch ─────────
   if (ctx.agentSurface) {
-    const { GATED_SCHEMA_TOOLS, isProductionProtected, branchRequired } = await import('@/lib/branches/protection')
+    const { GATED_SCHEMA_TOOLS, isProductionProtected, branchRequired, liveChangeWaits } = await import('@/lib/branches/protection')
     if (GATED_SCHEMA_TOOLS.has(name) && (await isProductionProtected(ctx.projectId))) {
       // backend_chat builds it on its turn's preview branch, for one merge a
       // person approves (lib/branches/build-branch.ts).
@@ -2404,18 +2584,43 @@ export async function dispatchTool(
       const refusal = branchRequired(`${name}${args.tableName ? ` on "${String(args.tableName)}"` : ''}`)
       return { ok: false, summary: `${refusal.error} ${refusal.hint}`, code: refusal.code }
     }
+    // Its access rules and function code wait for a person: the exact call is
+    // parked, and a person's approval runs it verbatim, without this flag.
+    if (await liveChangeWaits(name, args, ctx)) return await parkLiveChangeCall(name, args, ctx, title)
+    // A repair that rewrites a protected production's schema, row security or
+    // function code (fix_backend table recreates a table and its rules, auth the
+    // users table, workflow applies rules, api writes generated endpoints, and
+    // deploy may run api and auth, then publishes through readiness's fixes,
+    // which install rules before the publish asks to confirm) is not an agent's
+    // to run there either (HELD_REPAIRS). What Backenly found is fixed through
+    // resolve_finding, which puts the fix where a person approves it, or built
+    // on a preview branch and merged.
+    const { HELD_REPAIRS } = await import('@/lib/branches/protection')
+    if (name === 'fix_backend' && HELD_REPAIRS.has(String(args.target ?? '')) && (await isProductionProtected(ctx.projectId))) {
+      return {
+        ok: false,
+        code: 'APPROVAL_REQUIRED',
+        summary:
+          `fix_backend { target: "${String(args.target)}" } was not run: it rewrites production's schema, row ` +
+          `security or function code, and this project's production is protected, so a repair a coding agent asks ` +
+          `for waits for a person. resolve_finding puts the fix for a problem Backenly found in the Review Queue on ` +
+          `the Autonomy page, where a person approves it; a schema change is built on a preview branch and merged` +
+          `${String(args.target) === 'deploy' ? ', and deploy { action: "deploy" } asks a person to publish' : ''}.`,
+      }
+    }
     // A step on a table only the turn's branch has cannot run on production
     // before the merge brings the table there: it is saved to run after it.
-    // So is a rule whose EXISTS reads such a table, even when the table it
-    // secures is on production already.
+    // Row security is not among them (AFTER_MERGE_TOOLS): it was staged on the
+    // turn's branch above, where a table its EXISTS reads is as well, and it
+    // rides the merge itself.
     if (ctx.buildBranch && typeof args.tableName === 'string' && args.tableName) {
       const { AFTER_MERGE_TOOLS } = await import('@/lib/branches/build-branch')
-      if (AFTER_MERGE_TOOLS.has(name) && (await isProductionProtected(ctx.projectId))) {
-        const { tablesReadByExists, rulePredicates } = await import('@/lib/branches/unmerged-tables')
-        const needed = [args.tableName, ...(RULE_TOOLS.has(name) ? tablesReadByExists(rulePredicates(args)) : [])]
-        for (const table of needed) {
-          if (await ctx.buildBranch.onlyOnBranch(table)) return ctx.buildBranch.defer({ label: title, tool: name, args })
-        }
+      if (
+        AFTER_MERGE_TOOLS.has(name) &&
+        (await isProductionProtected(ctx.projectId)) &&
+        (await ctx.buildBranch.onlyOnBranch(args.tableName))
+      ) {
+        return ctx.buildBranch.defer({ label: title, tool: name, args })
       }
     }
   }
@@ -2430,18 +2635,7 @@ export async function dispatchTool(
   // (NEEDS_EXISTING_TABLE). Internal callers of the executor (auto-wiring)
   // keep their idempotent create.
   if (name === 'create_table' || NEEDS_EXISTING_TABLE.has(name)) {
-    const refusal = await tableExistencePreflight(name, args, ctx.projectId)
-    if (refusal) return refusal
-  }
-
-  // ── A rule goes on production's tables ────────────────────────────────────
-  // set_rls and add_rls install on production, and a merge carries a branch's
-  // migrations, not its rules. Asked for a table only an open branch has (or an
-  // EXISTS reading one), the rule was refused "not a table in this project.
-  // Tables available: ." (production QA, 2026-11-30). Refused here instead,
-  // before any change opens, naming the branch and the calls that get it on.
-  if (RULE_TOOLS.has(name)) {
-    const refusal = await ruleTablesPreflight(name, args, ctx.projectId)
+    const refusal = await tableExistencePreflight(name, args, ctx)
     if (refusal) return refusal
   }
 
@@ -2520,12 +2714,12 @@ export async function dispatchTool(
         '',
         '## 2. Build',
         '- **Building an app?** Design its whole data model before writing any of it: every table its features need, with foreign keys, CHECKs and indexes. Send it as ONE `apply_migration`, parents first; it lands as one governed, verified, reversible change, with REST and row-level security on every table. Then `storage { action: "create_bucket" }` for each kind of upload, with `uploads: "signed_in"` where the app\'s users upload (profile photos, attachments), `auth { action: "enable" }`, and realtime on the tables that update live. A table at a time, or the app described to `backend_chat`, takes many more calls to reach the same backend.',
-        '- On a project whose production is protected, `apply_migration` without a `branchId` is refused with BRANCH_REQUIRED, and so is a schema change asked of `backend_chat`: build the schema on a branch (below) and merge it.',
+        '- On a project whose production is protected, `apply_migration` without a `branchId` is refused with BRANCH_REQUIRED: build the schema on a branch (below) and merge it. `set_rls` and `functions { action: "deploy_code" }` take a `branchId` too, and ride the same merge; without one, they, `functions { action: "create" }` and `functions { action: "schedule" }` wait for a person (`status: "awaiting_approval"`) instead of changing production. `backend_chat` builds on a branch of its own.',
         '- `apply_migration { sql }` for schema. Ordinary PostgreSQL DDL: CREATE TABLE, ALTER TABLE ADD COLUMN / RENAME COLUMN / ADD CONSTRAINT, CREATE INDEX, and CREATE EXTENSION for an extension on Backenly\'s allowlist, such as pg_trgm for fast ILIKE and similarity search or citext (`read_backend_state { section: "schema" }` lists them). An extension is installed for the whole database, so every project on it can use it, and it is never removed. Multiple statements, semicolon-separated. Your DDL is applied AS WRITTEN — declared NOT NULL, DEFAULT and nullability are honoured exactly. Every table also gets `id`, `"createdAt"`, `"updatedAt"` (camelCase) and `"deleted_at"`; a declared `id`, `created_at` or `updated_at` is skipped in their favour and reported, so order by `"createdAt"`.',
         '- One tool per dashboard section, each with an `action`: `auth`, `storage`, `functions`, `realtime`, `integrations`, `monitoring`, `autonomy`, `webhooks`, `deploy`, `connect`. Each tool\'s description lists its actions and the arguments they need, e.g. `auth { action: "enable" }`, `storage { action: "create_bucket", bucketName }`, `integrations { action: "connect", integrationId, apiKey }`.',
         '- `set_rls` for row-level security as exact SQL; `generate_types` for TypeScript types after a schema change.',
         '- `backend_chat { message }` for anything you would rather describe than specify ("add likes and comments to posts"), or that no tool above covers. The brain plans, executes and verifies, and draws AI credits. A call answers within about 45 s; a request that takes longer keeps running and answers `status: "running"` with a run id, and `backend_chat { message: "status" }` waits for it and returns its result. Whenever an answer carries `next`, the request is not finished: make that call.',
-        '- **Unsure about a migration? Stage it.** `branch { action: "create", name: "add-payments" }` clones this project\'s schema into an isolated PostgreSQL schema; it starts EMPTY unless you pass `includeData: true`. Build against it, `branch { action: "diff", branchId }` to see exactly what would land, then `branch { action: "merge", branchId }`. `branch { action: "list" }` for ids. Up to 5 active. A merge applies new tables through the governed kernel and returns added columns / type changes / drops as review items rather than reshaping a live column silently. Discarding a branch is destructive — ask via `backend_chat`.',
+        '- **Unsure about a migration? Stage it.** `branch { action: "create", name: "add-payments" }` clones this project\'s schema into an isolated PostgreSQL schema; it starts EMPTY unless you pass `includeData: true`. Build against it with `apply_migration { sql, branchId }`, `set_rls { …, branchId }` and `functions { action: "deploy_code", …, branchId }`, `branch { action: "diff", branchId }` to see exactly what would land, then `branch { action: "merge", branchId }`, which a person approves: it replays the statements, then the row security, then the functions, as one governed change. `branch { action: "list" }` for ids. Up to 5 active. `branch { action: "discard", branchId }` drops a branch at once; production is untouched.',
         '- A table is served over REST as soon as it exists — exposure is derived from the live catalog, so there is no separate "generate the API" step, and no tool for one. If you are looking for something to call after creating a table: there is nothing to call.',
         '',
         '## 3. Data',
@@ -2815,6 +3009,8 @@ export async function dispatchTool(
       const apiOrigin = name === 'create_branch' || name === 'connect_branch'
         ? await (await import('@/lib/data-plane/regional')).projectApiOrigin(ctx.projectId, publicOrigin())
         : publicOrigin()
+      // An agent reaches these through branch { action: … }.
+      const branchCall = (action: string, brain: string) => toolFor(ctx, brain, `branch { action: "${action}" }`)
 
       // The preview endpoint, as one block an agent can act on. The key is in
       // the summary because the caller has to use it, exactly as create_api_key
@@ -2830,7 +3026,7 @@ export async function dispatchTool(
           `  • Base URL: ${endpoint.baseUrl} (same as production; the key selects the branch)`,
           minted
             ? `  • ${minted.serviceRole ? 'Service-role key (server-side only, bypasses RLS on the branch)' : 'Client key'}, shown once: ${minted.key}`
-            : '  • No key was issued: call connect_branch for one.',
+            : `  • No key was issued: call ${branchCall('connect', 'connect_branch')} for one.`,
           `  • Every data response carries ${endpoint.environmentHeader.name}: ${endpoint.environmentHeader.value}`,
           `  • Smoke test: ${preview.previewCurl(endpoint, 'your_table', keyText)}`,
           // Mirrors BRANCH_SCOPED_SURFACES (lib/branches/key-scope.ts) — the
@@ -2854,11 +3050,16 @@ export async function dispatchTool(
 
       if (name === 'connect_branch') {
         const branchId = String(args.branchId ?? '').trim()
-        if (!branchId) return finalize({ ok: false, summary: 'connect_branch needs a `branchId` — get it from list_branches.' })
+        if (!branchId) {
+          return finalize({
+            ok: false,
+            summary: `${branchCall('connect', 'connect_branch')} needs a \`branchId\` — get it from ${branchCall('list', 'list_branches')}.`,
+          })
+        }
         const res = await preview.mintPreviewKey(ctx.projectId, branchId, { serviceRole: args.serviceRole === true })
         if (!res.ok) {
           const fail = res as Extract<typeof res, { ok: false }>
-          return finalize({ ok: false, summary: `${fail.error} Call list_branches for valid ids.`, code: fail.code })
+          return finalize({ ok: false, summary: `${fail.error} Call ${branchCall('list', 'list_branches')} for valid ids.`, code: fail.code })
         }
         const ok = res as Extract<typeof res, { ok: true }>
         const d = describePreview(ok.branch, ok.minted)
@@ -2870,7 +3071,9 @@ export async function dispatchTool(
         if (!branches.length) {
           return finalize({
             ok: true,
-            summary: 'No preview branches. Create one with create_branch to test against an isolated copy of the schema; it starts empty and costs nothing to throw away.',
+            summary:
+              `No preview branches. Create one with ${branchCall('create', 'create_branch')} to test against an isolated copy ` +
+              'of the schema; it starts empty and costs nothing to throw away.',
             data: { branches: [] },
           })
         }
@@ -2887,7 +3090,7 @@ export async function dispatchTool(
 
       if (name === 'create_branch') {
         const branchName = String(args.name ?? '').trim()
-        if (!branchName) return finalize({ ok: false, summary: 'create_branch needs a `name`.' })
+        if (!branchName) return finalize({ ok: false, summary: `${branchCall('create', 'create_branch')} needs a \`name\`.` })
         const res = await engine.createBranch(ctx.projectId, ctx.userId ?? '', branchName, {
           includeData: args.includeData === true,
         })
@@ -2910,7 +3113,9 @@ export async function dispatchTool(
               ? 'Production rows WERE copied into it.'
               : 'It is EMPTY — production rows were not copied. Seed what you need.') +
             `\n\n${d.summary}\n\n` +
-            `Diff with diff_branch { branchId: "${res.branch.id}" } and merge when you are happy.`,
+            (ctx.vocabulary === 'brain'
+              ? `Diff with diff_branch { branchId: "${res.branch.id}" } and merge when you are happy.`
+              : `Diff with branch { action: "diff", branchId: "${res.branch.id}" } and merge when you are happy.`),
           data: {
             branch: res.branch,
             tablesCloned: res.tablesCloned,
@@ -2923,7 +3128,13 @@ export async function dispatchTool(
       }
 
       const branchId = String(args.branchId ?? '').trim()
-      if (!branchId) return finalize({ ok: false, summary: `${name} needs a \`branchId\` — get it from list_branches.` })
+      if (!branchId) {
+        const action = name.replace(/_branch$/, '')
+        return finalize({
+          ok: false,
+          summary: `${branchCall(action, name)} needs a \`branchId\` — get it from ${branchCall('list', 'list_branches')}.`,
+        })
+      }
 
       if (name === 'diff_branch') {
         // This tsconfig has strictNullChecks off, so a boolean `ok` does not
@@ -2948,18 +3159,25 @@ export async function dispatchTool(
           if (a.droppedColumns?.length) parts.push(`${a.table}: -${a.droppedColumns.join(', -')}`)
           for (const tc of a.typeChanged ?? []) parts.push(`${a.table}.${tc.column}: ${tc.from} → ${tc.to}`)
         }
+        const { stepView } = await import('@/lib/branches/staged-steps')
+        const staged = full.staged.map(stepView)
         const migrations = full.migrations.length
           ? `\n**A merge replays ${full.migrations.length} statement(s) onto production:**\n  ${full.migrations.map((s, i) => `${i + 1}. ${s}`).join('\n  ')}`
-          : full.recorded ? '\nNo migrations were applied on this branch, so a merge changes nothing.' : ''
+          : full.recorded && !staged.length ? '\nNo migrations were applied on this branch, so a merge changes nothing.' : ''
+        // Then the row security and functions staged on it, in the order the merge runs them.
+        const steps = staged.length
+          ? `\n**${full.migrations.length ? 'Then it applies' : 'A merge applies'} ${staged.length} staged step(s) to production, row security before functions:**\n  ` +
+            staged.map((s, i) => `${i + 1}. ${s.lines.join('\n     ')}`).join('\n  ')
+          : ''
         const conflicts = full.conflicts.length
-          ? `\n⚠️ Main has changed ${full.conflicts.join(', ')} since this branch was cut, and the migrations touch ${full.conflicts.length === 1 ? 'it' : 'them'}: the merge will be refused. Create a fresh branch and reapply.`
+          ? `\n⚠️ Main has changed ${full.conflicts.join(', ')} since this branch was cut, and the ${staged.length ? 'branch\'s changes' : 'migrations'} touch ${full.conflicts.length === 1 ? 'it' : 'them'}: the merge will be refused. Create a fresh branch and reapply.`
           : ''
         return finalize({
           ok: true,
           summary:
             (parts.length ? `**${full.branch}, what changed:**\n  • ${parts.join('\n  • ')}` : `"${full.branch}" has no schema changes.`) +
-            migrations + conflicts,
-          data: { diff: full.diff, migrations: full.migrations, conflicts: full.conflicts, mainChanged: full.mainChanged },
+            migrations + steps + conflicts,
+          data: { diff: full.diff, migrations: full.migrations, staged, conflicts: full.conflicts, mainChanged: full.mainChanged },
         })
       }
 
@@ -2967,7 +3185,19 @@ export async function dispatchTool(
         const approvedMigrations = Array.isArray((args as any).approvedMigrations)
           ? ((args as any).approvedMigrations as unknown[]).map(String)
           : undefined
-        const res = await engine.mergeBranch(ctx.projectId, ctx.userId ?? '', branchId, approvedMigrations)
+        // The staged row security and functions the person approved, pinned
+        // like the statements (lib/branches/merge-request.ts).
+        const approvedSteps = Array.isArray((args as any).approvedSteps)
+          ? ((args as any).approvedSteps as unknown[]).map(String)
+          : undefined
+        // And the endpoints Backenly generates for the tables it creates, which
+        // the card lists with their code (lib/branches/merge-request.ts).
+        const approvedEndpoints = Array.isArray((args as any).approvedEndpoints)
+          ? ((args as any).approvedEndpoints as unknown[]).map(String)
+          : undefined
+        // Every merge_branch is an agent's request, run once a person approved
+        // it (DESTRUCTIVE_TOOLS); a person merging themselves uses the dashboard.
+        const res = await engine.mergeBranch(ctx.projectId, ctx.userId ?? '', branchId, approvedMigrations, approvedSteps, approvedEndpoints, { requestedBy: 'agent' })
         if (!res.ok) return finalize({ ok: false, summary: (res as any).error, code: (res as any).code })
         const r: any = res
         const applied = r.applied?.length ? `Applied: ${r.applied.join('; ')}.` : 'Nothing was applied automatically.'
@@ -3516,7 +3746,8 @@ export async function dispatchTool(
     if (name === 'replay_webhook_delivery') {
       const { replayDelivery } = await import('@/lib/services/trigger-service')
       const id = String(args.id ?? '')
-      if (!id) return finalize({ ok: false, summary: '`id` is required (from list_webhook_deliveries).' })
+      const deliveries = toolFor(ctx, 'list_webhook_deliveries', 'webhooks { action: "trigger_deliveries" }')
+      if (!id) return finalize({ ok: false, summary: `\`id\` is required (from ${deliveries}).` })
       const result = await replayDelivery(ctx.projectId, id)
       if (!result.success) {
         return finalize({ ok: false, summary: `Replay failed: ${result.error ?? 'unknown error'}` })
@@ -3525,7 +3756,7 @@ export async function dispatchTool(
         ok: true,
         summary:
           `✅ Replayed delivery \`${id}\`. The webhook was re-signed with the current secret and sent again. ` +
-          `Use list_webhook_deliveries to see the new attempt's status.`,
+          `Use ${deliveries} to see the new attempt's status.`,
       })
     }
 
@@ -3624,9 +3855,15 @@ export async function dispatchTool(
         }
         fid = match
       }
+      // A coding agent on a protected production changes neither its rules nor
+      // its schema without a person: a fix it would apply itself goes where a
+      // person approves it instead (lib/branches/protection.ts).
+      const forPerson = ctx.agentSurface === true &&
+        (await import('@/lib/branches/protection').then((m) => m.isProductionProtected(ctx.projectId)))
       const res = await resolveFindingFromChat(fid, ctx.projectId, {
         confirmed: ctx.destructiveConfirmed,
         userId: ctx.userId,
+        ...(forPerson ? { forPerson: true } : {}),
       })
       // 'fixed' is success. needs_confirmation / notify / failed are surfaced as
       // ok:false so the model relays the message (where a person approves the
@@ -3986,7 +4223,8 @@ export async function dispatchTool(
       }
       const lines = changes.map((c) => {
         const restore = c.action?.available ? `${c.action.kind} available` : c.action?.reason ?? 'no restore available'
-        return `• #${c.seq} (${c.id}) ${c.summary} · ${OUTCOME[c.outcome.state] ?? c.outcome.state} · ${c.actor.label} · ${c.createdAt}` +
+        // A branch merge names who merged it and who wrote it; any other change, who made it.
+        return `• #${c.seq} (${c.id}) ${c.summary} · ${OUTCOME[c.outcome.state] ?? c.outcome.state} · ${c.merge?.credit ?? c.actor.label} · ${c.createdAt}` +
           `${c.outcome.note ? `\n  ${c.outcome.note}` : ''}\n  ${restore}`
       })
       return finalize({
@@ -3998,6 +4236,18 @@ export async function dispatchTool(
           changes: changes.map((c) => ({
             changeId: c.id, seq: c.seq, summary: c.summary, outcome: c.outcome.state, note: c.outcome.note,
             actor: c.actor.label, createdAt: c.createdAt, touched: c.touched,
+            // A branch merge: its branch and who wrote it, apart from `actor`, who
+            // merged it. authorsRecorded false: who wrote it was not recorded.
+            ...(c.merge
+              ? {
+                  merge: {
+                    branch: c.merge.branch,
+                    writtenBy: c.merge.authors.map((a) => a.label),
+                    authorsRecorded: c.merge.authorsRecorded,
+                    credit: c.merge.credit,
+                  },
+                }
+              : {}),
             canRestore: !!c.action?.available && c.action.kind === 'restore',
             ...(c.action && !c.action.available ? { whyNot: c.action.reason } : {}),
           })),
@@ -4133,9 +4383,42 @@ async function runExecutor(
   // test rows (rolled back) and sign a test user up: its read gets the latest
   // run's result. Set here, from the key as the MCP guard decided it, never
   // from an argument.
-  const params = action.action === 'GET_READINESS'
-    ? { ...(audited || {}), recentOnly: ctx.keyReadOnly === true }
-    : audited
+  //
+  // On a protected production a coding agent changes neither the access rules
+  // nor the function code without a person (lib/branches/protection.ts), so
+  // readiness's fixes leave the rules of tables that have none, and a
+  // connected integration stores its key but wires no function (their code is
+  // written by Backenly's model), each saying so. Also from the door and the
+  // project, never from an argument.
+  //
+  // A publish runs readiness with its fixes, which add rules to tables that
+  // have none and switch off placeholder functions, before anything else: none
+  // of that is on the card a person approves for an agent's deploy, so on a
+  // protected production an agent's publish, and one a person approved from an
+  // agent's request (every approved call is one), applies neither.
+  //
+  // generate_api, for a table production has but the platform's registry does
+  // not, ran create_table on it first: the rules Backenly infers for it (and,
+  // through the reconcile after it, for every table without any) and an
+  // updatedAt trigger, none of it on a card. On a protected production an
+  // agent's generate_api, and one a person approved from an agent's card,
+  // records the table and registers its endpoints, nothing else.
+  const mayHold =
+    (ctx.agentSurface === true &&
+      ((action.action === 'GET_READINESS' && confirmedParams?.autoFix === true) || action.action === 'STORE_INTEGRATION_KEY')) ||
+    ((action.action === 'TRIGGER_DEPLOY' || action.action === 'GENERATE_API') && (ctx.agentSurface === true || ctx.destructiveConfirmed === true))
+  const held = mayHold && (await import('@/lib/branches/protection').then((m) => m.isProductionProtected(ctx.projectId)))
+  const params = action.action === 'GET_READINESS' || action.action === 'TRIGGER_DEPLOY'
+    ? {
+        ...(audited || {}),
+        ...(action.action === 'GET_READINESS' ? { recentOnly: ctx.keyReadOnly === true } : {}),
+        ...(held ? { rulesHeld: true } : {}),
+      }
+    : action.action === 'GENERATE_API'
+      ? { ...(audited || {}), ...(held ? { registryOnly: true } : {}) }
+      : held
+        ? { ...(audited || {}), wiringHeld: true }
+        : audited
   const result = await executeAction(
     { ...action, params },
     ctx.projectId,

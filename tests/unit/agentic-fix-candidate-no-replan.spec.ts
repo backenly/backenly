@@ -23,6 +23,9 @@ jest.mock('@/lib/ai/agentic-fix-author', () => ({ authorFixForCheck: jest.fn(), 
 jest.mock('@/lib/ai/scan/scan-to-fixes', () => ({ harvestScanFixes: jest.fn() }))
 const mockHold = jest.fn(async (_projectId: string, _repair: unknown): Promise<string | null> => null)
 jest.mock('@/lib/evolution-engine/holds', () => ({ repairHold: (projectId: string, repair: unknown) => mockHold(projectId, repair) }))
+// A project whose access rules Backenly manages: every candidate here may run.
+// The refusal on a customer-managed project is tests/integration/customer-managed-security-app.spec.ts.
+jest.mock('@/lib/security/security-mode', () => ({ autonomousRepairRefusal: async () => null }))
 
 import { applyCandidate } from '@/lib/ai/agentic-fix-loop'
 

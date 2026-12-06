@@ -1093,7 +1093,7 @@ suite('a project’s logins, held by the definer as Amazon RDS holds them', () =
     expect(await prisma.databaseCredential.count({ where: { projectId } })).toBe(0)
   })
 
-  it('are revoked one at a time, and a table the read-write login owns passes to the application', async () => {
+  it("are revoked one at a time, and a table the read-write login owns passes to the project's owner role", async () => {
     const { projectId, schema, rw } = await projectWithLogins()
     // Owned by the login, as a table made over direct access is. Made by the
     // administrator and handed over, so that only the revocation is under test
@@ -1104,9 +1104,13 @@ suite('a project’s logins, held by the definer as Amazon RDS holds them', () =
     await revokeDirectAccess(projectId, 'READ_WRITE')
 
     expect(await rows(superUrl(), `SELECT rolname FROM pg_roles WHERE rolname = $1`, [rw])).toEqual([])
+    // Never the application's role, which reaches every project's helpers on
+    // the instance: a function the login owned would have run with that reach.
+    const owner = rw.replace(/^bkn_rw_/, 'bkn_own_')
     expect(
       await rows(superUrl(), `SELECT pg_get_userbyid(relowner) AS owner FROM pg_class WHERE oid = to_regclass($1)`, [`"${schema}".made_directly`]),
-    ).toEqual([{ owner: 'backenly_app' }])
+    ).toEqual([{ owner }])
+    expect(await rows(superUrl(), `SELECT pg_has_role('backenly_app', $1, 'USAGE') AS u`, [owner])).toEqual([{ u: true }])
     expect(await prisma.databaseCredential.findMany({ where: { projectId }, select: { mode: true } })).toEqual([{ mode: 'READ_ONLY' }])
   })
 

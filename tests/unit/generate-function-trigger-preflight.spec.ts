@@ -22,25 +22,38 @@ beforeEach(() => {
 })
 
 describe('generate_function trigger preflight validation', () => {
-  it('refuses a time-based trigger like on_cron, lists valid triggers, points at create_cron_job, and never reaches the executor', async () => {
+  const nightly = {
+    name: 'nightly_cleanup',
+    trigger: 'on_cron',
+    description: 'delete expired sessions from sessions table every night',
+  }
+
+  it('refuses a time-based trigger like on_cron, lists valid triggers, points Backenly\'s model at create_cron_job, and never reaches the executor', async () => {
     const events: unknown[] = []
-    const res = await dispatchTool(
-      'generate_function',
-      {
-        name: 'nightly_cleanup',
-        trigger: 'on_cron',
-        description: 'delete expired sessions from sessions table every night',
-      },
-      { ...ctx, onToolEvent: (ev) => events.push(ev) },
-    )
+    const res = await dispatchTool('generate_function', nightly, {
+      ...ctx,
+      vocabulary: 'brain',
+      onToolEvent: (ev) => events.push(ev),
+    })
 
     expect(res.ok).toBe(false)
     for (const valid of ['on_signup', 'on_insert', 'on_update', 'on_delete', 'http', 'manual']) {
       expect(res.summary).toContain(valid)
     }
+    expect(res.summary).toContain('generate_function rejected')
     expect(res.summary).toContain('create_cron_job')
     expect(mockExecuted).toEqual([])
     expect(events).toEqual([])
+  })
+
+  it('points a coding agent at the calls it has, never at the brain\'s tool names (production QA, 2026-12-02)', async () => {
+    const res = await dispatchTool('generate_function', nightly, ctx)
+
+    expect(res.ok).toBe(false)
+    expect(res.summary).toContain('functions { action: "create" } rejected')
+    expect(res.summary).toContain('functions { action: "schedule" }')
+    expect(res.summary).not.toMatch(/create_cron_job|generate_function/)
+    expect(mockExecuted).toEqual([])
   })
 
   it('refuses a typo trigger like on_inserts, lists valid triggers, and never reaches the executor', async () => {
@@ -60,6 +73,7 @@ describe('generate_function trigger preflight validation', () => {
       expect(res.summary).toContain(valid)
     }
     expect(res.summary).not.toContain('create_cron_job')
+    expect(res.summary).not.toContain('schedule')
     expect(mockExecuted).toEqual([])
   })
 

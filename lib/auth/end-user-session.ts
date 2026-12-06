@@ -36,9 +36,43 @@ import { executeWithUserContext } from '@/lib/services/workspace-rls'
 import { stampLastLogin } from '@/lib/services/end-user-auth-table'
 import { trackEndUserActive } from '@/lib/quota/kernel'
 import { sanitizeDiagnostic } from '@/lib/errors/diagnostic-sanitize'
+import { projectSessionLifetimeDays, startEndUserSession, type AuthMethod, type StartedSession } from '@/lib/auth/end-user-sessions'
 
 /** How long an end user's session token lasts, wherever it is issued. */
 export const END_USER_TOKEN_LIFETIME = '7d'
+
+/**
+ * Start a session for an end user who just proved who they are, the way
+ * every sign-in does (lib/auth/end-user-sessions.ts): a row in the
+ * environment's `_sessions` table and its first token, signed with the
+ * environment's secret and carrying its branch claims, the session's id, how
+ * the user signed in and when. `projectSecret` is the project's resolved
+ * signing secret (resolveJwtSecret).
+ */
+export async function startSessionFor(input: {
+  projectId: string
+  env: { schemaName: string; branch: { id: string } | null }
+  projectSecret: string
+  user: { id: string | number; email: string | null; role?: string | null }
+  method: AuthMethod
+  extraClaims?: Record<string, unknown>
+  userAgent?: string | null
+  ip?: string | null
+}): Promise<StartedSession> {
+  const db = await workspaceRawClient(input.projectId)
+  return startEndUserSession({
+    db,
+    schemaName: input.env.schemaName,
+    projectId: input.projectId,
+    secret: endUserTokenSecret(input.projectSecret, input.env.branch),
+    user: input.user,
+    method: input.method,
+    extraClaims: { ...endUserTokenClaims(input.env.branch), ...(input.extraClaims ?? {}) },
+    lifetimeDays: await projectSessionLifetimeDays(input.projectId),
+    userAgent: input.userAgent ?? null,
+    ip: input.ip ?? null,
+  })
+}
 
 export interface EndUserSessionUser {
   /** As the users table holds it, and as sign-in answers it: a uuid string, or a number for an integer key. */
@@ -48,7 +82,12 @@ export interface EndUserSessionUser {
   role: string
 }
 
-/** The session token sign-in issues: the same claims, secret and lifetime on every path. */
+/**
+ * A token with no session behind it: the claims, secret and lifetime sign-in
+ * used before sessions (startSessionFor). Kept for what still needs a token
+ * from before them, such as a suite proving one still works until it expires,
+ * signed out through `_token_blacklist`.
+ */
 export function signEndUserToken(
   projectSecret: string,
   projectId: string,
@@ -143,7 +182,15 @@ async function sessionFor(projectId: string, id: string): Promise<{ user: EndUse
   if (!user) throw new EndUserSessionError("No user with that id in this project's users table")
   if (user.is_blocked) throw new EndUserSessionError('This account has been suspended.')
 
-  const token = signEndUserToken(project.jwtSecret, projectId, { id: user.id, email: user.email ?? null, role: user.role }, env.branch)
+  // The function's own proof of who the user is: a session whose sign-in
+  // method says so (custom), as every other sign-in names its own.
+  const { token } = await startSessionFor({
+    projectId,
+    env,
+    projectSecret: resolveJwtSecret(project.jwtSecret),
+    user: { id: user.id, email: user.email ?? null, role: user.role },
+    method: 'custom',
+  })
 
   // As sign-in does: the month's active users, and the Auth page's last sign-in.
   trackEndUserActive(projectId, String(user.id), user.email).catch(() => {})

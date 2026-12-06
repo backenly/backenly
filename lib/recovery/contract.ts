@@ -364,6 +364,8 @@ export const PLATFORM_CREDENTIAL_TABLES: Readonly<Record<string, Disposition>> =
 export const WORKSPACE_CREDENTIAL_TABLES: Readonly<Record<string, Disposition>> = {
   _token_blacklist: 'carry',
   _magic_links: 'drop',
+  /** Emailed sign-in codes and their links, ten minutes each (lib/services/end-user-email-codes.ts). */
+  _email_codes: 'drop',
   _password_resets: 'drop',
   /** Pending tokens only. Whether an address IS verified is a column on the users table. */
   _email_verifications: 'drop',

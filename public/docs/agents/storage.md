@@ -37,3 +37,24 @@ Under every rule a user changes only the files they uploaded. Who may read the f
 ## Files
 
 `signed_url` gives a time-limited download link for one file in a private bucket. Deleting a file or a bucket waits for a human; a deleted bucket takes everything in it.
+
+## Links, names and records from the app's server
+
+Relative to `https://backenly.com/api/v1/{projectId}`:
+
+| Method | Path | Body / notes |
+| --- | --- | --- |
+| GET | `/storage/files/{fileId}?expiresIn=60` | the file and a link to it; a private file's link lasts `expiresIn` seconds (10 to 604800, an hour when absent) and the answer says when it ends (`expiresAt`). Longer than an hour only for a service-role key or the file's uploader; anyone may ask for a shorter one. On Backenly Cloud an S3 link lasts at most 24 hours, and a longer request is shortened |
+| POST | `/storage/sign` | `{ fileIds }` or `{ bucket, paths }`, with `expiresIn`: up to 100 links at once, each `{ fileId, path, signedUrl, expiresAt }` or `{ …, error }`. A service-role key only |
+| POST | `/storage/upload` | form fields `file`, `bucket`, `path`; with `exact=true` the file is stored under exactly `path` (folders with `/`) and refused 409 `FILE_EXISTS` if another file holds that name or is being uploaded to it, never renamed or replaced. Header `x-amz-checksum-sha256` (base64) is checked against the bytes; every upload records the SHA-256 of what it stored |
+| POST | `/storage/signed-upload` | `{ filename, contentType, contentLength, bucket, path?, exact?, checksumSha256? }`: with `exact`, the name (`path` + `/` + `filename`) is claimed when the link is made, so a second signer for it gets 409 at once. With `checksumSha256`, the PUT must send it as `x-amz-checksum-sha256` (listed in the answer's `headers`) and S3 refuses other bytes. Then `POST /storage/confirm-upload { fileId }`, which checks the object is there, records its size, ETag and SHA-256, and refuses (409, removing the object) an upload whose claim ran out while another took the name |
+| POST | `/storage/upload-multipart?action=initiate` | `{ …, exact? }`: the same claim for a multipart upload, held until it completes or is aborted (a day at most) |
+
+A bucket whose overwrite rule is `deny` treats every upload as `exact`, on every one of these paths.
+
+A project whose security its own migrations manage also keeps a record of every file in its own schema, `storage_objects` (`id`, `bucket_id`, `bucket_name`, `path`, `size`, `mime_type`, `checksum_sha256`, `etag`, `version`, `uploaded_by`, `created_at`, `updated_at`, `deleted_at`, `metadata`), written before an upload reports success, updated on delete and restore, removed with the file, and reconciled with Backenly's own records by the daily storage sweep. It has row-level security on and is closed to the API roles; the project's owner role, which owns the functions you create over the read-write connection, may read it and lock a row (`SELECT … FOR UPDATE` in a `SECURITY DEFINER` function that publishes a file) and change a row's `metadata`. Backenly marks its table with the comment `backenly:storage_objects`. If your schema already has a table of that name of your own, Backenly never writes to it or reconciles it, and keeps no record until you rename it; your table appears in the change history like any other.
+
+Patterns:
+
+- **Guarded uploads**: set the bucket's uploads to `server_only`. The app's own function or RPC checks whatever it must (a reservation, a live session), then asks for `/storage/signed-upload` with `exact: true` and the exact name, and hands the link to the client.
+- **Short review links**: the server checks the reviewer may see a submission, then signs its files with `/storage/sign` and `expiresIn: 60`.

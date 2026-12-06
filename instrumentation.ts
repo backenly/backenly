@@ -79,7 +79,7 @@ export async function register() {
       // lock runs the jobs, so two instances (or an overlapping deploy) never
       // run a job twice. Every job below goes through this gate.
       // lib/scheduler/leader.ts.
-      const { startSchedulerLeadership, leaderOnly } = await import('./lib/scheduler/leader')
+      const { startSchedulerLeadership, leaderOnly, isSchedulerLeader } = await import('./lib/scheduler/leader')
       const { serviceRegion } = await import('./lib/data-plane/serving')
       const { HOME_REGION } = await import('./lib/regions')
 
@@ -375,7 +375,15 @@ export async function register() {
       // happens (five projects in parallel, ~1s each); under enough load to
       // matter it degrades to "as often as it can finish" instead of piling
       // overlapping sweeps onto the same projects. A guard, not a quota.
-      cron.schedule('* * * * *', async () => {
+      //
+      // At second 40, not :00. Its probes stay together: it tells a platform
+      // fault from a tenant's by comparing projects probed at the same moment,
+      // which spreading them out would break. The reconciler and the
+      // infrastructure scan spread their projects over the first half of the
+      // minute instead (lib/scheduler/paced.ts), and the platform's own share
+      // runs at :30, so this burst meets neither in the process that also
+      // answers every request.
+      cron.schedule('40 * * * * *', async () => {
         const g = globalThis as any
         if (g.__contractSweepRunning) return
         g.__contractSweepRunning = true
@@ -436,32 +444,39 @@ export async function register() {
       // over statistics views, cheaper per project than the reconciler pass that
       // already runs every minute beside it.
       //
-      // Same self-limiting guard as the contract sweep: if a pass is still
-      // running when the next minute fires, skip. Degrades to "as often as it
-      // can finish" under load rather than stacking overlapping sweeps.
+      // Self-limiting, per project rather than per pass: each project starts at
+      // its own moment in the first half of the minute, five at most at once
+      // (lib/scheduler/paced.ts). A project whose scan from the last minute is
+      // still running is skipped, so one slow database no longer costs every
+      // other project its minute, and a minute that finds the last one still
+      // starting its projects is skipped whole: under load the pass degrades to
+      // "as often as it can finish" rather than stacking overlapping sweeps.
       cron.schedule('* * * * *', async () => {
-        const g = globalThis as any
-        if (g.__infraScanRunning) return
-        g.__infraScanRunning = true
         try {
           const { runAndStoreInfraIntelligence } = await import('./lib/ai/infra-intelligence')
 
           const { getFleetScheduler } = await import('./lib/edition')
           const loadedProjects = await getFleetScheduler().activeTargets()
 
-          const CONCURRENCY = 5
-          for (let i = 0; i < loadedProjects.length; i += CONCURRENCY) {
-            const batch = loadedProjects.slice(i, i + CONCURRENCY)
-            await Promise.allSettled(
-              batch.map(p => runAndStoreInfraIntelligence(p.id, p.userId ?? '').catch((err: any) =>
-                console.error(`[InfraIntelligence] project=${p.id} error:`, err?.message)
-              ))
+          const { allSettledPaced, skippedKeys } = await import('./lib/scheduler/paced')
+          const key = (p: (typeof loadedProjects)[number]) => p.id
+          const results = await allSettledPaced(
+            loadedProjects,
+            (p) => runAndStoreInfraIntelligence(p.id, p.userId ?? '').catch((err: any) =>
+              console.error(`[InfraIntelligence] project=${p.id} error:`, err?.message)
+            ),
+            { pass: 'infra-intelligence', key, isLeader: isSchedulerLeader },
+          )
+          const skipped = skippedKeys(loadedProjects, results, key)
+          if (skipped.length) {
+            console.warn(
+              `[InfraIntelligence] ${skipped.length} of ${loadedProjects.length} projects skipped this minute ` +
+              `(still running, the pass behind, or no longer leading): ${skipped.slice(0, 10).join(', ')}` +
+              (skipped.length > 10 ? ', …' : ''),
             )
           }
         } catch (err: any) {
           console.error('[InfraIntelligence] Cron error:', err?.message)
-        } finally {
-          g.__infraScanRunning = false
         }
       })
 
@@ -570,24 +585,38 @@ export async function register() {
         // whole tick. Concurrency 5; the reconciler is deterministic (no model
         // calls), so an every-minute pass costs DB work and audit rows rather
         // than tokens.
-        const CONCURRENCY = 5
+        //
+        // Each project starts at its own moment in the first half of the
+        // minute rather than all at :00 (lib/scheduler/paced.ts): together with
+        // the infrastructure scan and the contract sweep, the :00 start held up
+        // every request this process answered for the first ~15 s of each
+        // minute. A project whose pass from the last minute is still running is
+        // skipped, not run twice at once, and five run at most at once across
+        // minutes; a minute that finds the last one still starting its projects
+        // is skipped whole, so passes never pile up behind each other.
+        const { allSettledPaced, skippedKeys } = await import('./lib/scheduler/paced')
+        const key = (p: (typeof activeProjects)[number]) => p.id
+        const results = await allSettledPaced(activeProjects, (p) => runReconciler(p.id), {
+          pass: 'autonomy-reconciler',
+          key,
+          isLeader: isSchedulerLeader,
+        })
         let applied = 0
         let frozen = 0
-        for (let i = 0; i < activeProjects.length; i += CONCURRENCY) {
-          const batch = activeProjects.slice(i, i + CONCURRENCY)
-          const results = await Promise.allSettled(
-            batch.map(p => runReconciler(p.id))
-          )
-          for (const r of results) {
-            if (r.status === 'fulfilled' && r.value && 'applied' in r.value) {
-              applied += r.value.applied
-              if (r.value.frozen) frozen++
-            }
+        for (const r of results) {
+          if (r.status === 'fulfilled' && r.value && 'applied' in r.value) {
+            applied += r.value.applied
+            if (r.value.frozen) frozen++
           }
         }
+        const skipped = skippedKeys(activeProjects, results, key)
         console.log(
           `[AutonomyReconciler] Cron run complete — ${activeProjects.length} projects, ` +
-          `${applied} fixes applied, ${frozen} frozen (mid-incident).`
+          `${applied} fixes applied, ${frozen} frozen (mid-incident)` +
+          (skipped.length
+            ? `, ${skipped.length} skipped (still running, the pass behind, or no longer leading): ` +
+              `${skipped.slice(0, 10).join(', ')}${skipped.length > 10 ? ', …' : ''}.`
+            : '.')
         )
       })
 
@@ -890,10 +919,49 @@ export async function register() {
       // it differs; reading a login's credentials applies it at once as well.
       // The logins are platform records, read here once for every region.
       cron.platform('35 * * * *', async () => {
-        const { reconcileDirectConnectionLimits } = await import('./lib/services/direct-access')
+        const { reconcileDirectConnectionLimits, ensureSessionHelpersForLogins } = await import('./lib/services/direct-access')
         await reconcileDirectConnectionLimits().catch((err: any) =>
           console.error('[DirectAccess] connection limit pass error:', err?.message)
         )
+        // The same projects have the SQL helpers their own migrations call,
+        // which used to arrive only with a project's first sign-in
+        // (lib/auth/end-user-sessions.ts). Installs them where missing.
+        await ensureSessionHelpersForLogins().catch((err: any) =>
+          console.error('[DirectAccess] SQL helpers pass error:', err?.message)
+        )
+      })
+
+      // ── Row-level security: every template's rule holds for the owner too ──
+      // Backenly's own reads of a project's tables run as their owner (realtime's
+      // per-change check, the v1 table routes, functions' ctx.db), which only
+      // FORCE ROW LEVEL SECURITY holds to a table's rules. Every template forces
+      // it now; tables given admin_only, admin_read_all, role_based,
+      // moderator_access or org_members before theirs did are forced here, each
+      // project's as one governed change (lib/services/workspace-rls.ts). The
+      // pass runs within a minute of the scheduler starting and again every
+      // minute until one leaves nothing to retry (a project it could not check,
+      // a table another session held), for at most an hour; then daily at 04:20,
+      // and every minute again for up to an hour if that pass leaves something.
+      // Never two at once; a pass still running after half an hour is taken for hung.
+      const templatePass = { clean: false, tries: 0, startedAt: 0 }
+      cron.platform('* * * * *', async () => {
+        const now = Date.now()
+        const date = new Date(now)
+        if (templatePass.startedAt && now - templatePass.startedAt < 30 * 60_000) return
+        if (date.getUTCHours() === 4 && date.getUTCMinutes() === 20) templatePass.tries = 0
+        else if (templatePass.clean || templatePass.tries >= 60) return
+        templatePass.startedAt = now
+        templatePass.tries += 1
+        try {
+          const { forceTemplateTablesEverywhere } = await import('./lib/services/workspace-rls')
+          const result = await forceTemplateTablesEverywhere()
+          templatePass.clean = result.retry === 0
+        } catch (err: any) {
+          templatePass.clean = false
+          console.error('[RLS] template tables pass error:', err?.message)
+        } finally {
+          templatePass.startedAt = 0
+        }
       })
 
       // ── Usage: monthly close + marker pruning — daily 00:05 UTC ────────────

@@ -573,9 +573,12 @@ describe('end-user auth reads and writes the project’s own database', () => {
   it('reads blocking from the regional users table at request time', async () => {
     process.env[REGION_VARIABLE] = regionalUrl
     expect(await resolveEndUserFromToken(regionalProject, tokenFor(blockedUser))).toBe('blocked')
-    expect(await resolveEndUserFromToken(regionalProject, tokenFor(activeUser))).toEqual({
+    // The identity also carries the token's email, times and session (none for
+    // a token from before sessions).
+    expect(await resolveEndUserFromToken(regionalProject, tokenFor(activeUser))).toMatchObject({
       userId: activeUser,
       role: 'member',
+      session: null,
     })
   })
 

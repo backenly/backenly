@@ -1480,7 +1480,19 @@ export interface ChatResolveResult {
 export async function resolveFindingFromChat(
   findingId: string,
   projectId: string,
-  opts: { confirmed?: boolean; userId?: string; userEmail?: string } = {},
+  opts: {
+    confirmed?: boolean
+    userId?: string
+    userEmail?: string
+    /**
+     * A coding agent asked, on a protected production: a fix it would apply
+     * itself (adding row security, among others) waits for a person like one
+     * that needs approval, since an agent changes neither a protected
+     * production's rules nor its schema without one (lib/branches/protection.ts).
+     * Set by the dispatcher from the door and the project, never from an argument.
+     */
+    forPerson?: boolean
+  } = {},
 ): Promise<ChatResolveResult> {
   const finding = await prisma.healthFinding.findFirst({ where: { id: findingId, projectId } })
   if (!finding) return { outcome: 'not_found', message: 'That issue was not found on this project.' }
@@ -1498,8 +1510,11 @@ export async function resolveFindingFromChat(
     return { outcome: 'notify', message: hint ?? cls.reason, findingId, findingType: finding.type }
   }
 
-  if (cls.decision === 'approval' && !opts.confirmed) {
-    const risk = cls.riskNote ? ` (${cls.riskNote})` : ''
+  const heldForPerson = opts.forPerson === true && cls.decision === 'auto'
+  if ((cls.decision === 'approval' || heldForPerson) && !opts.confirmed) {
+    const risk = heldForPerson
+      ? ' (this project\'s production is protected, so a fix a coding agent asks for waits for a person)'
+      : cls.riskNote ? ` (${cls.riskNote})` : ''
     // No chat message can approve it, so put it where a person can, as the
     // autonomy loop does: the Review Queue lists pending_approval findings only.
     // Inviting a reply of "confirm" instead would reach nothing waiting and
@@ -1686,6 +1701,16 @@ async function _executeAutoFix(
   const fixAction = buildFixAction(type, details)
   if (!fixAction) {
     return { findingId, outcome: 'notify_only', message: `No fix action mapped for type: ${type}` }
+  }
+
+  // A project whose migrations write its access rules: the finding is
+  // reported and left open, and only the repairs that touch none of its grants,
+  // policies, defaults or columns run (lib/security/security-mode.ts). Before
+  // the breaker, which counts mutations: none happens here.
+  const { autonomousRepairRefusal } = await import('@/lib/security/security-mode')
+  const customerManagedRefusal = await autonomousRepairRefusal(projectId, fixAction.action)
+  if (customerManagedRefusal) {
+    return { findingId, outcome: 'notify_only', message: customerManagedRefusal }
   }
 
   // Autonomy circuit breaker — hard ceiling on autonomous mutations/project/

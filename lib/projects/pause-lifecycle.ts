@@ -300,6 +300,10 @@ export async function afterMigrationThawCommitted(
   invalidateProjectServingState(projectId)
   const restoredLogins = await (await import('./paused-logins')).restoreDirectLogins(projectId, 'move ended')
   await ensureSchemaRegistered(projectId).catch(() => null)
+  // The database the project moved to has not heard that its migrations write
+  // its access rules: told now, before its event triggers grant anything
+  // again (lib/security/security-mode.ts). A managed project's is left alone.
+  await (await import('@/lib/security/security-mode')).syncSecurityModeMirror(projectId).catch(() => {})
   const propagation = await confirmPropagation({ entity: 'project', entityId: projectId }).catch(() => null)
   await writeAudit(projectId, 'PROJECT_RESUMED', actor, 'Project serving again after its move', {
     reason: MIGRATING_PAUSE_REASON,

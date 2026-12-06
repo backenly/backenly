@@ -25,7 +25,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { v1ApiMiddleware } from '@/lib/api/v1/middleware'
 import { listenerHub } from '@/lib/realtime/listener-hub'
 import { redeemRealtimeTicketParam } from '@/lib/realtime/ticket-auth'
-import { createVisibleEventQueue, type RealtimeChange, type RealtimeSubscriber } from '@/lib/realtime/visibility'
+import { createVisibleEventQueue, realtimeRefusal, type RealtimeChange, type RealtimeSubscriber } from '@/lib/realtime/visibility'
 import { getProjectServingState, pausedAnswer, pausedMessage } from '@/lib/projects/serving-state'
 import { LOCKED_MESSAGE } from '@/lib/projects/serving-response'
 
@@ -62,6 +62,7 @@ async function handleGET(request: NextRequest, props: { params: Promise<{ projec
       projectId: params.projectId,
       endUserId: redeemed.claims?.endUserId ?? null,
       endUserRole: redeemed.claims?.endUserRole ?? null,
+      endUserClaims: redeemed.claims?.endUserClaims ?? null,
       serviceRole: !!redeemed.claims?.serviceRole,
     }
   } else {
@@ -74,6 +75,7 @@ async function handleGET(request: NextRequest, props: { params: Promise<{ projec
       projectId: params.projectId,
       endUserId: middleware.context.endUserId ?? null,
       endUserRole: middleware.context.endUserRole ?? null,
+      endUserClaims: middleware.context.endUserClaims ?? null,
       serviceRole: !!middleware.context.apiKey?.serviceRole,
     }
   }
@@ -115,6 +117,14 @@ async function handleGET(request: NextRequest, props: { params: Promise<{ projec
       request.signal.addEventListener('abort', cleanup)
 
       try {
+        // A project whose security is managed by its own migrations sends its
+        // changes to service-role keys only (lib/realtime/visibility.ts).
+        const refused = await realtimeRefusal(subscriber)
+        if (refused) {
+          send(refused)
+          cleanup()
+          return
+        }
         const deliver = createVisibleEventQueue(subscriber, (change) => send(change))
         const result = await listenerHub.subscribe(projectId, (payload) => {
           if (!tableFilter || payload.table === tableFilter) {
@@ -145,6 +155,15 @@ async function handleGET(request: NextRequest, props: { params: Promise<{ projec
         // answer keeps the stream: a lookup blip is not a pause.
         keepaliveTimer = setInterval(() => {
           if (closed) return
+          // And whether the project was switched to its own security since.
+          void realtimeRefusal(subscriber)
+            .then((refused) => {
+              if (refused && !closed) {
+                send(refused)
+                cleanup()
+              }
+            })
+            .catch(() => {})
           void getProjectServingState(projectId)
             .then((state) => {
               if (closed) return

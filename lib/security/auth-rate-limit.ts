@@ -157,6 +157,24 @@ export const AUTH_LIMITS = {
     ipConflicts: { limit: 10, windowMs: 60 * 60_000 },
   },
   endUserRecover: { ip: { limit: 5,  windowMs: 15 * 60_000 } },
+  // Emailed sign-in for an app's own users (lib/services/end-user-email-codes.ts):
+  // the six-digit code request, and the per-address limit the email-link
+  // request shares. Keyed per project, and on the address before any lookup,
+  // so a limit answers the same whether or not the address has an account.
+  endUserEmailSignIn: {
+    // One email a minute and five an hour to one address, so the form cannot
+    // flood a stranger's inbox.
+    cooldown: { limit: 1,    windowMs: 60_000 },
+    hourly:   { limit: 5,    windowMs: 60 * 60_000 },
+    // Code requests from one address of origin, across addresses.
+    ip:       { limit: 20,   windowMs: 60 * 60_000 },
+    // Every code one project mails: a ceiling on what it can be made to mail. A
+    // request that mails nothing gives its unit back (lib/services/end-user-email-codes.ts).
+    project:  { limit: 1000, windowMs: 60 * 60_000 },
+    // Verify attempts from one address of origin, across codes; each code also
+    // dies after its own five wrong tries.
+    verify:   { limit: 30,   windowMs: 60 * 60_000 },
+  },
   // GET /auth/me, the signed-in user: no API key is needed, so the project
   // key's own rate limit never applies, and each call with a valid token reads
   // the project's database. An app asks it on page loads, often many users

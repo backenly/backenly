@@ -11,6 +11,8 @@ import { prisma } from '@/lib/db/prisma'
 import { builtInAuthTemplate } from '@/lib/email/auth-builtins'
 import {
   KIND_LABELS,
+  KIND_REQUIRED,
+  KIND_VARIABLES,
   REQUIRED_VARIABLES,
   TEMPLATE_KINDS,
   TEMPLATE_VARIABLES,
@@ -38,6 +40,9 @@ export async function listProjectTemplates(projectId: string) {
         kind,
         title: KIND_LABELS[kind].title,
         sends: KIND_LABELS[kind].sends,
+        // What this kind may say and must include: only the code email has a code.
+        variables: KIND_VARIABLES[kind],
+        requiredVariables: KIND_REQUIRED[kind],
         customised: Boolean(override),
         subject: override?.subject ?? null,
         bodyHtml: override?.bodyHtml ?? null,
@@ -76,7 +81,7 @@ async function writeProjectTemplate(
   | { ok: true; template: { kind: string; subject: string; bodyHtml: string; customised: true; updatedAt: string } }
   | { ok: false; errors: TemplateValidationError[] }
 > {
-  const errors = validateTemplate(subject, bodyHtml)
+  const errors = validateTemplate(subject, bodyHtml, kind)
   if (errors.length > 0) return { ok: false, errors }
 
   const saved = await prisma.projectEmailTemplate.upsert({

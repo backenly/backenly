@@ -28,6 +28,9 @@ import { MCP_KEY_HINT, MCP_KEY_IN_APP, isMcpCredential, mcpKeyRefusalMessage } f
 import { ADMIN_KEY_IN_BROWSER, adminKeyInBrowser, isRlsBoundAdminKey } from '@/lib/security/admin-key-placement'
 import { clientWindowOf, describeClientWindow, isSharedKey } from '@/lib/security/shared-key-rate'
 import { endUserBearerToken } from '@/lib/security/end-user-bearer'
+import { checkEndUserSession, sessionRefusalMessage, type SessionClaims } from '@/lib/auth/end-user-sessions'
+import { endUserSqlClaims, type EndUserSqlClaims } from '@/lib/services/rls-session'
+import { isCustomerManagedForRequest } from '@/lib/security/security-mode'
 
 import { INTERNAL_DOMAINS, isInternalOrigin } from '@/lib/security/internal-origin'
 import { answersFromCopy, authorizingProject } from '@/lib/auth-projection/read'
@@ -73,6 +76,11 @@ export interface V1ApiContext {
    * null when no X-User-Token is present or the token has no role claim.
    */
   endUserRole: string | null
+  /**
+   * The rest of what the verified end-user token tells SQL: address, session
+   * and token times (lib/services/rls-session.ts). Absent without an end user.
+   */
+  endUserClaims?: EndUserSqlClaims | null
   apiKey: {
     id: string
     userId: string
@@ -488,6 +496,8 @@ export async function v1ApiMiddleware(
   // Service-role keys (serviceRole = true) bypass this — they see all rows.
   let endUserId: string | null = null
   let endUserRole: string | null = null
+  let endUserClaims: EndUserSqlClaims | null = null
+  let checkedSession: SessionClaims | null = null
   if (!apiKeyRecord.serviceRole) {
     const userTokenHeader =
       request.headers.get('x-user-token') ?? endUserBearerToken(request.headers.get('authorization'))
@@ -505,8 +515,10 @@ export async function v1ApiMiddleware(
           // Token invalid or signed with wrong key — payload stays null
         }
       }
-      // Accept only project-scoped tokens issued for THIS project
-      if (payload?.projectId === projectId && payload.userId) {
+      // Accept only project-scoped sessions issued for THIS project: never a
+      // realtime ticket or other typed token, which only the door it was
+      // minted for redeems (lib/realtime/sse-ticket.ts).
+      if (payload?.projectId === projectId && payload.userId && payload.typ === undefined) {
         // The blacklist and the users table are in the project's database, in
         // its region. Resolved before the fail-open checks below, which accept
         // a token whose status cannot be read: for a region this process cannot
@@ -528,6 +540,24 @@ export async function v1ApiMiddleware(
           } catch {
             // Table doesn't exist yet — treat as not blacklisted
           }
+        }
+
+        // The session the token names, by the one check every door makes
+        // (lib/auth/end-user-sessions.ts): signed out, ended, or moved on to a
+        // newer token answers 401. A failed read throws and fails the request.
+        // A token from before sessions passes, except on a project whose own
+        // rules may read the session it does not have.
+        if (!blacklisted) {
+          const verdict = await checkEndUserSession(db, `workspace_${projectId}`, payload, {
+            requireSession: payload.session_id === undefined ? await isCustomerManagedForRequest(projectId) : false,
+          })
+          if ('reason' in verdict) {
+            return {
+              context: {} as V1ApiContext,
+              response: createErrorResponse(ErrorCodes.UNAUTHORIZED, sessionRefusalMessage(verdict.reason), 401),
+            }
+          }
+          checkedSession = verdict.claims
         }
 
         // Blocking promises "existing JWT tokens stop working immediately" —
@@ -569,6 +599,7 @@ export async function v1ApiMiddleware(
         if (!blacklisted) {
           endUserId = String(payload.userId)
           endUserRole = (payload as any).role ?? 'user'
+          endUserClaims = endUserSqlClaims(payload, checkedSession)
           // An authenticated data request is use: count the end user active
           // this month (throttled to one write a day, never blocks).
           const email = typeof payload.email === 'string' ? payload.email : null
@@ -617,6 +648,7 @@ export async function v1ApiMiddleware(
       correlationId,
       endUserId,
       endUserRole,
+      endUserClaims,
       apiKey: {
         id: apiKeyRecord.id,
         userId: apiKeyRecord.userId,

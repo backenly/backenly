@@ -20,6 +20,7 @@ import { s3LocationFor } from '@/lib/services/s3-config'
 import { serviceRegion } from '@/lib/data-plane/serving'
 import { prisma } from '@/lib/db'
 import { getFleetScheduler } from '@/lib/edition'
+import { reconcileStorageObjects } from '@/lib/storage/object-metadata'
 
 /**
  * The projects this sweep covers, with the fields it reports on.
@@ -35,7 +36,7 @@ async function sweepTargets() {
   const targets = await getFleetScheduler().maintenanceTargets()
   return prisma.project.findMany({
     where: { id: { in: targets.map(t => t.id) } },
-    select: { id: true, name: true, storageUsed: true },
+    select: { id: true, name: true, storageUsed: true, securityMode: true },
   })
 }
 
@@ -91,6 +92,20 @@ export async function POST(request: NextRequest) {
       })
     )
     
+    // A customer-managed project's own record of its files (storage_objects,
+    // lib/storage/object-metadata.ts) brought back in step with storage_files:
+    // a write the upload could not make, a file this sweep removed for good.
+    const storageObjects = { reconciled: 0, failed: 0 }
+    for (const project of projects.filter((p) => p.securityMode === 'customer')) {
+      try {
+        const repaired = await reconcileStorageObjects(project.id)
+        if (repaired) storageObjects.reconciled++
+      } catch (err: any) {
+        storageObjects.failed++
+        console.error(`[Storage Cron] storage_objects reconciliation failed for ${project.id}:`, err?.message ?? err)
+      }
+    }
+
     // Alert on critical issues
     const criticalProjects = healthChecks.filter(
       h => h.quotaUsage > 90 || h.inconsistencies.length > 0
@@ -120,6 +135,7 @@ export async function POST(request: NextRequest) {
         totalBytesFreed: result.totalBytesFreed.toString(),
         errors: result.errors,
       },
+      storageObjects,
       health: {
         projectsScanned: projects.length,
         criticalProjects: criticalProjects.length,

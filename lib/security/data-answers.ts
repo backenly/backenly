@@ -2,9 +2,10 @@
  * ANSWERS THAT ARE DATA, NEVER A PAGE OF THE PLATFORM'S ORIGIN
  * ============================================================
  *
- * Three surfaces answer from Backenly's own origin with content a project
- * chose: a function's answer at /api/v1/{projectId}/fn/{name}, and the two
- * REST APIs, /api/v1/{projectId}/db/… and /api/v2/{projectId}/…, where
+ * Four surfaces answer from Backenly's own origin with content a project
+ * chose: a function's answer at /api/v1/{projectId}/fn/{name}, a database
+ * function's at /api/v1/{projectId}/rpc/{name}, and the two REST APIs,
+ * /api/v1/{projectId}/db/… and /api/v2/{projectId}/…, where
  * PostgREST answers in the media type the request asked for and the project's
  * schema can define. Each answer is data for the app that called it, so,
  * whichever server sends it (the runtime: server/app.ts, server/routes/dynamic.ts,
@@ -98,11 +99,26 @@ export function isTableAnswerPath(pathname: string): boolean {
 }
 
 /**
- * Whether every answer on this path is data: a function's path, the v1 REST
- * API's (/api/v1/[{projectId}/]db…) or the v2 REST API's (/api/v2/…).
- * next.config.js gives exactly these paths DATA_ANSWER_HEADERS
- * (tests/unit/answers-are-data.spec.ts holds the two to the same paths).
+ * Whether a path, as sent (before percent-decoding), is a database function's:
+ * /api/v1/{projectId}/rpc/{name}[/…], with rpc in any case. The runtime calls
+ * one only on these paths (server/routes/dynamic.ts, lib/postgrest/rpc.ts).
+ */
+export function isRpcAnswerPath(pathname: string): boolean {
+  return /^\/api\/v1\/[^/]+\/rpc\/[^/]+/i.test(collapse(pathname))
+}
+
+/**
+ * Whether every answer on this path is data: a function's path, a database
+ * function's, the v1 REST API's (/api/v1/[{projectId}/]db…) or the v2 REST
+ * API's (/api/v2/…). next.config.js gives exactly these paths
+ * DATA_ANSWER_HEADERS (tests/unit/answers-are-data.spec.ts holds the two to
+ * the same paths).
  */
 export function isDataAnswerPath(pathname: string): boolean {
-  return isFunctionAnswerPath(pathname) || isTableAnswerPath(pathname) || /^\/api\/v2(?:\/|$)/i.test(collapse(pathname))
+  return (
+    isFunctionAnswerPath(pathname) ||
+    isRpcAnswerPath(pathname) ||
+    isTableAnswerPath(pathname) ||
+    /^\/api\/v2(?:\/|$)/i.test(collapse(pathname))
+  )
 }

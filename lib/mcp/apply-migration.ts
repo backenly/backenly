@@ -522,13 +522,49 @@ export async function applyMigrationToMain(
   projectId: string,
   userId: string,
   sql: string,
-  opts: { agentSurface?: boolean; workspaceSchema: string },
+  opts: {
+    agentSurface?: boolean
+    workspaceSchema: string
+    /**
+     * A merge a person approved: the endpoints Backenly generates that each
+     * created table may register, by table (lib/branches/engine.ts). Handed to
+     * its CREATE_TABLE, which registers exactly those or fails.
+     */
+    approvedEndpoints?: Record<string, string[]>
+  },
 ): Promise<MigrationOutcome> {
+  // A project whose own migrations write its schema and security runs them
+  // over its read-write connection, exactly as written. This turns SQL into
+  // Backenly's typed actions, which add the platform's own columns to every
+  // table they create (executeCreateTable), so it does not run there at all,
+  // whoever calls it: an agent, the brain, or a merge replay.
+  const { isCustomerManaged, CUSTOMER_MANAGED_CODE } = await import('@/lib/security/security-mode')
+  if (await isCustomerManaged(projectId)) {
+    return {
+      ok: false,
+      code: CUSTOMER_MANAGED_CODE,
+      error:
+        "This project's schema and security are managed by its own migrations, so apply_migration does not run " +
+        'here: it would add Backenly\'s own columns (id, "createdAt", "updatedAt", deleted_at) to every table it ' +
+        'creates. Nothing was applied.',
+      hint:
+        "Run the migration over the project's read-write database connection (get_database_credentials gives it): " +
+        'it runs exactly as written, and Backenly records the change.',
+      applied: [],
+    }
+  }
   const plan = planMigration(sql)
   if (!plan.ok) return plan as MigrationRefusal
   const planned = (plan as { ok: true; planned: PlannedAction[] }).planned
   // Production is live: every index it loses goes CONCURRENTLY, whoever asked.
   for (const step of planned) if (step.tool === 'drop_index') step.args = { ...step.args, online: true }
+  if (opts.approvedEndpoints) {
+    for (const step of planned) {
+      if (step.tool !== 'create_table') continue
+      const table = String(step.args.tableName ?? '').toLowerCase().trim()
+      step.args = { ...step.args, approvedEndpoints: opts.approvedEndpoints[table] ?? [] }
+    }
+  }
   const existing = await existingTables(projectId, opts.workspaceSchema, tablesNamed(planned))
   const checked = checkPlan(planned, existing)
   if (!checked.ok) return checked as MigrationRefusal

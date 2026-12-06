@@ -317,8 +317,12 @@ DECLARE
   pol      record;
   granted  boolean := false;
   v_app    text := public.backenly_app_role();
-  took_app boolean := false;
-  had_app  boolean := false;
+  -- The project's owner role: bkn_own_ with the login's own 12 hex digits
+  -- (lib/services/direct-access.ts directAccessRoleNames).
+  v_owner  text := 'bkn_own_' || right(p_role, 12);
+  v_owns   boolean;
+  took_owner boolean := false;
+  had_owner  boolean := false;
   was_i    boolean;
   was_s    boolean;
   v_before jsonb;
@@ -377,55 +381,84 @@ BEGIN
     EXECUTE format('DROP POLICY IF EXISTS %I ON %I.%I', pol.policyname, pol.schemaname, pol.tablename);
   END LOOP;
 
-  -- REASSIGN OWNED needs the privileges of the role it hands objects to before
-  -- PostgreSQL 16.16, and the ability to SET ROLE to it from 16.16 (it now
-  -- checks what ALTER ... OWNER TO checks, CVE-2026-120146). On Amazon RDS the
-  -- definer holds ADMIN on the application's role and nothing more, so it
-  -- grants itself both for this call and takes them back below; a grant it
-  -- held before (the regional procedure gives it INHERIT) is changed for the
-  -- call and given back as it was, never revoked. Which of the two the grant
-  -- did is read from the definer's grants of the role before and after, never
-  -- from the grantor: Amazon RDS records every grant its master makes as
-  -- rdsadmin's, so a grant the master made itself does not name it.
-  IF current_setting('server_version_num')::int >= 160000
-     AND v_app <> current_user
-     AND NOT coalesce((SELECT rolsuper FROM pg_roles WHERE rolname = current_user), false)
-     AND NOT (pg_has_role(current_user, v_app, 'USAGE') AND pg_has_role(current_user, v_app, 'SET'))
-     AND pg_has_role(current_user, v_app, 'MEMBER WITH ADMIN OPTION') THEN
-    SELECT coalesce(jsonb_object_agg(m.grantor::text, jsonb_build_array(to_jsonb(m) -> 'inherit_option', to_jsonb(m) -> 'set_option')), '{}'::jsonb)
-      INTO v_before
-      FROM pg_auth_members m
-     WHERE m.roleid = (SELECT oid FROM pg_roles WHERE rolname = v_app)
-       AND m.member = (SELECT oid FROM pg_roles WHERE rolname = current_user);
-    EXECUTE format('GRANT %I TO %I WITH INHERIT TRUE, SET TRUE', v_app, current_user);
-    SELECT coalesce(jsonb_object_agg(m.grantor::text, jsonb_build_array(to_jsonb(m) -> 'inherit_option', to_jsonb(m) -> 'set_option')), '{}'::jsonb)
-      INTO v_after
-      FROM pg_auth_members m
-     WHERE m.roleid = (SELECT oid FROM pg_roles WHERE rolname = v_app)
-       AND m.member = (SELECT oid FROM pg_roles WHERE rolname = current_user);
-    IF EXISTS (SELECT 1 FROM jsonb_object_keys(v_after) k WHERE NOT v_before ? k) THEN
-      took_app := true;
-    ELSE
-      SELECT k INTO v_key FROM jsonb_object_keys(v_before) k WHERE v_before -> k IS DISTINCT FROM v_after -> k LIMIT 1;
-      IF FOUND THEN
-        took_app := true;
-        had_app := true;
-        was_i := (v_before -> v_key ->> 0)::boolean;
-        was_s := (v_before -> v_key ->> 1)::boolean;
+  -- What a READ_WRITE login created belongs to it: a table until the sync
+  -- hands it to the project's owner role, and a function, type or view it
+  -- made for good. It all goes to that owner role, bkn_own_<the same hex>,
+  -- which owns every table of this one project and reaches nothing else, so
+  -- the backend they describe keeps working after revocation.
+  --
+  -- It used to go to the application's role. That role may call the helpers
+  -- in this file for every project on the instance, so a SECURITY DEFINER
+  -- function the developer created over the login ran, once the login was
+  -- revoked, with the platform's reach instead of the project's.
+  --
+  -- Read from pg_shdepend for this database only: a login that owns nothing
+  -- here (every read-only login) reassigns nothing, and needs no owner role.
+  v_owns := EXISTS (
+    SELECT 1 FROM pg_shdepend s
+     WHERE s.refclassid = 'pg_authid'::regclass
+       AND s.refobjid = (SELECT oid FROM pg_roles WHERE rolname = p_role)
+       AND s.deptype = 'o'
+       AND s.dbid = (SELECT oid FROM pg_database WHERE datname = current_database()));
+
+  IF v_owns THEN
+    -- Made as backenly_direct_sync_schema makes it, when a project's login
+    -- outlived it: NOLOGIN, and the application acts for it.
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_owner) THEN
+      EXECUTE format('CREATE ROLE %I NOLOGIN', v_owner);
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_app) THEN
+      EXECUTE format('GRANT %I TO %I', v_owner, v_app);
+    END IF;
+
+    -- REASSIGN OWNED needs the privileges of the role it hands objects to
+    -- before PostgreSQL 16.16, and the ability to SET ROLE to it from 16.16
+    -- (it now checks what ALTER ... OWNER TO checks, CVE-2026-120146). On
+    -- Amazon RDS the definer holds ADMIN on the owner role it created and
+    -- nothing more, so it grants itself both for this call and takes them back
+    -- below; a grant it held before is changed for the call and given back as
+    -- it was, never revoked. Which of the two the grant did is read from the
+    -- definer's grants of the role before and after, never from the grantor:
+    -- Amazon RDS records every grant its master makes as rdsadmin's, so a grant
+    -- the master made itself does not name it.
+    IF current_setting('server_version_num')::int >= 160000
+       AND v_owner <> current_user
+       AND NOT coalesce((SELECT rolsuper FROM pg_roles WHERE rolname = current_user), false)
+       AND NOT (pg_has_role(current_user, v_owner, 'USAGE') AND pg_has_role(current_user, v_owner, 'SET'))
+       AND pg_has_role(current_user, v_owner, 'MEMBER WITH ADMIN OPTION') THEN
+      SELECT coalesce(jsonb_object_agg(m.grantor::text, jsonb_build_array(to_jsonb(m) -> 'inherit_option', to_jsonb(m) -> 'set_option')), '{}'::jsonb)
+        INTO v_before
+        FROM pg_auth_members m
+       WHERE m.roleid = (SELECT oid FROM pg_roles WHERE rolname = v_owner)
+         AND m.member = (SELECT oid FROM pg_roles WHERE rolname = current_user);
+      EXECUTE format('GRANT %I TO %I WITH INHERIT TRUE, SET TRUE', v_owner, current_user);
+      SELECT coalesce(jsonb_object_agg(m.grantor::text, jsonb_build_array(to_jsonb(m) -> 'inherit_option', to_jsonb(m) -> 'set_option')), '{}'::jsonb)
+        INTO v_after
+        FROM pg_auth_members m
+       WHERE m.roleid = (SELECT oid FROM pg_roles WHERE rolname = v_owner)
+         AND m.member = (SELECT oid FROM pg_roles WHERE rolname = current_user);
+      IF EXISTS (SELECT 1 FROM jsonb_object_keys(v_after) k WHERE NOT v_before ? k) THEN
+        took_owner := true;
+      ELSE
+        SELECT k INTO v_key FROM jsonb_object_keys(v_before) k WHERE v_before -> k IS DISTINCT FROM v_after -> k LIMIT 1;
+        IF FOUND THEN
+          took_owner := true;
+          had_owner := true;
+          was_i := (v_before -> v_key ->> 0)::boolean;
+          was_s := (v_before -> v_key ->> 1)::boolean;
+        END IF;
       END IF;
     END IF;
-  END IF;
 
-  -- Tables a READ_WRITE role created belong to it — hand them to the platform
-  -- role so the backend they describe keeps working after revocation.
-  EXECUTE format('REASSIGN OWNED BY %I TO %I', p_role, v_app);
+    EXECUTE format('REASSIGN OWNED BY %I TO %I', p_role, v_owner);
+  END IF;
   EXECUTE format('DROP OWNED BY %I', p_role); -- strips remaining grants
-  IF took_app AND had_app THEN
-    EXECUTE format('GRANT %I TO %I WITH INHERIT %s, SET %s', v_app, current_user,
+  IF took_owner AND had_owner THEN
+    EXECUTE format('GRANT %I TO %I WITH INHERIT %s, SET %s', v_owner, current_user,
                    CASE WHEN coalesce(was_i, false) THEN 'TRUE' ELSE 'FALSE' END,
                    CASE WHEN coalesce(was_s, false) THEN 'TRUE' ELSE 'FALSE' END);
-  ELSIF took_app THEN
-    EXECUTE format('REVOKE %I FROM %I', v_app, current_user);
+  ELSIF took_owner THEN
+    EXECUTE format('REVOKE %I FROM %I', v_owner, current_user);
   END IF;
 
   -- Whatever still names the role is outside this database (see above): retire it.

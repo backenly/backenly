@@ -331,9 +331,9 @@ export interface StructuredApiError {
 const UPSERT_TARGET_MESSAGE =
   'No unique index covers exactly the on_conflict columns, so the upsert has nothing to match against.'
 const UPSERT_TARGET_HINT =
-  'On a table with soft delete, a UNIQUE index made with create_index counts live rows only (WHERE deleted_at IS NULL), ' +
-  'and an upsert cannot target that. Create one over every row: create_index { tableName, columns, unique: true, ' +
-  'where: "true" }, or CREATE UNIQUE INDEX … ON <table> (<columns>) in SQL, which is created as written.'
+  'On a table with soft delete, a UNIQUE index Backenly adds for you counts live rows only (WHERE deleted_at IS NULL), ' +
+  'and an upsert cannot target that. Create one over every row: CREATE UNIQUE INDEX … ON <table> (<columns>) in SQL, ' +
+  'sent to apply_migration, which creates it as written.'
 
 /**
  * PGRST002 once the gateway's own retries are spent. Says the request did not

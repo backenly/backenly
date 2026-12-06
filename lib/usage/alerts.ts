@@ -22,6 +22,8 @@
 import { randomUUID } from 'crypto'
 import { prisma } from '@/lib/db/prisma'
 import { createPlatformNotification } from '@/lib/notifications/platform'
+import { accountOwner } from '@/lib/entitlements'
+import { formatPeriod } from '@/lib/email/layout'
 import { OVERAGE_AXES, formatUnitPrice, overagePrice, type OverageAxis } from '@/lib/pricing/catalog'
 import { accountLimits, type AccountLimits } from './overage'
 import { GRACE_DAYS } from './restrictions'
@@ -64,6 +66,19 @@ function atQuotaBehaviour(axis: OverageAxis): string {
     case 'egress_bytes':
       return `Nothing is cut off yet. If usage is still over in ${GRACE_DAYS} days, files stop being served to end users until the month resets or the limit is raised. API responses are never cut.`
   }
+}
+
+/** What reaching an axis's quota would do, as the next sentence of a warning. */
+function atQuotaSentence(axis: OverageAxis, limits: AccountLimits): string {
+  if (limits.overageActive && limits.axes[axis].billable) {
+    const price = formatUnitPrice(overagePrice(axis, limits.terms))
+    return `Past what your plan includes, usage is billed at ${price}, within your $${(limits.spendLimitCents / 100).toFixed(0)} spend limit.`
+  }
+  if (axis === 'egress_bytes') {
+    return `Reaching it cuts nothing off at first. If usage stays over for ${GRACE_DAYS} days, files stop being served to end users until the month resets or the limit is raised. API responses are never cut.`
+  }
+  const behaviour = atQuotaBehaviour(axis)
+  return `When you reach it, ${behaviour.charAt(0).toLowerCase()}${behaviour.slice(1)}`
 }
 
 async function recordLevels(
@@ -118,15 +133,51 @@ async function notify(
       : `You've used ${usedLabel} of the ${limitLabel} included this month. ${atQuotaBehaviour(axis)}`
   } else {
     title = `You've used ${level}% of your included ${resource}`
-    body = `You've used ${usedLabel} of the ${limitLabel} included this month (${limits.period}).`
+    body = `You've used ${usedLabel} of the ${limitLabel} included in ${formatPeriod(limits.period)}.`
   }
 
-  await createPlatformNotification({
-    userId: billingAccountId,
+  await notifyAccount(billingAccountId, {
     type: 'usage_limit',
     title,
     body,
-    metadata: { axis, level, used, limit, usedLabel, limitLabel, period: limits.period },
+    metadata: {
+      axis,
+      level,
+      used,
+      limit,
+      usedLabel,
+      limitLabel,
+      period: limits.period,
+      // A warning's email says what reaching the quota would do.
+      ...(axis !== 'spend' && (level === '50' || level === '80') ? { next: atQuotaSentence(axis, limits) } : {}),
+    },
+  })
+}
+
+/**
+ * Send an account's alert to the person its notices go to: the account itself
+ * for a personal one, an organization's owner for an organization's. Sent to
+ * the account id, an organization's alert went to no one: notifications are
+ * addressed to people. The organization is named, so its owner knows whose
+ * usage it is.
+ */
+async function notifyAccount(
+  billingAccountId: string,
+  notice: { type: 'usage_limit'; title: string; body: string; metadata: Record<string, unknown> },
+): Promise<void> {
+  const owner = await accountOwner(billingAccountId).catch(() => null)
+  if (!owner) return
+  const organization =
+    owner === billingAccountId
+      ? null
+      : await prisma.organization
+          .findUnique({ where: { id: billingAccountId }, select: { name: true } })
+          .then((o) => o?.name ?? null)
+          .catch(() => null)
+  await createPlatformNotification({
+    userId: owner,
+    ...notice,
+    metadata: { ...notice.metadata, billingAccountId, ...(organization ? { organization } : {}) },
   })
 }
 
@@ -257,11 +308,10 @@ export async function recordQuotaWarning(
   if (!inserted.length) return false
   const resource = WARNING_RESOURCE[axis]
   const pct = Math.min(100, Math.round((used / max) * 100))
-  await createPlatformNotification({
-    userId: billingAccountId,
+  await notifyAccount(billingAccountId, {
     type: 'usage_limit',
     title: `You're at ${pct}% of your ${resource}`,
-    body: `You've used ${Math.round(used).toLocaleString('en-US')} of the ${max.toLocaleString('en-US')} ${resource} this month (${period}), across all of your projects.`,
+    body: `You've used ${Math.round(used).toLocaleString('en-US')} of the ${max.toLocaleString('en-US')} ${resource} in ${formatPeriod(period)}, across all of your projects.`,
     metadata: {
       axis,
       level: '80',

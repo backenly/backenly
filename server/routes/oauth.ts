@@ -1,6 +1,5 @@
 import { Router, Request, Response } from 'express'
 import crypto from 'crypto'
-import jwt from 'jsonwebtoken'
 import { prisma } from '@/lib/db'
 import { projectApiOrigin, workspaceRawClient } from '@/lib/data-plane/regional'
 import { resolveJwtSecret } from '@/lib/services/jwtSecretManager'
@@ -20,6 +19,10 @@ import { sanitizeDiagnostic } from '@/lib/errors/diagnostic-sanitize'
 import { asyncRoute } from '../lib/async-route'
 import { v1NotFoundBody } from '@/lib/api/v1/route-not-found'
 import { touchProjectActivity } from '@/lib/projects/activity'
+import { startSessionFor } from '@/lib/auth/end-user-session'
+import { mainAuthEnvironment } from '@/lib/branches/auth-environment'
+import { clientIpFromNodeRequest } from '@/lib/security/client-ip'
+import { SIGNUP_CLOSED_CODE, SIGNUP_CLOSED_MESSAGE, signUpsAllowed } from '@/lib/services/end-user-signup-policy'
 
 /**
  * END-USER OAUTH RUNTIME (Express)
@@ -336,6 +339,44 @@ async function fetchProviderUser(provider: string, accessToken: string): Promise
   throw new Error(`Unsupported provider: ${provider}`)
 }
 
+/**
+ * Whether a provider identity already has an account: the match the callback's
+ * sign-in makes (the provider's id, or the address), read without changing the
+ * table, which may not have the OAuth columns yet. No users table, or no
+ * oauth_id column, is no account by that id.
+ */
+async function oauthIdentityHasAccount(projectId: string, user: ProviderUser): Promise<boolean> {
+  const schemaName = `workspace_${projectId}`
+  // The address in any case: a team that created "ana@example.com" is not
+  // refused because the provider spells it "Ana@Example.com".
+  if (user.email) {
+    try {
+      const byEmail = await executeWithUserContext<{ found: number }>(
+        projectId,
+        '',
+        true,
+        `SELECT 1 AS found FROM "${schemaName}"."users" WHERE LOWER(email) = LOWER($1) LIMIT 1`,
+        [user.email],
+      )
+      if (byEmail.length > 0) return true
+    } catch {
+      /* no users table: no account by that address */
+    }
+  }
+  try {
+    const rows = await executeWithUserContext<{ found: number }>(
+      projectId,
+      '',
+      true,
+      `SELECT 1 AS found FROM "${schemaName}"."users" WHERE oauth_id = $1 LIMIT 1`,
+      [String(user.id)],
+    )
+    return rows.length > 0
+  } catch {
+    return false
+  }
+}
+
 // ─── GET /:projectId/auth/:provider — initiate OAuth ──────────────────────────
 
 async function handleOAuthInit(req: Request, res: Response) {
@@ -471,14 +512,25 @@ async function handleOAuthCallback(req: Request, res: Response) {
       return jsonError(res, 401, `Failed to exchange OAuth code: ${tokenData.error || 'unknown error'}`, 'UNAUTHORIZED')
     }
 
-    // 2. Fetch the provider profile.
+    // 2. Fetch the provider profile. The address as every other sign-in keeps
+    // it: trimmed and in lower case.
     const providerUser = await fetchProviderUser(provider, tokenData.access_token)
+    if (typeof providerUser.email === 'string') providerUser.email = providerUser.email.trim().toLowerCase()
 
     // The addresses of Backenly's own check accounts are signed up by its
     // signed probe only, which never signs in with a provider
     // (lib/services/check-accounts.ts).
     if (isCheckAccountAddress(providerUser.email)) {
       return jsonError(res, 400, 'This email address is reserved. Sign in with another account.', 'VALIDATION_ERROR')
+    }
+
+    // A project whose team creates its accounts (lib/services/end-user-signup-policy.ts):
+    // only an identity that already has an account signs in, and for one that
+    // does not, the users table is not touched. The person proved the identity
+    // to the provider, so saying it has no account tells them nothing new.
+    const closed = !(await signUpsAllowed(projectId))
+    if (closed && !(await oauthIdentityHasAccount(projectId, providerUser))) {
+      return jsonError(res, 403, SIGNUP_CLOSED_MESSAGE, SIGNUP_CLOSED_CODE)
     }
 
     // 3. Bring the users table to the auth contract, then add OAuth columns.
@@ -505,7 +557,7 @@ async function handleOAuthCallback(req: Request, res: Response) {
       projectId,
       '',
       true,
-      `SELECT id, email, name${schema.hasIsBlocked ? ', is_blocked' : ''} FROM "${schemaName}"."users" WHERE oauth_id = $1 OR email = $2 LIMIT 1`,
+      `SELECT id, email, name${schema.hasIsBlocked ? ', is_blocked' : ''} FROM "${schemaName}"."users" WHERE oauth_id = $1 OR LOWER(email) = LOWER($2) LIMIT 1`,
       [providerUser.id, providerUser.email],
     )
 
@@ -533,6 +585,9 @@ async function handleOAuthCallback(req: Request, res: Response) {
         [provider, providerUser.id, providerUser.avatarUrl || null, userId],
       )
     } else {
+      // Never created while sign-up is closed, even if the account checked
+      // above went away in between.
+      if (closed) return jsonError(res, 403, SIGNUP_CLOSED_MESSAGE, SIGNUP_CLOSED_CODE)
       // New OAuth end-user → subject to the project's MAU cap.
       const mau = await canAcceptNewEndUser(projectId)
       if (!mau.allowed) {
@@ -570,12 +625,18 @@ async function handleOAuthCallback(req: Request, res: Response) {
     // A completed end-user sign-in is the backend being used.
     void touchProjectActivity(projectId)
 
-    // 6. Project-scoped JWT.
-    const token = jwt.sign(
-      { userId, email: userEmail, name: userName, provider, projectId, role: 'user', jti: crypto.randomUUID() },
-      resolveJwtSecret(project.jwtSecret),
-      { expiresIn: '7d' },
-    )
+    // 6. A session of its own (lib/auth/end-user-sessions.ts), whose sign-in
+    // method is the provider's. The name and provider ride along as they did.
+    const { token } = await startSessionFor({
+      projectId,
+      env: mainAuthEnvironment(projectId),
+      projectSecret: resolveJwtSecret(project.jwtSecret),
+      user: { id: userId, email: userEmail, role: 'user' },
+      method: 'oauth',
+      extraClaims: { name: userName, provider },
+      userAgent: req.get('user-agent') ?? null,
+      ip: clientIpFromNodeRequest(req) ?? null,
+    })
 
     // Re-checked at redirect time even though initiate already checked it. The
     // allowlist can change between the two, and this is the moment a credential

@@ -23,7 +23,7 @@
  * be the thing that surfaces a template bug.
  */
 
-export const TEMPLATE_KINDS = ['verification', 'password_reset', 'magic_link'] as const
+export const TEMPLATE_KINDS = ['verification', 'password_reset', 'magic_link', 'email_code'] as const
 export type TemplateKind = (typeof TEMPLATE_KINDS)[number]
 
 export function isTemplateKind(value: unknown): value is TemplateKind {
@@ -38,17 +38,39 @@ export function isTemplateKind(value: unknown): value is TemplateKind {
  * by the code that knows the real lifetime, and an operator typing "1 hour" into
  * a body that actually expires in 15 minutes is a support ticket with extra
  * steps.
+ * `code` is the six-digit sign-in code, and only the email_code email has one.
  */
-export const TEMPLATE_VARIABLES = ['appName', 'email', 'ctaUrl', 'expiry'] as const
+export const TEMPLATE_VARIABLES = ['appName', 'email', 'ctaUrl', 'expiry', 'code'] as const
 export type TemplateVariable = (typeof TEMPLATE_VARIABLES)[number]
 
 /**
- * The placeholder a template cannot omit.
+ * The placeholder a link email cannot omit.
  *
  * A verification email without its link is not a stylistic choice, it is a
  * broken flow. Refused at save.
  */
 export const REQUIRED_VARIABLES: readonly TemplateVariable[] = ['ctaUrl']
+
+const LINK_EMAIL_VARIABLES: readonly TemplateVariable[] = ['appName', 'email', 'ctaUrl', 'expiry']
+
+/** What each kind may interpolate: only a code email has a code. */
+export const KIND_VARIABLES: Record<TemplateKind, readonly TemplateVariable[]> = {
+  verification: LINK_EMAIL_VARIABLES,
+  password_reset: LINK_EMAIL_VARIABLES,
+  magic_link: LINK_EMAIL_VARIABLES,
+  email_code: ['appName', 'email', 'code', 'ctaUrl', 'expiry'],
+}
+
+/**
+ * What each kind cannot omit. A code email exists for its code: the link in it
+ * is a second way in, for a person reading on the device they sign in on.
+ */
+export const KIND_REQUIRED: Record<TemplateKind, readonly TemplateVariable[]> = {
+  verification: REQUIRED_VARIABLES,
+  password_reset: REQUIRED_VARIABLES,
+  magic_link: REQUIRED_VARIABLES,
+  email_code: ['code'],
+}
 
 /** `{{ name }}` with optional inner whitespace. Nothing else is substituted. */
 const PLACEHOLDER = /\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g
@@ -72,15 +94,22 @@ export const KIND_LABELS: Record<TemplateKind, { title: string; sends: string }>
     title: 'Magic link',
     sends: 'Sent when an end user signs in with a link instead of a password.',
   },
+  email_code: {
+    title: 'Sign-in code',
+    sends: 'Sent when an end user asks for a six-digit code to type into the app, with a link for the device they read it on.',
+  },
 }
 
 /**
- * Check a template before it is stored.
+ * Check a template before it is stored, against what its kind may say and
+ * must include. Without a kind, a link email's rules.
  *
  * Returns every problem rather than the first, so an operator fixing three
  * mistakes does not submit three times.
  */
-export function validateTemplate(subject: string, bodyHtml: string): TemplateValidationError[] {
+export function validateTemplate(subject: string, bodyHtml: string, kind?: TemplateKind): TemplateValidationError[] {
+  const allowed = kind ? KIND_VARIABLES[kind] : LINK_EMAIL_VARIABLES
+  const required = kind ? KIND_REQUIRED[kind] : REQUIRED_VARIABLES
   const errors: TemplateValidationError[] = []
 
   if (!subject.trim()) {
@@ -100,27 +129,29 @@ export function validateTemplate(subject: string, bodyHtml: string): TemplateVal
 
   for (const [field, text] of [['subject', subject], ['bodyHtml', bodyHtml]] as const) {
     for (const name of placeholdersIn(text)) {
-      if (!(TEMPLATE_VARIABLES as readonly string[]).includes(name)) {
+      if (!(allowed as readonly string[]).includes(name)) {
         errors.push({
           field,
           // Named, with the alternatives. "Invalid placeholder" would leave the
           // operator guessing at a list they cannot see.
           message:
-            `{{${name}}} is not a value Backenly can fill in. ` +
-            `Available: ${TEMPLATE_VARIABLES.map(v => `{{${v}}}`).join(', ')}.`,
+            `{{${name}}} is not a value Backenly can fill in${kind ? ` in this email` : ''}. ` +
+            `Available: ${allowed.map(v => `{{${v}}}`).join(', ')}.`,
         })
       }
     }
   }
 
   const bodyPlaceholders = new Set(placeholdersIn(bodyHtml))
-  for (const required of REQUIRED_VARIABLES) {
-    if (!bodyPlaceholders.has(required)) {
+  for (const name of required) {
+    if (!bodyPlaceholders.has(name)) {
       errors.push({
         field: 'bodyHtml',
         message:
-          `{{${required}}} must appear in the body. Without it the email has no ` +
-          `working link, which would send successfully and help nobody.`,
+          name === 'code'
+            ? '{{code}} must appear in the body. Without it the email has no code to type, which would send successfully and help nobody.'
+            : `{{${name}}} must appear in the body. Without it the email has no ` +
+              `working link, which would send successfully and help nobody.`,
       })
     }
   }

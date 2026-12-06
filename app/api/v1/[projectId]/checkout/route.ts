@@ -3,6 +3,7 @@ export const dynamic = 'force-dynamic'
 import { NextRequest } from 'next/server'
 import { v1ApiMiddleware, requirePermission } from '@/lib/api/v1/middleware'
 import { createErrorResponse, createSuccessResponse, ErrorCodes, regionErrorResponse } from '@/lib/api/v1/errors'
+import { legacyDataRefusal, unforcedTablesRefusal } from '@/lib/api/v1/customer-managed-data'
 import { getCart, clearCart, resolveSessionId } from '@/lib/services/cart-store'
 import { prisma } from '@/lib/db'
 import { workspaceRawClient } from '@/lib/data-plane/regional'
@@ -38,6 +39,12 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     const middleware = await v1ApiMiddleware(request, params)
     if (middleware.response) return middleware.response
     const { context } = middleware
+    // A project whose security its migrations manage: service-role keys only (lib/api/v1/customer-managed-data.ts).
+    const ownRules = await legacyDataRefusal(context.projectId, !!context.apiKey?.serviceRole)
+    if (ownRules) return createErrorResponse(ownRules.code, ownRules.message, ownRules.status)
+    // These tables are read and written as their owner: refused where row-level security is on but not forced.
+    const unforced = await unforcedTablesRefusal(context.projectId, !!context.apiKey?.serviceRole, ['products', 'orders', 'order_items'])
+    if (unforced) return createErrorResponse(unforced.code, unforced.message, unforced.status)
 
     const permissionCheck = requirePermission(context, ['write', 'admin'])
     if (permissionCheck) return permissionCheck

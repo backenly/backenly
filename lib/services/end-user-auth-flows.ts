@@ -43,6 +43,20 @@ import {
 } from '@/lib/branches/auth-environment'
 import { resolveEndUserFromToken } from '@/server/lib/end-user-identity'
 import { isDeliverableAddress } from '@/lib/email/address'
+import { startSessionFor } from '@/lib/auth/end-user-session'
+import {
+  checkEndUserSession,
+  listUserSessions,
+  revokeSession,
+  revokeUserSessions,
+  rotateSession,
+  sessionClaimsOf,
+  sessionRefusalMessage,
+  signSessionToken,
+  type SessionInfo,
+} from '@/lib/auth/end-user-sessions'
+import { isCustomerManaged } from '@/lib/security/security-mode'
+import { signUpsAllowed } from '@/lib/services/end-user-signup-policy'
 import jwt from 'jsonwebtoken'
 import crypto from 'crypto'
 
@@ -57,6 +71,53 @@ function ok(data: any): AuthFlowResult {
 
 function err(code: string, message: string, status: number, details?: Record<string, any>): AuthFlowResult {
   return { status, body: { error: { code, message, ...(details && { details }) } } }
+}
+
+/** How long past its expiry /auth/refresh-token still renews a session. */
+export const REFRESH_GRACE_SECONDS = 7 * 24 * 60 * 60
+
+/**
+ * How long a sign-out's revocation is kept past the session's expiry: the
+ * whole refresh grace and an hour more, so that no difference between this
+ * server's clock and the database's lets a prune run while the session can
+ * still be renewed. A token with no expiry is kept revoked for good.
+ */
+export const REVOCATION_KEPT_PAST_EXPIRY_SECONDS = REFRESH_GRACE_SECONDS + 60 * 60
+const REVOKED_FOR_GOOD = new Date('9999-12-31T00:00:00Z')
+
+/**
+ * Whether a Postgres error, as pg or Prisma reports it, carries one of these
+ * SQLSTATEs: pg's `code`, Prisma's `meta.code`, or the "Code: `42P01`" line of
+ * Prisma's message (lib/db/query-errors.ts reads it the same way). Never a bare
+ * search of the message: a project id or a host name in it can hold the same
+ * five digits, and a false match here would read a failed list as "not signed
+ * out".
+ */
+function hasSqlState(e: any, codes: string[]): boolean {
+  const fromText = /Code:\s*`?([0-9A-Z]{5})`?/.exec(String(e?.message ?? ''))?.[1]
+  return codes.some((code) => e?.code === code || e?.meta?.code === code || fromText === code)
+}
+
+/**
+ * Whether a session was signed out: its jti is on the environment's revocation
+ * list, the one /auth/logout writes and every data door reads. A project that
+ * has never signed anyone out has no list yet, and a list of another shape (no
+ * jti column, or not a text one) could never have recorded a sign-out, because
+ * /auth/logout's write fails on it. Any other failure throws: the caller is
+ * about to issue a new session and must not on an unread list.
+ */
+async function sessionSignedOut(projectId: string, schemaName: string, jti: string): Promise<boolean> {
+  const db = await workspaceRawClient(projectId)
+  try {
+    const rows = await db.$queryRawUnsafe<{ jti: string }[]>(
+      `SELECT jti FROM "${schemaName}"."_token_blacklist" WHERE jti = $1 LIMIT 1`,
+      jti,
+    )
+    return rows.length > 0
+  } catch (e: any) {
+    if (hasSqlState(e, ['42P01', '42703', '42883', '22P02'])) return false
+    throw e
+  }
 }
 
 /**
@@ -113,8 +174,7 @@ export async function refreshEndUserToken(
           }) as any
           const exp: number = payload?.exp ?? 0
           const secondsSinceExpiry = Math.floor(Date.now() / 1000) - exp
-          const GRACE_PERIOD_SECONDS = 7 * 24 * 60 * 60
-          if (secondsSinceExpiry > GRACE_PERIOD_SECONDS) {
+          if (secondsSinceExpiry >= REFRESH_GRACE_SECONDS) {
             return err('UNAUTHORIZED', 'Token has expired beyond the refresh grace period. Please sign in again.', 401)
           }
         } catch {
@@ -131,7 +191,24 @@ export async function refreshEndUserToken(
     }
     if ((payload.br ?? null) !== (env.branch?.id ?? null)) return invalid()
 
+    // Only a session is renewed. A realtime ticket (typ 'sse') is signed with
+    // the same secret and names its user, and it travels in a URL, so logs
+    // keep it: renewing it would turn a spent 30-second ticket into a
+    // seven-day session. A token with no expiry or no session id (jti) was not
+    // issued by sign-in: renewing it would copy a token that never ends, or one
+    // that cannot be signed out and should end when it expires.
+    if (payload.typ !== undefined || typeof payload.exp !== 'number' || !payload.jti || !payload.userId) {
+      return err('UNAUTHORIZED', 'This token is not a session that can be renewed. Please sign in again.', 401)
+    }
+
     const schemaName = env.schemaName
+
+    // A signed-out session stays signed out. Renewing it would issue a live
+    // session under a new jti that no revocation names, so signing out would
+    // last only until someone holding the old token refreshed it.
+    if (payload.jti && (await sessionSignedOut(projectId, schemaName, String(payload.jti)))) {
+      return err('UNAUTHORIZED', 'This session was signed out. Please sign in again.', 401)
+    }
 
     // Read only columns that actually exist — an AI-generated users table may
     // lack `role` / `is_blocked` / `name`. A hardcoded list would 42703 → 500.
@@ -157,14 +234,42 @@ export async function refreshEndUserToken(
     if (!user) return err('UNAUTHORIZED', 'User not found. Please sign in again.', 401)
     if (user.is_blocked) return err('FORBIDDEN', 'This account has been suspended.', 403)
 
-    const newToken = jwt.sign(
-      {
-        userId: user.id, email: user.email, projectId, role: user.role ?? 'user', jti: crypto.randomUUID(),
-        ...endUserTokenClaims(env.branch),
-      },
-      secret,
-      { expiresIn: '7d' },
-    )
+    let newToken: string
+    if (payload.session_id !== undefined) {
+      // A session's token (lib/auth/end-user-sessions.ts): the session moves
+      // on to a new token and keeps who signed in, how and when, so a rule
+      // reading auth_time sees the sign-in, not the refresh. The token it
+      // replaces works for a few seconds more; a second refresh racing this
+      // one gets the same new token instead of a refusal.
+      const rotated = await rotateSession(await workspaceRawClient(projectId), schemaName, payload)
+      if ('reason' in rotated) return err('UNAUTHORIZED', sessionRefusalMessage(rotated.reason), 401)
+      newToken = signSessionToken({
+        secret,
+        projectId,
+        user: { id: user.id, email: user.email, role: user.role },
+        jti: rotated.jti,
+        claims: rotated.claims,
+        notAfter: rotated.notAfter,
+        extraClaims: endUserTokenClaims(env.branch),
+      })
+    } else {
+      // A token from before sessions keeps being renewed, as it always was,
+      // except on a project whose own rules may read the session it lacks.
+      if (await isCustomerManaged(projectId)) return err('UNAUTHORIZED', sessionRefusalMessage('no_session'), 401)
+      // Nor once its user was signed out of every session after it was issued
+      // (lib/auth/end-user-sessions.ts revokeUserSessions): renewing it would
+      // undo the sign-out for whoever holds it.
+      const verdict = await checkEndUserSession(await workspaceRawClient(projectId), schemaName, payload, { requireSession: false })
+      if ('reason' in verdict) return err('UNAUTHORIZED', sessionRefusalMessage(verdict.reason), 401)
+      newToken = jwt.sign(
+        {
+          userId: user.id, email: user.email, projectId, role: user.role ?? 'user', jti: crypto.randomUUID(),
+          ...endUserTokenClaims(env.branch),
+        },
+        secret,
+        { expiresIn: '7d' },
+      )
+    }
 
     // A token refresh means the end-user is still active this month. A preview
     // branch's test users are not the month's active users.
@@ -175,82 +280,180 @@ export async function refreshEndUserToken(
     return ok({ token: newToken, user: { id: user.id, email: user.email, name: user.name } })
   } catch (error: any) {
     console.error('Refresh token error:', error?.message ?? error)
+    if (isRegionError(error)) {
+      return err(error.code, 'The session could not be renewed: this project\'s data region is not reachable from this server.', 503)
+    }
     return err('INTERNAL_ERROR', 'Failed to refresh token', 500)
   }
 }
 
+const SIGN_OUT_FAILED_MESSAGE =
+  'The session could not be signed out: its revocation was not recorded, so it still works. Try again.'
+
 /**
  * POST /auth/logout
- * Server-side token invalidation: stores the JWT ID (jti) in a per-workspace
- * blacklist table (lazily created). Always returns 200 — logout is idempotent.
+ * Server-side token invalidation: stores the session's JWT ID (jti) in a
+ * per-workspace blacklist table (lazily created), kept until the session could
+ * no longer be renewed either (REVOCATION_KEPT_PAST_EXPIRY_SECONDS).
+ *
+ * 200 means signed out: now, or before, or the token is no session of this
+ * environment's project, so there is nothing to sign out. Every other answer
+ * means the session still works: 401 with a code for a token of the other
+ * environment (a branch token on production, or the reverse), 422
+ * SIGN_OUT_UNSUPPORTED for a token with no session id, and 503 when the
+ * revocation could not be recorded (SIGN_OUT_FAILED, or the region's code when
+ * the project's region cannot be reached).
  *
  * On a preview branch the token is checked against the branch's secret and
  * revoked in the branch's own blacklist, which is the one the data plane reads
  * for that branch's requests.
+ *
+ * `scope`, Supabase's: 'local' (the default) signs out this token's session,
+ * 'others' every other session of the same user (this one keeps working), and
+ * 'global' all of them (lib/auth/end-user-sessions.ts), with the user's tokens
+ * from before sessions. A token from before sessions has no session of its
+ * own: 'others' and 'global' still end every session of its user, and only
+ * 'local' and 'global' revoke the token itself.
+ *
+ * 'others' and 'global' act for the user on sessions this token is not, so
+ * they need a token that works now: not expired, signed out or replaced by a
+ * newer one, which answers 401. Anyone who once saw an old token could
+ * otherwise sign its user out of every device. 'local' takes any token of the
+ * project, an expired one included: it ends only its own session.
  */
+export type LogoutScope = 'local' | 'others' | 'global'
+
+export function parseLogoutScope(value: unknown): LogoutScope | null {
+  if (value === undefined || value === null || value === '') return 'local'
+  return value === 'local' || value === 'others' || value === 'global' ? value : null
+}
+
 export async function logoutEndUser(
   projectId: string,
   rawToken: string | null,
   env: AuthEnvironment = mainAuthEnvironment(projectId),
   caller: { carriesProbeToken?: boolean } = {},
+  scope: LogoutScope = 'local',
 ): Promise<AuthFlowResult> {
+  const signedOut = () => ok({ message: 'Logged out successfully.' })
   try {
     const project = await authorizingProject(projectId)
     if (!project) return err('NOT_FOUND', 'Project not found', 404)
+    // No token, or a project that signs none: nothing to sign out.
+    if (!rawToken || !project.jwtSecret) return signedOut()
 
-    if (rawToken) {
-      // Decode without strict expiry check so we can blacklist already-expired tokens too
-      let payload: any = null
-      try {
-        if (project.jwtSecret) {
-          payload = jwt.verify(rawToken, endUserTokenSecret(resolveJwtSecret(project.jwtSecret), env.branch), {
-            algorithms: ['HS256'],
-            ignoreExpiration: true,
-          }) as any
-        }
-      } catch {
-        // Malformed token — treat as already invalidated, still return 200
+    // Read outside the verify below: a secret this server cannot read is its
+    // own failure, not a token that is not this project's.
+    const projectSecret = resolveJwtSecret(project.jwtSecret)
+    let payload: any = null
+    try {
+      // Expired sessions are signed out too: refresh renews them for a while.
+      payload = jwt.verify(rawToken, endUserTokenSecret(projectSecret, env.branch), {
+        algorithms: ['HS256'],
+        ignoreExpiration: true,
+      }) as any
+    } catch {
+      // A token of the other environment is explained, as refresh and
+      // /auth/me explain it: signing it out here would sign nothing out.
+      const other = crossEnvironmentToken(rawToken, projectSecret, env.branch)
+      return other ? err(other.code, other.error, 401) : signedOut()
+    }
+    // Another project's token, or a realtime ticket (single-use, and over in
+    // seconds): no session of this project to sign out.
+    if (payload?.projectId !== projectId || payload.typ !== undefined || !payload.userId) return signedOut()
+    if (!payload.jti) {
+      return err(
+        'SIGN_OUT_UNSUPPORTED',
+        'This token carries no session id (jti), so it cannot be signed out: it works until it expires, and one with ' +
+          "no expiry until the project's signing secret is rotated. Sessions issued by sign-in can always be signed out.",
+        422,
+      )
+    }
+
+    // The platform's signed probe signing its own check account out keeps no
+    // revocation row: the account is deleted moments later, and the row would
+    // be left in the developer's `_token_blacklist`. Every other session is
+    // revoked, whatever its address (lib/security/platform-probe.ts).
+    if (caller.carriesProbeToken === true && isReservedTestEmail(payload.email)) return signedOut()
+
+    const schemaName = env.schemaName
+    // Kept while the session can still be renewed, not only while it is valid:
+    // every pruner of this list deletes the rows past their expires_at.
+    const expiresAt =
+      typeof payload.exp === 'number'
+        ? new Date((payload.exp + REVOCATION_KEPT_PAST_EXPIRY_SECONDS) * 1000)
+        : REVOKED_FOR_GOOD
+
+    // The blacklist the data routes read, in the project's database in its region.
+    const db = await workspaceRawClient(projectId)
+
+    // A revocation that is not recorded leaves the session working, so saying
+    // it was signed out would be false: answer that it was not. Signing the
+    // same session out again keeps the longer of the two retentions (a row
+    // written before this one may have kept only the token's own expiry).
+    const session = sessionClaimsOf(payload)
+
+    // Ending sessions other than its own takes a token that works now.
+    if (scope !== 'local') {
+      if (typeof payload.exp !== 'number' || payload.exp <= Math.floor(Date.now() / 1000)) {
+        return err('UNAUTHORIZED', 'This token has expired. Sign in again to sign out of your other sessions.', 401)
       }
+      if (await sessionSignedOut(projectId, schemaName, String(payload.jti))) {
+        return err('UNAUTHORIZED', sessionRefusalMessage('revoked'), 401)
+      }
+      const verdict = await checkEndUserSession(db, schemaName, payload, { requireSession: false })
+      if ('reason' in verdict) return err('UNAUTHORIZED', sessionRefusalMessage(verdict.reason), 401)
+    }
 
-      // The platform's signed probe signing its own check account out keeps no
-      // revocation row: the account is deleted moments later, and the row would
-      // be left in the developer's `_token_blacklist`. Every other session is
-      // revoked, whatever its address (lib/security/platform-probe.ts).
-      const probeAccount = caller.carriesProbeToken === true && isReservedTestEmail(payload?.email)
-      if (payload?.jti && payload?.projectId === projectId && !probeAccount) {
-        const schemaName = env.schemaName
-        const expiresAt = payload.exp
-          ? new Date(payload.exp * 1000)
-          : new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
-
-        // The blacklist the data routes read, in the project's database in
-        // its region.
-        const db = await workspaceRawClient(projectId)
-
-        await db.$executeRawUnsafe(`
-          CREATE TABLE IF NOT EXISTS "${schemaName}"."_token_blacklist" (
-            jti        TEXT        PRIMARY KEY,
-            expires_at TIMESTAMPTZ NOT NULL,
-            revoked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-          )
-        `)
-
-        // Prune tokens that have already expired (keep the table small)
-        await db.$executeRawUnsafe(
-          `DELETE FROM "${schemaName}"."_token_blacklist" WHERE expires_at < NOW()`,
-        )
-
+    try {
+      // This token itself: on the revocation list every door reads, unless
+      // only the user's other sessions are being signed out.
+      if (scope !== 'others') {
+        await db
+          .$executeRawUnsafe(`
+            CREATE TABLE IF NOT EXISTS "${schemaName}"."_token_blacklist" (
+              jti        TEXT        PRIMARY KEY,
+              expires_at TIMESTAMPTZ NOT NULL,
+              revoked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+          `)
+          .catch((e: any) => {
+            // Created at the same moment by another sign-out or a realtime
+            // ticket: the table is there, which is all the write below needs.
+            if (!hasSqlState(e, ['42P07', '23505'])) throw e
+          })
         await db.$executeRawUnsafe(
           `INSERT INTO "${schemaName}"."_token_blacklist" (jti, expires_at)
            VALUES ($1, $2)
-           ON CONFLICT (jti) DO NOTHING`,
+           ON CONFLICT (jti) DO UPDATE SET expires_at = GREATEST("_token_blacklist".expires_at, EXCLUDED.expires_at)`,
           payload.jti,
           expiresAt,
         )
       }
+      // And the sessions the scope names (lib/auth/end-user-sessions.ts).
+      if (scope === 'local') {
+        if (session) await revokeSession(db, schemaName, session.session_id, 'logout')
+      } else {
+        await revokeUserSessions(db, schemaName, String(payload.userId), {
+          reason: scope === 'others' ? 'logout_others' : 'logout_global',
+          except: scope === 'others' ? session?.session_id ?? null : null,
+          // A token from before sessions signing out the others stays working
+          // itself: only such tokens issued before it end.
+          tokensBefore: scope === 'others' && !session && typeof payload.iat === 'number' ? payload.iat - 1 : undefined,
+        })
+      }
+    } catch (writeError: any) {
+      if (isRegionError(writeError)) throw writeError
+      console.error(`Logout: the revocation for project ${projectId} was not recorded:`, writeError?.message ?? writeError)
+      return err('SIGN_OUT_FAILED', SIGN_OUT_FAILED_MESSAGE, 503)
     }
 
-    return ok({ message: 'Logged out successfully.' })
+    // Drop revocations no session can use any more, to keep the list small.
+    // Best effort: a prune that fails leaves rows, never a live session.
+    await db
+      .$executeRawUnsafe(`DELETE FROM "${schemaName}"."_token_blacklist" WHERE expires_at < NOW()`)
+      .catch(() => {})
+    return signedOut()
   } catch (error: any) {
     console.error('Logout error:', error?.message ?? error)
     // A project whose region this process cannot reach was not logged out:
@@ -259,8 +462,9 @@ export async function logoutEndUser(
     if (isRegionError(error)) {
       return err(error.code, 'The token could not be revoked: this project\'s data region is not reachable from this server.', 503)
     }
-    // Logout should never fail from the client's perspective
-    return ok({ message: 'Logged out successfully.' })
+    // Nor was one whose project, secret or database could not be read. With
+    // no token there was nothing to sign out.
+    return rawToken ? err('SIGN_OUT_FAILED', SIGN_OUT_FAILED_MESSAGE, 503) : signedOut()
   }
 }
 
@@ -328,6 +532,89 @@ export async function currentEndUser(
   }
 }
 
+/** The signed-in end user behind a token, checked as every data door checks it; or the answer to send. */
+async function signedInUser(
+  projectId: string,
+  rawToken: string | null,
+  env: AuthEnvironment,
+): Promise<{ userId: string; sessionId: string | null } | AuthFlowResult> {
+  const project = await authorizingProject(projectId)
+  if (!project) return err('NOT_FOUND', 'Project not found', 404)
+  if (!rawToken) {
+    return err('UNAUTHORIZED', 'Not signed in. Pass the token sign-in returned in the Authorization header (Bearer <token>).', 401)
+  }
+  const identity = await resolveEndUserFromToken(
+    projectId,
+    rawToken,
+    env.branch ? { ...env.branch, schemaName: env.schemaName } : null,
+    { countActivity: false },
+  )
+  if (identity === 'blocked') return err('FORBIDDEN', 'This account has been suspended.', 403)
+  if (!identity) {
+    const other = project.jwtSecret ? crossEnvironmentToken(rawToken, resolveJwtSecret(project.jwtSecret), env.branch) : null
+    return other ? err(other.code, other.error, 401) : err('UNAUTHORIZED', 'Invalid token. Please sign in again.', 401)
+  }
+  return { userId: identity.userId, sessionId: identity.session?.session_id ?? null }
+}
+
+/**
+ * GET /auth/sessions
+ * The signed-in user's live sessions, newest first: { data: { sessions } },
+ * each with how and when it signed in, when it was last refreshed, when it
+ * ends, its user agent and address, and `current` on the one this token
+ * belongs to (lib/auth/end-user-sessions.ts).
+ */
+export async function listEndUserSessions(
+  projectId: string,
+  rawToken: string | null,
+  env: AuthEnvironment = mainAuthEnvironment(projectId),
+): Promise<AuthFlowResult> {
+  try {
+    const who = await signedInUser(projectId, rawToken, env)
+    if ('status' in who) return who
+    const db = await workspaceRawClient(projectId)
+    const sessions: Array<SessionInfo & { current: boolean }> = (await listUserSessions(db, env.schemaName, who.userId)).map(
+      (s) => ({ ...s, current: s.id === who.sessionId }),
+    )
+    return ok({ sessions })
+  } catch (error: any) {
+    console.error('List sessions error:', error?.message ?? error)
+    if (isRegionError(error)) {
+      return err(error.code, 'The sessions could not be read: this project\'s data region is not reachable from this server.', 503)
+    }
+    return err('INTERNAL_ERROR', 'Failed to read the sessions', 500)
+  }
+}
+
+/**
+ * DELETE /auth/sessions/:sessionId
+ * Sign out one of the signed-in user's own sessions: another device's, or this
+ * one. Every other session keeps working. 404 when the user has no live
+ * session with that id, which includes another user's.
+ */
+export async function revokeEndUserSession(
+  projectId: string,
+  rawToken: string | null,
+  sessionId: unknown,
+  env: AuthEnvironment = mainAuthEnvironment(projectId),
+): Promise<AuthFlowResult> {
+  try {
+    const who = await signedInUser(projectId, rawToken, env)
+    if ('status' in who) return who
+    const db = await workspaceRawClient(projectId)
+    const revoked =
+      typeof sessionId === 'string' && (await revokeSession(db, env.schemaName, sessionId, 'user_revoked', who.userId))
+    if (!revoked) return err('NOT_FOUND', 'You have no live session with that id.', 404)
+    return ok({ message: 'Session signed out.', sessionId })
+  } catch (error: any) {
+    console.error('Revoke session error:', error?.message ?? error)
+    if (isRegionError(error)) {
+      return err(error.code, 'The session could not be signed out: this project\'s data region is not reachable from this server.', 503)
+    }
+    return err('SIGN_OUT_FAILED', SIGN_OUT_FAILED_MESSAGE, 503)
+  }
+}
+
 /**
  * POST /auth/forgot-password
  * Generates a single-use, 1-hour reset token and emails it. The token is never
@@ -341,10 +628,32 @@ export async function currentEndUser(
  * 2026-11-09) while an unknown address answered in 0.24 s, so the response
  * time said which addresses have accounts. Failures are logged, never shown.
  */
-function afterAnswering(label: string, work: () => Promise<unknown>): void {
+export function afterAnswering(label: string, work: () => Promise<unknown>): void {
   void Promise.resolve()
     .then(work)
     .catch((error: any) => console.warn(`[${label}] failed after answering:`, error?.message ?? error))
+}
+
+/**
+ * Whether the project has an end-user account for this address (already
+ * lowercased). Service-role, as the caller has no session yet. A project with
+ * no users table has no accounts; any other failure is reported as no account,
+ * so a request it cannot check is a request that sends nothing.
+ */
+export async function endUserExists(projectId: string, schemaName: string, email: string): Promise<boolean> {
+  try {
+    const rows = await executeWithUserContext<{ found: number }>(
+      projectId,
+      '',
+      true,
+      `SELECT 1 AS found FROM "${schemaName}"."users" WHERE email = $1 LIMIT 1`,
+      [email],
+    )
+    return rows.length > 0
+  } catch (error: any) {
+    if (!hasSqlState(error, ['42P01'])) console.warn('[EndUserLookup] account check failed:', error?.message ?? error)
+    return false
+  }
 }
 
 export async function forgotEndUserPassword(projectId: string, emailRaw: unknown): Promise<AuthFlowResult> {
@@ -611,11 +920,15 @@ export async function resetEndUserPassword(
       reset.id,
     )
 
-    const newToken = jwt.sign(
-      { userId: user.id, email: user.email, projectId, role: 'user', jti: crypto.randomUUID() },
-      resolveJwtSecret(project.jwtSecret!),
-      { expiresIn: '7d' },
-    )
+    // A session of its own whose sign-in method says how: an emailed reset
+    // link, Supabase's 'recovery'.
+    const { token: newToken } = await startSessionFor({
+      projectId,
+      env: mainAuthEnvironment(projectId),
+      projectSecret: resolveJwtSecret(project.jwtSecret!),
+      user: { id: user.id, email: user.email, role: 'user' },
+      method: 'recovery',
+    })
 
     return ok({
       message: 'Password has been reset successfully.',
@@ -838,22 +1151,34 @@ export async function requestMagicLink(projectId: string, emailRaw: unknown): Pr
 
     const schemaName = `workspace_${projectId}`
     const db = await workspaceRawClient(projectId)
-    await ensureTokenTable(db, schemaName, '_magic_links')
+    const issue = async () => {
+      await ensureTokenTable(db, schemaName, '_magic_links')
+      const token = crypto.randomBytes(32).toString('hex')
+      await db.$executeRawUnsafe(
+        `DELETE FROM "${schemaName}"."_magic_links" WHERE email = $1 AND used_at IS NULL`,
+        email,
+      )
+      await db.$executeRawUnsafe(
+        `INSERT INTO "${schemaName}"."_magic_links" (email, token, expires_at) VALUES ($1, $2, $3)`,
+        email, token, new Date(Date.now() + 15 * 60 * 1000),
+      )
+      try {
+        await sendEndUserMagicLinkEmail(projectId, email, token, emailCtx)
+      } catch (mailErr: any) {
+        console.warn('[MagicLink] send failed (non-fatal):', mailErr?.message)
+      }
+    }
 
-    const token = crypto.randomBytes(32).toString('hex')
-    await db.$executeRawUnsafe(
-      `DELETE FROM "${schemaName}"."_magic_links" WHERE email = $1 AND used_at IS NULL`,
-      email,
-    )
-    await db.$executeRawUnsafe(
-      `INSERT INTO "${schemaName}"."_magic_links" (email, token, expires_at) VALUES ($1, $2, $3)`,
-      email, token, new Date(Date.now() + 15 * 60 * 1000),
-    )
-
-    try {
-      await sendEndUserMagicLinkEmail(projectId, email, token, emailCtx)
-    } catch (mailErr: any) {
-      console.warn('[MagicLink] send failed (non-fatal):', mailErr?.message)
+    if (await signUpsAllowed(projectId)) {
+      await issue()
+    } else {
+      // A project whose team creates its accounts (lib/services/end-user-signup-policy.ts):
+      // a link only for an address that has an account, decided after the
+      // answer, so the answer and its time are the same for every address and
+      // nothing is stored or sent for one with no account.
+      afterAnswering('MagicLink', async () => {
+        if (await endUserExists(projectId, schemaName, email)) await issue()
+      })
     }
 
     return ok({ message: 'If that email is valid, a sign-in link has been sent.' })
@@ -902,6 +1227,12 @@ export async function verifyMagicLink(projectId: string, tokenRaw: unknown): Pro
     if (users[0]?.is_blocked) return err('FORBIDDEN', 'This account has been suspended.', 403)
 
     if (users.length === 0) {
+      // A project whose team creates its accounts never makes one here
+      // (lib/services/end-user-signup-policy.ts). The link was consumed, and
+      // the answer is the one an expired link gets.
+      if (!(await signUpsAllowed(projectId))) {
+        return err('BAD_REQUEST', 'Invalid or expired link.', 400)
+      }
       // First sign-in: create the account with an unguessable password hash.
       const { buildUserInsert } = await import('@/lib/services/end-user-auth-table')
       const randomPassword = await hashPassword(crypto.randomBytes(32).toString('hex'))
@@ -934,11 +1265,14 @@ export async function verifyMagicLink(projectId: string, tokenRaw: unknown): Pro
     }
 
     const user = users[0]
-    const sessionToken = jwt.sign(
-      { userId: user.id, email: user.email, projectId, role: user.role ?? 'user', jti: crypto.randomUUID() },
-      resolveJwtSecret(project.jwtSecret!),
-      { expiresIn: '7d' },
-    )
+    // An emailed one-time link: 'otp', as Supabase names a link and a code alike.
+    const { token: sessionToken } = await startSessionFor({
+      projectId,
+      env: mainAuthEnvironment(projectId),
+      projectSecret: resolveJwtSecret(project.jwtSecret!),
+      user: { id: user.id, email: user.email, role: user.role },
+      method: 'otp',
+    })
 
     trackEndUserActive(projectId, String(user.id), user.email).catch(() => {})
     stampLastLogin(projectId, user.id).catch(() => {})

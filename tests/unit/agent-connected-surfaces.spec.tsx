@@ -84,6 +84,17 @@ async function settle() {
 }
 
 beforeEach(() => {
+  // jsdom has no matchMedia; Overview's first build reads prefers-reduced-motion.
+  window.matchMedia = ((query: string) => ({
+    matches: false,
+    media: query,
+    onchange: null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    addListener: () => {},
+    removeListener: () => {},
+    dispatchEvent: () => false,
+  })) as unknown as typeof window.matchMedia
   clearAgentConnectionCache()
   clearProjectRoleCache()
   forgetProjectReads()
@@ -132,55 +143,132 @@ describe('Functions (the reported surface)', () => {
 })
 
 describe('Overview of an empty project', () => {
-  // Since the project console rebuild (2026-11-16) the setup is on the page:
-  // the command with a key one click away, then the first request to send.
-  // No stepper, no second "Connect agent" link.
+  // The browser sign-in can finish only where the OAuth server's origin (the
+  // build's NEXT_PUBLIC_APP_URL) is the page's own: these pages are served there.
+  const appUrl = process.env.NEXT_PUBLIC_APP_URL
+  beforeEach(() => {
+    process.env.NEXT_PUBLIC_APP_URL = window.location.origin
+  })
+  afterEach(() => {
+    if (appUrl === undefined) delete process.env.NEXT_PUBLIC_APP_URL
+    else process.env.NEXT_PUBLIC_APP_URL = appUrl
+  })
+
+  // Since the onboarding rebuild (2026-12-02, D8-D13) the setup is "Your first
+  // build": stage rows that move on server signals, only the current one open.
+  // The command with a key one click away is in the Connect row; the first
+  // request opens with the build. No stepper, no second "Connect agent" link.
   it('puts the setup on the page for a user without a connected agent', async () => {
     render(<MainWorkspace projectId="p1" />)
-    await settle()
+    expect(await screen.findByRole('heading', { name: 'Connect your agent' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Your first build' })).toBeInTheDocument()
     expect(screen.getByRole('heading', { name: 'shop' })).toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: 'Connect your coding agent' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Create the project' })).toBeInTheDocument()
+    // The browser sign-in leads (field report, 2026-12-01): no key in the command or the host's config.
+    expect(screen.getByRole('radio', { name: 'Sign in' })).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByLabelText('Claude Code command').textContent).toMatch(/^claude mcp add --transport http backenly \S+\/api\/mcp$/)
+    expect(screen.queryByRole('button', { name: 'Generate key' })).toBeNull()
+    // It names the project to choose on the consent screen, and offers no command that needs a key.
+    expect(screen.getByText('shop', { selector: 'strong' })).toBeInTheDocument()
+    expect(screen.getByText(/Calling them from this session.s terminal instead takes a key/)).toBeInTheDocument()
+    expect(document.body.textContent).not.toMatch(/link --project p1 --key/)
+    // A key form is one click away.
+    fireEvent.click(screen.getByRole('radio', { name: 'Local' }))
     expect(screen.getByRole('button', { name: 'Generate key' })).toBeInTheDocument()
+    expect(document.body.textContent).toMatch(/link --project p1 --key/)
     expect(screen.getByRole('heading', { name: 'Then ask it to build' })).toBeInTheDocument()
-    expect(screen.getByText(/Build the backend for a task tracker/)).toBeInTheDocument()
+    // Only the current row is open: the request waits for the build.
+    expect(screen.queryByText(/Build the backend for a task tracker/)).toBeNull()
     expect(screen.queryByRole('link', { name: /Connect agent/ })).toBeNull()
     expect(screen.queryByText(/Step 2/)).toBeNull()
+  })
+
+  it('leads with a key on a self-host opened at another address than its OAuth origin', async () => {
+    process.env.NEXT_PUBLIC_APP_URL = 'https://backend.example.internal'
+    render(<MainWorkspace projectId="p1" />)
+    await settle()
+    expect(screen.queryByRole('radio', { name: 'Sign in' })).toBeNull()
+    expect(screen.getByRole('radio', { name: 'Local' })).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByRole('button', { name: 'Generate key' })).toBeInTheDocument()
+  })
+
+  it('keeps a key made on one agent in view when another agent is picked and then the first again', async () => {
+    render(<MainWorkspace projectId="p1" />)
+    await settle()
+    fireEvent.click(screen.getByRole('radio', { name: 'Local' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Generate key' }))
+    await settle()
+    expect(screen.getByRole('button', { name: 'New key' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('radio', { name: 'Cursor' }))
+    fireEvent.click(screen.getByRole('radio', { name: 'Claude Code' }))
+    expect(screen.getByRole('radio', { name: 'Local' })).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByRole('button', { name: 'New key' })).toBeInTheDocument()
+  })
+
+  it('with no key made, leads each agent with its own first form when switching back', async () => {
+    render(<MainWorkspace projectId="p1" />)
+    await settle()
+    fireEvent.click(screen.getByRole('radio', { name: 'Cursor' }))
+    expect(screen.getByRole('radio', { name: 'Local' })).toHaveAttribute('aria-checked', 'true')
+    fireEvent.click(screen.getByRole('radio', { name: 'Claude Code' }))
+    expect(screen.getByRole('radio', { name: 'Sign in' })).toHaveAttribute('aria-checked', 'true')
+  })
+
+  it('watches for the agent once the sign-in command is copied', async () => {
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: jest.fn(async () => {}) } })
+    try {
+      render(<MainWorkspace projectId="p1" />)
+      await settle()
+      // On Overview's first build the page watches and says so in its own words, in place of the panel's line.
+      expect(screen.queryByText('Waiting for Claude Code’s first call')).toBeNull()
+      // The command's own Copy; the page has others (the first request to send).
+      const command = screen.getByLabelText('Claude Code command').parentElement!
+      fireEvent.click(within(command).getByRole('button', { name: 'Copy' }))
+      await settle()
+      expect(screen.getByText('Waiting for Claude Code’s first call')).toBeInTheDocument()
+      expect(screen.queryByText('Waiting for the sign-in and the first call')).toBeNull()
+    } finally {
+      if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard)
+      else delete (navigator as { clipboard?: unknown }).clipboard
+    }
   })
 
   it('tells a connected user so, and hands over the first ask instead', async () => {
     agentAnswer = CONNECTED
     render(<MainWorkspace projectId="p1" />)
-    await settle()
-    expect(screen.getByRole('heading', { name: 'Your agent' })).toBeInTheDocument()
-    expect(screen.getByText('Visual Studio Code')).toBeInTheDocument()
-    expect(screen.getByText(/^Last call just now/)).toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: 'Ask it to build' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Ask it to build' })).toBeInTheDocument()
+    expect(screen.getByText(/^Visual Studio Code is connected\./)).toBeInTheDocument()
+    expect(screen.getByText(/Last call just now/)).toBeInTheDocument()
     expect(screen.getByText(/Build the backend for a task tracker/)).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Generate key' })).toBeNull()
     expect(screen.queryByRole('link', { name: /Connect agent/ })).toBeNull()
   })
 
-  it('keeps the command on screen after Test connection, whose key is not shown again', async () => {
+  it('keeps the row open after Test connection, whose key is not shown again and which is not the agent’s call', async () => {
     render(<MainWorkspace projectId="p1" />)
     await settle()
+    fireEvent.click(screen.getByRole('radio', { name: 'Local' }))
     fireEvent.click(screen.getByRole('button', { name: 'Generate key' }))
-    await settle()
+    expect(await screen.findByText('Copy it now. It won’t be shown again.')).toBeInTheDocument()
+    expect(screen.getByText(/Paste this key when it asks/)).toBeInTheDocument()
+    expect(screen.getByText('Waiting for Claude Code’s first call')).toBeInTheDocument()
     // The test authenticates with the key, which the server then counts as connected.
     agentAnswer = CONNECTED
     fireEvent.click(await screen.findByRole('button', { name: /Test connection/ }))
-    expect(await screen.findByText('Connected. 23 tools on shop.')).toBeInTheDocument()
+    expect(await screen.findByText('The key works: 23 tools on shop.')).toBeInTheDocument()
     await settle()
-    // The command still carries the key, with its Copy.
+    // Still the Connect row: the command carries the key, with its Copy, and the wait goes on.
     expect(screen.getByText('mcp_live_0123456…')).toBeInTheDocument()
-    expect(screen.getAllByRole('button', { name: 'Copy' })).toHaveLength(2)
-    expect(screen.getByRole('heading', { name: 'Ask it to build' })).toBeInTheDocument()
+    expect(screen.getAllByRole('button', { name: 'Copy' })).toHaveLength(1)
+    expect(screen.getByText('Waiting for Claude Code’s first call')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Then ask it to build' })).toBeInTheDocument()
   })
 
   it('tells someone who cannot create keys who can, and still hands over the ask', async () => {
     roleAnswer = DEVELOPER
     render(<MainWorkspace projectId="p1" />)
-    await settle()
-    expect(screen.getByText('Only an owner or admin can connect an agent to this project.')).toBeInTheDocument()
+    expect(await screen.findByText('Only an owner or admin can make keys for this project.')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Generate key' })).toBeNull()
     expect(screen.getByText(/Build the backend for a task tracker/)).toBeInTheDocument()
   })

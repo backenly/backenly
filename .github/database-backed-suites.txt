@@ -759,6 +759,14 @@ tests/integration/selfhost-failed-migration.spec.ts
 # attempt, and the enum repair converges and is idempotent. Real runner
 # entrypoint, real Prisma CLI, real PostgreSQL. Needs CREATE DATABASE/ROLE.
 tests/integration/migration-ownership-recovery.spec.ts
+#
+# The same preflight for functions: a migration that re-issues a function an
+# earlier migration created (CREATE OR REPLACE FUNCTION, as
+# 20261203120000_merge_authorship does for backend_changes_guard) needs its
+# owner. Proves a guard owned by another role refuses the deploy before Prisma
+# writes history, that without the preflight Prisma leaves the failed row, and
+# that provisioning's backenly_ functions never refuse. Needs CREATE DATABASE/ROLE.
+tests/integration/migration-preflight-functions.spec.ts
 
 # ── Regional database initialisation ────────────────────────────────────────
 #
@@ -1917,12 +1925,63 @@ tests/integration/branch-merge-governed.spec.ts
 # Real provisioned project, branch, migrations and approval rows.
 tests/integration/merge-cards-say-what-lands.spec.ts
 
+# Row security and function code ride a branch's merge (field report P3):
+# set_rls { branchId } installs and enforces the rules on the branch only,
+# deploy_code { branchId } checks and stages the code, the merge's card lists
+# every rule and function and pins them, the merge replays statements, then
+# rules, then functions as one governed change, a step staged after approval
+# refuses MERGE_STALE, a merge that stops at a function is recovered, and on a
+# protected production an agent's set_rls / deploy_code / create without a
+# branch waits for a person's approval of the exact call, while its
+# integrations connect wires no function and readiness fixes leave the rules.
+# Real provisioned project, branches, policies, function rows, changes and
+# approvals; only the live provider probe of a key is stubbed.
+tests/integration/branch-staged-rls-and-functions.spec.ts
+
+# On a protected production a person approves exactly what they see (review of
+# field report P3): a create's whole description is on its card; fix_backend
+# deploy and api are held; an agent's words are kept apart from the card's
+# lines; a named template's card says what it installs and its approval or
+# merge installs only that; an expired merge request no longer holds a branch;
+# set_active, an idle delete, generate_api and sync_column wait for a person;
+# rules a person changed after staging, or a function production changed
+# after a deploy was parked, refuse; a merge carrying steps is marked for older
+# servers; a card too long to show answers 413; and a branch from before
+# merges were recorded creates its tables and refuses its steps. Real
+# provisioned project, branches, policies, functions, changes and approvals.
+tests/integration/protected-production-shows-what-runs.spec.ts
+
+# What a person approves on a protected production is what runs (third review
+# of field report P3): a parked call's argument of another kind than its card
+# and its run read it as is refused on every door; a function's name, trigger,
+# table and method, a schedule and a sync are checked and shown as they run; a
+# branch cut before its changes were recorded says what its merge creates and
+# is refused on a protected production; a merge that creates a table lists,
+# pins and registers exactly the endpoints Backenly generates for it; an
+# agent's publish and readiness fixes change no rule or function; generate_api
+# shows the code it replaces. Real provisioned project, branches, policies,
+# functions, changes and approvals.
+tests/integration/parked-cards-match-what-runs.spec.ts
+
 # A merge that would fail on production's rows (NOT NULL over empty values, a
 # UNIQUE over duplicates, a CHECK some rows break, a foreign key to nothing, a
 # NOT NULL column with no default) is refused before anyone is asked, through
 # MCP and backend_chat, with columns followed through renames. Real provisioned
 # project, branches and production rows.
 tests/integration/merge-preflight.spec.ts
+
+# A merge credits who wrote it apart from who merged it (field report P9): the
+# branch log records each migration's agent key (MCP and backend_chat), the
+# merge's change records the branch and each person and key that wrote on it
+# while its actor stays the person who merged or approved it, History and
+# deploy changes say both, a migration logged before keys were recorded and a
+# merge recorded before authors were are said as not recorded, a key revoked
+# before or since is said as revoked, two keys of one name are told apart by
+# prefix, a recovery or a later change in the same request is not credited as
+# the merge, changes that are not merges read as before, and the guard keeps
+# authorship as written. Real provisioned project, branches, keys, log rows,
+# staged steps, changes and approvals.
+tests/integration/merge-credits-author-and-approver.spec.ts
 
 # A restore point that cannot bring everything back says so: kept data lost
 # outside Backenly makes a restore need a person who approves exactly what comes
@@ -2326,6 +2385,11 @@ tests/integration/function-redeploy-in-history.spec.ts
 # role, on the project's own login, so a checkout takes stock a shopper may not
 # update and still reaches nothing outside the project. Real policies and role.
 tests/integration/function-trusted-work.spec.ts
+# A function's verifyToken honours sign-out and blocking: a session whose jti
+# was revoked, or whose user is blocked, is null to it, as to every data door;
+# a live session and a token with no project claim read as before. Real
+# database, real end-user sessions and the real runner.
+tests/integration/function-verify-token-honours-sign-out.spec.ts
 
 # A function that imports only @backenly/functions and answers with
 # Response.json deploys through deploy_code and answers at /fn as its caller
@@ -2682,3 +2746,116 @@ tests/integration/workspace-routes-create-no-database.spec.ts
 # answered from home; a home project reads the home database as before. Both
 # databases and their catalogs are the property, so it needs a real Postgres.
 tests/integration/build-branch-regional.spec.ts
+
+# /auth/refresh-token never renews a signed-out session: it reads the revocation
+# list /auth/logout writes, and a revocation is kept until the session could no
+# longer be renewed (through a later sign-out's prune). A sign-out whose
+# revocation was not recorded answers 503. Real provisioned project, real routes,
+# real revocation list: the property is the database's.
+tests/integration/end-user-refresh-honours-sign-out.spec.ts
+# Customer-managed security, the database side: on a schema whose project
+# writes its own grants, the next CREATE TABLE widens no grant, registration
+# (every self-heal) adds no soft-delete policy and no owner default, the
+# platform's default privileges are withdrawn, and a release's SQL install
+# leaves policies, grants and function grants byte for byte as they were; the
+# managed control beside each case still behaves as before. Revoking a
+# read-write login hands its SECURITY DEFINER function to the project's owner
+# role, never the platform's, and a snapshot restore gives functions back their
+# owner and grants. Event triggers, roles and privileges are the property, so
+# it needs a real Postgres, in a database of its own.
+tests/integration/customer-managed-security-sql.spec.ts
+# Customer-managed security, the application side: applyPermissionPolicy,
+# set_rls, remove_permission, the auto-RLS paths, adoption, the autonomy loop
+# and apply_migration all refuse or report on such a project and change no
+# policy, default or table; the setting is written to the project row and its
+# own database, and switched back to Backenly only with a confirmation. Live
+# policies, defaults and a second database are the property, so it needs a
+# real Postgres.
+tests/integration/customer-managed-security-app.spec.ts
+# An end user's sessions: every sign-in starts one, and its signed token
+# carries sub, session_id, amr, aal and auth_time; a refresh keeps the session
+# and its sign-in time while the replaced token stops after a short grace, and
+# two racing refreshes both end with a working token; logout signs out this
+# session, the others, or all; a user lists and signs out their own sessions;
+# blocking ends them all; a session past its limit, a forged session claim and,
+# on a customer-managed project, a token from before sessions are refused. The
+# rows and the checks every data door makes are the property, so it needs a
+# real Postgres.
+tests/integration/end-user-sessions.spec.ts
+# The caller's session, in SQL: backenly_jwt(), backenly_auth_time() and
+# backenly_session_is_live() read the claims as the authenticated role sees
+# them; the live check turns false on revocation and past the session's limit,
+# and answers false, never an error, for missing, malformed or foreign claims;
+# a project's write policy built on it refuses a revoked session even when the
+# claims are set by hand; and the claims PostgREST's token and a function's
+# transaction carry include the session. Roles, policies and the sessions
+# table are the property, so it needs a real Postgres.
+tests/integration/session-claims-in-sql.spec.ts
+# Closed sign-up and the admin users API: with sign-up off, nothing a stranger
+# can reach creates an account (sign-up refused the same for every address on
+# both runtimes, an email link for an unknown address stores and sends nothing,
+# a link never creates an account, an unknown OAuth identity is refused), while
+# a service-role key, and no other, creates, lists, changes, blocks, signs out
+# and deletes accounts. Provisioned project, users table and sessions, so it
+# needs a real Postgres.
+tests/integration/closed-signup-admin-users.spec.ts
+# Six-digit email codes for an app's users: off until turned on; the same
+# answer for every address and mail only to one that may sign in, the code and
+# its link in one email read off a real SMTP server; one use, bound to its
+# address, dead after five wrong tries or expiry, replaced by a new request,
+# one session from parallel verifies; the link asks before it signs in; closed
+# sign-up never creates an account by code; throttles answer 429. Provisioned
+# project, codes table and sessions, so it needs a real Postgres.
+tests/integration/email-codes.spec.ts
+# A project's own PostgreSQL functions over HTTP, /rpc/{fn}: the gateway (off
+# until turned on, on for customer-managed projects, helper names refused,
+# identity and claims in the internal token, errors sanitized, never sent
+# twice unless PostgREST refused before running) through the runtime app with
+# a stand-in PostgREST; and the SQL a call runs, as PostgREST runs it (invoker
+# sees claims and row-level security, definer with a fixed search_path,
+# narrow EXECUTE, rollback, compare-and-set under FOR UPDATE). Needs a real
+# Postgres for the roles, policies, locks and the project's rows.
+tests/integration/rpc-endpoint.spec.ts
+# Storage from the app's server: link lifetimes (60 s works at 59 s, not at
+# 61 s; longer only for a server key or the uploader), batch signing for
+# service-role keys only, no file written over a name another holds on the
+# form, signed and multipart uploads (two racing for one name: one wins),
+# SHA-256 recorded and a mismatched one refused, and a customer-managed
+# project's storage_objects following upload, delete, restore and removal,
+# reconciled, lockable by a function. Needs a real Postgres.
+tests/integration/storage-objects.spec.ts
+# Emailed auth links open in the project's own region: verification, magic,
+# hosted reset and sign-in code links are built on the address the project's
+# API is served at, and a GET of one of those four pages on the home service
+# is redirected (307, no-store) to the project's region instead of answering
+# 421, while an app's API call there is still refused. Needs a real Postgres
+# for the project rows the region is read from.
+tests/integration/emailed-links-open-in-project-region.spec.ts
+# The SQL helpers a project's own migrations call (backenly_jwt_claim,
+# backenly_jwt, backenly_auth_time, backenly_session_is_live) are there before
+# anyone signs in: from the project's creation, from the grants sync that
+# issuing a login and allowing schema changes run, and from the hourly pass
+# over projects with a login; the parity gate's fixture migration runs on a
+# fresh project's first try. Needs a real Postgres for the catalog.
+tests/integration/session-helpers-before-first-sign-in.spec.ts
+# Realtime fails closed for a project whose security its own migrations manage:
+# the check that a subscriber may read a changed row runs as the application's
+# role, which a table that does not force row-level security does not filter,
+# so another user's row reached every subscriber. Such a project's changes go
+# to service-role subscribers only, and both SSE routes refuse any other key
+# with REALTIME_NOT_AVAILABLE. Needs a real Postgres for the row checks.
+tests/integration/realtime-customer-managed-fail-closed.spec.ts
+# The v1 table routes (/database/query, insert, update, delete, vector search,
+# the cart) serve service-role keys only on a project whose own migrations
+# manage its security: they run a caller's query as the application's role,
+# which owns such a project's tables, so a signed-in user read another user's
+# rows. Every other key is refused 403 USE_REST_API, by both servers. Needs a
+# real Postgres for the project's own policies and sessions.
+tests/integration/legacy-data-routes-customer-managed.spec.ts
+# admin_read_all, role_based, moderator_access and org_members force row-level
+# security as every other template does, so their rules hold for the owner
+# that realtime, the v1 table routes and ctx.db read as; tables they gave rules
+# before are forced by forceTemplateTables and the scheduler's pass, leaving
+# Backenly's own tables and customer-managed projects alone. Needs a real
+# Postgres for the catalog and the premise role.
+__tests__/database/template-rules-force-row-security.test.ts

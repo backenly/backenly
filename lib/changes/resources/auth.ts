@@ -1,7 +1,7 @@
 /**
  * End-user sign-in in the change history (lib/changes/resources).
  *
- *   settings   app name and URL, email verification, magic links
+ *   settings   app name and URL, email verification, magic links, email codes, sign-up, session lifetime
  *   providers  each OAuth provider's client id, scopes, redirect and switch
  *   smtp       the project's own email sender
  *   templates  each customised email template
@@ -34,6 +34,13 @@ export const authAdapter: ResourceAdapter = {
         fields: {
           appName: settings.appName, appUrl: settings.appUrl,
           requireEmailVerification: settings.requireEmailVerification, magicLinksEnabled: settings.magicLinksEnabled,
+          // Recorded only when not the default, so a capture taken before
+          // these settings existed (every project open, the default lifetime)
+          // is the same state as one taken now of a project that kept them.
+          ...(settings.signUpMode && settings.signUpMode !== 'open' ? { signUpMode: settings.signUpMode } : {}),
+          ...(settings.sessionLifetimeDays != null ? { sessionLifetimeDays: settings.sessionLifetimeDays } : {}),
+          ...(settings.emailCodesEnabled ? { emailCodesEnabled: true } : {}),
+          ...(settings.emailCodeMinutes != null ? { emailCodeMinutes: settings.emailCodeMinutes } : {}),
         },
       }
     }
@@ -86,7 +93,12 @@ export const authAdapter: ResourceAdapter = {
     if (op.key === 'auth:settings') {
       if (!op.before) await tx.projectAuthConfig.deleteMany({ where: { projectId } })
       else {
-        const data = { appName: f.appName, appUrl: f.appUrl, requireEmailVerification: f.requireEmailVerification, magicLinksEnabled: f.magicLinksEnabled }
+        const data = {
+          appName: f.appName, appUrl: f.appUrl, requireEmailVerification: f.requireEmailVerification, magicLinksEnabled: f.magicLinksEnabled,
+          // Absent is the default (see capture).
+          signUpMode: f.signUpMode ?? 'open', sessionLifetimeDays: f.sessionLifetimeDays ?? null,
+          emailCodesEnabled: f.emailCodesEnabled ?? false, emailCodeMinutes: f.emailCodeMinutes ?? null,
+        }
         await tx.projectAuthConfig.upsert({ where: { projectId }, create: { projectId, ...data }, update: data })
       }
       return

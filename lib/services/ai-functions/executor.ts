@@ -50,6 +50,8 @@ import { enforceAiFunctionInvocation, trackAiFunctionInvocation } from '@/lib/en
 import { recordUsage } from '@/lib/usage/ledger'
 import { accountOf } from '@/lib/usage/account'
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
+import { LegacyDataRefusedError, legacyDataRefusal, unforcedTableRefusal } from '@/lib/api/v1/customer-managed-data'
+import type { EndUserSqlClaims } from '@/lib/services/rls-session'
 import { safeFetch } from '@/lib/security/outbound-guard'
 import { issueEndUserSession } from '@/lib/auth/end-user-session'
 import { isReservedTestEmail } from '@/lib/services/end-user-auth-table'
@@ -110,6 +112,8 @@ export interface FunctionExecutionResult {
 export interface FunctionCallerContext {
   endUserId?: string | null
   endUserRole?: string | null
+  /** The rest of what the caller's verified token tells SQL (lib/services/rls-session.ts). */
+  endUserClaims?: EndUserSqlClaims | null
   serviceRole?: boolean
   /**
    * Auth/signature headers from the real HTTP request (authorization,
@@ -241,10 +245,21 @@ function buildDbProxy(projectId: string, caller: FunctionCallerContext = {}) {
   const serviceRole = caller.serviceRole ?? true
   const endUserId = caller.endUserId ?? ''
   const endUserRole = caller.endUserRole ?? 'user'
+  const endUserClaims = caller.endUserClaims ?? null
+  // An end user's call runs these as the table's owner, with the caller's claims set. On a project whose migrations
+  // manage its security, or on a table whose row-level security is on but not forced, the table's policies would not
+  // apply, so the call is refused before anything is read or written (lib/api/v1/customer-managed-data.ts). A call
+  // with the service role (a schedule, a server's key) is not asked.
+  const ownersPath = async (op: string, table: string): Promise<void> => {
+    if (serviceRole) return
+    const refusal = (await legacyDataRefusal(projectId, false)) ?? (await unforcedTableRefusal(projectId, false, table))
+    if (refusal) throw new LegacyDataRefusedError({ ...refusal, message: `${op}: ${refusal.message}` })
+  }
 
   return {
     async 'db.query'([table, where, opts]: [string, Record<string, any> | undefined, { limit?: unknown; offset?: unknown; orderBy?: unknown } | undefined]) {
       const safeName = plainName(table, 'ctx.db.query')
+      await ownersPath('ctx.db.query', safeName)
       const keys = whereColumns(where, 'ctx.db.query')
       // An explicit page. This used to be a silent, fixed LIMIT 100, so a job
       // "deleting every stale session" saw 100 arbitrary rows per run and
@@ -264,7 +279,8 @@ function buildDbProxy(projectId: string, caller: FunctionCallerContext = {}) {
           serviceRole,
           `SELECT * FROM "${schemaName}"."${safeName}" WHERE ${conditions} ${page}`,
           keys.map((c) => coerceValue(types.get(c), where[c])),
-          endUserRole
+          endUserRole,
+          endUserClaims,
         )
       }
       return executeWithUserContext<any>(
@@ -273,12 +289,14 @@ function buildDbProxy(projectId: string, caller: FunctionCallerContext = {}) {
         serviceRole,
         `SELECT * FROM "${schemaName}"."${safeName}" ${page}`,
         [],
-        endUserRole
+        endUserRole,
+        endUserClaims,
       )
     },
 
     async 'db.insert'([table, data]: [string, Record<string, any>]) {
       const safeName = plainName(table, 'ctx.db.insert')
+      await ownersPath('ctx.db.insert', safeName)
       // A column that is not a name is refused, not left out of the row.
       const cols = Object.keys(data ?? {}).map((c) => plainName(c, 'ctx.db.insert'))
       if (cols.length === 0) throw new Error('No valid columns to insert')
@@ -291,13 +309,15 @@ function buildDbProxy(projectId: string, caller: FunctionCallerContext = {}) {
         serviceRole,
         `INSERT INTO "${schemaName}"."${safeName}" (${colList}) VALUES (${placeholders}) RETURNING *`,
         cols.map(c => coerceValue(types.get(c), data[c])),
-        endUserRole
+        endUserRole,
+        endUserClaims,
       )
       return result[0]
     },
 
     async 'db.update'([table, where, data]: [string, Record<string, any>, Record<string, any>]) {
       const safeName = plainName(table, 'ctx.db.update')
+      await ownersPath('ctx.db.update', safeName)
       const setCols = Object.keys(data ?? {}).map((c) => plainName(c, 'ctx.db.update'))
       const whereCols = whereColumns(where, 'ctx.db.update')
       if (setCols.length === 0) throw new Error('No valid columns to update')
@@ -314,12 +334,14 @@ function buildDbProxy(projectId: string, caller: FunctionCallerContext = {}) {
           ...setCols.map(c => coerceValue(types.get(c), data[c])),
           ...whereCols.map(c => coerceValue(types.get(c), where[c])),
         ],
-        endUserRole
+        endUserRole,
+        endUserClaims,
       )
     },
 
     async 'db.delete'([table, where]: [string, Record<string, any>]) {
       const safeName = plainName(table, 'ctx.db.delete')
+      await ownersPath('ctx.db.delete', safeName)
       const cols = whereColumns(where, 'ctx.db.delete')
       if (cols.length === 0) throw new Error('WHERE clause required for delete')
       const types = await columnTypes(projectId, schemaName, safeName)
@@ -330,7 +352,8 @@ function buildDbProxy(projectId: string, caller: FunctionCallerContext = {}) {
         serviceRole,
         `DELETE FROM "${schemaName}"."${safeName}" WHERE ${conditions}`,
         cols.map(c => coerceValue(types.get(c), where[c])),
-        endUserRole
+        endUserRole,
+        endUserClaims,
       )
       return null
     },
@@ -1223,3 +1246,6 @@ export async function fireAiFunctionsOnSignup(
     console.warn('[AiFunctions] fireAiFunctionsOnSignup failed (non-fatal):', err?.message)
   }
 }
+
+/** For tests: the ctx.db handlers an invocation gets, built as executeAiFunction builds them. */
+export const __testing = { buildDbProxy }

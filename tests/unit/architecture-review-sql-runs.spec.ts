@@ -112,12 +112,14 @@ describe('the row-level security proposal', () => {
     const step = buildMigrationPlan('growth', evidence({ hasRls: false }), TIMELINES).find((s) => s.title.startsWith('Enable row-level security'))!
     // ENABLE ROW LEVEL SECURITY with no rule hides every row, and apply_migration refuses it.
     expect(step.sqlFix).toBeUndefined()
-    expect(step.description).toContain('add_rls or set_rls')
+    // set_rls, the call a coding agent has; add_rls is not offered to agents.
+    expect(step.description).toContain('add the rules with set_rls')
+    expect(step.description).not.toContain('add_rls')
   })
 
   it('tells a table with no rule the same, in words and with no ALTER TABLE', () => {
     const words = noRlsFix('orders')
-    expect(words).toBe('No row-level security rule covers "orders". Ask your coding agent to add the rules with add_rls or set_rls.')
+    expect(words).toBe('No row-level security rule covers "orders". Ask your coding agent to add the rules with set_rls.')
     expect(words).not.toMatch(/ALTER TABLE|ENABLE ROW LEVEL SECURITY|workspace_/)
   })
 })

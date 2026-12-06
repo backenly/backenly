@@ -33,7 +33,7 @@ import { createHash, createHmac } from 'crypto'
 import jwt from 'jsonwebtoken'
 import { authorizingKeyByHash } from '@/lib/auth-projection/read'
 import { profileForBranchSchema, profileForProject } from '@/lib/postgrest/gateway'
-import { presentedApiKey } from './key-scope'
+import { presentedApiKey, presentedApiKeys } from './key-scope'
 
 export interface AuthEnvironment {
   /** Schema holding the `users` table and auth's own side tables. */
@@ -47,7 +47,7 @@ export function mainAuthEnvironment(projectId: string): AuthEnvironment {
 }
 
 export interface AuthEnvironmentRefusal {
-  status: 401 | 403
+  status: 400 | 401 | 403
   body: { error: string; code: string; hint?: string }
 }
 
@@ -80,6 +80,12 @@ export async function resolveAuthEnvironment(
   url?: URL | null,
 ): Promise<AuthEnvironmentResult> {
   const main: AuthEnvironmentResult = { env: mainAuthEnvironment(projectId), refusal: null }
+  // Refused at the door already (lib/security/key-placement.ts); refused here
+  // too, so no route that reaches this without the door picks an environment
+  // from one key while it was authenticated by another.
+  if (presentedApiKeys(headers, url).length > 1) {
+    return refuse(400, 'CONFLICTING_API_KEYS', 'This request presents more than one API key, and they differ. Send exactly one.')
+  }
   const key = presentedApiKey(headers, url)
   if (!key) return main
 
@@ -113,7 +119,7 @@ export async function resolveAuthEnvironment(
   }
 }
 
-function refuse(status: 401 | 403, code: string, error: string, hint?: string): AuthEnvironmentResult {
+function refuse(status: 400 | 401 | 403, code: string, error: string, hint?: string): AuthEnvironmentResult {
   return { env: null, refusal: { status, body: { error, code, ...(hint ? { hint } : {}) } } }
 }
 

@@ -424,7 +424,9 @@ describe('ALTER TABLE', () => {
     ]) {
       const err = expectRefusal(`ALTER TABLE t ALTER COLUMN c TYPE text USING ${using}`)
       expect({ using, code: err.code }).toEqual({ using, code: 'UNSAFE_EXPRESSION' })
-      expect(err.hint).toMatch(/run_data_migration|built-in|literals|zone|Cast to one of/)
+      expect(err.hint).toMatch(/backend_chat|built-in|literals|zone|Cast to one of/)
+      // An agent has no run_data_migration (production QA, 2026-12-02).
+      expect(err.hint).not.toMatch(/run_data_migration/)
     }
   })
 
@@ -888,10 +890,12 @@ describe('silent loss — nothing declared may vanish without a refusal', () => 
     expect((actions[0].args.columns as any[])[0].default).toBe("'needs check (soon)'")
   })
 
-  it('refuses CREATE POLICY by naming add_rls rather than shrugging', () => {
+  it('refuses CREATE POLICY by naming set_rls, the call an agent has, rather than shrugging', () => {
     const err = expectRefusal('CREATE POLICY p ON messages FOR SELECT USING (true)')
     expect(err.code).toBe('RLS_NOT_MIGRATION')
-    expect(err.hint).toMatch(/add_rls/)
+    expect(err.hint).toMatch(/set_rls/)
+    // add_rls is not offered to agents (production QA, 2026-12-02).
+    expect(err.hint).not.toMatch(/add_rls/)
   })
 
   it('refuses CREATE TYPE by pointing at the CHECK it should be', () => {

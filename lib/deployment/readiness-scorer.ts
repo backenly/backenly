@@ -74,6 +74,16 @@ export interface ReadinessOptions {
    *             as not run, never starting one: a read-only key.
    */
   verification?: VerificationMode
+  /**
+   * A coding agent's fix on a protected production, or a publish a person
+   * approved from an agent's request there: the rules autoFix would add to
+   * tables that have none, and the placeholder functions it would switch off,
+   * wait for a person instead, as every change to who can read and write a
+   * protected production's rows, or to the code its functions run, does
+   * (lib/branches/protection.ts). Neither is on the card of the request, so
+   * neither runs; each check says what it left. Every other fix runs.
+   */
+  rulesHeld?: boolean
 }
 
 export type VerificationMode = 'fresh' | 'reuse' | 'recent'
@@ -92,7 +102,7 @@ export async function scoreReadiness(
   projectId: string,
   options: ReadinessOptions = {},
 ): Promise<ReadinessReport> {
-  const { autoFix = false, verification = 'fresh' } = options
+  const { autoFix = false, verification = 'fresh', rulesHeld = false } = options
 
   // Load everything we need in one round-trip
   // `apiDefs` was destructured here and never referenced again in this file —
@@ -137,14 +147,14 @@ export async function scoreReadiness(
     checkEnvVars(),
     checkProjectJwt(project, autoFix, projectId),
     checkRouteProtection(projectId),
-    checkRlsApplied(projectId, entities, policies, autoFix),
+    checkRlsApplied(projectId, entities, policies, autoFix && !rulesHeld, autoFix && rulesHeld),
     checkWebhookSecurity(triggers),
     checkApiExposure(projectId),
     checkEndUserAuthTable(projectId, project),           // auth enabled → users table ready (or created on first sign-up)
     checkMonitoringBasics(projectId),
     checkBehavioralVerification(projectId, autoFix ? 'fresh' : verification),
     checkSecurityAudit(projectId),          // #31/#7 security — blocks deploy on critical/high findings
-    checkFunctionTriggers(projectId, autoFix), // signup functions must have auto-triggers; placeholders must be cleaned up
+    checkFunctionTriggers(projectId, autoFix && !rulesHeld, autoFix && rulesHeld), // signup functions must have auto-triggers; placeholders must be cleaned up
     checkOpenFindings(projectId),           // problems Backenly found and nothing has fixed or dismissed
     checkEmailLinks(projectId, project),    // magic links need an App URL to sign anyone in
   ])
@@ -398,6 +408,8 @@ async function checkRlsApplied(
   entities: Record<string, any>,
   policies: Array<{ tableName: string; policyName: string }>,
   autoFix: boolean,
+  /** A fix was asked for, and the rules wait for a person: production is protected (ReadinessOptions.rulesHeld). */
+  held = false,
 ): Promise<ReadinessCheck> {
   const base: Omit<ReadinessCheck, 'status' | 'message' | 'details' | 'fixApplied'> = {
     id: 'rls_applied',
@@ -451,14 +463,35 @@ async function checkRlsApplied(
 
   const undecidableDetails = undecidable.map((u) => `✗ ${u.tableName} — ${u.reason}`)
 
-  if (!autoFix) {
+  // A project whose migrations write its policies is told what is missing and
+  // given nothing: every go-live deploy runs this with autoFix, and the rules
+  // belong in its next migration.
+  const { isCustomerManaged } = await import('@/lib/security/security-mode')
+  const customerManaged = autoFix && (await isCustomerManaged(projectId))
+
+  if (!autoFix || customerManaged) {
     const total = needsRls.length + undecidable.length
     return {
       ...base,
       status: 'fail',
-      message: `${total} table${total > 1 ? 's are' : ' is'} missing RLS`,
+      message:
+        `${total} table${total > 1 ? 's are' : ' is'} missing RLS` +
+        (customerManaged
+          ? ': security is managed by your migrations, so Backenly applied nothing'
+          : held
+            ? '. Not fixed: this project\'s production is protected, so a rule for them waits for a person. set_rls ' +
+              'asks for rules written out; with a branchId it tests them on that preview branch, and they reach ' +
+              'production with its merge'
+            : ''),
       details: [
-        ...needsRls.map((t) => `✗ ${t.tableName} — will apply ${t.plan.template}: ${t.plan.reason}`),
+        // Held or customer-managed, nothing is applied: what would fit is said, not what will happen.
+        ...needsRls.map((t) =>
+          customerManaged
+            ? `✗ ${t.tableName}: no row-level security policy`
+            : held
+              ? `✗ ${t.tableName} — no rule yet; ${t.plan.template} fits: ${t.plan.reason.replace(/\.$/, '')}. ` +
+                `set_rls with those rules written out asks for them, and its card lists each rule`
+              : `✗ ${t.tableName} — will apply ${t.plan.template}: ${t.plan.reason}`),
         ...undecidableDetails,
       ],
       fixApplied: false,
@@ -1184,7 +1217,12 @@ async function checkSecurityAudit(projectId: string): Promise<ReadinessCheck> {
  *
  * Placeholder functions with active triggers are auto-deactivated.
  */
-async function checkFunctionTriggers(projectId: string, autoFix: boolean): Promise<ReadinessCheck> {
+async function checkFunctionTriggers(
+  projectId: string,
+  autoFix: boolean,
+  /** A fix was asked for, and switching a function off waits for a person: production is protected (ReadinessOptions.rulesHeld). */
+  held = false,
+): Promise<ReadinessCheck> {
   const base: Omit<ReadinessCheck, 'status' | 'message' | 'details' | 'fixApplied'> = {
     id: 'function_triggers',
     name: 'Function trigger configuration',
@@ -1206,6 +1244,7 @@ async function checkFunctionTriggers(projectId: string, autoFix: boolean): Promi
 
     const issues: string[] = []
     const toDeactivate: string[] = []
+    const toDeactivateNames: string[] = []
 
     for (const fn of fns) {
       const isPlaceholder =
@@ -1215,6 +1254,7 @@ async function checkFunctionTriggers(projectId: string, autoFix: boolean): Promi
       if (isPlaceholder && fn.status === 'active' && fn.triggerType !== 'manual') {
         issues.push(`✗ Placeholder function "${fn.name}" has an active ${fn.triggerType} trigger — will error on every event`)
         toDeactivate.push(fn.id)
+        toDeactivateNames.push(fn.name)
         continue
       }
       if (isPlaceholder) {
@@ -1233,7 +1273,14 @@ async function checkFunctionTriggers(projectId: string, autoFix: boolean): Promi
     // when fixing was asked for: a read (autoFix false) reports and changes nothing.
     let fixApplied = false
     if (toDeactivate.length > 0 && !autoFix) {
-      issues.push(`→ Applying safe fixes deactivates ${toDeactivate.length} placeholder function${toDeactivate.length !== 1 ? 's' : ''} with live triggers`)
+      issues.push(
+        held
+          ? `→ Not switched off: this project's production is protected, so turning ${toDeactivate.length === 1 ? 'a placeholder function' : `${toDeactivate.length} placeholder functions`} ` +
+            `off waits for a person. ${toDeactivateNames
+              .map((n) => `functions { "action": "set_active", "name": ${JSON.stringify(n)}, "active": false }`)
+              .join('; ')} asks for ${toDeactivate.length === 1 ? 'it' : 'them, one call each'}.`
+          : `→ Applying safe fixes deactivates ${toDeactivate.length} placeholder function${toDeactivate.length !== 1 ? 's' : ''} with live triggers`,
+      )
     }
     if (toDeactivate.length > 0 && autoFix) {
       try {

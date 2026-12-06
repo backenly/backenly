@@ -189,6 +189,18 @@ model Project {
   // On for new Backenly Cloud projects (provisioning sets it); self-hosted
   // installs have no branches, so it is never set there. See lib/branches/protection.ts.
   protectedProduction     Boolean                @default(false)
+  // Who writes this project's access rules (lib/security/security-mode.ts).
+  // 'managed': Backenly grants the REST API's roles each table and installs
+  // row-level security from its templates, as for every project before this
+  // setting existed. 'customer': the project's own migrations write its grants,
+  // policies and column defaults, and no automation changes them. Mirrored into
+  // the project's database (public.backenly_pgrst_security_mode,
+  // scripts/sql/postgrest-schema-registry.sql), where the event triggers read it.
+  securityMode            String                 @default("managed")
+  // Whether the project's own PostgreSQL functions may be called over HTTP,
+  // POST /v1/{projectId}/rpc/{fn} (lib/postgrest/rpc.ts). Off until turned on;
+  // a customer-managed project takes calls whatever this says.
+  rpcEnabled              Boolean                @default(false)
   isDeployed              Boolean                @default(false)
   isBackendGenerated      Boolean                @default(false)
   isFrontendConnected     Boolean                @default(false)
@@ -2148,6 +2160,7 @@ model WorkspaceBranch {
   project      Project                    @relation(fields: [projectId], references: [id], onDelete: Cascade)
   apiKeys      ApiKey[]
   migrations   WorkspaceBranchMigration[]
+  steps        WorkspaceBranchStep[]
 
   @@index([projectId, name])
   @@index([schemaName])
@@ -2159,16 +2172,58 @@ model WorkspaceBranch {
 // these statements onto main through apply_migration's governed path, so
 // production receives exactly what was built and tested on the branch.
 model WorkspaceBranchMigration {
-  id         String          @id @default(uuid())
-  branchId   String
-  seq        Int
-  statements Json // string[]: each statement exactly as applied
-  appliedBy  String
-  appliedAt  DateTime        @default(now())
-  branch     WorkspaceBranch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  id          String          @id @default(uuid())
+  branchId    String
+  seq         Int
+  statements  Json // string[]: each statement exactly as applied
+  // Who applied it: the person on whose authority, and the agent's key when an
+  // agent did (null when the person did). The merge's change names them as
+  // its authors (lib/changes/authorship.ts).
+  appliedBy   String
+  apiKeyId    String?
+  // False on a row logged before the key was recorded: whether an agent
+  // applied it, and with which key, is not known.
+  keyRecorded Boolean         @default(false)
+  appliedAt   DateTime        @default(now())
+  branch      WorkspaceBranch @relation(fields: [branchId], references: [id], onDelete: Cascade)
 
   @@unique([branchId, seq])
   @@map("workspace_branch_migrations")
+}
+
+// A change other than schema, staged on a preview branch for its merge: row
+// security that set_rls or add_rls installed on the branch, or function code
+// that deploy_code checked and kept here (functions do not run on a branch).
+// A merge replays them after the branch's schema statements, row security
+// first and then functions, each in the order staged, inside the merge's one
+// governed change. An approved merge is pinned to every step's digest, so a
+// step staged after a person read the request refuses with MERGE_STALE
+// (lib/branches/staged-steps.ts). Rows are write-once: a trigger the migration
+// installs refuses an UPDATE.
+model WorkspaceBranchStep {
+  id       String          @id @default(uuid())
+  branchId String
+  seq      Int
+  // rls | function
+  kind     String
+  // The brain tool the merge replays: set_rls, add_rls or deploy_function_code.
+  tool     String
+  // The exact arguments the merge replays, branchId left out.
+  args     Json
+  // What the merge's approval card lists for it: the rules, or the function's
+  // name, trigger, code digest and size.
+  shown    Json
+  // sha256 of the tool and its arguments: what an approved merge is pinned to.
+  digest   String
+  // Who staged it: the person on whose authority, and the agent's key or
+  // connection when an agent did.
+  stagedBy String
+  apiKeyId String?
+  stagedAt DateTime        @default(now())
+  branch   WorkspaceBranch @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@unique([branchId, seq])
+  @@map("workspace_branch_steps")
 }
 
 // One governed change to a project's production backend: the checkpoint taken
@@ -2211,6 +2266,11 @@ model BackendChange {
   apiKeyId           String?
   // Several changes made for one request, e.g. an autonomy repair's finding.
   groupId            String?
+  // A branch merge: the branch and who wrote what it brought, each person and
+  // agent's key once, apart from actorUserId, who merged it
+  // (lib/changes/authorship.ts). Attribution, so written with the row and
+  // never changed. Null for every other change.
+  authorship         Json?
   // The change before this one in the project's order.
   parentId           String?
   // lib/changes/lifecycle.ts
@@ -2299,6 +2359,13 @@ model AgentApprovalRequest {
   decidedAt     DateTime?
   executedAt    DateTime?
   resultSummary String?
+  // Backenly's card for the request, as data (lib/mcp/approval-card.ts): its
+  // sentences, the lines approving applies, text the call carries that
+  // Backenly acts on, and the agent's own words, each apart, so the Review
+  // Queue never tells them apart by parsing one string. Null for a request
+  // whose words are only an agent's or a door's, and on a regional project's
+  // row, whose region keeps the card with the rest of the request.
+  card          Json?
   createdAt     DateTime  @default(now())
   expiresAt     DateTime
   project       Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
@@ -3916,6 +3983,20 @@ model ProjectAuthConfig {
   appUrl                   String? // Base URL auth links point back to (the developer's app)
   requireEmailVerification Boolean  @default(false)
   magicLinksEnabled        Boolean  @default(true)
+  // How many days an end user's session lasts before they must sign in again,
+  // however often it is refreshed (lib/auth/end-user-sessions.ts). Null: no
+  // limit, or 30 days on a project whose migrations manage its security.
+  sessionLifetimeDays      Int?
+  // Whether anyone may create an account by signing up (open), or only the
+  // project's own server through the admin users API (closed). Closed refuses
+  // sign-up and never creates an account from an email link, code or OAuth
+  // sign-in (lib/services/end-user-signup-policy.ts).
+  signUpMode               String   @default("open")
+  // Whether people may sign in with a six-digit code emailed to them, typed
+  // into the app (lib/services/end-user-email-codes.ts). Off until turned on.
+  emailCodesEnabled        Boolean  @default(false)
+  // Minutes an emailed code lasts, 5 to 15. Null: 10.
+  emailCodeMinutes         Int?
   createdAt                DateTime @default(now())
   updatedAt                DateTime @updatedAt
   project                  Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)

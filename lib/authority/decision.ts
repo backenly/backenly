@@ -383,6 +383,9 @@ function judgeSensor(req: SensorRequirement, probes: ProbeOutcome[]): SensorEvid
 export function decideAuthority(input: AuthorityInputs): AuthorityDecision {
   const narrowedBy: string[] = []
   const reasons: string[] = []
+  // The card of a held repair shows each narrowing's reason as written, or a
+  // plain sentence for one that names internals: a new code goes in one of the
+  // two lists in hold-words.ts, or the card says only the general sentence.
   const narrowings: Array<{ code: string; reason: string }> = []
   let blocker: string | null = null
 

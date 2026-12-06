@@ -6,10 +6,13 @@
  * QA asked for wishlists and product Q&A, and after two minutes got back a plan
  * telling its coding agent to create a branch and run apply_migration. The
  * builder was a planner. Now the turn builds the schema on a preview branch,
- * saves what needs the tables on production (their APIs, row security,
- * realtime, seed rows) for after the merge, and asks a person once: one merge
- * of the branch, with its statements pinned. A build turn there is charged when
- * it ends with that request, not when it only planned.
+ * stages its row security there too (field report P3: it used to be saved for
+ * after the merge and run on production unread), saves what needs the tables
+ * on production (their APIs, realtime, seed rows) for after the merge, and
+ * asks a person once: one merge of the branch, with its statements and staged
+ * rules pinned. A function it would create waits for a person of its own. A
+ * build turn there is charged when it ends with that request, not when it only
+ * planned.
  *
  * Real: the brain, the dispatcher, the executor, the branch engine, the branch
  * migration log, the approval request (its pinned statements, preflight and
@@ -62,7 +65,7 @@ import { runAgenticFixLoop } from '@/lib/ai/agentic-fix-loop'
 import type { Blueprint, BlueprintStep } from '@/lib/ai/blueprints/types'
 import { savePendingPlan } from '@/lib/ai/blueprints/store'
 import { loadLoopResume, saveLoopResume } from '@/lib/ai/brain/loop-resume'
-import { loadAfterMerge } from '@/lib/branches/build-branch'
+import { loadAfterMerge, saveAfterMerge } from '@/lib/branches/build-branch'
 import { forgetProtection } from '@/lib/branches/protection'
 import { runApprovedCall } from '@/lib/mcp/approvals'
 import { thisMonth } from '@/lib/entitlements/policy'
@@ -250,6 +253,131 @@ describe('a request to change the schema of a protected production', () => {
     // Put to a person, it is never changed under them: the next change starts a branch of its own.
     await built.turn([classified('MODIFY'), tags, finished('Done.')], 'add tags', MCP)
     expect(await names()).toEqual(['wishlists', 'tags'])
+  }, 180_000)
+})
+
+describe('row security and functions in a protected build (field report P3)', () => {
+  const favorites = toolCall('create_table', {
+    tableName: 'favorites',
+    columns: [{ name: 'title', type: 'text', nullable: false }, { name: 'owner_id', type: 'uuid' }],
+  }, 'toolu_favorites')
+  const OWNER = "owner_id::text = backenly_jwt_claim('sub')"
+  const favoritesRules = toolCall('set_rls', {
+    tableName: 'favorites',
+    select: { using: 'true' },
+    insert: { check: OWNER },
+    update: { using: OWNER, check: OWNER },
+    delete: { using: OWNER },
+  }, 'toolu_favorites_rls')
+
+  async function policyNames(schema: string, table: string): Promise<string[]> {
+    const rows = await prisma.$queryRawUnsafe<Array<{ name: string }>>(
+      `SELECT policyname::text AS name FROM pg_policies WHERE schemaname = $1 AND tablename = $2 ORDER BY 1`,
+      schema,
+      table,
+    )
+    return rows.map((r) => r.name)
+  }
+
+  it('stages its row security on the branch, where the one merge carries it, instead of saving it for later', async () => {
+    const { result } = await built.turn([classified('MODIFY'), favorites, favoritesRules, finished('Favorites are ready.')], 'add favorites with their row security', MCP)
+
+    const [branch] = await activeBranches(built.projectId)
+    expect(result.branchBuild).toMatchObject({
+      branchId: branch.id,
+      statements: ['CREATE TABLE "favorites" ("title" text NOT NULL, "owner_id" uuid)'],
+      staged: ['row security on favorites (SELECT, INSERT, UPDATE, DELETE)'],
+      afterMerge: [],
+    })
+    expect(await policyNames(branch.schemaName, 'favorites')).toEqual([
+      'backenly_custom_delete', 'backenly_custom_insert', 'backenly_custom_select', 'backenly_custom_update',
+    ])
+    expect(await tablesIn(built.schema)).not.toContain('favorites')
+    expect(await prisma.workspaceBranchStep.findMany({ where: { branchId: branch.id }, select: { kind: true, tool: true, stagedBy: true } }))
+      .toEqual([{ kind: 'rls', tool: 'set_rls', stagedBy: built.ownerId }])
+    expect(await loadAfterMerge(built.projectId)).toBeNull()
+    expect(result.blockedCalls).toEqual([expect.objectContaining({ tool: 'merge_branch', args: { branchId: branch.id } })])
+  }, 120_000)
+
+  it('asks for one merge pinning the rules, and the approved merge puts them on production with the table', async () => {
+    const { body } = await run(built, [classified('MODIFY'), favorites, favoritesRules, finished('Favorites are ready.')], 'add favorites with their row security')
+    const request = await prisma.agentApprovalRequest.findFirstOrThrow({ where: { projectId: built.projectId, tool: 'merge_branch' } })
+    expect(body).toMatchObject({ ok: true, status: 'awaiting_approval', approval: { id: request.id } })
+    expect(body.summary).toContain('listing exactly the statements and row security it will apply')
+    expect((request.toolArgs as any).approvedSteps).toHaveLength(1)
+    expect(request.message).toContain(`row security on favorites, INSERT: WITH CHECK (${OWNER})`)
+    // The key the turn came through is recorded with what it staged.
+    const [step] = await prisma.workspaceBranchStep.findMany({ where: { branch: { projectId: built.projectId } } })
+    expect(step.apiKeyId).toBe('test-key')
+
+    const approved = await runApprovedCall('merge_branch', request.toolArgs as Record<string, unknown>, {
+      projectId: built.projectId,
+      userId: built.ownerId,
+      destructiveConfirmed: true,
+    })
+    expect(approved.status).toBe('executed')
+    expect(await tablesIn(built.schema)).toContain('favorites')
+    expect(await policyNames(built.schema, 'favorites')).toEqual([
+      'backenly_custom_delete', 'backenly_custom_insert', 'backenly_custom_select', 'backenly_custom_update',
+    ])
+  }, 180_000)
+
+  it('holds a function it would create for a person of its own, and creates nothing', async () => {
+    const greet = toolCall('generate_function', { name: 'greet', description: 'Send a greeting email to each new end user', trigger: 'on_signup' }, 'toolu_greet')
+    const { body } = await run(built, [classified('MODIFY'), greet, finished('A greeting function is waiting for approval.')], 'greet new users')
+    const request = await prisma.agentApprovalRequest.findFirstOrThrow({ where: { projectId: built.projectId, tool: 'generate_function' } })
+    expect(body).toMatchObject({ ok: true, status: 'awaiting_approval', approval: { id: request.id } })
+    expect(request.toolArgs).toEqual({ name: 'greet', description: 'Send a greeting email to each new end user', trigger: 'on_signup' })
+    expect(request.message).toContain('The code is not written yet')
+    // The turn's message is the agent's, kept apart on the card, never inside Backenly's words.
+    expect(request.message).not.toContain('greet new users')
+    expect(request.card).toMatchObject({
+      agentWrote: 'greet new users',
+      given: [{ text: 'Send a greeting email to each new end user' }],
+    })
+    expect(await prisma.aiFunction.count({ where: { projectId: built.projectId } })).toBe(0)
+  }, 120_000)
+
+  it('verifies a plan run on production without repairing anything there (fixes wait for a person)', async () => {
+    // Only a step that runs on production as it is: no schema, so no branch.
+    const plan: Blueprint = {
+      domain: 'seed',
+      title: 'Seed keep_me',
+      summary: 'Seed.',
+      steps: [{ label: 'Seed keep_me', tool: 'seed_rows', args: { tableName: 'keep_me', rows: [{ label: 'first' }] } }],
+    }
+    await savePendingPlan(built.projectId, plan, { domain: 'seed', confidence: 0.9, matchedOn: 'llm-architect' }, 0)
+    const { result } = await built.turn([classified('CONFIRM')], 'go ahead', MCP)
+    expect(result.toolsRun).toEqual(['seed_rows'])
+    // The loop's repairs run through the executor, past the dispatcher's gates:
+    // on a protected production it is asked to verify and apply nothing.
+    expect(fixLoop).toHaveBeenCalledWith(built.projectId, built.ownerId, expect.objectContaining({ applyFixes: false }))
+  }, 120_000)
+
+  it('continues an older queue after its merge: other saved steps run on production, saved row security rides a new merge', async () => {
+    // A queue saved before row security rode the merge: an API step and a rule.
+    const old = await prisma.workspaceBranch.create({
+      data: {
+        projectId: built.projectId, name: 'older-build', schemaName: `workspace_${built.projectId}_br_older_build`,
+        status: 'merged', createdBy: built.ownerId, baseSnapshot: { tables: [] }, mergedAt: new Date(),
+      },
+    })
+    await saveAfterMerge(built.projectId, { id: old.id, name: old.name, schemaName: old.schemaName }, [
+      { label: 'Generate REST API for keep_me', tool: 'generate_api', args: { tableName: 'keep_me' } },
+      { label: 'Lock down keep_me', tool: 'add_rls', args: { tableName: 'keep_me', policy: 'admin_only' } },
+    ])
+    const before = await policyNames(built.schema, 'keep_me')
+
+    const { result } = await built.turn([classified('CONFIRM')], 'continue', MCP)
+
+    expect(result.toolsRun).toEqual(['generate_api', 'add_rls'])
+    // The rule did not reach production: it is staged on a branch of its own, whose merge is asked for.
+    expect(await policyNames(built.schema, 'keep_me')).toEqual(before)
+    const [branch] = await activeBranches(built.projectId)
+    expect(result.branchBuild).toMatchObject({ branchId: branch.id, statements: [], staged: ['row security on keep_me (the admin_only template)'] })
+    expect(result.blockedCalls).toEqual([expect.objectContaining({ tool: 'merge_branch', args: { branchId: branch.id } })])
+    expect(await policyNames(branch.schemaName, 'keep_me')).toContain('backenly_admin_only')
+    expect(await loadAfterMerge(built.projectId)).toBeNull()
   }, 180_000)
 })
 

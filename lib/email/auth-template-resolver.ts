@@ -25,6 +25,7 @@
 
 import { prisma } from '@/lib/db/prisma'
 import {
+  KIND_REQUIRED,
   renderSubject,
   renderTemplate,
   type TemplateKind,
@@ -93,15 +94,17 @@ export async function resolveAuthEmail(
       }
     }
 
-    // The link is the reason the email exists. If substitution did not put it
-    // in, the email cannot do its job, and sending it would waste the one
-    // attempt the user is waiting on.
-    const ctaUrl = values.ctaUrl
-    if (ctaUrl && !bodyHtml.includes(ctaUrl)) {
-      return {
-        ...builtIn,
-        customised: false,
-        fallbackReason: 'the stored template produced no action link',
+    // What the email exists to deliver (the link, or a code email's code). If
+    // substitution did not put it in, the email cannot do its job, and sending
+    // it would waste the one attempt the user is waiting on.
+    for (const name of KIND_REQUIRED[kind]) {
+      const value = values[name]
+      if (value && !bodyHtml.includes(value)) {
+        return {
+          ...builtIn,
+          customised: false,
+          fallbackReason: name === 'code' ? 'the stored template produced no code' : 'the stored template produced no action link',
+        }
       }
     }
 

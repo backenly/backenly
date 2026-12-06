@@ -26,6 +26,7 @@ import { buildProjectSmtpTransport, endUserFrom } from '@/lib/email/project-smtp
 import { resolveAuthEmail } from '@/lib/email/auth-template-resolver'
 import { BUILT_IN_EXPIRY, builtInAuthEmail, type AuthEmailValues } from '@/lib/email/auth-builtins'
 import type { TemplateKind, TemplateVariable } from '@/lib/email/template-kinds'
+import { projectApiOrigin } from '@/lib/data-plane/regional'
 
 export interface AuthEmailContext {
   appName: string
@@ -33,6 +34,20 @@ export interface AuthEmailContext {
   appUrl: string | null
   requireEmailVerification: boolean
   magicLinksEnabled: boolean
+  /** Whether six-digit email codes are offered (lib/services/end-user-email-codes.ts). */
+  emailCodesEnabled: boolean
+  /** Minutes an emailed code lasts. */
+  emailCodeMinutes: number
+}
+
+export const DEFAULT_EMAIL_CODE_MINUTES = 10
+export const MIN_EMAIL_CODE_MINUTES = 5
+export const MAX_EMAIL_CODE_MINUTES = 15
+
+/** The minutes a project chose for its codes, kept within 5 to 15; the default when it chose none. */
+export function emailCodeMinutes(chosen: number | null | undefined): number {
+  if (typeof chosen !== 'number' || !Number.isFinite(chosen)) return DEFAULT_EMAIL_CODE_MINUTES
+  return Math.min(MAX_EMAIL_CODE_MINUTES, Math.max(MIN_EMAIL_CODE_MINUTES, Math.floor(chosen)))
 }
 
 export async function getAuthEmailContext(projectId: string): Promise<AuthEmailContext> {
@@ -50,6 +65,8 @@ export async function getAuthEmailContext(projectId: string): Promise<AuthEmailC
     appUrl: linkableAppUrl(cfg?.appUrl),
     requireEmailVerification: cfg?.requireEmailVerification ?? false,
     magicLinksEnabled: magicLinksOffered(cfg),
+    emailCodesEnabled: cfg?.emailCodesEnabled === true,
+    emailCodeMinutes: emailCodeMinutes(cfg?.emailCodeMinutes),
   }
 }
 
@@ -106,10 +123,32 @@ export function linkableAppUrl(raw: string | null | undefined): string | null {
  * needs a page with a form: the app's, when it has an App URL (the token in
  * the query, exchanged via auth.resetPassword()), otherwise the one Backenly
  * hosts (lib/services/end-user-hosted-pages.ts).
+ *
+ * The pages are part of the project's API, so a link is built on the address
+ * that API is served at (projectApiOrigin): the deployment's own address for
+ * a project in the home region, as always, and the region's address for a
+ * project elsewhere, because each region's projects are served only in that
+ * region (lib/data-plane/serving.ts). Built on the home address for every
+ * project, a link for a project in another region answered 421 WRONG_REGION
+ * (production, 2026-12-03).
+ *
+ * When this process has no address for the project's region, the link is
+ * built on the home address and the home service sends the person on to the
+ * region (EMAILED_LINK_PAGES there). Sending no email would be worse: the
+ * flows that send these cannot report it to anyone.
  */
-export function hostedAuthUrl(projectId: string, path: string): string {
-  const base = (process.env.NEXT_PUBLIC_APP_URL || 'https://backenly.com').replace(/\/+$/, '')
-  return `${base}/api/v1/${projectId}/auth/${path}`
+export async function hostedAuthUrl(projectId: string, path: string): Promise<string> {
+  const home = (process.env.NEXT_PUBLIC_APP_URL || 'https://backenly.com').replace(/\/+$/, '')
+  let origin = home
+  try {
+    origin = await projectApiOrigin(projectId, home)
+  } catch (err) {
+    console.warn(
+      `[AuthEmail] no API address for project ${projectId}'s region ` +
+        `(${err instanceof Error ? err.message : String(err)}); its emailed link goes through ${home}, which redirects it.`,
+    )
+  }
+  return `${origin}/api/v1/${projectId}/auth/${path}`
 }
 
 async function deliver(
@@ -140,8 +179,7 @@ async function deliver(
  * Send one auth email, using the operator's template when there is a usable one.
  *
  * Every caller routes through here so the override, the fallback and the
- * logging cannot be applied to two of the three emails and forgotten on the
- * third.
+ * logging cannot be applied to some of the emails and forgotten on another.
  */
 async function sendAuthEmail(
   projectId: string,
@@ -172,7 +210,7 @@ export async function sendEndUserVerificationEmail(
   token: string,
   ctx: AuthEmailContext,
 ): Promise<boolean> {
-  const verifyUrl = hostedAuthUrl(projectId, `verify-email?token=${encodeURIComponent(token)}`)
+  const verifyUrl = await hostedAuthUrl(projectId, `verify-email?token=${encodeURIComponent(token)}`)
   const values: AuthEmailValues = { appName: ctx.appName, email, ctaUrl: verifyUrl, expiry: BUILT_IN_EXPIRY.verification }
   return sendAuthEmail(
     projectId,
@@ -190,7 +228,7 @@ export async function sendEndUserMagicLinkEmail(
   token: string,
   ctx: AuthEmailContext,
 ): Promise<boolean> {
-  const magicUrl = hostedAuthUrl(projectId, `magic?token=${encodeURIComponent(token)}`)
+  const magicUrl = await hostedAuthUrl(projectId, `magic?token=${encodeURIComponent(token)}`)
   const values: AuthEmailValues = { appName: ctx.appName, email, ctaUrl: magicUrl, expiry: BUILT_IN_EXPIRY.magic_link }
   return sendAuthEmail(
     projectId,
@@ -213,7 +251,7 @@ export async function sendEndUserPasswordResetEmail(
   // Otherwise to the reset page Backenly hosts for the project.
   const resetUrl = ctx.appUrl
     ? `${ctx.appUrl}?backenly_reset_token=${encodeURIComponent(token)}`
-    : hostedAuthUrl(projectId, `reset?token=${encodeURIComponent(token)}`)
+    : await hostedAuthUrl(projectId, `reset?token=${encodeURIComponent(token)}`)
   const values: AuthEmailValues = { appName: ctx.appName, email, ctaUrl: resetUrl, expiry: BUILT_IN_EXPIRY.password_reset }
   return sendAuthEmail(
     projectId,
@@ -222,5 +260,37 @@ export async function sendEndUserPasswordResetEmail(
     'END-USER PASSWORD RESET EMAIL',
     values,
     builtInAuthEmail('password_reset', values),
+  )
+}
+
+/**
+ * The sign-in code email: the code, and a link to the page that signs the
+ * reader in on the device they read it on (server/routes/auth.ts,
+ * /auth/otp/link). `linkToken` is null where no link can work (a preview
+ * branch's code), and the email then carries the code alone.
+ */
+export async function sendEndUserEmailCode(
+  projectId: string,
+  email: string,
+  code: string,
+  linkToken: string | null,
+  ctx: AuthEmailContext,
+): Promise<boolean> {
+  const linkUrl = linkToken ? await hostedAuthUrl(projectId, `otp/link?token=${encodeURIComponent(linkToken)}`) : ''
+  const minutes = ctx.emailCodeMinutes
+  const values: AuthEmailValues = {
+    appName: ctx.appName,
+    email,
+    code,
+    ctaUrl: linkUrl,
+    expiry: `${minutes} minute${minutes === 1 ? '' : 's'}`,
+  }
+  return sendAuthEmail(
+    projectId,
+    'email_code',
+    email,
+    'END-USER SIGN-IN CODE EMAIL',
+    values,
+    builtInAuthEmail('email_code', values),
   )
 }

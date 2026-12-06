@@ -136,13 +136,16 @@ export class RealtimeModule {
 
   private _isFatalError(event: StreamErrorEvent): boolean {
     // A paused, deleted or locked project stays that way until a person acts,
-    // so reconnecting would only hammer a server that will keep refusing.
+    // so reconnecting would only hammer a server that will keep refusing. So
+    // does a stream this key may not open (REALTIME_NOT_AVAILABLE: a project
+    // whose security its own migrations manage sends changes to server keys only).
     if (
       event.code === 'PLAN_LIMIT_EXCEEDED' ||
       event.code === 'INVALID_PROJECT' ||
       event.code === 'PROJECT_PAUSED' ||
       event.code === 'PROJECT_DELETED' ||
-      event.code === 'PROJECT_LOCKED'
+      event.code === 'PROJECT_LOCKED' ||
+      event.code === 'REALTIME_NOT_AVAILABLE'
     ) return true
     const msg = event.message || ''
     return /reached its limit|api key|unauthor/i.test(msg)

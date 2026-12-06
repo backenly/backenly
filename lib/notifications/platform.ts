@@ -110,6 +110,22 @@ async function getUserEmail(userId: string): Promise<string | null> {
   }
 }
 
+/**
+ * The metadata an email is built from, with the project named. Most project
+ * notices store only its id, and an email that says "a job failed in your
+ * project" leaves the owner of three projects guessing which.
+ */
+async function withProjectName(metadata: Record<string, any>): Promise<Record<string, any>> {
+  if (typeof metadata.projectName === 'string' && metadata.projectName) return metadata
+  if (typeof metadata.projectId !== 'string' || !metadata.projectId) return metadata
+  try {
+    const project = await prisma.project.findUnique({ where: { id: metadata.projectId }, select: { name: true } })
+    return project?.name ? { ...metadata, projectName: project.name } : metadata
+  } catch {
+    return metadata
+  }
+}
+
 async function sendNotificationEmail(
   userEmail: string,
   type: PlatformNotificationType,
@@ -118,7 +134,7 @@ async function sendNotificationEmail(
   metadata: Record<string, any>
 ): Promise<void> {
   try {
-    const { subject, html, text, replyTo, attachments } = buildNotificationEmail(type, title, body, metadata)
+    const { subject, html, text, replyTo, attachments } = buildNotificationEmail(type, title, body, await withProjectName(metadata))
     const from = process.env.SMTP_FROM || 'Backenly <noreply@backenly.com>'
     const transporter = getMailTransporter()
 
@@ -223,18 +239,49 @@ function receiptMetadata(receipt: PaymentReceipt): Record<string, unknown> {
   return out
 }
 
+/** What Backenly Cloud's billing knows about a payment, for the notices that name it. */
+export interface BillingNoticeDetails {
+  /** The plan's code or display name ("BUILDER", "Pro"). */
+  planName?: string | null
+  /** The organization the plan is for, when it is one. */
+  organization?: string | null
+  /** Where this plan's billing is managed. */
+  billingUrl?: string | null
+  /** In the currency's minor unit, as payment providers state amounts. */
+  amount?: number | null
+  currency?: string | null
+  /** True when the failed payment was a usage charge, not the plan itself. */
+  usage?: boolean
+}
+
+function billingMetadata(details: BillingNoticeDetails): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(details)) {
+    if (value !== null && value !== undefined && value !== '') out[key] = value
+  }
+  return out
+}
+
 /**
  * Notify developer that their payment failed.
+ *
+ * `graceUntil` is when the plan stops if the payment still has not gone
+ * through; Backenly Cloud passes what its billing knows about the payment in
+ * `details`, and the email names only what it is given.
  */
-export async function notifyPaymentFailed(userId: string, graceUntil?: Date): Promise<void> {
+export async function notifyPaymentFailed(
+  userId: string,
+  graceUntil?: Date,
+  details: BillingNoticeDetails = {},
+): Promise<void> {
   await createPlatformNotification({
     userId,
     type: 'payment_failed',
     title: 'Payment failed',
     body: graceUntil
-      ? `We couldn't process your payment. You have a grace period until ${graceUntil.toLocaleDateString()} — please update your billing details.`
+      ? `We couldn't process your payment. Your plan stays active until ${formatLongDate(graceUntil)} while you update your billing details.`
       : `We couldn't process your payment. Please update your billing details to keep your subscription active.`,
-    metadata: { graceUntil: graceUntil?.toISOString() },
+    metadata: { ...billingMetadata(details), graceUntil: graceUntil?.toISOString() },
   })
 }
 
@@ -250,15 +297,26 @@ export async function notifyPaymentFailed(userId: string, graceUntil?: Date): Pr
  * the type union drives preference initialisation and the email template switch,
  * and neither belongs in a billing-semantics change.
  */
-export async function notifySubscriptionCanceled(userId: string, endsAt?: Date): Promise<void> {
+export async function notifySubscriptionCanceled(
+  userId: string,
+  endsAt?: Date,
+  details: BillingNoticeDetails & { ended?: boolean } = {},
+): Promise<void> {
+  const { ended, ...facts } = details
   await createPlatformNotification({
     userId,
     type: 'system',
-    title: 'Subscription cancelled',
-    body: endsAt
-      ? `Your subscription is cancelled and stays active until ${endsAt.toLocaleDateString()}. After that your account moves to the free plan. You can resubscribe any time.`
-      : `Your subscription is cancelled and stays active until the end of the period you have paid for. After that your account moves to the free plan.`,
-    metadata: { endsAt: endsAt?.toISOString() },
+    title: ended ? 'Subscription ended' : 'Subscription cancelled',
+    body: ended
+      ? 'Your subscription has ended and your account is on the free plan now. Your projects are all still there. You can subscribe again any time.'
+      : endsAt
+        ? `Your subscription is cancelled and stays active until ${formatLongDate(endsAt)}. After that your account moves to the free plan. You can resubscribe any time.`
+        : `Your subscription is cancelled and stays active until the end of the period you have paid for. After that your account moves to the free plan.`,
+    metadata: {
+      ...billingMetadata(facts),
+      notice: ended ? 'subscription_ended' : 'subscription_canceled',
+      endsAt: endsAt?.toISOString(),
+    },
   })
 }
 
@@ -324,22 +382,41 @@ export async function notifyJobFailed(
 }
 
 /**
- * Notify developer that a deployment finished.
+ * Notify developer that a deployment finished, or that their backend was
+ * restored to a published version: lib/deployment/rollback.ts emits
+ * `deploy.complete` for a rollback and for marking a version current, and the
+ * notice then says which version the backend runs now.
  */
 export async function notifyDeployComplete(
   userId: string,
   projectId: string,
   projectName: string,
-  url?: string
+  url?: string,
+  restored?: { kind: 'rollback' | 'restore'; version: number } | null,
 ): Promise<void> {
+  // The bus names a project by its id when the event carries no name.
+  let name = projectName
+  if (!name || name === projectId) {
+    name = (await prisma.project.findUnique({ where: { id: projectId }, select: { name: true } }).catch(() => null))?.name ?? 'your project'
+  }
+  if (restored) {
+    await createPlatformNotification({
+      userId,
+      type: 'deploy_complete',
+      title: 'Backend restored',
+      body: `"${name}" was restored to version ${restored.version}.`,
+      metadata: { projectId, projectName: name, kind: restored.kind, version: restored.version, at: new Date().toISOString() },
+    })
+    return
+  }
   await createPlatformNotification({
     userId,
     type: 'deploy_complete',
     title: 'Deployment complete',
     body: url
-      ? `Project "${projectName}" deployed successfully. Your backend is live.`
-      : `Project "${projectName}" deployed successfully.`,
-    metadata: { projectId, projectName, url },
+      ? `Project "${name}" deployed successfully. Your backend is live.`
+      : `Project "${name}" deployed successfully.`,
+    metadata: { projectId, projectName: name, url },
   })
 }
 
@@ -380,6 +457,8 @@ export async function notifyApprovalRequested(
       `Review Queue on the Autonomy page. Nothing runs until you do, and the request expires ${request.expiresAt.toUTCString()}.`,
     metadata: {
       projectId: request.projectId,
+      projectName: request.projectName,
+      asked,
       approvalId: request.approvalId,
       tool: request.tool,
       ...(request.target ? { target: request.target } : {}),

@@ -1508,6 +1508,8 @@ function translateRetype(tableName: string, columnName: string, rest: string, st
     const checked = validateConversionExpression(using, {
       column: columnName,
       castType: (t) => exactSqlType(t) !== undefined,
+      // A coding agent has no run_data_migration of its own.
+      fillWith: 'a data migration through backend_chat',
     })
     if (checked.kind !== 'ok') {
       throw new MigrationParseError(
@@ -1917,8 +1919,7 @@ function translateStatement(stmt: string): PlannedAction[] {
       `{ tableName, select: { using: "x" } }, and USING / WITH CHECK map to \`using\` / \`check\`. ` +
       `Name only the commands you want to change; the rest are left untouched. ` +
       `Predicates may reach a parent row with EXISTS (SELECT 1 FROM parent p WHERE p.id = child.parent_id AND …). ` +
-      `For one of the named templates instead, add_rls takes { tableName, policy: "participants", ` +
-      `partyColumns: ["user_a","user_b"] }. read_backend_state {section:"rls"} shows what is installed now.`,
+      `read_backend_state {section:"rls"} shows what is installed now.`,
       s,
     )
   }

@@ -66,7 +66,7 @@ import {
   saveResumeQueue, loadResumeQueue, clearResumeQueue,
   designInProgress,
 } from '../blueprints/store'
-import { GATED_SCHEMA_TOOLS, isProductionProtected } from '@/lib/branches/protection'
+import { GATED_LIVE_TOOLS, GATED_SCHEMA_TOOLS, isProductionProtected, liveChangeWaits } from '@/lib/branches/protection'
 import {
   AFTER_MERGE_TOOLS,
   BuildBranch,
@@ -165,6 +165,12 @@ export interface BrainInput {
   requestId?: string | null
   /** The caller that opened this turn. Unlike `surface`, this is not page context. */
   door?: BrainDoor
+  /**
+   * The agent key or OAuth connection the turn came through (backend_chat).
+   * Recorded with what the turn stages on a preview branch, so a later change
+   * can say which agent staged it.
+   */
+  apiKeyId?: string
   /**
    * The product section the user is looking at while making a request.
    * E.g. "Database", "Auth & Users",
@@ -329,12 +335,13 @@ export interface BrainResult {
   inProgress?: 'designing'
   /**
    * On a protected production: what this turn built on its preview branch
-   * (`statements`, the SQL a merge replays) and what it saved to run on
-   * production after the merge (`afterMerge`). Nothing here is on production
-   * yet; `applied` lists only what is. A turn that built anything also returns
-   * the one merge_branch call a person approves, in `blockedCalls`.
+   * (`statements`, the SQL a merge replays, and `staged`, the row security
+   * staged there for the merge) and what it saved to run on production after
+   * the merge (`afterMerge`). Nothing here is on production yet; `applied`
+   * lists only what is. A turn that built anything also returns the one
+   * merge_branch call a person approves, in `blockedCalls`.
    */
-  branchBuild?: { branchId: string; branch: string; statements: string[]; afterMerge: string[] }
+  branchBuild?: { branchId: string; branch: string; statements: string[]; staged?: string[]; afterMerge: string[] }
 }
 
 export type BrainFailureCode =
@@ -472,7 +479,7 @@ async function priceNotHeldTurn(
       ? `Nothing was built: ${needs}, and work still in progress is holding this account's credits. Say "${again}" again when it finishes.`
       : `Nothing was built: ${needs}, and this account has ${refusal.leftCredits.toLocaleString('en-US')} left this month. ` +
         `Upgrade for more and say "${again}" again, or build ${resumed ? 'them' : 'it'} with the typed tools ` +
-        '(create_table, add_column, set_rls and the rest), which use no credits. Credits reset on the 1st.'
+        '(apply_migration, set_rls, branch and the rest), which use no credits. Credits reset on the 1st.'
   }
   emit({ type: 'phase', phase: 'finish' })
   emit({ type: 'final', summary, needsUser: true })
@@ -696,6 +703,7 @@ async function runTurn(
   const dispatchCtx: ToolDispatchContext = {
     projectId: input.projectId,
     userId: input.userId,
+    ...(input.apiKeyId ? { apiKeyId: input.apiKeyId } : {}),
     sessionToken: input.sessionToken,
     userMessage: input.message,
     understandingBlock,
@@ -703,6 +711,12 @@ async function runTurn(
     recentHistory: recent,
     // A coding agent over MCP: the protected-production gate applies.
     agentSurface: isAgentDoor(input.door),
+    // This loop's model reads the answers, and its tools are the brain's own,
+    // so a refusal names them as it calls them (tools.ts toolFor). A few of
+    // them also reach the agent verbatim in the turn's summary (a blueprint
+    // step that failed, a refused call); the model's own answer is the door
+    // that translates the rest.
+    vocabulary: 'brain',
     // A failed action is reported to the agent as it failed. The loop does not
     // hand the error to a model to pick a different action; the agent that
     // asked decides what to do next, as on every other dispatcher path.
@@ -729,7 +743,7 @@ async function runTurn(
   // 97). Now this turn builds the schema on a preview branch and asks a person
   // once, with one merge of it (lib/branches/build-branch.ts).
   const schemaOnBranch = dispatchCtx.agentSurface === true && (await isProductionProtected(input.projectId).catch(() => false))
-  if (schemaOnBranch) dispatchCtx.buildBranch = new BuildBranch(input.projectId, input.userId ?? '', input.message)
+  if (schemaOnBranch) dispatchCtx.buildBranch = new BuildBranch(input.projectId, input.userId ?? '', input.message, input.apiKeyId)
 
   // UNCLEAR → ask one clarifying question, never build anything.
   if (classification.intent === 'UNCLEAR') {
@@ -1115,6 +1129,12 @@ async function blueprintExecuteTurn(
   const afterMerge: BlueprintStep[] = []
   /** Labels of the steps that landed on the branch, not on production. */
   const branchApplied: string[] = []
+  /**
+   * On a protected production: steps that change function code, queued for a
+   * person with their exact arguments instead of running (lib/branches/protection.ts).
+   */
+  const waiting: BlueprintStep[] = []
+  const parked: BlockedCall[] = []
 
   for (const [i, step] of steps.entries()) {
     // Every step used to run whatever the time: the executor never read the
@@ -1177,6 +1197,16 @@ async function blueprintExecuteTurn(
       failed.push({ label: step.label, detail: `${step.tool} needs a human's approval and was not run`, step })
       toolStatuses.push('failed')
       emit({ type: 'tool_fail', tool: step.tool, title: `${step.label} needs approval`, detail: 'not run' })
+      continue
+    }
+    // On a protected production a plan's function waits for a person: it is
+    // queued with its exact arguments, beside the merge, and nothing runs now.
+    // Its row security is staged on the branch by the dispatcher instead.
+    if (await liveChangeWaits(step.tool, step.args, ctx)) {
+      const danger = await describeDanger(input.projectId, step.tool, step.args)
+      waiting.push(step)
+      parked.push({ tool: step.tool, args: step.args, target: danger.target, rowCount: danger.rowCount, reversible: danger.reversible })
+      emit({ type: 'tool_done', tool: step.tool, title: `${step.label}: waits for a person's approval`, detail: 'not run yet' })
       continue
     }
 
@@ -1244,8 +1274,9 @@ async function blueprintExecuteTurn(
   // A plan the clock stopped part-way keeps building on the same branch when
   // "continue" runs the rest, and asks for the merge when it finishes, so the
   // person is asked once for the whole plan; the resumed run that finishes it
-  // asks for everything on the branch, whatever it added itself.
-  const builtHere = (onBranch?.statements.length ?? 0) > 0
+  // asks for everything on the branch, whatever it added itself: its
+  // statements, and the row security staged on it.
+  const builtHere = (onBranch?.statements.length ?? 0) + (onBranch?.staged.length ?? 0) > 0
   const inProgress = onBranch && (builtHere || resumed) ? await onBranch.buildInProgress().catch(() => null) : null
   const branch = onBranch?.current ?? inProgress?.branch ?? null
   const builtOnBranch = !!inProgress
@@ -1281,9 +1312,15 @@ async function blueprintExecuteTurn(
     ranFixLoop = true
     try {
       const { runAgenticFixLoop } = await import('../agentic-fix-loop')
+      // The loop's repairs run through the executor, past the dispatcher's
+      // gates: on a protected production a coding agent's turn only verifies,
+      // and a repair waits for a person (lib/branches/protection.ts). Unread,
+      // the setting holds repairs back rather than letting them through.
+      const holdRepairs = ctx.agentSurface === true && (await isProductionProtected(input.projectId).catch(() => true))
       const fixResult = await runAgenticFixLoop(input.projectId, input.userId, {
         maxRounds: 2,
         signal: clock.signal,
+        ...(holdRepairs ? { applyFixes: false } : {}),
         emit: (e) => {
           if (e.type === 'fix_loop_verify_start') {
             emit({ type: 'tool_start', tool: 'run_test', title: e.round === 0 ? 'Verifying the live backend' : `Re-verifying (round ${e.round})` })
@@ -1346,6 +1383,11 @@ async function blueprintExecuteTurn(
     ? ['', `**After the merge** · ${afterMerge.length}`, ...afterMerge.slice(0, 8).map((s, i) => `${i + 1}. ${s.label}`),
        ...(afterMerge.length > 8 ? [`… and ${afterMerge.length - 8} more`] : [])]
     : []
+  const waitingBlock = waiting.length
+    ? ['', `**Waiting for a person** · ${waiting.length}: production is protected, so each is queued for approval exactly as planned and has not run.`,
+       ...waiting.slice(0, 8).map((s, i) => `${i + 1}. ${s.label}`),
+       ...(waiting.length > 8 ? [`… and ${waiting.length - 8} more`] : [])]
+    : []
   const summary = [
     branchHead ??
     (notStarted.length > 0
@@ -1355,6 +1397,7 @@ async function blueprintExecuteTurn(
         ? `**Backend built.** ${succeeded.length} steps applied.`
         : `**${succeeded.length} steps applied.** ${failed.length} item${failed.length === 1 ? '' : 's'} need a follow-up.`),
     ...savedForMerge,
+    ...waitingBlock,
     ...(coverageBlock ? ['', coverageBlock] : []),
     ...(verificationBlock ? ['', verificationBlock] : []),
     '',
@@ -1409,9 +1452,17 @@ async function blueprintExecuteTurn(
       : {}),
     // On a branch build the next call is the person's: check_approval, then "continue".
     ...(resumeSaved && !mergeNow ? { next: CONTINUE } : {}),
-    ...(mergeNow ? { blockedCalls: [mergeCall(branch!)] } : {}),
+    ...(mergeNow || parked.length ? { blockedCalls: [...(mergeNow ? [mergeCall(branch!)] : []), ...parked] } : {}),
     ...(branch && onBranch && (builtOnBranch || onBranch.afterMerge.length > 0)
-      ? { branchBuild: { branchId: branch.id, branch: branch.name, statements: [...onBranch.statements], afterMerge: onBranch.afterMerge.map((s) => s.label) } }
+      ? {
+          branchBuild: {
+            branchId: branch.id,
+            branch: branch.name,
+            statements: [...onBranch.statements],
+            staged: [...onBranch.staged],
+            afterMerge: onBranch.afterMerge.map((s) => s.label),
+          },
+        }
       : {}),
   }
 }
@@ -1494,8 +1545,9 @@ function renderVerificationBlock(result: FixLoopResult): string {
   return [
     `**Verification** · ${passed.length}/${ran.length} runtime checks passed${repairNote} — ${failedChecks.length} still failing:`,
     ...failedChecks.slice(0, 5).map(c => `• ${c.name}${c.error ? ` — ${c.error.slice(0, 120)}` : ''}`),
-    // Held for an incident, asking for the fixes again would be held again.
-    result.reason === 'held_for_incident'
+    // Held for an incident, or for a person on a protected production, asking
+    // for the fixes again would be held again.
+    result.reason === 'held_for_incident' || result.reason === 'held_for_person'
       ? result.summary
       : `These are tracked as open findings — say "fix the failing checks" or review them on the dashboard.`,
   ].join('\n')
@@ -1611,12 +1663,14 @@ async function runAgentLoop(
         `production gets it through one merge a person approves, requested for you when the turn ends. ` +
         `create_table, add_column, create_index, rename_column and add_constraint apply to that branch exactly as ` +
         `declared: nothing is inferred from a column's name, so give each foreign key with fkTo and each unique ` +
-        `column unique: true. generate_api, add_rls, set_rls, enable_realtime and create_trigger on a table only the ` +
-        `branch has are saved and run on production after the merge. Do not call merge_branch. enable_teams, ` +
-        `enable_vector_search and run_data_migration cannot be built on the branch here: say so if the request ` +
-        `needs them.\n`
+        `column unique: true. add_rls and set_rls are installed on that branch too and staged for the merge, so ` +
+        `the person approving it reads every rule. generate_api, enable_realtime and create_trigger on a table only ` +
+        `the branch has are saved and run on production after the merge. generate_function and create_cron_job are ` +
+        `not run: each waits for a person's approval of its own. Do not call merge_branch. enable_teams, enable_vector_search and ` +
+        `run_data_migration cannot be built on the branch here: say so if the request needs them.\n`
       : schemaOnBranch
-      ? `PRODUCTION IS PROTECTED on this project: ${[...GATED_SCHEMA_TOOLS].join(', ')} are refused here. ` +
+      ? `PRODUCTION IS PROTECTED on this project: ${[...GATED_SCHEMA_TOOLS].join(', ')} are refused here, and ` +
+        `${[...GATED_LIVE_TOOLS].join(', ')} wait for a person's approval instead of running. ` +
         `Its schema changes are made on a preview branch, with branch and apply_migration, and reach production ` +
         `through a merge a person approves; the coding agent that asked does that. Do every other part of the ` +
         `request, and for the schema part finish by naming the exact tables and columns to create on the branch.\n`
@@ -2034,6 +2088,14 @@ async function runAgentLoop(
         results.push(holdForApproval(toolCall.id, toolName, args, await describeDanger(input.projectId, toolName, args)))
         continue
       }
+      // Protected production: a change to its access rules or function code
+      // waits for a person, held here like any other gated call so the turn's
+      // answer carries the request (lib/branches/protection.ts). This turn's
+      // own row security is staged on its branch instead, and never waits.
+      if (await liveChangeWaits(toolName, args, ctx)) {
+        results.push(holdForApproval(toolCall.id, toolName, args, await describeDanger(input.projectId, toolName, args)))
+        continue
+      }
 
       // Redacted for the log only; the call itself receives the real arguments.
       console.log(`[Brain] tool=${toolName} args=${JSON.stringify(redactArgs(args)).slice(0, 200)}`)
@@ -2321,8 +2383,8 @@ async function runAgentLoop(
   // ── Built on a branch: one merge for a person, and what waits for it ──────
   // A build stopped part-way keeps building on the same branch when "continue"
   // picks it up, and asks for the merge when it finishes, so the person is
-  // asked once for the whole request.
-  const builtHere = (ctx.buildBranch?.statements.length ?? 0) > 0
+  // asked once for the whole request: its statements and its staged row security.
+  const builtHere = (ctx.buildBranch?.statements.length ?? 0) + (ctx.buildBranch?.staged.length ?? 0) > 0
   const inProgress = ctx.buildBranch && (builtHere || resume) ? await ctx.buildBranch.buildInProgress().catch(() => null) : null
   const branch = ctx.buildBranch?.current ?? inProgress?.branch ?? null
   const builtOnBranch = !!inProgress
@@ -2331,8 +2393,14 @@ async function runAgentLoop(
     await saveAfterMerge(input.projectId, branch, ctx.buildBranch.afterMerge)
       .catch((err) => console.error('[Brain] could not save the steps for after the merge:', err))
   }
-  if (mergeNow && !blockedCalls.some((b) => b.tool === 'merge_branch' && b.args.branchId === branch!.id)) {
-    blockedCalls.push(mergeCall(branch!))
+  if (mergeNow) {
+    // The merge is Backenly's: a merge_branch the model held for this branch,
+    // with whatever it passed, is replaced by Backenly's own call, whose card
+    // and pins come from Backenly's diff (lib/mcp/approvals.ts). It comes
+    // first, so the turn's answer leads with the merge and not a function
+    // held beside it.
+    const others = blockedCalls.filter((b) => !(b.tool === 'merge_branch' && b.args.branchId === branch!.id))
+    blockedCalls.splice(0, blockedCalls.length, mergeCall(branch!), ...others)
   }
   if (branch && (branchBuilt.length > 0 || savedForMerge.length > 0)) {
     finalSummary = [
@@ -2406,6 +2474,7 @@ async function runAgentLoop(
             branchId: branch.id,
             branch: branch.name,
             statements: [...ctx.buildBranch.statements],
+            staged: [...ctx.buildBranch.staged],
             afterMerge: ctx.buildBranch.afterMerge.map((s) => s.label),
           },
         }

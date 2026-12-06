@@ -31,7 +31,9 @@ import { NEW_BUCKET_UPLOADS, uploadRuleOf, type UploadRule } from '@/lib/storage
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import { prisma } from '@/lib/db'
 import crypto from 'crypto'
-import type { StorageService } from './storage'
+import type { StorageService, UploadOptions } from './storage'
+import { checksumOf, fileExistsError, lockObjectName, mustNotOverwrite, nameHeld } from '@/lib/storage/object-claims'
+import { markStorageObjectDeleted, markStorageObjectRestored, recordStorageObject, removeStorageObject } from '@/lib/storage/object-metadata'
 import { generateUniqueStoragePath, enforceStorageQuota as enforceStorageLifecycleQuota, generatePresignedUrlExpiry } from '@/lib/storage/storage-lifecycle'
 import { enforceStorageQuota as enforceStorageBillingQuota } from './quota-enforcement'
 import { getS3Client, getS3Config, s3ConfigurationProblem, checkS3Configuration, s3LocationFor, type S3Location } from './s3-config'
@@ -290,7 +292,7 @@ export class S3StorageService implements StorageService {
   async uploadFile(
     bucketId: string,
     file: { name: string; buffer: Buffer; mimeType?: string },
-    options: { isPublic?: boolean; projectId: string; uploadedBy?: string; uploader?: UploaderRecord; maxFilesPerBucket?: number }
+    options: UploadOptions
   ) {
     if (!options.projectId) {
       throw new Error('Project ID is required for tenant isolation')
@@ -342,6 +344,7 @@ export class S3StorageService implements StorageService {
     }
 
     const fileSize = BigInt(file.buffer.length)
+    const checksumSha256 = checksumOf(file.buffer, options.checksumSha256)
 
     // ============ HARDENED QUOTA ENFORCEMENT ============
     // AUTOMATIC: No bypass, no grace period, no overrides
@@ -399,6 +402,8 @@ export class S3StorageService implements StorageService {
         bucketId,
         name: await storedFileName(options.projectId, file.name),
         deletedAt: null,
+        // This upload's own tracking row is not another file.
+        ...(options.claimedBy ? { NOT: { id: options.claimedBy } } : {}),
       },
     })
 
@@ -406,16 +411,18 @@ export class S3StorageService implements StorageService {
     let version = 1
     const originalName = file.name
 
+    // An exact upload, or a bucket that refuses overwrites, never takes a
+    // name another file holds (lib/storage/object-claims.ts): refused here,
+    // and again under the name's lock when the row is written.
+    const noOverwrite = mustNotOverwrite(bucket, options.exact === true)
+    if (existingFile && noOverwrite) throw fileExistsError(file.name)
+
     if (existingFile) {
       const strategy = bucket.overwriteStrategy
 
       switch (strategy) {
         case 'deny':
-          throw new UploadRejectedError(
-            'FILE_EXISTS',
-            `File "${file.name}" already exists in this bucket. ` +
-            `Overwriting is not allowed. Please rename your file or delete the existing one.`
-          )
+          throw fileExistsError(file.name)
 
         case 'replace':
           // Soft delete the existing file (handled in transaction below)
@@ -486,6 +493,10 @@ export class S3StorageService implements StorageService {
           Body: file.buffer,
           ContentType: detectedMimeType,
           ...(cacheControl.startsWith('public') ? { CacheControl: cacheControl } : {}),
+          // Only when the client declared one: S3 then checks the bytes against
+          // it as well. Not sent otherwise, since an S3-compatible store a
+          // self-hoster runs may not take it.
+          ...(options.checksumSha256 ? { ChecksumSHA256: checksumSha256 } : {}),
           Metadata: {
             projectId: options.projectId,
             bucketId: bucketId,
@@ -505,9 +516,17 @@ export class S3StorageService implements StorageService {
     const stored = await keepFileNames(options.projectId, fileRowId, { name: finalFileName, originalName })
 
     // Create database record and update project storage usage
-    const storageFile = await prisma.$transaction(async (tx) => {
+    let storageFile: Awaited<ReturnType<typeof prisma.storageFile.create>>
+    try {
+    storageFile = await prisma.$transaction(async (tx) => {
+      // The name is claimed under its lock: of two uploads racing for it, one
+      // writes its row and the other is refused.
+      if (noOverwrite) {
+        await lockObjectName(tx, bucketId, stored.name)
+        if (await nameHeld(tx, bucketId, stored.name, options.claimedBy)) throw fileExistsError(finalFileName)
+      }
       // If strategy is 'replace', soft delete the existing file
-      if (existingFile && bucket.overwriteStrategy === 'replace') {
+      if (existingFile && bucket.overwriteStrategy === 'replace' && !noOverwrite) {
         await tx.storageFile.update({
           where: { id: existingFile.id },
           data: {
@@ -540,7 +559,11 @@ export class S3StorageService implements StorageService {
           isPublic: fileIsPublic,
           projectId: options.projectId,
           uploadedBy: options?.uploadedBy || null,
-          ...(options?.uploader ? { metadata: { uploader: { ...options.uploader } } } : {}),
+          metadata: {
+            ...(options?.uploader ? { uploader: { ...options.uploader } } : {}),
+            checksumSha256,
+            ...(options.exact ? { exact: true } : {}),
+          },
         },
       })
 
@@ -554,6 +577,34 @@ export class S3StorageService implements StorageService {
       })
 
       return newFile
+    })
+    } catch (error) {
+      // Refused, or failed, after the object was written: it is no file's.
+      try {
+        const at = await this.at(options.projectId)
+        await at.client.send(new DeleteObjectCommand({ Bucket: at.bucket, Key: s3Key }))
+      } catch (cleanupError) {
+        console.error(`[S3Storage] Could not remove the object of a refused upload: ${s3Key}`, cleanupError)
+      }
+      throw error
+    }
+
+    // Its record in the project's own database, for a customer-managed project
+    // (lib/storage/object-metadata.ts), before the upload reports success.
+    if (existingFile && bucket.overwriteStrategy === 'replace' && !noOverwrite) {
+      await markStorageObjectDeleted(options.projectId, existingFile.id)
+    }
+    await recordStorageObject(options.projectId, {
+      id: storageFile.id,
+      bucketId,
+      bucketName: bucket.name,
+      path: finalFileName,
+      size: storageFile.size,
+      mimeType: storageFile.mimeType,
+      checksumSha256,
+      version: storageFile.version,
+      uploadedBy: storageFile.uploadedBy,
+      createdAt: storageFile.createdAt,
     })
 
     // Generate URL
@@ -820,6 +871,7 @@ export class S3StorageService implements StorageService {
       })
     })
 
+    await markStorageObjectDeleted(projectId, fileId)
     console.log(`[S3Storage] Soft deleted: ${file.name} (S3 key: ${file.path})`)
     // Note: Physical S3 deletion happens via cleanup job
   }
@@ -948,6 +1000,7 @@ export class S3StorageService implements StorageService {
       where: { id: fileId },
     })
     await forgetFileNames(projectId, [fileId])
+    await removeStorageObject(projectId, fileId)
   }
 
   /**
@@ -995,6 +1048,7 @@ export class S3StorageService implements StorageService {
           where: { id: file.id },
         })
         await forgetFileNames(file.projectId, [file.id])
+        await removeStorageObject(file.projectId, file.id)
 
         successCount++
         console.log(`[S3Storage Cleanup] Permanently deleted: ${file.name}`)
@@ -1037,7 +1091,16 @@ export class S3StorageService implements StorageService {
       throw new Error('File does not belong to this project')
     }
 
+    // A file that was never to be written over does not come back over one
+    // that took its name meanwhile (lib/storage/object-claims.ts).
+    const bucketOf = await prisma.storageBucket.findUnique({ where: { id: file.bucketId }, select: { overwriteStrategy: true } })
+    const guarded = mustNotOverwrite(bucketOf ?? {}, (file.metadata as { exact?: unknown } | null)?.exact === true)
+
     await prisma.$transaction(async (tx) => {
+      if (guarded) {
+        await lockObjectName(tx, file.bucketId, file.name)
+        if (await nameHeld(tx, file.bucketId, file.name, file.id)) throw fileExistsError(file.name)
+      }
       await tx.storageFile.update({
         where: { id: fileId },
         data: {
@@ -1055,6 +1118,7 @@ export class S3StorageService implements StorageService {
         },
       })
     })
+    await markStorageObjectRestored(projectId, fileId)
 
     return { success: true }
   }

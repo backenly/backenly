@@ -17,6 +17,7 @@ import type { Request, Response } from 'express'
 import {
   buildUpstreamHeaders,
   internalClaimsFor,
+  type VerifiedEndUser,
   mintInternalToken,
   profileForProject,
   profileForBranchSchema,
@@ -54,6 +55,8 @@ import { projectPostgrest, workspaceRawClient } from '@/lib/data-plane/regional'
 export interface PostgrestCallerContext {
   projectId: string
   endUserId?: string
+  /** What the runtime verified about that end user: address, role, session (lib/postgrest/gateway.ts). */
+  endUser?: VerifiedEndUser | null
   isServiceRole?: boolean
   /**
    * Branch schema to serve instead of main, resolved from the API key during
@@ -129,7 +132,8 @@ function isMissingTableError(parsed: unknown): boolean {
   return b.code === 'PGRST205'
 }
 
-const SCHEMA_CACHE_RETRY_DELAY_MS = 1_000
+/** The wait before resending a request PostgREST refused because its cache had not caught up with new DDL. */
+export const SCHEMA_CACHE_RETRY_DELAY_MS = 1_000
 
 async function tableExists(projectId: string, schema: string, table: string): Promise<boolean> {
   // The catalog of the project's database, in its region.
@@ -150,7 +154,7 @@ async function tableExists(projectId: string, schema: string, table: string): Pr
  * until the client gives up, and a single slow query turns into exhaustion of
  * the whole runtime's connection capacity.
  */
-const UPSTREAM_TIMEOUT_MS = 15_000
+export const UPSTREAM_TIMEOUT_MS = 15_000
 
 /**
  * Handle `[table]` or `[table, id]` against PostgREST.
@@ -281,6 +285,7 @@ export async function handleViaPostgrest(
       internalClaimsFor({
         projectId: ctx.projectId,
         endUserId: ctx.endUserId,
+        endUser: ctx.endUser ?? null,
         serviceRole: ctx.isServiceRole,
         // Only for a database of its own; absent, the claims are as they always were.
         database,

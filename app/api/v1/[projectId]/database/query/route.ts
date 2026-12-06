@@ -3,6 +3,7 @@ export const dynamic = 'force-dynamic'
 import { NextRequest } from 'next/server'
 import { v1ApiMiddleware, requirePermission, requireCapability } from '@/lib/api/v1/middleware'
 import { createErrorResponse, createSuccessResponse, handleValidationError, ErrorCodes, regionErrorResponse, dataRefusalResponse } from '@/lib/api/v1/errors'
+import { legacyDataRefusal, unforcedTableRefusal } from '@/lib/api/v1/customer-managed-data'
 import { querySchema, PAGINATION_DEFAULT_LIMIT, PAGINATION_MAX_LIMIT, unknownQueryFields, unknownQueryFieldsMessage } from '@/lib/api/v1/schemas'
 import { typedParams } from '@/lib/api/v1/typed-params'
 import { whereConditions } from '@/lib/api/v1/where'
@@ -26,6 +27,9 @@ async function handleGET(request: NextRequest, props: { params: Promise<{ projec
     const middleware = await v1ApiMiddleware(request, params)
     if (middleware.response) return middleware.response
     const { context } = middleware
+    // A project whose security its migrations manage: service-role keys only (lib/api/v1/customer-managed-data.ts).
+    const ownRules = await legacyDataRefusal(context.projectId, !!context.apiKey?.serviceRole)
+    if (ownRules) return createErrorResponse(ownRules.code, ownRules.message, ownRules.status)
 
     const permissionCheck = requirePermission(context, ['read', 'admin'])
     if (permissionCheck) return permissionCheck
@@ -50,6 +54,9 @@ async function handleGET(request: NextRequest, props: { params: Promise<{ projec
     if (!tableRecord) {
       return createErrorResponse(ErrorCodes.NOT_FOUND, `Table '${table}' not found in this project`, 404)
     }
+    // Row-level security on but not forced: its policies would not apply here (lib/api/v1/customer-managed-data.ts).
+    const unforced = await unforcedTableRefusal(context.projectId, !!context.apiKey?.serviceRole, tableName)
+    if (unforced) return createErrorResponse(unforced.code, unforced.message, unforced.status)
 
     // Parse limit safely — parseInt('abc') returns NaN which must be caught
     const rawLimit = parseInt(searchParams.get('limit') ?? '', 10)
@@ -135,8 +142,8 @@ async function handleGET(request: NextRequest, props: { params: Promise<{ projec
     const dataSql  = `SELECT * FROM "${schemaName}"."${tableName}" ${whereClause} ${orderByClause} LIMIT ${limit} OFFSET ${effectiveOffset}`
 
     const [countResult, rows] = await Promise.all([
-      executeWithUserContext<{ count: number }>(context.projectId, context.endUserId ?? '', context.apiKey.serviceRole, countSql, bound.values, context.endUserRole ?? 'user'),
-      executeWithUserContext<any>(context.projectId, context.endUserId ?? '', context.apiKey.serviceRole, dataSql, bound.values, context.endUserRole ?? 'user'),
+      executeWithUserContext<{ count: number }>(context.projectId, context.endUserId ?? '', context.apiKey.serviceRole, countSql, bound.values, context.endUserRole ?? 'user', context.endUserClaims ?? null),
+      executeWithUserContext<any>(context.projectId, context.endUserId ?? '', context.apiKey.serviceRole, dataSql, bound.values, context.endUserRole ?? 'user', context.endUserClaims ?? null),
     ])
 
     const total = countResult[0]?.count ?? 0
@@ -182,6 +189,9 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     }
 
     const { context } = middleware
+    // A project whose security its migrations manage: service-role keys only (lib/api/v1/customer-managed-data.ts).
+    const ownRules = await legacyDataRefusal(context.projectId, !!context.apiKey?.serviceRole)
+    if (ownRules) return createErrorResponse(ownRules.code, ownRules.message, ownRules.status)
 
     const permissionCheck = requirePermission(context, ['read', 'admin'])
     if (permissionCheck) {
@@ -221,6 +231,9 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     if (!tableRecord) {
       return createErrorResponse(ErrorCodes.NOT_FOUND, `Table '${table}' not found in this project`, 404)
     }
+    // Row-level security on but not forced: its policies would not apply here (lib/api/v1/customer-managed-data.ts).
+    const unforced = await unforcedTableRefusal(context.projectId, !!context.apiKey?.serviceRole, tableName)
+    if (unforced) return createErrorResponse(unforced.code, unforced.message, unforced.status)
 
     // The filter's conditions, each value cast to its column's type
     // (lib/api/v1/where.ts).
@@ -264,8 +277,8 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     const dataSql  = `SELECT ${selectClause} FROM "${schemaName}"."${tableName}" ${whereClause} ${orderByClause} LIMIT ${Number(limit)} OFFSET ${Number(offset)}`
 
     const [countResult, rows] = await Promise.all([
-      executeWithUserContext<{ count: number }>(context.projectId, context.endUserId ?? '', context.apiKey.serviceRole, countSql, bound.values, context.endUserRole ?? 'user'),
-      executeWithUserContext<any>(context.projectId, context.endUserId ?? '', context.apiKey.serviceRole, dataSql, bound.values, context.endUserRole ?? 'user'),
+      executeWithUserContext<{ count: number }>(context.projectId, context.endUserId ?? '', context.apiKey.serviceRole, countSql, bound.values, context.endUserRole ?? 'user', context.endUserClaims ?? null),
+      executeWithUserContext<any>(context.projectId, context.endUserId ?? '', context.apiKey.serviceRole, dataSql, bound.values, context.endUserRole ?? 'user', context.endUserClaims ?? null),
     ])
 
     const total = countResult[0]?.count ?? 0

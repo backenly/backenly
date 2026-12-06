@@ -24,11 +24,12 @@ import { enforceKeyRateLimit, enforceRateLimitByKeyId } from '../lib/auth'
 import { clientIpFromNodeRequest } from '@/lib/security/client-ip'
 import { isSharedKey } from '@/lib/security/shared-key-rate'
 import { regionalRateCounting, type RateKey } from '@/lib/auth-projection/rate'
-import { hashApiKey, resolveEndUserFromToken, crossEnvironmentUserToken } from '../lib/end-user-identity'
+import { hashApiKey, resolveEndUserFromToken, crossEnvironmentUserToken, type EndUserIdentity } from '../lib/end-user-identity'
 import { handleViaPostgrest } from './postgrest-handler'
+import { handleRpcViaPostgrest } from './rpc-handler'
 import { ADMIN_KEY_IN_BROWSER, adminKeyInBrowser, isRlsBoundAdminKey } from '@/lib/security/admin-key-placement'
 import { isFunctionSwitchedOff } from '@/lib/services/ai-functions/status'
-import { isFunctionAnswerPath, isTableAnswerPath } from '@/lib/security/data-answers'
+import { isFunctionAnswerPath, isRpcAnswerPath, isTableAnswerPath } from '@/lib/security/data-answers'
 import { v1NotFoundBody } from '@/lib/api/v1/route-not-found'
 import {
   SERVICE_ROLE_IN_BROWSER,
@@ -68,6 +69,8 @@ interface AuthResolution {
   userId?: string
   // RLS identity for the workspace DB session.
   endUserId?: string
+  /** What the runtime verified about that end user (address, role, session), for the claims SQL reads. */
+  endUser?: { email: string | null; role: string; session: EndUserIdentity['session'] } | null
   isServiceRole?: boolean
   userRole?: string
   /**
@@ -241,13 +244,24 @@ export async function getProjectIdFromAuth(req: Request): Promise<AuthResolution
     // branch as a production user id; it is now refused by name, as is a
     // branch token sent with a main key.
     let endUserId: string | undefined
+    let endUserVerified: { email: string | null; role: string; session: EndUserIdentity['session'] } | null = null
     let userRole: string | undefined
     if (!key.serviceRole) {
       const userToken = (req.headers['x-user-token'] as string | undefined) ?? endUserBearer(req)
       const branch = key.branch
         ? { id: key.branch.id, name: key.branch.name, schemaName: key.branch.schemaName }
         : null
-      const endUser = await resolveEndUserFromToken(key.projectId, userToken, branch, { carriesProbeToken: carriesInternalToken({ headers: { get: (name: string) => headerValue(req.headers[name.toLowerCase()]) } }) })
+      const sessionRefusal: { message: string | null } = { message: null }
+      const endUser = await resolveEndUserFromToken(key.projectId, userToken, branch, {
+        carriesProbeToken: carriesInternalToken({ headers: { get: (name: string) => headerValue(req.headers[name.toLowerCase()]) } }),
+        onSessionRefused: (message) => { sessionRefusal.message = message },
+      })
+      // The project's own token for a session that was signed out, ended or
+      // replaced by a newer token: 401, so the app signs in or refreshes,
+      // rather than reading as a stranger (lib/auth/end-user-sessions.ts).
+      if (sessionRefusal.message) {
+        return { success: false, error: sessionRefusal.message, code: 'SESSION_NOT_VALID' }
+      }
       if (endUser === 'blocked') {
         // The promised behavior of block_end_user: a 403 on the next
         // request, not a silent downgrade to the anonymous identity.
@@ -260,6 +274,7 @@ export async function getProjectIdFromAuth(req: Request): Promise<AuthResolution
       if (endUser) {
         endUserId = endUser.userId
         userRole = endUser.role
+        endUserVerified = { email: endUser.email ?? null, role: endUser.role, session: endUser.session ?? null }
       } else if (userToken) {
         const other = await crossEnvironmentUserToken(key.projectId, userToken, branch)
         if (other) {
@@ -301,6 +316,7 @@ export async function getProjectIdFromAuth(req: Request): Promise<AuthResolution
       keyId: key.id,
       userId: key.userId,
       endUserId,
+      endUser: endUserVerified,
       isServiceRole: !!key.serviceRole,
       userRole,
       branchSchema: key.branch?.schemaName,
@@ -386,6 +402,29 @@ const AUTH_PATH_SEGMENTS = new Set([
 // like /api/v1/{projectId}/db/{tableName}.
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
+/**
+ * Count the request against the key's rate limit and answer 429 past it.
+ * True when the request was refused (the answer is sent). A request without a
+ * key (a platform session) is not counted here.
+ */
+async function refusedByKeyRateLimit(req: Request, res: Response, keyId: string | undefined, rateKey: RateKey | undefined): Promise<boolean> {
+  if (!keyId) return false
+  const client = clientIpFromNodeRequest(req)
+  const rl = rateKey ? await enforceKeyRateLimit(rateKey, client) : await enforceRateLimitByKeyId(keyId, client)
+  res.setHeader('X-RateLimit-Remaining', String(rl.remaining))
+  res.setHeader('X-RateLimit-Reset', String(Math.floor(rl.resetAt.getTime() / 1000)))
+  if (rl.allowed) return false
+  if (rl.retryAfter) res.setHeader('Retry-After', String(rl.retryAfter))
+  res.status(429).json({
+    error: {
+      code: 'RATE_LIMIT_EXCEEDED',
+      message: `Rate limit exceeded. Try again in ${rl.retryAfter ?? 'a moment'} second(s).`,
+      details: { retryAfter: rl.retryAfter, resetAt: rl.resetAt.toISOString() },
+    },
+  })
+  return true
+}
+
 async function handleDynamicRequest(req: Request, res: Response) {
   const rawPath = (req.params as any)[0]?.split('/').filter(Boolean) || []
 
@@ -426,7 +465,7 @@ async function handleDynamicRequest(req: Request, res: Response) {
     return
   }
 
-  const { projectId, keyId, userId, endUserId, isServiceRole, userRole, branchSchema, branchName } = authResult
+  const { projectId, keyId, userId, endUserId, endUser, isServiceRole, userRole, branchSchema, branchName } = authResult
 
   // The project served here is the KEY's, which the URL-keyed serving gate
   // never saw when the path is the legacy `/api/v1/{table}` form. Judge it now
@@ -457,6 +496,40 @@ async function handleDynamicRequest(req: Request, res: Response) {
   // (isTableAnswerPath, lib/security/data-answers.ts).
   if (path.length >= 2 && path[0].toLowerCase() === 'db' && isTableAnswerPath(req.baseUrl + req.path)) {
     path = path.slice(1)
+  }
+
+  // ── /rpc/{fn}: a project's own PostgreSQL function (server/routes/rpc-handler.ts) ──
+  // After authentication, the serving gate and the key's method permission, as
+  // /db. Only on the path as sent (isRpcAnswerPath), never one percent-decoding
+  // made, so it is answered with the headers every server gives a data answer.
+  if (path.length === 2 && path[0].toLowerCase() === 'rpc' && isRpcAnswerPath(req.baseUrl + req.path)) {
+    // A call spends the key's rate limit, as a /db request does below: a
+    // function can do as much work as any query, so it is no way around it.
+    if (await refusedByKeyRateLimit(req, res, keyId, authResult.rateKey)) return
+    // Past the database grace period the data API is read-only: a POST call
+    // may write, so it is refused as a growing write is. GET runs read-only.
+    if (req.method.toUpperCase() === 'POST') {
+      const restriction = await projectRestriction(projectId!, 'db_bytes')
+      if (restriction.restricted) {
+        res.status(403).json({
+          error: {
+            code: RESTRICTED_CODE,
+            message: restrictionMessage('db_bytes', restriction),
+            details: restrictionDetails('db_bytes', restriction),
+          },
+        })
+        return
+      }
+    }
+    res.setHeader(ENVIRONMENT_HEADER, environmentHeaderValue(branchSchema ? branchName : null))
+    await handleRpcViaPostgrest(req, res, path[1], {
+      projectId: projectId!,
+      endUserId,
+      endUser,
+      isServiceRole,
+      branchSchema,
+    })
+    return
   }
 
   // ── /fn/{name} — invoke a callable AI function by name ──────────────────
@@ -650,24 +723,7 @@ async function handleDynamicRequest(req: Request, res: Response) {
   }
 
   // Enforce hard rate limit on API key routes (JWT-authed dynamic routes skip this)
-  if (keyId) {
-    const client = clientIpFromNodeRequest(req)
-    const rl = authResult.rateKey ? await enforceKeyRateLimit(authResult.rateKey, client) : await enforceRateLimitByKeyId(keyId, client)
-    res.setHeader('X-RateLimit-Remaining', String(rl.remaining))
-    res.setHeader('X-RateLimit-Reset', String(Math.floor(rl.resetAt.getTime() / 1000)))
-
-    if (!rl.allowed) {
-      if (rl.retryAfter) res.setHeader('Retry-After', String(rl.retryAfter))
-      res.status(429).json({
-        error: {
-          code: 'RATE_LIMIT_EXCEEDED',
-          message: `Rate limit exceeded. Try again in ${rl.retryAfter ?? 'a moment'} second(s).`,
-          details: { retryAfter: rl.retryAfter, resetAt: rl.resetAt.toISOString() },
-        },
-      })
-      return
-    }
-  }
+  if (await refusedByKeyRateLimit(req, res, keyId, authResult.rateKey)) return
 
   // ── PostgREST data plane ────────────────────────────────────────────────
   //
@@ -703,6 +759,7 @@ async function handleDynamicRequest(req: Request, res: Response) {
   const handled = await handleViaPostgrest(req, res, path, {
     projectId: projectId!,
     endUserId,
+    endUser,
     isServiceRole,
     branchSchema,
   })

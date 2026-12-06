@@ -193,7 +193,8 @@ await backend.tasks.create({ title: 'Ship onboarding', status: 'todo' })`,
       'A request without a signed-in user’s token reads zero rows from a protected table instead of failing. If a list is unexpectedly empty, check the `X-User-Token` header before the data.',
       'Every table Backenly creates gets `id`, `"createdAt"`, `"updatedAt"` and `deleted_at`. Rows with a `deleted_at` time are left out of API reads unless the request asks for `include_deleted=true`.',
       'Dropping a table or a column never runs straight from your agent. It waits in the [Autonomy](/docs/autonomy) review queue until a person approves it.',
-      'There is no `rpc()` endpoint for SQL functions. Server-side logic runs as a [Function](/docs/functions).',
+      'To write the access rules yourself, as on Supabase, choose "Security managed by your migrations" in [Settings](/docs/settings). Your SQL migrations, run over the project’s read-write database connection, then write the grants, policies and column defaults, and Backenly changes none of them: a new table gets no grants of Backenly’s, no policy comes from a template, no owner column gets a default, and its checks report what they find instead of repairing it. `apply_migration` does not run on such a project, because it adds Backenly’s own columns to every table it creates. Turning it on changes nothing that exists; Backenly’s own tables, `users` and the ones starting with `_`, stay closed to the REST API either way.',
+      'Your own PostgreSQL functions can be called at `/rpc/{function}` (`backend.rpc()` in the SDK) once RPC is turned on in [Settings](/docs/settings), under Security. It is off by default. A function runs as the signed-in user who calls it, in one transaction, and its `EXECUTE` grants decide who may call it. Server-side logic that is not SQL runs as a [Function](/docs/functions).',
     ],
   },
   {
@@ -248,7 +249,11 @@ await backend.auth.signIn({ email, password })
     notes: [
       'The people who use your app and your own Backenly account are two separate systems. They share no tables and no tokens.',
       'Google and GitHub sign-in can be set up in the console, and your agent can also add Discord or Facebook. Each uses your own OAuth app, and its secret is stored encrypted for the project.',
-      'Verification, password reset and magic link emails can go out through your own SMTP server with your own templates. A test send in the console confirms the settings actually deliver.',
+      'Verification, password reset, magic link and sign-in code emails can go out through your own SMTP server with your own templates. A test send in the console confirms the settings actually deliver.',
+      'For an app people use on their phones, turn on email codes: the email carries a six-digit code to type into the app (`/auth/otp`, then `/auth/otp/verify`), so signing in never leaves it.',
+      'For an app whose team creates the accounts, turn off “Allow new sign-ups” in the console. Sign-up is then refused for everyone, and your server creates, changes, blocks and deletes accounts at `/auth/admin/users` with a service-role key.',
+      'Each sign-in is a session your app can list and end: `backend.auth.listSessions()` shows the user’s devices, `revokeSession(id)` signs one out, and `logout({ scope: "others" })` signs out every other device. Blocking a user ends all of theirs. A session lasts 30 days unless the console sets another lifetime.',
+      'In SQL, `backenly_jwt_claim(\'sub\')` is the signed-in user, and `backenly_session_is_live()` is true only while that user’s session is still signed in, so a policy or a function can refuse a write from a device that has signed out.',
       'The `users` table is managed here and is never served at `/db/users`, because it holds password hashes.',
     ],
   },
@@ -304,6 +309,8 @@ await backend.auth.signIn({ email, password })
     notes: [
       'Uploads come from your app. Your agent manages buckets and links, but does not upload files itself.',
       'Deleting a file or a bucket from your agent waits for a person to approve it in the console.',
+      'An upload with `exact: true` is stored under exactly its path or refused with `FILE_EXISTS`: never renamed, never replaced. It can carry the file’s SHA-256, and different bytes are refused.',
+      'A private file’s link lasts an hour unless the app asks for another time, from 10 seconds to 7 days. Your server can sign up to 100 files at once at `/storage/sign`, for example a submission’s photos for 60 seconds.',
       'How much you can store depends on your plan. See [Pricing](/pricing).',
     ],
   },
@@ -576,7 +583,7 @@ await backend.auth.signIn({ email, password })
       },
       {
         title: 'Your agent changes the branch',
-        body: 'It passes the branch id to `apply_migration` and tests against the branch’s preview endpoint while production keeps serving.',
+        body: 'It passes the branch id to `apply_migration` for the schema, to `set_rls` for row-level security and to `deploy_code` for function code, and tests against the branch’s preview endpoint while production keeps serving. Functions are checked on the branch but do not run there.',
       },
       {
         title: 'Review the difference',
@@ -584,7 +591,7 @@ await backend.auth.signIn({ email, password })
       },
       {
         title: 'Merge or discard',
-        body: 'Merging replays the branch’s schema changes onto production, in order, after your approval. Discarding drops the copy and leaves production untouched.',
+        body: 'Merging replays the branch’s schema changes onto production, in order, then its row-level security, then its functions, as one change after your approval. The approval lists every rule and every function, and anything added to the branch after you approved it stops the merge. Discarding drops the copy and leaves production untouched.',
       },
     ],
     prompts: [
@@ -780,6 +787,10 @@ export function isFromBackenly(rawBody, signatureHeader, secret) {
       {
         title: 'General',
         body: 'The project’s name and description, its id, the API base URL, the region it runs in, and deleting the project.',
+      },
+      {
+        title: 'Security',
+        body: 'Who writes the project’s access rules. Managed by Backenly, the default: Backenly grants the REST API access to each table and writes row-level security from its templates. Managed by your migrations: your own SQL migrations write the grants, policies and column defaults, and Backenly changes none of them. Only an owner or admin can switch.',
       },
       {
         title: 'API keys',

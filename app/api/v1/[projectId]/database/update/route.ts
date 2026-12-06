@@ -3,6 +3,7 @@ export const dynamic = 'force-dynamic'
 import { NextRequest } from 'next/server'
 import { v1ApiMiddleware, requirePermission, requireCapability } from '@/lib/api/v1/middleware'
 import { createErrorResponse, createSuccessResponse, handleValidationError, ErrorCodes, regionErrorResponse, dataRefusalResponse } from '@/lib/api/v1/errors'
+import { legacyDataRefusal, unforcedTableRefusal } from '@/lib/api/v1/customer-managed-data'
 import { updateSchema } from '@/lib/api/v1/schemas'
 import { typedParams } from '@/lib/api/v1/typed-params'
 import { whereConditions } from '@/lib/api/v1/where'
@@ -30,6 +31,9 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     }
 
     const { context } = middleware
+    // A project whose security its migrations manage: service-role keys only (lib/api/v1/customer-managed-data.ts).
+    const ownRules = await legacyDataRefusal(context.projectId, !!context.apiKey?.serviceRole)
+    if (ownRules) return createErrorResponse(ownRules.code, ownRules.message, ownRules.status)
 
     const permissionCheck = requirePermission(context, ['write', 'admin'])
     if (permissionCheck) {
@@ -67,6 +71,9 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     if (!tableRecord) {
       return createErrorResponse(ErrorCodes.NOT_FOUND, `Table '${table}' not found in this project`, 404)
     }
+    // Row-level security on but not forced: its policies would not apply here (lib/api/v1/customer-managed-data.ts).
+    const unforced = await unforcedTableRefusal(context.projectId, !!context.apiKey?.serviceRole, tableName)
+    if (unforced) return createErrorResponse(unforced.code, unforced.message, unforced.status)
 
     // Validate update payload fields against live table schema (types, lengths, no unknown keys)
     const fieldValidation = await validateUpdatePayload(context.projectId, tableName, data)
@@ -108,7 +115,8 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       context.apiKey.serviceRole,
       sql,
       bound.values,
-      context.endUserRole ?? 'user'
+      context.endUserRole ?? 'user',
+      context.endUserClaims ?? null,
     )
 
     // Fire event triggers + AI functions + activity log + notifications (non-blocking)

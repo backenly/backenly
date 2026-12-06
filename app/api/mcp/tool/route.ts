@@ -648,7 +648,9 @@ async function handleCall(request: NextRequest, auth: McpGuardAuth, startedAt: n
         ok: false,
         code: 'BRANCH_SECTION_UNSUPPORTED',
         error: 'With branchId, read_backend_state answers section "schema" only.',
-        hint: 'Use { "section": "schema", "branchId": "…" }, branch { "action": "diff" } for what changed, or db_query { branchId } for rows.',
+        hint:
+          'Use { "section": "schema", "branchId": "…" }, branch { "action": "diff" } for what changed, or for rows the ' +
+          'branch\'s preview endpoint: /api/v2 with a key from branch { "action": "connect", "branchId": "…" }.',
       }, { status: 400 }))
     }
     const branch = await prisma.workspaceBranch.findFirst({
@@ -857,8 +859,15 @@ async function handleCall(request: NextRequest, auth: McpGuardAuth, startedAt: n
     // (agent-native ergonomics). Explicit code from the tool wins; otherwise a
     // generic TOOL_ERROR marks the failure. Success carries none.
     const code = result.ok ? undefined : (result.code ?? 'TOOL_ERROR')
+    // A change to a protected production's access rules or function code that
+    // waits for a person (lib/branches/live-change-request.ts) is answered as
+    // every parked call is: `status` and `approval` at the top, nothing changed.
+    const parked = result.ok && result.code === 'AWAITING_APPROVAL'
+      ? (result.data as { approval?: { id: string; status: string; poll: string } } | undefined)?.approval ?? null
+      : null
     const body = {
       ok: result.ok,
+      ...(parked ? { status: 'awaiting_approval' as const, approval: parked } : {}),
       summary: result.summary,
       data: result.data ?? null,
       needsUser: !!result.needsUser,
@@ -888,8 +897,9 @@ async function handleCall(request: NextRequest, auth: McpGuardAuth, startedAt: n
       {
         statusCode: result.ok ? 200 : 400,
         tool: callLabel,
-        mutation: isMutation,
-        summary: result.summary,
+        // A parked call changed nothing.
+        mutation: isMutation && !parked,
+        summary: parked ? `awaiting approval ${parked.id}` : result.summary,
         error: code,
         data: result.data,
       },
@@ -1132,13 +1142,34 @@ async function parkForApproval(
       timing: { ms: Date.now() - startedAt, heavy: false },
     })
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Could not create the approval request.'
-    recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 500, tool: callLabel, error: 'APPROVAL_FAILED' })
+    return notQueued(auth, callLabel, startedAt, err)
+  }
+}
+
+/**
+ * The answer to a call whose approval request was not created. A request
+ * Backenly refused (lib/mcp/approvals.ts RequestRefusedError: a card longer
+ * than a person can be shown, a merge main has moved under, a change that
+ * could not run) carries its own status and code, and sending the same call
+ * again gets the same refusal, so it is not retryable. Anything else is a
+ * request that could not be written: nothing changed, and the call may be
+ * sent again.
+ */
+async function notQueued(auth: McpGuardAuth, callLabel: string, startedAt: number, err: unknown): Promise<NextResponse> {
+  const { RequestRefusedError } = await import('@/lib/mcp/approvals')
+  if (err instanceof RequestRefusedError) {
+    recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: err.status, tool: callLabel, error: err.code })
     return NextResponse.json(
-      { ok: false, error: message, code: 'APPROVAL_FAILED', retryable: true, hint: 'Nothing was changed. Retry the call.' },
-      { status: 500 },
+      { ok: false, code: err.code, error: err.message, retryable: false, hint: 'Nothing was queued and nothing changed.' },
+      { status: err.status },
     )
   }
+  const message = err instanceof Error ? err.message : 'Could not create the approval request.'
+  recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 500, tool: callLabel, error: 'APPROVAL_FAILED' })
+  return NextResponse.json(
+    { ok: false, error: message, code: 'APPROVAL_FAILED', retryable: true, hint: 'Nothing was changed. Retry the call.' },
+    { status: 500 },
+  )
 }
 
 /**
@@ -1171,6 +1202,15 @@ async function parkMigration(auth: McpGuardAuth, sql: string, review: MigrationN
         `These statements will be applied to production, in order:\n${review.statements.map((s) => `  ${s}`).join('\n')}`,
       danger: { tool: 'apply_migration', target, rowCount: null, reversible: true },
       toolArgs: { sql },
+      // The card as data, one entry per statement: stored whole, as every card
+      // Backenly composes is, since approving runs every statement on it. Its
+      // text used to be cut at 4,000 characters with no mark.
+      card: {
+        v: 1,
+        prose: review.reasons.join(' '),
+        linesTitle: 'These statements will be applied to production, in order:',
+        lines: [...review.statements],
+      },
     })
     recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 200, tool: callLabel, mutation: false, summary: `awaiting approval ${row.id}` })
     return NextResponse.json({
@@ -1192,9 +1232,7 @@ async function parkMigration(auth: McpGuardAuth, sql: string, review: MigrationN
       timing: { ms: Date.now() - startedAt, heavy: false },
     })
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Could not create the approval request.'
-    recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 500, tool: callLabel, error: 'APPROVAL_FAILED' })
-    return NextResponse.json({ ok: false, code: 'APPROVAL_FAILED', error: message, retryable: true, hint: 'Nothing was changed. Retry the call.' }, { status: 500 })
+    return notQueued(auth, callLabel, startedAt, err)
   }
 }
 
@@ -1274,9 +1312,7 @@ async function parkTableDrop(
       timing: { ms: Date.now() - startedAt, heavy: false },
     })
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Could not create the approval request.'
-    recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 500, tool: callLabel, error: 'APPROVAL_FAILED' })
-    return NextResponse.json({ ok: false, code: 'APPROVAL_FAILED', error: message, retryable: true, hint: 'Nothing was changed. Retry the call.' }, { status: 500 })
+    return notQueued(auth, callLabel, startedAt, err)
   }
 }
 
@@ -1306,15 +1342,28 @@ async function parkBranchMerge(auth: McpGuardAuth, branchId: string, startedAt: 
       // The replay is held to exactly these statements (MERGE_STALE otherwise):
       // the card's text and the executed DDL are the same list by construction.
       toolArgs: m.toolArgs,
+      // Backenly's own card, just built: taken as given, not built again.
+      merge: m,
     })
     recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 200, tool: callLabel, mutation: false, summary: `awaiting approval ${row.id}` })
+    // The row security and functions staged on the branch ride the same merge,
+    // after the statements, and are pinned with them.
+    const rls = m.staged.filter((s) => s.kind === 'rls').length
+    const functions = m.staged.length - rls
+    const steps = m.staged.length
+      ? `, then ${[rls ? `${rls} staged row-security step(s)` : '', functions ? `${functions} staged function(s)` : ''].filter(Boolean).join(' and ')}`
+      : ''
     return NextResponse.json({
       ok: true,
       status: 'awaiting_approval',
       summary:
         `${target} needs a human's approval and is waiting on the project's Autonomy page. ` +
-        `${m.migrations.length} statement(s) will reach production when it is approved. Nothing has changed yet.`,
-      data: { branch: m.branch, migrations: m.migrations },
+        `${m.migrations.length} statement(s)${steps} will reach production when it is approved. Nothing has changed yet.`,
+      data: {
+        branch: m.branch,
+        migrations: m.migrations,
+        ...(m.staged.length ? { staged: m.staged.map((s) => ({ seq: s.seq, kind: s.kind, label: s.label, lines: s.lines, digest: s.digest })) } : {}),
+      },
       approval: {
         id: row.id,
         status: 'pending',
@@ -1327,7 +1376,9 @@ async function parkBranchMerge(auth: McpGuardAuth, branchId: string, startedAt: 
       timing: { ms: Date.now() - startedAt, heavy: false },
     })
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Could not create the approval request.'
-    return refuse(500, { code: 'APPROVAL_FAILED', error: message, retryable: true, hint: 'Nothing was changed. Retry the call.' })
+    // A card too long to put in front of a person (REQUEST_TOO_LONG, 413) is
+    // Backenly's refusal of this merge, not a failure to write it: answered as
+    // such, never as a retryable 500.
+    return notQueued(auth, callLabel, startedAt, err)
   }
 }

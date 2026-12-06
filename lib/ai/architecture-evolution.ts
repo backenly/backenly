@@ -354,7 +354,7 @@ export function buildMigrationPlan(
       // apply_migration refuses and which would have done exactly that.
       description:
         'Every table that stores per-user data should have RLS policies. Without them, any user can read all rows via the public API. ' +
-        'Ask your coding agent to add the rules with add_rls or set_rls.',
+        'Ask your coding agent to add the rules with set_rls.',
       category: 'security',
       effort: 'small',
       requiresApproval: false,
@@ -537,7 +537,7 @@ function detectServiceCandidates(tableNames: string[]): ServiceCandidate[] {
 
 /** What a table with no row-level security rule is told to do about it. */
 export function noRlsFix(table: string): string {
-  return `No row-level security rule covers "${table}". Ask your coding agent to add the rules with add_rls or set_rls.`
+  return `No row-level security rule covers "${table}". Ask your coding agent to add the rules with set_rls.`
 }
 
 async function detectTechDebt(

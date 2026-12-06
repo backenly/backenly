@@ -30,6 +30,8 @@ No rule lets a signed-out caller write. A publishable key writes nothing without
 
 Use `set_rls` whenever you can write the predicate. Describing a policy to a model means it is re-derived rather than applied, and a re-derived predicate can come back more permissive. When you cannot write it, the named templates are reached through `add_rls` via `backend_chat` ("lock messages down so only the conversation's participants can read them"): `auto`, `owner_read_write`, `participants` (two or more user columns), `owned_via_parent`, `public_read`, `org_members`, `admin_only`, `admin_read_all`, `role_based`, `moderator_access`, `all_access` and `custom`. An unrecognised template is refused with the real list.
 
+With `branchId`, `set_rls` installs the rules on that preview branch only, where its preview endpoint enforces them, and stages them for the branch's merge, which installs them on production after the branch's schema ([branches](https://backenly.com/docs/agents/branches.md)). On a project whose production is protected, a `set_rls` without a `branchId` does not change production: it waits for a person with its exact arguments (`status: "awaiting_approval"`; poll `check_approval`), whose approval installs exactly those rules. `backend_chat` there stages its row security on its own branch.
+
 ## Types
 
 `generate_types { format }`: `dts`, `client` or `openapi`, from the live catalog. The result carries `schemaHash`, so you can tell whether a regeneration changed anything. From the shell, `backenly types --client`; `backenly diff` fails in CI when committed types drift.
@@ -37,6 +39,30 @@ Use `set_rls` whenever you can write the predicate. Describing a policy to a mod
 ## REST
 
 `/db/<table>` is live the moment a table exists, resolved from the PostgreSQL catalog per request; there is no API generation step. The one exception is `users`, which is served only through `/auth/*` because it holds password hashes. Headers and grammars are in `client-setup`.
+
+## Database functions (RPC)
+
+`POST /api/v1/{projectId}/rpc/{function}` with the arguments as a JSON object runs one of the project's own PostgreSQL functions; `GET` with the arguments in the query string calls a `STABLE` or `IMMUTABLE` one. Off until turned on in Settings, under Security; turning on migration-managed security turns it on too, and it can be turned off again there. Each call counts against the key's rate limit, as a `/db` request does. Send the key in `x-api-key` and a signed-in user's token as `X-User-Token`, as for `/db`.
+
+- The function runs as the caller, in one transaction: a `SECURITY INVOKER` function sees `request.jwt.claims` (`sub`, `role`, the user's role, the session) and is held to row-level security; an error anywhere rolls everything back; a `SELECT … FOR UPDATE` holds its lock until the call ends.
+- Who may call it is its `EXECUTE` grants. Functions are executable by `PUBLIC` when created, the publishable key included: `REVOKE EXECUTE ON FUNCTION f(…) FROM PUBLIC; GRANT EXECUTE ON FUNCTION f(…) TO authenticated;` admits signed-in users only. A `SECURITY DEFINER` function needs `SET search_path = …` and its own caller checks.
+- The answer is the function's result as PostgreSQL returns it. An error is PostgREST's shape, `{ code, message, details, hint }`: what the function raised (`RAISE EXCEPTION … USING ERRCODE`, `DETAIL`, `HINT`) is passed on, with the schema's name taken out; `40001` answers 409, so a compare-and-set that lost can say so.
+- Names starting `backenly_`, `bkn_`, `pgrst_` or `_` are Backenly's own and refused (403). A project with RPC off answers 404 `RPC_DISABLED`.
+- A call is never sent twice unless PostgREST refused it before running anything (a schema cache reload, or a function created a moment ago).
+
+## Security managed by your migrations
+
+A project can let its own SQL migrations write its grants, policies and column defaults (Settings, under Security: "Security managed by your migrations"). On such a project:
+
+- A new table gets no grants from Backenly, no policy from a template and no owner-column default. The migration that creates it grants what the app's roles (`anon`, `authenticated`) may do and writes its policies.
+- `set_rls` and Backenly's own policy repairs refuse with `CUSTOMER_MANAGED_SECURITY`, saying why, and `apply_migration` refuses, because it adds Backenly's own columns to each table it creates. Run the migration over the project's read-write database connection (Direct access, below) instead.
+- Health checks report what they find in the access rules and repair none of it. Grants, policies and function owners come back as they were after a restore.
+- RPC is always on.
+- The table routes under `/api/v1/{projectId}/database/*` (the native SDK's table calls) and the store routes run as the tables' owner, which your policies do not filter, so they serve service-role keys only, from a server: any other key gets 403 `USE_REST_API`. A Function's `ctx.db`, when an end user calls the Function, throws an error naming `USE_REST_API` instead of running; a Function run by a schedule, a trigger or a server's key is not affected. Use the REST API, `/api/v2/{projectId}/{table}` (what `@backenly/sdk/supabase` calls), which runs as the caller's own role. Realtime streams carry changes to service-role keys only (403 `REALTIME_NOT_AVAILABLE` otherwise).
+
+Backenly's own tables, `users` and the ones starting with `_`, stay closed to the REST API either way. Turning the setting on changes nothing that exists.
+
+In either mode, a table whose row-level security is on but not forced is served by those owner-run paths to service-role keys only (403 `ROW_SECURITY_NOT_FORCED`), because PostgreSQL does not apply a table's policies to its owner unless the table forces them. Every rule Backenly installs forces it; for a table of your own, run `ALTER TABLE ... FORCE ROW LEVEL SECURITY` or use the REST API.
 
 ## Direct access
 
