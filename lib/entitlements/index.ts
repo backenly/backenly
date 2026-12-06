@@ -49,14 +49,13 @@ export { selfHostedEntitlements } from './self-hosted'
  * that changes it does not end up holding a stale provider.
  *
  * A limit an agreement gives the account in place of its plan's (a larger
- * database, say) is applied here, once, so every reader of the entitlements
- * uses the account's number (lib/entitlements/overrides.ts).
+ * database, say) is applied by `resolveCloud`, which both ways of asking go
+ * through, so every reader of the entitlements uses the account's number
+ * (lib/entitlements/overrides.ts).
  */
 export async function getAccountEntitlements(billingAccountId: string): Promise<UserEntitlements | null> {
   if (currentEdition() === 'single-tenant') return selfHostedEntitlements()
-  const ent = await cloudEntitlements(billingAccountId)
-  // An account with no plan has nothing to override, so nothing more is read.
-  return ent ? applyLimitOverrides(ent, await limitOverridesOf(billingAccountId)) : null
+  return resolveCloud(billingAccountId)
 }
 
 /**
@@ -67,7 +66,14 @@ export async function getAccountEntitlements(billingAccountId: string): Promise<
  */
 export async function getUserEntitlements(userId: string): Promise<UserEntitlements | null> {
   if (currentEdition() === 'single-tenant') return selfHostedEntitlements()
-  return cloudEntitlements(await cloudAccountOfUser(userId))
+  return resolveCloud(await cloudAccountOfUser(userId))
+}
+
+/** The plan's entitlements with the account's own limits in place of the plan's. */
+async function resolveCloud(billingAccountId: string): Promise<UserEntitlements | null> {
+  const ent = await cloudEntitlements(billingAccountId)
+  // An account with no plan has nothing to override, so nothing more is read.
+  return ent ? applyLimitOverrides(ent, await limitOverridesOf(billingAccountId)) : null
 }
 
 /** A person's own billing account: their own organization on Cloud, themselves elsewhere. */

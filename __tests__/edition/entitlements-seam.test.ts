@@ -174,6 +174,17 @@ describe('cloud entitlements', () => {
     expect(ent.maxFileStorageMb).toBe(102400)
     expect(ent.planName).toBe('BUILDER')
   })
+
+  it("gives a person's own entitlements their account's limit too, not the plan's", async () => {
+    mockAccountOfUser.mockResolvedValue('org-of-user-4')
+    mockCloudEntitlements.mockResolvedValue({ ...selfHostedEntitlements(), planName: 'BUILDER', maxPostgresStorageMb: 8192 })
+    mockPrisma.accountLimitOverride.findMany.mockResolvedValueOnce([{ limit: 'database_bytes', value: BigInt(24) * BigInt(1024 ** 3) }])
+
+    const ent = (await getUserEntitlements('user-4'))!
+
+    expect(mockPrisma.accountLimitOverride.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { billingAccountId: 'org-of-user-4' } }))
+    expect(ent.maxPostgresStorageMb).toBe(24 * 1024)
+  })
 })
 
 describe('@cloud alias resolution order', () => {
