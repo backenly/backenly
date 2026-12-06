@@ -2824,6 +2824,41 @@ tests/integration/rpc-endpoint.spec.ts
 # project's storage_objects following upload, delete, restore and removal,
 # reconciled, lockable by a function. Needs a real Postgres.
 tests/integration/storage-objects.spec.ts
+# Emailed auth links open in the project's own region: verification, magic,
+# hosted reset and sign-in code links are built on the address the project's
+# API is served at, and a GET of one of those four pages on the home service
+# is redirected (307, no-store) to the project's region instead of answering
+# 421, while an app's API call there is still refused. Needs a real Postgres
+# for the project rows the region is read from.
+tests/integration/emailed-links-open-in-project-region.spec.ts
+# The SQL helpers a project's own migrations call (backenly_jwt_claim,
+# backenly_jwt, backenly_auth_time, backenly_session_is_live) are there before
+# anyone signs in: from the project's creation, from the grants sync that
+# issuing a login and allowing schema changes run, and from the hourly pass
+# over projects with a login; the parity gate's fixture migration runs on a
+# fresh project's first try. Needs a real Postgres for the catalog.
+tests/integration/session-helpers-before-first-sign-in.spec.ts
+# Realtime fails closed for a project whose security its own migrations manage:
+# the check that a subscriber may read a changed row runs as the application's
+# role, which a table that does not force row-level security does not filter,
+# so another user's row reached every subscriber. Such a project's changes go
+# to service-role subscribers only, and both SSE routes refuse any other key
+# with REALTIME_NOT_AVAILABLE. Needs a real Postgres for the row checks.
+tests/integration/realtime-customer-managed-fail-closed.spec.ts
+# The v1 table routes (/database/query, insert, update, delete, vector search,
+# the cart) serve service-role keys only on a project whose own migrations
+# manage its security: they run a caller's query as the application's role,
+# which owns such a project's tables, so a signed-in user read another user's
+# rows. Every other key is refused 403 USE_REST_API, by both servers. Needs a
+# real Postgres for the project's own policies and sessions.
+tests/integration/legacy-data-routes-customer-managed.spec.ts
+# admin_read_all, role_based, moderator_access and org_members force row-level
+# security as every other template does, so their rules hold for the owner
+# that realtime, the v1 table routes and ctx.db read as; tables they gave rules
+# before are forced by forceTemplateTables and the scheduler's pass, leaving
+# Backenly's own tables and customer-managed projects alone. Needs a real
+# Postgres for the catalog and the premise role.
+__tests__/database/template-rules-force-row-security.test.ts
 # A billing account's own limit in place of its plan's (account_limit_overrides,
 # lib/entitlements/overrides.ts): an account with a 24 GB database override has
 # 24 GB as its limit, gets its notices at 12, 19.2 and 24 GB and is over its

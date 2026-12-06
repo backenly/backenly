@@ -130,9 +130,15 @@ export function recordedV1<R extends Request, C, T extends Response>(
     try {
       // First: a project of another region is not served here at all, so no
       // key of it is looked up, checked or rate-limited in the wrong region.
+      // A person opening an emailed link for one is sent on to its region.
       const requestedProject = ((await paramsPromise.catch(() => undefined)) as { projectId?: unknown } | undefined)?.projectId
       if (typeof requestedProject === 'string') {
-        const misdirected = await misdirectedResponse(requestedProject, resolvePublicBaseUrl(request))
+        const misdirected = await misdirectedResponse(requestedProject, resolvePublicBaseUrl(request), process.env, {
+          method: request.method,
+          pathname: url.pathname,
+          search: url.search,
+          host: request.headers.get('x-forwarded-host')?.split(',')[0] ?? request.headers.get('host'),
+        })
         if (misdirected) {
           statusCode = misdirected.status
           return withDeprecation(await shapedError(misdirected as unknown as T, shape), url.pathname)

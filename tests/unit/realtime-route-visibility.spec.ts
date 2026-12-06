@@ -23,6 +23,14 @@ const BOB_NOTE = '0bb00000-0000-4000-8000-000000000002'
 const mockDb = { calls: 0, inFlight: 0, maxInFlight: 0, fail: false }
 
 jest.mock('@/lib/traffic/recorded-v1', () => ({ recordedV1: (handler: any) => handler }))
+// The project's security mode, per project: managed unless a test says otherwise
+// (lib/realtime/visibility.ts reads it through securityModeOrUnknown).
+const mockModes: Record<string, string> = {}
+jest.mock('@/lib/security/security-mode', () => ({
+  ...jest.requireActual('@/lib/security/security-mode'),
+  securityModeOrUnknown: jest.fn(async (projectId: string) => mockModes[projectId] ?? 'managed'),
+}))
+
 jest.mock('@/lib/api/v1/middleware', () => ({ v1ApiMiddleware: jest.fn() }))
 jest.mock('@/lib/realtime/ticket-auth', () => ({
   redeemRealtimeTicketParam: jest.fn(async () => ({ ok: true, claims: { projectId: 'p', endUserId: 'alice-user-id', endUserRole: 'user', serviceRole: false } })),
@@ -68,10 +76,10 @@ const insert = (id: string, body: string) => ({ type: 'insert', table: 'notes', 
 const noteId = (owner: '0aa' | '0bb', n: number) => `${owner}00000-0000-4000-8000-${String(n).padStart(12, '0')}`
 
 /** A stream opened with alice's ticket, and what it has received so far. */
-async function openStream() {
+async function openStream(projectId = PROJECT) {
   const res: Response = await (GET as any)(
-    new NextRequest(`http://localhost:3000/api/v1/${PROJECT}/realtime?ticket=t`),
-    { params: Promise.resolve({ projectId: PROJECT }) },
+    new NextRequest(`http://localhost:3000/api/v1/${projectId}/realtime?ticket=t`),
+    { params: Promise.resolve({ projectId }) },
   )
   const reader = res.body!.getReader()
   const decoder = new TextDecoder()
@@ -148,4 +156,34 @@ it('reports a change whose check the database could not start, instead of droppi
   } finally {
     error.mockRestore()
   }
+})
+
+describe('a project whose security its own migrations manage', () => {
+  // Its changes reach service-role subscribers only (lib/realtime/visibility.ts).
+  // Projects of their own, so the mode the shared checker keeps for a few
+  // seconds cannot reach the other tests.
+  const CUSTOMER = '22222222-3333-4444-8555-666666666666'
+  const UNREADABLE = '33333333-4444-4555-8666-777777777777'
+
+  it("refuses alice's stream before it subscribes, with a code the SDK stops on", async () => {
+    mockModes[CUSTOMER] = 'customer'
+    const s = await openStream(CUSTOMER)
+    await s.readFor(150)
+    expect(s.stream.text).toContain('"code":"REALTIME_NOT_AVAILABLE"')
+    expect(s.stream.text).not.toContain('"type":"connected"')
+    // Never subscribed: no handler took a slot or could receive a change.
+    expect(mockHub.handlers).toHaveLength(0)
+  })
+
+  it('opens a stream while the mode cannot be read, and reports its table changes as not delivered', async () => {
+    mockModes[UNREADABLE] = 'unknown'
+    const s = await openStream(UNREADABLE)
+    await s.readFor(100)
+    expect(s.stream.text).toContain('"type":"connected"')
+    emit(insert(ALICE_NOTE, 'alice private'))
+    await s.readFor(150)
+    await s.close()
+    expect(s.stream.text).toContain('"code":"CHANGES_NOT_DELIVERED"')
+    expect(s.stream.text).not.toContain('alice private')
+  })
 })
