@@ -7,7 +7,8 @@
  *   lib/services/ai-functions/rls-aware-db.ts                  the statement that opens each transaction
  *   lib/services/rls-session.ts                                the caller's claims it sets
  *   lib/services/ai-functions/route-module-runner.ts           who the caller is, from the request
- *   lib/auth/end-user-session.ts                               the session token, and createSession
+ *   lib/auth/end-user-session.ts                               createSession
+ *   lib/auth/end-user-sessions.ts                              the session token and its claims
  *
  * (paths in github.com/backenly/backenly). tests/unit/functions-package-matches-the-runtime.spec.ts
  * there holds this file to them, so a change to one that the other does not
@@ -18,7 +19,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 import * as jwt from 'jsonwebtoken'
 import type * as Pg from 'pg'
-import type { Db, RequestLike, Session, TokenClaims } from './index'
+import type { AuthMethod, Db, RequestLike, Session, SessionClaims, TokenClaims } from './index'
 import type { Caller, LocalOptions, SignTokenOptions, TokenUser } from './local'
 
 // ─── Configuration ───────────────────────────────────────────────────────────
@@ -83,6 +84,13 @@ export interface Identity {
   userId: string | null
   isServiceRole: boolean
   userRole?: string
+  /** A signed-in end user's address, when their token carries one. */
+  email?: string | null
+  /** The end user's session, as their token names it; null for a token from before sessions. */
+  session?: SessionClaims | null
+  /** The end user's token's own issued-at and expiry, in seconds. */
+  iat?: number | null
+  exp?: number | null
 }
 
 export const ANONYMOUS: Identity = Object.freeze({ userId: null, isServiceRole: false })
@@ -90,14 +98,45 @@ export const SERVICE_ROLE: Identity = Object.freeze({ userId: null, isServiceRol
 
 const callers = new AsyncLocalStorage<Identity>()
 
-/** request.jwt.claims for the caller: `sub` only when there is a user (jwtClaimsJson). */
+/**
+ * request.jwt.claims for the caller (jwtClaimsJson): `sub` only when there is
+ * a user, and for a signed-in end user their address, session and token times,
+ * the claims a REST request's token carries, so a policy reads them alike.
+ */
 export function claimsJson(identity: Identity): string {
-  const claims: Record<string, string> = {
+  const claims: Record<string, unknown> = {
     role: identity.isServiceRole ? 'service_role' : identity.userId ? 'authenticated' : 'anon',
   }
   if (identity.userId) claims.sub = identity.userId
   if (identity.userRole) claims.user_role = identity.userRole
+  if (identity.userId && !identity.isServiceRole) {
+    if (identity.email) claims.email = identity.email
+    if (identity.session) {
+      claims.session_id = identity.session.session_id
+      claims.amr = identity.session.amr
+      claims.aal = identity.session.aal
+      claims.auth_time = identity.session.auth_time
+    }
+    if (typeof identity.iat === 'number') claims.iat = identity.iat
+    if (typeof identity.exp === 'number') claims.exp = identity.exp
+  }
   return JSON.stringify(claims)
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/** The session claims of a verified token, or null when it carries none or they are malformed (sessionClaimsOf). */
+export function sessionClaimsOf(payload: any): SessionClaims | null {
+  if (!payload || typeof payload.session_id !== 'string' || !UUID.test(payload.session_id)) return null
+  const amr = Array.isArray(payload.amr)
+    ? payload.amr
+        .filter((m: any) => m && typeof m.method === 'string' && typeof m.timestamp === 'number')
+        .map((m: any) => ({ method: m.method as AuthMethod, timestamp: m.timestamp as number }))
+    : []
+  if (typeof payload.auth_time !== 'number' || amr.length === 0) return null
+  const sub = payload.sub ?? payload.userId
+  if (sub === undefined || sub === null || String(sub) === '') return null
+  return { sub: String(sub), session_id: payload.session_id, amr, aal: 'aal1', auth_time: payload.auth_time }
 }
 
 /** What SESSION_SQL binds after the search path, in its order (rlsSessionParams). */
@@ -131,12 +170,33 @@ function identityFromToken(raw: string, cfg: Config): Identity {
   if (typeof payload.projectId === 'string') {
     // An end user's session, which counts for its own project's production branch.
     if (payload.projectId !== cfg.projectId || !payload.userId || (payload.br ?? null) !== null) return ANONYMOUS
-    return { userId: String(payload.userId), isServiceRole: false, userRole: String(payload.role ?? 'user') }
+    // Session claims that are malformed, or name another user, cannot be a
+    // token Backenly signed: it refuses them before reading the session's row
+    // (checkEndUserSession). A token with none is from before sessions.
+    let session: SessionClaims | null = null
+    if (payload.session_id !== undefined) {
+      session = sessionClaimsOf(payload)
+      if (!session || session.sub !== String(payload.userId)) return ANONYMOUS
+    }
+    return {
+      userId: String(payload.userId),
+      isServiceRole: false,
+      userRole: String(payload.role ?? 'user'),
+      email: typeof payload.email === 'string' ? payload.email : null,
+      session,
+      iat: typeof payload.iat === 'number' ? payload.iat : null,
+      exp: typeof payload.exp === 'number' ? payload.exp : null,
+    }
   }
   // A token without a project claim, signed by code that held the secret: its id under any of its historical names.
   const userId = payload.sub ?? payload.userId ?? payload.user_id ?? payload.id ?? null
   if (!userId) return ANONYMOUS
   return { userId: String(userId), isServiceRole: false, userRole: typeof payload.role === 'string' ? payload.role : undefined }
+}
+
+/** Who a token reads as, for the test that holds this to the runtime (not exported by the package's entry points). */
+export function tokenIdentity(raw: string): Identity {
+  return identityFromToken(raw, current())
 }
 
 /** The caller a request carries: the admin key in x-admin-key is the service role, else its token's user. */
@@ -335,13 +395,34 @@ export async function asService<R>(fn: (tx: Db) => Promise<R> | R): Promise<R> {
 
 // ─── Tokens and sessions ─────────────────────────────────────────────────────
 
-/** How long a session token lasts (END_USER_TOKEN_LIFETIME). */
+/** How long a session token lasts (ACCESS_TOKEN_LIFETIME_SECONDS), unless the project ends its sessions sooner. */
 export const SESSION_LIFETIME = '7d'
 
-/** The token sign-in issues (signEndUserToken): these claims, HS256, seven days. */
-function signSession(cfg: Config, user: { id: string | number; email: string | null; role?: string | null }, expiresIn?: string | number): string {
+/** The ways a session records that its user signed in (AuthMethod). */
+export const AUTH_METHODS: readonly AuthMethod[] = Object.freeze(['password', 'otp', 'oauth', 'recovery', 'custom'])
+
+/**
+ * The first token of a session, as every sign-in signs it (startEndUserSession,
+ * signSessionToken): the claims tokens always had, then the session's, HS256,
+ * seven days. Backenly also records the session in the project's `_sessions`
+ * table, which is how sign-out ends it; this writes no row.
+ */
+function signSession(
+  cfg: Config,
+  user: { id: string | number; email: string | null; role?: string | null },
+  method: AuthMethod,
+  expiresIn?: string | number,
+): string {
+  const authTime = Math.floor(Date.now() / 1000)
+  const session: SessionClaims = {
+    sub: String(user.id),
+    session_id: randomUUID(),
+    amr: [{ method, timestamp: authTime }],
+    aal: 'aal1',
+    auth_time: authTime,
+  }
   return jwt.sign(
-    { userId: user.id, email: user.email, projectId: cfg.projectId, role: user.role ?? 'user', jti: randomUUID() },
+    { userId: user.id, email: user.email, projectId: cfg.projectId, role: user.role ?? 'user', jti: randomUUID(), ...session },
     cfg.jwtSecret,
     { algorithm: 'HS256', expiresIn: (expiresIn ?? SESSION_LIFETIME) as jwt.SignOptions['expiresIn'] },
   )
@@ -353,7 +434,11 @@ export function signToken(user: TokenUser, options?: SignTokenOptions): string {
   if ((typeof id !== 'string' && typeof id !== 'number') || String(id).trim() === '') {
     throw new TypeError("signToken needs the user's id: signToken({ userId, email?, role? })")
   }
-  return signSession(cfg, { id, email: user.email ?? null, role: user.role }, options?.expiresIn)
+  const method = options?.method ?? 'password'
+  if (!AUTH_METHODS.includes(method)) {
+    throw new TypeError(`signToken's method is how the user signed in, one of: ${AUTH_METHODS.join(', ')}`)
+  }
+  return signSession(cfg, { id, email: user.email ?? null, role: user.role }, method, options?.expiresIn)
 }
 
 export function verifyToken(token: unknown): TokenClaims | null {
@@ -420,7 +505,8 @@ export async function createSession(userId: unknown): Promise<Session> {
   if (!user) throw new Error("No user with that id in this project's users table")
   if (user.is_blocked) throw new Error('This account has been suspended.')
 
-  const token = signSession(cfg, { id: user.id, email: user.email ?? null, role: user.role })
+  // A function's own proof of who the user is: its sessions record the sign-in method 'custom', as Backenly's do.
+  const token = signSession(cfg, { id: user.id, email: user.email ?? null, role: user.role }, 'custom')
   cfg.log(sessionLogLine(user.id))
   return {
     user: { id: user.id, email: user.email ?? null, name: user.name ?? null, role: user.role ?? 'user' },

@@ -4,7 +4,7 @@
  * deployed.
  *
  *   configure({ databaseUrl, schema, jwtSecret, adminKey?, projectId? })
- *   signToken({ userId, email?, role? })   a token signed as sign-in signs one
+ *   signToken({ userId, email?, role? })   a session token signed as sign-in signs one
  *   asCaller(caller, fn)                    fn's db calls run as that caller
  *   close()                                 ends the database connections
  *
@@ -12,7 +12,7 @@
  * for a request that carries no token.
  */
 
-import type { RequestLike } from './index'
+import type { AuthMethod, RequestLike } from './index'
 import * as runtime from './runtime'
 
 export interface LocalOptions {
@@ -45,6 +45,8 @@ export interface TokenUser {
 export interface SignTokenOptions {
   /** As jsonwebtoken takes it: seconds, or a string such as '1h'. Default '7d', as Backenly signs sessions. */
   expiresIn?: string | number
+  /** How the user signed in, the token's `amr`. Default 'password'. */
+  method?: AuthMethod
 }
 
 /**
@@ -52,7 +54,7 @@ export interface SignTokenOptions {
  *   null                           anonymous
  *   a token                        read as Backenly reads the token a request carries
  *   a request                      its x-admin-key, x-user-token or Authorization, as Backenly reads them
- *   { userId, role? }              that end user (role default 'user')
+ *   { userId, role? }              that end user (role default 'user'), with no address or session in its claims
  *   { service: true }              the service role, as a request with the admin key
  */
 export type Caller = null | string | RequestLike | { userId: string | number; role?: string } | { service: true }
@@ -62,7 +64,12 @@ export function configure(options: LocalOptions): void {
   runtime.configure(options)
 }
 
-/** A token signed as sign-in signs one: { userId, email, projectId, role, jti }, HS256, seven days. */
+/**
+ * A token signed as sign-in signs a session's first one: { userId, email,
+ * projectId, role, jti, sub, session_id, amr, aal, auth_time }, HS256, seven
+ * days. Backenly also records the session, which is how sign-out ends it; this
+ * records nothing.
+ */
 export function signToken(user: TokenUser, options?: SignTokenOptions): string {
   return runtime.signToken(user, options)
 }

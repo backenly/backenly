@@ -17,16 +17,16 @@ npm install --save-dev pg   # only for running db, asService and createSession i
 | `asService(fn)` | fn's SQL in one transaction as the service role, so row-level security does not apply to it. The run's logs record each use. |
 | `verifyToken(token)` | Synchronous. The token's claims when this project signed it and it has not expired, else `null`. Deployed, an end user's session must also be live: not signed out, and its user not blocked. |
 | `isAdminRequest(request)` | Whether the request carries the project's admin key, in `x-admin-key` or as `Authorization: Bearer`. |
-| `createSession(userId)` | Resolves `{ token, user: { id, email, name, role } }`: the session password sign-in issues, valid for seven days, for a user in the project's `users` table who is not suspended. |
+| `createSession(userId)` | Starts a session for a user in the project's `users` table who is not suspended, as sign-in does, with the sign-in method `custom`, and resolves `{ token, user: { id, email, name, role } }`. The token is valid for seven days. |
 | `Response`, `Request`, `Headers` | The Web classes, which are also globals where functions run. |
 
-`verifyToken` answers with the claims Backenly signs into an end user's session:
+`verifyToken` answers with the claims Backenly signs into a session's token:
 
 ```ts
-{ userId, email, projectId, role, jti, iat, exp }
+{ userId, email, projectId, role, jti, sub, session_id, amr, aal, auth_time, iat, exp }
 ```
 
-The caller's id is `payload.userId`. There is no `sub` claim: `payload.sub` is a type error with this package, and `undefined` in Backenly.
+The caller's id is `payload.userId`, in every token. A session token also carries it as `sub`, a string, with the session's id (`session_id`), how and when its user signed in (`amr`, `auth_time`) and the assurance level (`aal`, always `'aal1'`). A token from before sessions, or one your own code signs, may have none of those five, so this package types them as optional: read the caller's id from `payload.userId`.
 
 ## Typecheck
 
@@ -80,11 +80,11 @@ test('a signed-in user gets their notes', async () => {
 ```
 
 - `configure({ databaseUrl, schema, jwtSecret, adminKey?, projectId?, log? })`. `projectId` is the claim the tokens signed here carry (default `'local'`). `log` receives the lines a deployed run logs, one for each `asService` block and each session `createSession` signs.
-- `signToken({ userId, email?, role? }, { expiresIn? })` signs a token as sign-in signs one.
-- `asCaller(caller, fn)` runs fn with `db` acting as `caller`: `null` (anonymous), a token, a request (its `x-admin-key`, `x-user-token` or `Authorization`, read as Backenly reads them), `{ userId, role? }`, or `{ service: true }`. Outside `asCaller`, `db` acts as an anonymous caller, as a deployed function does for a request that carries no token.
+- `signToken({ userId, email?, role? }, { expiresIn?, method? })` signs a session's first token as sign-in signs one. `method` is how the user signed in, its `amr`: `'password'` (the default), `'otp'`, `'oauth'`, `'recovery'` or `'custom'`.
+- `asCaller(caller, fn)` runs fn with `db` acting as `caller`: `null` (anonymous), a token, a request (its `x-admin-key`, `x-user-token` or `Authorization`, read as Backenly reads them), `{ userId, role? }`, or `{ service: true }`. `{ userId, role? }` names the user only, with no address or session in the claims; pass a token from `signToken` for the claims a signed-in request sets. Outside `asCaller`, `db` acts as an anonymous caller, as a deployed function does for a request that carries no token.
 - `close()` ends the database connections.
 
-Each `db` call does what Backenly does with it. It runs in a transaction of its own that sets `app.current_user_id`, `app.is_service_role`, `app.user_role` and `request.jwt.claims` (`{ role, sub, user_role }`, where `sub` is the caller's `userId`), with the schema first on the search_path. bigint columns come back as BigInt. The pool holds two connections with a 15-second statement timeout.
+Each `db` call does what Backenly does with it. It runs in a transaction of its own that sets `app.current_user_id`, `app.is_service_role`, `app.user_role` and `request.jwt.claims`, with the schema first on the search_path. The claims are `{ role, sub, user_role }`, where `sub` is the caller's `userId`, and for an end user whose token says so, also `email`, `session_id`, `amr`, `aal`, `auth_time`, `iat` and `exp`, as a REST request with that token sets them. bigint columns come back as BigInt. The pool holds two connections with a 15-second statement timeout.
 
 Unconfigured, every helper throws `@backenly/functions is not configured, so it cannot run here`, and the error says how to configure it.
 
@@ -92,7 +92,8 @@ Unconfigured, every helper throws `@backenly/functions is not configured, so it 
 
 - Row-level security applies only when `databaseUrl`'s user owns none of the tables and is not a superuser. Backenly's function login is neither, and it reaches only the project's schema.
 - `verifyToken` accepts any token signed with `jwtSecret`. Deployed, it answers only for a token the request itself carries, in a header, a cookie or a top-level body or query field, and only while that session is live: not signed out, its user not blocked. Backenly checks the caller's own session and at most four others a request carries.
-- `asCaller` does not check whether a token was revoked by sign-out or its user was blocked. Backenly treats either as no user.
+- `asCaller` does not check whether a session was signed out or its user was blocked. Backenly treats either as no user.
+- `createSession` and `signToken` sign a session's token but record no session. Deployed, `createSession` adds the session to the project's `_sessions` table, which sign-out ends and SQL's `backenly_session_is_live()` reads.
 - A deployed handler receives Backenly's own request object, with `url`, `method`, `headers`, `cookies`, `nextUrl`, `json()`, `text()` and `formData()`, and `{ params: { projectId, ...query } }` as its second argument. A test passes what its handler reads.
 
 ## License

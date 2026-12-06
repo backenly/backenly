@@ -1,11 +1,12 @@
 /**
  * verifyToken, signToken and isAdminRequest, which need no database.
  *
- * verifyToken answers with the claims Backenly signs into an end user's
- * session (lib/auth/end-user-session.ts signEndUserToken): userId, email,
- * projectId, role and jti, with iat and exp seven days apart, and no `sub`.
- * A field report's agent could not confirm that before deploying, because this
- * package did not exist (2026-12-01, P7).
+ * verifyToken answers with the claims Backenly signs into a session's first
+ * token (lib/auth/end-user-sessions.ts signSessionToken): userId, email,
+ * projectId, role and jti, then the session's sub, session_id, amr, aal and
+ * auth_time, with iat and exp seven days apart. A field report's agent could
+ * not confirm what it answers before deploying, because this package did not
+ * exist (2026-12-01, P7).
  *
  *   npm run build && npm test
  */
@@ -24,22 +25,45 @@ configure(BASE)
 
 const SEVEN_DAYS = 7 * 24 * 60 * 60
 
-test('verifyToken reads the claims Backenly signs: the id is userId, and there is no sub', () => {
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+
+test("verifyToken reads the claims Backenly signs into a session's first token: the id is userId, and sub is it as a string", () => {
+  const before = Math.floor(Date.now() / 1000)
   const claims = verifyToken(signToken({ userId: 'u1', email: 'u1@example.com' }))
-  assert.deepEqual(Object.keys(claims).sort(), ['email', 'exp', 'iat', 'jti', 'projectId', 'role', 'userId'])
+  assert.deepEqual(Object.keys(claims), [
+    'userId', 'email', 'projectId', 'role', 'jti', 'sub', 'session_id', 'amr', 'aal', 'auth_time', 'iat', 'exp',
+  ])
   assert.equal(claims.userId, 'u1')
   assert.equal(claims.email, 'u1@example.com')
   assert.equal(claims.projectId, 'p1')
   assert.equal(claims.role, 'user')
-  assert.match(claims.jti, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+  assert.match(claims.jti, UUID_V4)
   assert.equal(claims.exp - claims.iat, SEVEN_DAYS)
-  assert.equal(claims.sub, undefined)
+  // The session: its id, how and when the user signed in.
+  assert.equal(claims.sub, 'u1')
+  assert.match(claims.session_id, UUID_V4)
+  assert.notEqual(claims.session_id, claims.jti)
+  assert.equal(claims.aal, 'aal1')
+  assert.ok(claims.auth_time >= before && claims.auth_time <= claims.iat, String(claims.auth_time))
+  assert.deepEqual(claims.amr, [{ method: 'password', timestamp: claims.auth_time }])
 
-  // An integer key stays a number; a role column's value is the role.
+  // An integer key stays a number, and sub is its string; a role column's value is the role.
   const admin = verifyToken(signToken({ userId: 42, role: 'admin' }))
-  assert.equal(admin.userId, 42)
-  assert.equal(admin.role, 'admin')
-  assert.equal(admin.email, null)
+  assert.deepEqual([admin.userId, admin.sub, admin.role, admin.email], [42, '42', 'admin', null])
+
+  // Each token is a session of its own.
+  assert.notEqual(verifyToken(signToken({ userId: 'u1' })).session_id, verifyToken(signToken({ userId: 'u1' })).session_id)
+})
+
+test('signToken records how the user signed in, as a session does, and refuses a way Backenly does not know', () => {
+  for (const method of ['password', 'otp', 'oauth', 'recovery', 'custom']) {
+    const claims = verifyToken(signToken({ userId: 'u1' }, { method }))
+    assert.deepEqual(claims.amr, [{ method, timestamp: claims.auth_time }], method)
+  }
+  assert.throws(() => signToken({ userId: 'u1' }, { method: 'magic' }), {
+    name: 'TypeError',
+    message: "signToken's method is how the user signed in, one of: password, otp, oauth, recovery, custom",
+  })
 })
 
 test('verifyToken is null for a token this project did not sign, one that has expired, or none', () => {

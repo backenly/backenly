@@ -118,13 +118,26 @@ test('outside asCaller each statement runs as an anonymous caller, in the projec
   assert.equal(row.claims, JSON.stringify({ role: 'anon' }))
 })
 
-test('a request or token carrying an end user runs as that user, with sub = userId', async () => {
+test('a request or token carrying an end user runs as that user, with sub = userId and their session in the claims', async () => {
   const token = signToken({ userId: 'u1', email: 'u1@example.com' })
+  const payload = jwt.decode(token)
   const expected = {
     user_id: 'u1',
     service: 'false',
     user_role: 'user',
-    claims: { role: 'authenticated', sub: 'u1', user_role: 'user' },
+    // What a REST request with this token sets: who, their address, their session and the token's times.
+    claims: {
+      role: 'authenticated',
+      sub: 'u1',
+      user_role: 'user',
+      email: 'u1@example.com',
+      session_id: payload.session_id,
+      amr: [{ method: 'password', timestamp: payload.auth_time }],
+      aal: 'aal1',
+      auth_time: payload.auth_time,
+      iat: payload.iat,
+      exp: payload.exp,
+    },
     schema: SCHEMA,
     login: LOGIN,
   }
@@ -132,7 +145,16 @@ test('a request or token carrying an end user runs as that user, with sub = user
   assert.deepEqual(await settingsAs(request({ authorization: `Bearer ${token}` })), expected)
   assert.deepEqual(await settingsAs(request({ 'x-user-token': `Bearer ${token}` })), expected)
   assert.deepEqual(await settingsAs(token), expected)
-  assert.deepEqual(await settingsAs({ userId: 'u1' }), expected)
+
+  // A token from before sessions: who, their address and the token's times, no session.
+  const legacy = jwt.sign({ userId: 'u1', email: null, projectId: PROJECT_ID, role: 'user', jti: crypto.randomUUID() }, JWT_SECRET, {
+    expiresIn: '1h',
+  })
+  const old = jwt.decode(legacy)
+  assert.deepEqual((await settingsAs(legacy)).claims, { role: 'authenticated', sub: 'u1', user_role: 'user', iat: old.iat, exp: old.exp })
+
+  // { userId } names the user only: no address, session or token.
+  assert.deepEqual(await settingsAs({ userId: 'u1' }), { ...expected, claims: { role: 'authenticated', sub: 'u1', user_role: 'user' } })
   const numeric = await settingsAs({ userId: 7, role: 'admin' })
   assert.deepEqual([numeric.user_id, numeric.user_role, numeric.claims], ['7', 'admin', { role: 'authenticated', sub: '7', user_role: 'admin' }])
 })
@@ -140,11 +162,18 @@ test('a request or token carrying an end user runs as that user, with sub = user
 test('a token Backenly would not accept is no user', async () => {
   const now = Math.floor(Date.now() / 1000)
   const claims = { userId: 'u1', email: null, role: 'user', jti: crypto.randomUUID() }
+  const session = jwt.decode(signToken({ userId: 'u1' }))
+  const own = { sub: session.sub, session_id: session.session_id, amr: session.amr, aal: session.aal, auth_time: session.auth_time }
   const refused = [
     jwt.sign({ ...claims, projectId: PROJECT_ID }, 'another-projects-secret', { expiresIn: '1h' }),
     jwt.sign({ ...claims, projectId: PROJECT_ID, exp: now - 1 }, JWT_SECRET),
     jwt.sign({ ...claims, projectId: 'another-project' }, JWT_SECRET, { expiresIn: '1h' }),
     jwt.sign({ ...claims, projectId: PROJECT_ID, br: 'a-preview-branch' }, JWT_SECRET, { expiresIn: '1h' }),
+    // Session claims Backenly never signs: malformed, or naming another user.
+    jwt.sign({ ...claims, projectId: PROJECT_ID, ...own, session_id: 'not-a-session' }, JWT_SECRET, { expiresIn: '1h' }),
+    jwt.sign({ ...claims, projectId: PROJECT_ID, ...own, amr: [] }, JWT_SECRET, { expiresIn: '1h' }),
+    jwt.sign({ ...claims, projectId: PROJECT_ID, ...own, auth_time: undefined }, JWT_SECRET, { expiresIn: '1h' }),
+    jwt.sign({ ...claims, projectId: PROJECT_ID, ...own, sub: 'u2' }, JWT_SECRET, { expiresIn: '1h' }),
   ]
   for (const token of refused) {
     const seen = await settingsAs(new Request('http://localhost/', { headers: { authorization: `Bearer ${token}` } }))
@@ -206,7 +235,7 @@ test('a database error carries its SQLSTATE as pg and as Prisma give it', async 
   await assert.rejects(db.$queryRawUnsafe('SELECT * FROM no_such_table'), (err) => err.code === '42P01' && err.meta?.code === '42P01')
 })
 
-test('createSession signs what sign-in signs, for a user in the users table, and the session is that user', async () => {
+test("createSession signs what sign-in signs, the method 'custom', for a user in the users table, and the session is that user", async () => {
   const id = crypto.randomUUID()
   await admin.query(`INSERT INTO ${SCHEMA}.users (id, email, name, role) VALUES ($1, $2, $3, $4)`, [id, 'ada@example.com', 'Ada', 'member'])
   const before = logged.length
@@ -215,13 +244,19 @@ test('createSession signs what sign-in signs, for a user in the users table, and
   assert.deepEqual(logged.slice(before), [`Backenly: createSession signed in end user ${id}.`])
 
   const claims = verifyToken(token)
-  assert.deepEqual(Object.keys(claims).sort(), ['email', 'exp', 'iat', 'jti', 'projectId', 'role', 'userId'])
+  assert.deepEqual(Object.keys(claims), [
+    'userId', 'email', 'projectId', 'role', 'jti', 'sub', 'session_id', 'amr', 'aal', 'auth_time', 'iat', 'exp',
+  ])
   assert.deepEqual(
-    [claims.userId, claims.email, claims.projectId, claims.role, claims.exp - claims.iat],
-    [id, 'ada@example.com', PROJECT_ID, 'member', 7 * 24 * 60 * 60],
+    [claims.userId, claims.email, claims.projectId, claims.role, claims.sub, claims.aal, claims.exp - claims.iat],
+    [id, 'ada@example.com', PROJECT_ID, 'member', id, 'aal1', 7 * 24 * 60 * 60],
   )
+  assert.deepEqual(claims.amr, [{ method: 'custom', timestamp: claims.auth_time }])
   const seen = await settingsAs(token)
-  assert.deepEqual([seen.user_id, seen.user_role, seen.claims.sub], [id, 'member', id])
+  assert.deepEqual(
+    [seen.user_id, seen.user_role, seen.claims.sub, seen.claims.email, seen.claims.session_id, seen.claims.amr],
+    [id, 'member', id, 'ada@example.com', claims.session_id, claims.amr],
+  )
 })
 
 test('createSession refuses whom Backenly refuses, in its words', async () => {

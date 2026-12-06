@@ -13,15 +13,36 @@
 
 import * as runtime from './runtime'
 
+/** How a session's user signed in: a password, an email code, a social sign-in, a password reset, or a function's createSession. */
+export type AuthMethod = 'password' | 'otp' | 'oauth' | 'recovery' | 'custom'
+
+/** What a session token says about its session. */
+export interface SessionClaims {
+  /** The user's id as a string: `String(userId)`. */
+  sub: string
+  /** The session's id, a uuid. Sign-out ends the session, and every token it issued with it. */
+  session_id: string
+  /** How and when the user signed in, in seconds since the epoch. */
+  amr: Array<{ method: AuthMethod; timestamp: number }>
+  /** The assurance level: one factor. */
+  aal: 'aal1'
+  /** When the user signed in, in seconds since the epoch. Refreshing the session keeps it. */
+  auth_time: number
+}
+
 /**
  * The claims of an end user's session token, as Backenly signs them: HS256,
- * signed with the project's secret, valid for seven days. Sign-up, sign-in,
- * createSession, a password reset and a social sign-in each issue one; a
- * social sign-in adds `name` and `provider`.
+ * signed with the project's secret, valid for seven days (less when the project
+ * ends its sessions sooner). Sign-up, sign-in, an email code, a magic link, a
+ * password reset, a social sign-in and createSession each start a session and
+ * sign its first token; a social sign-in adds `name` and `provider`.
  *
- * The user's id is `userId`. There is no `sub` claim.
+ * The user's id is `userId`, in every token. A session token also carries it
+ * as `sub`, a string, beside the session's own claims (SessionClaims). A token
+ * from before sessions, or one your own code signs, may have none of those, so
+ * read the caller's id from `userId`.
  */
-export interface TokenClaims {
+export interface TokenClaims extends Partial<SessionClaims> {
   /** The user's id as the project's users table holds it: a uuid string, or a number for an integer key. */
   userId: string | number
   email: string | null
@@ -33,7 +54,7 @@ export interface TokenClaims {
   name?: string | null
   /** A social sign-in's provider, such as 'google' or 'github'. */
   provider?: string
-  /** The token's own id, which sign-out revokes. Absent from an owner's test run. */
+  /** The token's own id. Absent from an owner's test run. */
   jti?: string
   /** A preview branch's sessions carry their branch. They are signed with that branch's own secret, so verifyToken is null for them. */
   br?: string
@@ -54,7 +75,7 @@ export interface SessionUser {
   role: string
 }
 
-/** A session Backenly signed: the token password sign-in issues, and its user. */
+/** A session Backenly started: its first token, signed as sign-in signs one, and its user. */
 export interface Session {
   token: string
   user: SessionUser
@@ -119,9 +140,10 @@ export function isAdminRequest(request: RequestLike): boolean {
 
 /**
  * Signs in one of the project's users, who must exist in its users table and
- * not be suspended: the same session password sign-in issues, signed by
- * Backenly, valid for seven days. Call it only after the function has proved
- * who the user is. The run's logs record each session it creates.
+ * not be suspended: Backenly starts a session for them, as sign-in does, with
+ * the sign-in method `custom`, and signs its first token, valid for seven days.
+ * Call it only after the function has proved who the user is. The run's logs
+ * record each session it creates.
  */
 export function createSession(userId: string | number): Promise<Session> {
   return runtime.createSession(userId)

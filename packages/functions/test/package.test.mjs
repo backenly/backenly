@@ -4,7 +4,8 @@
  * A route module written as the docs write one, and a test written against
  * '@backenly/functions/local', typecheck with strict TypeScript under each
  * moduleResolution a project uses; the mistakes the field report was exposed
- * to (reading `sub`, using a token unchecked) do not. Both entry points are one
+ * to (reading `sub` as though every token had it, using a token unchecked) do
+ * not. Both entry points are one
  * module whether a project imports or requires them, so configure() from
  * '/local' is what the main entry runs on.
  *
@@ -82,7 +83,7 @@ for (const [name, options] of RESOLUTIONS) {
   })
 }
 
-test('the types refuse a sub claim, a token used unchecked and the array form of $transaction', () => {
+test('the types refuse sub read as always there, a token used unchecked and the array form of $transaction', () => {
   withProject(['misuse.ts'], RESOLUTIONS[0][1], (dir) => {
     const { status, output } = tsc(dir)
     assert.notEqual(status, 0, 'misuse.ts typechecked')
@@ -92,7 +93,8 @@ test('the types refuse a sub claim, a token used unchecked and the array form of
       [6, 7, 8],
       output,
     )
-    assert.match(errors[0], /Property 'sub' does not exist on type 'TokenClaims'/)
+    // sub is a session token's; a token from before sessions has none, and userId is in every token.
+    assert.match(errors[0], /Type 'string \| undefined' is not assignable to type 'string'/)
     assert.match(errors[1], /possibly 'null'/)
     assert.match(errors[2], /error TS2345/)
   })
