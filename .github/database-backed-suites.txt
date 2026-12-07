@@ -2859,3 +2859,9 @@ tests/integration/legacy-data-routes-customer-managed.spec.ts
 # Backenly's own tables and customer-managed projects alone. Needs a real
 # Postgres for the catalog and the premise role.
 __tests__/database/template-rules-force-row-security.test.ts
+# A billing account's own limit in place of its plan's (account_limit_overrides,
+# lib/entitlements/overrides.ts): an account with a 24 GB database override has
+# 24 GB as its limit, gets its notices at 12, 19.2 and 24 GB and is over its
+# limit only at 24 GB, while an account without one stops at 8 GB. Needs a real
+# Postgres for the usage reading, notices and over-limit state.
+tests/integration/account-limit-overrides.spec.ts
