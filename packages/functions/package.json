@@ -1,0 +1,79 @@
+{
+  "name": "@backenly/functions",
+  "version": "0.1.0",
+  "description": "Types and a local runner for Backenly http functions: typecheck and test a route module that imports @backenly/functions before you deploy it.",
+  "license": "MIT",
+  "author": "Backenly",
+  "homepage": "https://backenly.com/docs/agents/functions.md",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/backenly/backenly.git",
+    "directory": "packages/functions"
+  },
+  "bugs": {
+    "url": "https://github.com/backenly/backenly/issues"
+  },
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./local": {
+      "types": "./dist/local.d.ts",
+      "default": "./dist/local.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "typesVersions": {
+    "*": {
+      "local": [
+        "dist/local.d.ts"
+      ]
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test test/*.test.mjs",
+    "prepublishOnly": "npm run build"
+  },
+  "keywords": [
+    "backenly",
+    "functions",
+    "serverless",
+    "postgres",
+    "row-level-security",
+    "types",
+    "testing"
+  ],
+  "dependencies": {
+    "jsonwebtoken": "^9.0.3"
+  },
+  "peerDependencies": {
+    "pg": "^8.11.0"
+  },
+  "peerDependenciesMeta": {
+    "pg": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/jsonwebtoken": "^9.0.10",
+    "@types/node": "^20.0.0",
+    "@types/pg": "^8.16.0",
+    "pg": "^8.16.3",
+    "typescript": "^5.0.0"
+  }
+}
