@@ -156,6 +156,34 @@ function readHeader(request: unknown, name: string): string {
   return typeof value === 'string' ? value : ''
 }
 
+/**
+ * The end user a verified token that names a project is for, or null when
+ * Backenly would not read it as one (resolveEndUserFromToken): another
+ * project's, one without a user, a typed token such as a realtime ticket, a
+ * preview branch's, or one whose session claims are malformed or name another
+ * user (checkEndUserSession refuses those before reading the session's row).
+ * A token without session claims is from before sessions.
+ */
+function endUserIdentity(payload: any, cfg: Config): Identity | null {
+  if (payload.projectId !== cfg.projectId || !payload.userId) return null
+  if (payload.typ !== undefined) return null
+  if ((payload.br ?? null) !== null) return null
+  let session: SessionClaims | null = null
+  if (payload.session_id !== undefined) {
+    session = sessionClaimsOf(payload)
+    if (!session || session.sub !== String(payload.userId)) return null
+  }
+  return {
+    userId: String(payload.userId),
+    isServiceRole: false,
+    userRole: String(payload.role ?? 'user'),
+    email: typeof payload.email === 'string' ? payload.email : null,
+    session,
+    iat: typeof payload.iat === 'number' ? payload.iat : null,
+    exp: typeof payload.exp === 'number' ? payload.exp : null,
+  }
+}
+
 /** A token as Backenly reads the one a request carries: anyone it cannot verify is nobody. */
 function identityFromToken(raw: string, cfg: Config): Identity {
   const token = raw.replace(/^Bearer\s+/i, '').trim()
@@ -167,27 +195,7 @@ function identityFromToken(raw: string, cfg: Config): Identity {
     return ANONYMOUS
   }
   if (!payload || typeof payload !== 'object') return ANONYMOUS
-  if (typeof payload.projectId === 'string') {
-    // An end user's session, which counts for its own project's production branch.
-    if (payload.projectId !== cfg.projectId || !payload.userId || (payload.br ?? null) !== null) return ANONYMOUS
-    // Session claims that are malformed, or name another user, cannot be a
-    // token Backenly signed: it refuses them before reading the session's row
-    // (checkEndUserSession). A token with none is from before sessions.
-    let session: SessionClaims | null = null
-    if (payload.session_id !== undefined) {
-      session = sessionClaimsOf(payload)
-      if (!session || session.sub !== String(payload.userId)) return ANONYMOUS
-    }
-    return {
-      userId: String(payload.userId),
-      isServiceRole: false,
-      userRole: String(payload.role ?? 'user'),
-      email: typeof payload.email === 'string' ? payload.email : null,
-      session,
-      iat: typeof payload.iat === 'number' ? payload.iat : null,
-      exp: typeof payload.exp === 'number' ? payload.exp : null,
-    }
-  }
+  if (typeof payload.projectId === 'string') return endUserIdentity(payload, cfg) ?? ANONYMOUS
   // A token without a project claim, signed by code that held the secret: its id under any of its historical names.
   const userId = payload.sub ?? payload.userId ?? payload.user_id ?? payload.id ?? null
   if (!userId) return ANONYMOUS
@@ -441,15 +449,23 @@ export function signToken(user: TokenUser, options?: SignTokenOptions): string {
   return signSession(cfg, { id, email: user.email ?? null, role: user.role }, method, options?.expiresIn)
 }
 
+/**
+ * The claims, as Backenly's verifyToken answers them (projectSignedTokens): a
+ * token without a project claim on its signature alone; one that names a
+ * project only when Backenly would read it as that project's end user.
+ */
 export function verifyToken(token: unknown): TokenClaims | null {
   const cfg = current()
   if (!token || typeof token !== 'string') return null
+  let payload: any
   try {
-    const payload = jwt.verify(token, cfg.jwtSecret, { algorithms: ['HS256'] })
-    return payload && typeof payload === 'object' ? (payload as unknown as TokenClaims) : null
+    payload = jwt.verify(token, cfg.jwtSecret, { algorithms: ['HS256'] })
   } catch {
     return null
   }
+  if (!payload || typeof payload !== 'object') return null
+  if (typeof payload.projectId === 'string' && !endUserIdentity(payload, cfg)) return null
+  return payload as TokenClaims
 }
 
 export function isAdminRequest(request: RequestLike): boolean {

@@ -17,9 +17,10 @@ import * as runtime from './runtime'
 
 export interface LocalOptions {
   /**
-   * A PostgreSQL URL. Row-level security applies only when its user neither
-   * owns the tables nor is a superuser, as Backenly's function login is
-   * neither; connect as such a user to test your policies.
+   * A PostgreSQL URL. Row-level security applies only when its user is not a
+   * superuser, has no BYPASSRLS, and owns none of the tables (or the tables
+   * FORCE row-level security), as for Backenly's function login; connect as
+   * such a user to test your policies.
    */
   databaseUrl: string
   /** The schema holding the project's tables, put first on the search_path as Backenly puts the project's. */

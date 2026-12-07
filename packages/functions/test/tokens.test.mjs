@@ -81,6 +81,29 @@ test('verifyToken is null for a token this project did not sign, one that has ex
   assert.equal(verifyToken(jwt.sign(claims, SECRET, { expiresIn: '1h' })).userId, 'u1')
 })
 
+test("verifyToken is null for a token naming the project that is not one of its end users' sessions, as deployed", () => {
+  const signed = (claims) => jwt.sign(claims, SECRET, { expiresIn: '1h' })
+  const base = { userId: 'u1', email: null, projectId: 'p1', role: 'user', jti: crypto.randomUUID() }
+  const session = verifyToken(signToken({ userId: 'u1' }))
+  const own = { sub: session.sub, session_id: session.session_id, amr: session.amr, aal: session.aal, auth_time: session.auth_time }
+  // Each of these verifies with the secret, and Backenly reads none of them as a user.
+  const refused = {
+    "another project's": { ...base, projectId: 'p2' },
+    'one without a user': { ...base, userId: '' },
+    'a realtime ticket': { ...base, typ: 'sse' },
+    "a preview branch's": { ...base, br: 'a-branch' },
+    'one with a malformed session id': { ...base, ...own, session_id: 'not-a-session' },
+    'one whose session names another user': { ...base, ...own, sub: 'u2' },
+    'one with no sign-in method': { ...base, ...own, amr: [] },
+  }
+  for (const [what, claims] of Object.entries(refused)) assert.equal(verifyToken(signed(claims)), null, what)
+  // A session token and one from before sessions are both read.
+  assert.equal(verifyToken(signed({ ...base, ...own })).session_id, own.session_id)
+  assert.equal(verifyToken(signed(base)).userId, 'u1')
+  // A token without a project claim, signed by code holding the secret, verifies on its signature alone.
+  assert.equal(verifyToken(signed({ sub: 'someone', typ: 'whatever' })).sub, 'someone')
+})
+
 test('isAdminRequest takes the admin key in x-admin-key or as Authorization: Bearer', () => {
   const request = (headers) => new Request('http://localhost/fn/admin', { headers })
   assert.equal(isAdminRequest(request({ 'x-admin-key': ADMIN_KEY })), true)

@@ -37,10 +37,15 @@ export interface SessionClaims {
  * password reset, a social sign-in and createSession each start a session and
  * sign its first token; a social sign-in adds `name` and `provider`.
  *
- * The user's id is `userId`, in every token. A session token also carries it
- * as `sub`, a string, beside the session's own claims (SessionClaims). A token
- * from before sessions, or one your own code signs, may have none of those, so
- * read the caller's id from `userId`.
+ * The user's id is `userId`, in every token Backenly signs. A session token
+ * also carries it as `sub`, a string, beside the session's own claims
+ * (SessionClaims); a token from before sessions has none of those, so read the
+ * caller's id from `userId`.
+ *
+ * A token your own code signed with the project's secret, without a
+ * `projectId` claim, also verifies, on its signature alone, and carries only
+ * what that code put in it. Backenly's `db` reads its caller from `sub`,
+ * `userId`, `user_id` or `id`, the first one present.
  */
 export interface TokenClaims extends Partial<SessionClaims> {
   /** The user's id as the project's users table holds it: a uuid string, or a number for an integer key. */
@@ -126,14 +131,20 @@ export function asService<R>(fn: (tx: Db) => Promise<R> | R): Promise<R> {
 
 /**
  * The token's claims when this project signed it and it has not expired, else
- * null. Deployed, an end user's session must also be live: not signed out,
- * and its user not blocked. Synchronous. The caller's id is `payload.userId`.
+ * null. A token that names the project must be one of its end users' sessions
+ * (not a realtime ticket, not a preview branch's), and deployed that session
+ * must also be live: not signed out, and its user not blocked. Synchronous.
+ * The caller's id is `payload.userId`.
  */
 export function verifyToken(token: string | null | undefined): TokenClaims | null {
   return runtime.verifyToken(token)
 }
 
-/** Whether the request carries the project's admin key, in x-admin-key or as Authorization: Bearer. */
+/**
+ * Whether the request carries the project's admin key, in x-admin-key or as
+ * Authorization: Bearer. Only a key in x-admin-key makes `db` run as the
+ * service role; after accepting one sent as Bearer, use asService.
+ */
 export function isAdminRequest(request: RequestLike): boolean {
   return runtime.isAdminRequest(request)
 }
@@ -141,9 +152,10 @@ export function isAdminRequest(request: RequestLike): boolean {
 /**
  * Signs in one of the project's users, who must exist in its users table and
  * not be suspended: Backenly starts a session for them, as sign-in does, with
- * the sign-in method `custom`, and signs its first token, valid for seven days.
- * Call it only after the function has proved who the user is. The run's logs
- * record each session it creates.
+ * the sign-in method `custom`, and signs its first token, valid for seven days
+ * (less when the project ends its sessions sooner). Call it only after the
+ * function has proved who the user is. The run's logs record each session it
+ * creates.
  */
 export function createSession(userId: string | number): Promise<Session> {
   return runtime.createSession(userId)

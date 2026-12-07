@@ -96,6 +96,19 @@ describe('@backenly/functions (packages/functions) matches the runtime', () => {
       'exp: endUser.exp ?? null,',
       '}',
     ])
+    // Whom the resolver refuses without reading the database, as the package refuses them: another project's
+    // token, one without a user, a typed token (a realtime ticket), another environment's (a preview branch's).
+    const identity = read('server/lib/end-user-identity.ts')
+    expect(identity).toContain('if (payload?.projectId !== projectId || !payload.userId) return null')
+    expect(identity).toContain('if (payload.typ !== undefined) return null')
+    expect(identity).toContain('if ((payload.br ?? null) !== (branch?.id ?? null)) return null')
+    // verifyToken: a token without a project claim on its signature alone, one naming the project only when live.
+    expect(runner).toContain(
+      "if (typeof (payload as { projectId?: unknown }).projectId !== 'string') {\n      answers.push({ token, verifies: Promise.resolve(true) })",
+    )
+    expect(runner).toContain(
+      "verifies: liveSession(projectId, token, sessions, { countActivity: false }).then((endUser) => !!endUser && endUser !== 'blocked'),",
+    )
 
     // The same token reads as the same caller here, with the claims the runtime would set.
     local.configure({ databaseUrl: 'postgresql://localhost:1/never', schema: 'app', jwtSecret: 'a-pin-test-secret', projectId: 'p1' })
@@ -126,6 +139,11 @@ describe('@backenly/functions (packages/functions) matches the runtime', () => {
       { ...payload, sub: '', userId: '' },
     ]
     for (const p of payloads) expect(pkg.sessionClaimsOf(p)).toEqual(sessionClaimsOf(p))
+
+    // A realtime ticket for the same user is nobody here too, and verifyToken answers null for it.
+    const ticket = jwt.sign({ typ: 'sse', projectId: 'p1', userId: 'u1', role: null }, 'a-pin-test-secret', { expiresIn: '60s' })
+    expect(pkg.tokenIdentity(ticket)).toEqual(pkg.ANONYMOUS)
+    expect(pkg.verifyToken(ticket)).toBeNull()
   })
 
   it('logs the lines a deployed run logs', () => {

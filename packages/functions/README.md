@@ -15,9 +15,9 @@ npm install --save-dev pg   # only for running db, asService and createSession i
 | --- | --- |
 | `db` | The project's database, as the caller. `$queryRawUnsafe(sql, ...values)` answers the rows, `$executeRawUnsafe(sql, ...values)` how many rows changed; `$queryRaw` and `$executeRaw` take a tagged template; `$transaction(fn)` runs all of fn's SQL in one transaction. Row-level security applies to the caller the request carries. |
 | `asService(fn)` | fn's SQL in one transaction as the service role, so row-level security does not apply to it. The run's logs record each use. |
-| `verifyToken(token)` | Synchronous. The token's claims when this project signed it and it has not expired, else `null`. Deployed, an end user's session must also be live: not signed out, and its user not blocked. |
-| `isAdminRequest(request)` | Whether the request carries the project's admin key, in `x-admin-key` or as `Authorization: Bearer`. |
-| `createSession(userId)` | Starts a session for a user in the project's `users` table who is not suspended, as sign-in does, with the sign-in method `custom`, and resolves `{ token, user: { id, email, name, role } }`. The token is valid for seven days. |
+| `verifyToken(token)` | Synchronous. The token's claims when this project signed it and it has not expired, else `null`. A token that names the project must be one of its end users' sessions (not a realtime ticket, not a preview branch's), and deployed that session must also be live: not signed out, and its user not blocked. |
+| `isAdminRequest(request)` | Whether the request carries the project's admin key, in `x-admin-key` or as `Authorization: Bearer`. Only a key in `x-admin-key` makes `db` run as the service role; after accepting one sent as Bearer, use `asService`. |
+| `createSession(userId)` | Starts a session for a user in the project's `users` table who is not suspended, as sign-in does, with the sign-in method `custom`, and resolves `{ token, user: { id, email, name, role } }`. The token is valid for seven days, or less when the project ends its sessions sooner. |
 | `Response`, `Request`, `Headers` | The Web classes, which are also globals where functions run. |
 
 `verifyToken` answers with the claims Backenly signs into a session's token:
@@ -26,7 +26,9 @@ npm install --save-dev pg   # only for running db, asService and createSession i
 { userId, email, projectId, role, jti, sub, session_id, amr, aal, auth_time, iat, exp }
 ```
 
-The caller's id is `payload.userId`, in every token. A session token also carries it as `sub`, a string, with the session's id (`session_id`), how and when its user signed in (`amr`, `auth_time`) and the assurance level (`aal`, always `'aal1'`). A token from before sessions, or one your own code signs, may have none of those five, so this package types them as optional: read the caller's id from `payload.userId`.
+The caller's id is `payload.userId`, in every token Backenly signs. A session token also carries it as `sub`, a string, with the session's id (`session_id`), how and when its user signed in (`amr`, `auth_time`) and the assurance level (`aal`, always `'aal1'`). A token from before sessions has none of those five, so this package types them as optional: read the caller's id from `payload.userId`.
+
+A token your own code signed with the project's secret, without a `projectId` claim, also verifies, on its signature alone, and carries only what that code put in it. For such a token `db` reads the caller from `sub`, `userId`, `user_id` or `id`, the first one present.
 
 ## Typecheck
 
@@ -84,17 +86,18 @@ test('a signed-in user gets their notes', async () => {
 - `asCaller(caller, fn)` runs fn with `db` acting as `caller`: `null` (anonymous), a token, a request (its `x-admin-key`, `x-user-token` or `Authorization`, read as Backenly reads them), `{ userId, role? }`, or `{ service: true }`. `{ userId, role? }` names the user only, with no address or session in the claims; pass a token from `signToken` for the claims a signed-in request sets. Outside `asCaller`, `db` acts as an anonymous caller, as a deployed function does for a request that carries no token.
 - `close()` ends the database connections.
 
-Each `db` call does what Backenly does with it. It runs in a transaction of its own that sets `app.current_user_id`, `app.is_service_role`, `app.user_role` and `request.jwt.claims`, with the schema first on the search_path. The claims are `{ role, sub, user_role }`, where `sub` is the caller's `userId`, and for an end user whose token says so, also `email`, `session_id`, `amr`, `aal`, `auth_time`, `iat` and `exp`, as a REST request with that token sets them. bigint columns come back as BigInt. The pool holds two connections with a 15-second statement timeout.
+Each `db` call does what Backenly does with it. It runs in a transaction of its own that sets `app.current_user_id`, `app.is_service_role`, `app.user_role` and `request.jwt.claims`, with the schema first on the search_path. An anonymous or service-role caller's claims carry only `role`. An end user's also carry `sub` (their id) and `user_role`, and, when their token says so, `email`, `session_id`, `amr`, `aal`, `auth_time`, `iat` and `exp`, as a REST request with that token sets them. bigint columns come back as BigInt. The pool holds two connections with a 15-second statement timeout.
 
 Unconfigured, every helper throws `@backenly/functions is not configured, so it cannot run here`, and the error says how to configure it.
 
 ### Where a local run differs from Backenly
 
-- Row-level security applies only when `databaseUrl`'s user owns none of the tables and is not a superuser. Backenly's function login is neither, and it reaches only the project's schema.
-- `verifyToken` accepts any token signed with `jwtSecret`. Deployed, it answers only for a token the request itself carries, in a header, a cookie or a top-level body or query field, and only while that session is live: not signed out, its user not blocked. Backenly checks the caller's own session and at most four others a request carries.
-- `asCaller` does not check whether a session was signed out or its user was blocked. Backenly treats either as no user.
-- `createSession` and `signToken` sign a session's token but record no session. Deployed, `createSession` adds the session to the project's `_sessions` table, which sign-out ends and SQL's `backenly_session_is_live()` reads.
+- Row-level security applies only when `databaseUrl`'s user is not a superuser, has no `BYPASSRLS`, and owns none of the tables (or the tables use `FORCE ROW LEVEL SECURITY`, which holds their owner to it too). Backenly's function login is such a user, and it reaches only the project's schema.
+- `verifyToken` and `asCaller` check a token without the database. Deployed, an end user's token counts only while its session is live: not signed out, its user not blocked, and, on a project whose migrations manage its security, only a token with a session (one from before sessions is refused). `verifyToken` answers only for a token the request itself carries, in a header, a cookie or a top-level body or query field, and Backenly checks the caller's own session and at most four others a request carries.
+- `createSession` and `signToken` sign a session's token but record no session, and their tokens last seven days (`signToken`'s `expiresIn` sets another). Deployed, `createSession` adds the session to the project's `_sessions` table, which sign-out ends and SQL's `backenly_session_is_live()` reads, and its token ends when the session does if the project ends sessions sooner.
 - A deployed handler receives Backenly's own request object, with `url`, `method`, `headers`, `cookies`, `nextUrl`, `json()`, `text()` and `formData()`, and `{ params: { projectId, ...query } }` as its second argument. A test passes what its handler reads.
+- Deployed, that request carries only these headers: `authorization`, `x-user-token`, `x-admin-key`, `x-api-key`, `content-type`, `cookie`, `stripe-signature`, `x-webhook-signature` and `x-signature`. Any other, such as `x-hub-signature-256` or `svix-signature`, is not there, though a local test can send it.
+- Deployed, a token in `Authorization` is also in `x-user-token`, and the other way round, so a handler may read either. When neither header carries one, a top-level body field `token`, `authorization` or `__authToken` becomes the caller's token, and `db` acts as that user. `asCaller(request)` reads only the headers: pass the token itself to `asCaller` to test that.
 
 ## License
 

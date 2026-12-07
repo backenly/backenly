@@ -169,6 +169,8 @@ test('a token Backenly would not accept is no user', async () => {
     jwt.sign({ ...claims, projectId: PROJECT_ID, exp: now - 1 }, JWT_SECRET),
     jwt.sign({ ...claims, projectId: 'another-project' }, JWT_SECRET, { expiresIn: '1h' }),
     jwt.sign({ ...claims, projectId: PROJECT_ID, br: 'a-preview-branch' }, JWT_SECRET, { expiresIn: '1h' }),
+    // A realtime ticket names the project and its user, and is not a session.
+    jwt.sign({ ...claims, projectId: PROJECT_ID, typ: 'sse' }, JWT_SECRET, { expiresIn: '60s' }),
     // Session claims Backenly never signs: malformed, or naming another user.
     jwt.sign({ ...claims, projectId: PROJECT_ID, ...own, session_id: 'not-a-session' }, JWT_SECRET, { expiresIn: '1h' }),
     jwt.sign({ ...claims, projectId: PROJECT_ID, ...own, amr: [] }, JWT_SECRET, { expiresIn: '1h' }),
