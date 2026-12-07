@@ -122,3 +122,36 @@ it('keeps an account rows of the app still point at, and says why', async () => 
   expect(JSON.stringify(decided)).toContain('still reference')
   expect(await exists(id)).toBe(true)
 }, 120_000)
+
+it('deletes nothing when the id and the email name two accounts, and its card says so', async () => {
+  // The card named the call's email while the delete took its userId first:
+  // approved as one account, the call deleted the other.
+  const shown = await account('shown-on-the-card@example.test')
+  const other = await account('named-by-its-id@example.test')
+  const parked = await call('auth', { action: 'delete_user', email: 'shown-on-the-card@example.test', userId: other })
+  expect(parked.body.approval?.id).toBeTruthy()
+  const card = (await listApprovals(projectId)).find((a: any) => a.id === parked.body.approval.id) as any
+  expect(JSON.stringify(card)).toContain('name two different users')
+
+  const decided = await decideApproval({ projectId, approvalId: parked.body.approval.id, approverUserId: ownerId, decision: 'approve' })
+
+  expect(JSON.stringify(decided)).toContain('name two different users')
+  expect(await exists(shown)).toBe(true)
+  expect(await exists(other)).toBe(true)
+}, 120_000)
+
+it('deletes nothing for an id that is not text, and its card says why', async () => {
+  // The card read only text, so an id in a list named no one, while the delete turned it into the id.
+  const id = await account('id-in-a-list@example.test')
+  const parked = await call('auth', { action: 'delete_user', userId: [id] })
+  if (parked.body.approval?.id) {
+    const card = (await listApprovals(projectId)).find((a: any) => a.id === parked.body.approval.id) as any
+    expect(JSON.stringify(card)).toContain('must each be text')
+    const decided = await decideApproval({ projectId, approvalId: parked.body.approval.id, approverUserId: ownerId, decision: 'approve' })
+    expect(JSON.stringify(decided)).toContain('must each be text')
+  } else {
+    // Refused at the door instead, which is as good.
+    expect(parked.status).toBeGreaterThanOrEqual(400)
+  }
+  expect(await exists(id)).toBe(true)
+}, 120_000)

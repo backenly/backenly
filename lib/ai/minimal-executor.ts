@@ -8882,14 +8882,16 @@ async function endUserIdByEmail(projectId: string, schemaName: string, email: st
  * Production's users, as block_user acts on.
  */
 async function executeDeleteUser(params: any, projectId: string): Promise<ExecutionResult> {
-  const { userId, email } = params
-  if (!userId && !email) return { success: false, message: 'userId or email is required' }
-  const schemaName = `workspace_${projectId}`
-  const named = String(email || userId)
   try {
-    // By email: the account the address names, whatever its capitals, as block_user finds it.
-    const id = userId ? String(userId) : await endUserIdByEmail(projectId, schemaName, String(email))
-    if (!id) return { success: false, message: `User "${named}" not found in this project` }
+    // The account the approval card named, resolved the same way
+    // (lib/services/end-user-delete-target.ts): by id when the call gives one,
+    // by the address otherwise, whatever its capitals. A call naming two
+    // accounts, or one by a value that is not text, deletes nothing.
+    const { resolveEndUserDeleteTarget } = await import('@/lib/services/end-user-delete-target')
+    const target = await resolveEndUserDeleteTarget(projectId, { userId: params?.userId, email: params?.email })
+    if (!target.ok) return { success: false, message: target.reason }
+    const id = target.id
+    const named = target.email ?? `the user with id ${id}`
 
     const { adminDeleteUser } = await import('@/lib/services/end-user-admin')
     const { mainAuthEnvironment } = await import('@/lib/branches/auth-environment')

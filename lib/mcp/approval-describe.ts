@@ -315,29 +315,29 @@ export async function describeApproval(
       }
     }
     case 'delete_end_user': {
-      // Named by the account's address: an id alone does not tell the person
-      // whose account goes. Looked up when the call names only the id.
-      const userId = str('userId')
-      let address = str('email')
-      if (!address && userId) {
-        try {
-          const { executeWithUserContext } = await import('@/lib/services/workspace-rls')
-          const rows = await executeWithUserContext<{ email: string | null }>(
-            projectId,
-            '',
-            true,
-            `SELECT "email" FROM "workspace_${projectId}"."users" WHERE "id"::text = $1 LIMIT 1`,
-            [userId],
-          )
-          address = rows[0]?.email ?? null
-        } catch { /* keep the id */ }
+      // The account that goes, resolved as the delete resolves it
+      // (lib/services/end-user-delete-target.ts), and named by its address: an
+      // id alone does not tell the person whose account goes. The card named
+      // the call's email while the delete took its userId first, so a call
+      // naming two accounts was approved as one and deleted the other.
+      let target: string
+      try {
+        const { resolveEndUserDeleteTarget } = await import('@/lib/services/end-user-delete-target')
+        const found = await resolveEndUserDeleteTarget(projectId, { userId: args.userId, email: args.email })
+        target = found.ok
+          ? `the account of the end-user ${found.email ?? 'with no email'} (id \`${found.id}\`) (their sessions end, and the account cannot be put back)`
+          : `no end-user, so approving it deletes nothing: ${found.reason}`
+      } catch {
+        // Not looked up now: both of the call's words, for the delete resolves them again and refuses two accounts.
+        const userId = str('userId')
+        const named = [str('email'), userId ? `id ${userId}` : null].filter(Boolean).join(', ')
+        target = named
+          ? `the account of the end-user the call names (${named}), not looked up now (their sessions end, and the account cannot be put back)`
+          : 'no end-user (the call names none)'
       }
-      const who = address ?? (userId ? `with id ${userId}` : null)
       return {
         tool,
-        target: who
-          ? `the account of the end-user ${who} (their sessions end, and the account cannot be put back)`
-          : 'no end-user (the call names none)',
+        target,
         rowCount: null,
         reversible: false,
         confirmPhrase: 'Confirm — delete the user',
