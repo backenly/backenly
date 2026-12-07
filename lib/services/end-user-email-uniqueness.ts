@@ -72,7 +72,7 @@ export async function emailUniquenessReport(projectId: string): Promise<EmailUni
 
   const rows = await db.$queryRawUnsafe<Array<{ address: string; accounts: Array<{ id: string; email: string }> }>>(
     `SELECT lower("email") AS address,
-            json_agg(json_build_object('id', "id"::text, 'email', "email") ORDER BY "email") AS accounts
+            json_agg(json_build_object('id', "id"::text, 'email', "email") ORDER BY "email"::text COLLATE "C", "id"::text) AS accounts
        FROM "${schemaName}"."users"
       WHERE "email" IS NOT NULL
       GROUP BY lower("email")
