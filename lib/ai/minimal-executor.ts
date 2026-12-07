@@ -8870,7 +8870,7 @@ async function executeDeleteUser(params: any, projectId: string): Promise<Execut
     // accounts, or one by a value that is not text, deletes nothing.
     const { resolveEndUserDeleteTarget } = await import('@/lib/services/end-user-delete-target')
     const target = await resolveEndUserDeleteTarget(projectId, { userId: params?.userId, email: params?.email })
-    if (!target.ok) return { success: false, message: target.reason }
+    if ('reason' in target) return { success: false, message: target.reason }
     const id = target.id
     const named = target.email ?? `the user with id ${id}`
 
