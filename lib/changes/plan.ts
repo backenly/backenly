@@ -754,33 +754,6 @@ export function planRestore(input: PlanInput): RestorePlan {
       add(PHASE.CREATE_FUNCTIONS, functionCommentSql(schema, NOTIFY_FUNCTION_NAME), `Record the version of function ${o.identity}.`)
     } else if (o.kind === 'function') {
       add(PHASE.CREATE_FUNCTIONS, o.definition, `Re-create function ${o.identity}.`)
-      // A project's own SQL function (lib/sql-functions/) re-created here is
-      // owned by whoever runs the restore; it goes back to the project's
-      // function role at once, which checks it and gives it its default
-      // callers (scripts/sql/sql-functions.sql). Skipped where the database
-      // has not got that helper, which then holds no such function.
-      if (isProjectSqlFunction(o, schema)) {
-        add(
-          PHASE.CREATE_FUNCTIONS + 0.01,
-          `DO $bkn$ BEGIN IF to_regprocedure('public.backenly_sqlfn_adopt(text,text)') IS NOT NULL THEN ` +
-            `PERFORM public.backenly_sqlfn_adopt(${literal(schema)}, ${literal(o.name)}); END IF; END $bkn$`,
-          `Give function ${o.identity} back to the project's function role.`,
-        )
-        // And the callers it had: the hand-over gives the default ones.
-        if (o.grants) {
-          const fn = literal(`${qualified(schema, o.name)}(${o.identity.slice(o.name.length + 1, -1)})`)
-          const may = new Set(o.grants.filter((g) => g.privilege === 'EXECUTE').map((g) => g.grantee))
-          const calls = ['anon', 'authenticated', 'service_role']
-            .map((role) => `PERFORM public.backenly_sqlfn_set_execute(${fn}::regprocedure, ${literal(role)}, ${may.has(role)});`)
-            .join(' ')
-          add(
-            PHASE.CREATE_FUNCTIONS + 0.02,
-            `DO $bkn$ BEGIN IF to_regprocedure('public.backenly_sqlfn_set_execute(regprocedure,text,boolean)') IS NOT NULL THEN ` +
-              `${calls} END IF; END $bkn$`,
-            `Give function ${o.identity} back the callers it had.`,
-          )
-        }
-      }
     } else if (o.kind === 'type') {
       add(PHASE.CREATE_TYPES, o.definition, `Re-create type ${o.name}.`)
     }
@@ -841,20 +814,6 @@ const GRANTABLE = /^(SELECT|INSERT|UPDATE|DELETE|TRUNCATE|REFERENCES|TRIGGER|MAI
  * when re-adding a column to a table that already has rows: the values arrive
  * afterwards, and NOT NULL is asserted once they have.
  */
-/**
- * Whether a captured function is one of a project's own SQL functions: SECURITY
- * DEFINER with its search_path pinned to the project's schema and pg_temp, as
- * lib/sql-functions/statements.ts writes every one of them.
- */
-export function isProjectSqlFunction(o: Pick<ObjectState, 'kind' | 'definition'>, schema: string): boolean {
-  if (o.kind !== 'function') return false
-  // pg_get_functiondef prints the clauses before `AS`, the body after it.
-  const at = o.definition.indexOf('\nAS ')
-  const header = at >= 0 ? o.definition.slice(0, at) : o.definition
-  const path = /\n\s*SET search_path TO ([^\n]*)/.exec(header)?.[1] ?? ''
-  return /\bSECURITY DEFINER\b/.test(header) && path.includes(schema) && /pg_temp/.test(path)
-}
-
 export function columnTypeClause(col: ColumnState, withNotNull: boolean): string {
   const parts = [col.type]
   if (col.generated) parts.push(`GENERATED ALWAYS AS (${col.generated}) STORED`)

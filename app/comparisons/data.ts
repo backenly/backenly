@@ -285,7 +285,7 @@ const LIST: ComparisonData[] = [
     faq: [
       {
         q: 'Do Backenly and Supabase use the same query syntax?',
-        a: 'For the common path, yes. Both serve tables through PostgREST, so filters, ordering, related rows, upserts and exact counts work the same way. rpc() carries over too, once your agent recreates the functions with apply_migration and RPC is turned on.',
+        a: 'For the common path, yes. Both serve tables through PostgREST, so filters, ordering, related rows, upserts and exact counts work the same way. rpc() does not carry over, because Backenly has no SQL-function endpoint.',
       },
       {
         q: 'Is Backenly cheaper than Supabase?',

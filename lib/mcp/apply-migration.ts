@@ -25,8 +25,7 @@
  */
 
 import { workspaceRawClient } from '@/lib/data-plane/regional'
-import { loneTableDrop, MigrationParseError, parseMigration, splitStatements, type PlannedAction } from '@/lib/mcp/migration-parser'
-import type { FunctionDrop, FunctionRefusal } from '@/lib/sql-functions/statements'
+import { loneTableDrop, MigrationParseError, parseMigration, type PlannedAction } from '@/lib/mcp/migration-parser'
 
 export interface MigrationRefusal {
   ok: false
@@ -292,51 +291,6 @@ const EXTENSIONS_STAY = ' The extensions it installed stay installed: an extensi
 const tableOf = (p: { args: Record<string, unknown> }) => String(p.args.tableName ?? '')
 
 /** Every table a plan names. */
-/**
- * A project's own SQL functions in a migration (lib/sql-functions/): each
- * CREATE FUNCTION and GRANT/REVOKE EXECUTE read with PostgreSQL's own parser
- * before anything runs, so a refused one refuses the whole migration and
- * nothing is applied; and none at all where the project's database does not
- * have the helpers yet (scripts/sql/sql-functions.sql).
- */
-export async function refusedSqlFunctionSteps(projectId: string, planned: PlannedAction[]): Promise<MigrationRefusal | null> {
-  const steps = planned.filter((p) => p.tool === 'create_sql_function' || p.tool === 'set_function_grants')
-  if (steps.length === 0) return null
-  const { readCreateFunction, readFunctionGrant } = await import('@/lib/sql-functions/statements')
-  for (const step of steps) {
-    const sql = String(step.args.sql ?? '')
-    const read = step.tool === 'create_sql_function' ? await readCreateFunction(sql) : await readFunctionGrant(sql)
-    if (!read.ok) {
-      const r = read as FunctionRefusal
-      return { ok: false, code: r.code, error: `${r.error} Nothing was applied.`, hint: r.hint, statement: step.source, applied: [] }
-    }
-  }
-  const { sqlFunctionsAvailable } = await import('@/lib/sql-functions/role')
-  if (!(await sqlFunctionsAvailable(projectId))) {
-    const { SQL_FUNCTIONS_UNAVAILABLE, SQL_FUNCTIONS_UNAVAILABLE_MESSAGE } = await import('@/lib/sql-functions/execute')
-    return { ok: false, code: SQL_FUNCTIONS_UNAVAILABLE, error: `${SQL_FUNCTIONS_UNAVAILABLE_MESSAGE} Nothing was applied.`, statement: steps[0].source, applied: [] }
-  }
-  return null
-}
-
-/**
- * `DROP FUNCTION <name>(<types>)` sent to apply_migration on its own: the drop
- * a person is asked for (app/api/mcp/tool/route.ts), as DROP TABLE is. Null
- * `drop` for anything else, which runs as a migration and is refused there
- * like every destructive statement.
- */
-export async function functionDropRequest(sql: string): Promise<{ ok: true; drop?: FunctionDrop } | MigrationRefusal> {
-  const { isLoneFunctionDrop, readFunctionDrop } = await import('@/lib/sql-functions/statements')
-  const statements = splitStatements(sql)
-  if (!isLoneFunctionDrop(statements)) return { ok: true }
-  const read = await readFunctionDrop(statements[0])
-  if (!read.ok) {
-    const r = read as FunctionRefusal
-    return { ok: false, code: r.code, error: `${r.error} Nothing was changed.`, hint: r.hint, statement: statements[0], applied: [] }
-  }
-  return { ok: true, drop: (read as { ok: true; drop: FunctionDrop }).drop }
-}
-
 export function tablesNamed(planned: PlannedAction[]): string[] {
   return [...new Set(planned.map(tableOf).filter(Boolean))]
 }
@@ -689,10 +643,7 @@ export async function applyMigrationToMain(
   const existing = await existingTables(projectId, opts.workspaceSchema, named)
   const checked = checkPlan(planned, existing, undefined, await existingColumns(projectId, opts.workspaceSchema, named))
   if (!checked.ok) return checked as MigrationRefusal
-  const refused =
-    (await refusedDrop(projectId, opts.workspaceSchema, planned)) ??
-    (await refusedExtension(projectId, planned)) ??
-    (await refusedSqlFunctionSteps(projectId, planned))
+  const refused = (await refusedDrop(projectId, opts.workspaceSchema, planned)) ?? (await refusedExtension(projectId, planned))
   if (refused) return refused
   const ok = checked as Extract<typeof checked, { ok: true }>
   // Checked first, so what a person is asked to approve is a migration that

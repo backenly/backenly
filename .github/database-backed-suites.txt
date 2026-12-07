@@ -3063,41 +3063,6 @@ tests/integration/rules-checked-against-the-table.spec.ts
 # was restored, without "not known", and History records the change as an
 # attempt. Needs a real Postgres for the policies, the change and its recovery.
 tests/integration/approved-change-failure-says-why.spec.ts
-# The role a project's own SQL functions run as (scripts/sql/sql-functions.sql),
-# in a database made for the suite with the installer's own files and the DDL
-# event trigger: NOLOGIN, a member of no role, its own project's schemas and
-# branch schemas only, never users or a `_` table, no CREATE; functions handed
-# to it only when written as Backenly runs them; EXECUTE to the REST roles by
-# name; the app keeps one random name per project and drops it with the
-# project's logins. Needs a real Postgres for roles, grants and event triggers.
-tests/integration/sql-function-role.spec.ts
-# A project's own SQL functions created with apply_migration, two projects on
-# one database: SECURITY DEFINER owned by the project's function role with
-# search_path pinned; called as the REST API calls them (a NOSUPERUSER session
-# switched to authenticated with the caller's claims) they read what the
-# caller's row rules allow, reach nothing of the other project's even after
-# rewriting their own claims, and cannot switch role; agent-written SECURITY
-# clauses and built-in names refused; EXECUTE to anon only by name; created on
-# a branch's schema only; DROP FUNCTION waits for a person and its restore
-# brings the function back under the function role. Needs a real Postgres.
-tests/integration/sql-functions-apply-migration.spec.ts
-# The change ledger keeps a project function's owner and callers: a change to
-# who may call it is a change in History that restoring undoes, a dropped
-# function comes back with the callers it had, and a snapshot restore hands it
-# back to the project's function role with its grants. Needs a real Postgres.
-tests/integration/ledger-function-owners-and-grants.spec.ts
-# Preview branches carry a project's own SQL functions: cut with production's,
-# re-pointed, owned by the function role, with their callers; a function
-# replaced or created on the branch reaches production through the merge; a
-# merge is refused while production's function changed since the cut. Needs a
-# real Postgres.
-tests/integration/branches-carry-sql-functions.spec.ts
-# The /rpc switch follows whether the project's database can hold its own SQL
-# functions: where it cannot, the setting says why, refuses to turn on (409
-# SQL_FUNCTIONS_UNAVAILABLE) and still turns off; a customer-managed project
-# keeps it; apply_migration says functions are not available there yet.
-# Needs a real Postgres for the project row.
-tests/integration/rpc-switch-follows-sql-function-support.spec.ts
 # Teams on a protected production, built on a preview branch: enable_teams
 # needs sign-in first and says how to turn it on; without a branch its refusal
 # names the call with a branchId; with one, the three tables and their teams

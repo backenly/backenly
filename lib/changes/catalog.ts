@@ -123,16 +123,6 @@ export interface ObjectState {
   definition: string
   /** A view's reloptions, e.g. `security_invoker=true`. */
   options: string[]
-  /**
-   * A function's owner and who else may call it (EXECUTE, PUBLIC included,
-   * the owner left out). A project's own SQL function is SECURITY DEFINER and
-   * runs as its owner, so a restore that re-created it under another owner,
-   * or with other callers, would not be the function the change took away.
-   * Absent on snapshots taken before functions' owners were captured, and on
-   * every other kind of object.
-   */
-  owner?: string
-  grants?: GrantState[]
 }
 
 export interface CatalogSnapshot {
@@ -299,9 +289,7 @@ FROM (
          c.relname AS name,
          c.relname AS identity,
          pg_get_viewdef(c.oid, true) AS definition,
-         coalesce(to_json(c.reloptions), '[]'::json) AS options,
-         NULL::text AS owner,
-         NULL::json AS grants
+         coalesce(to_json(c.reloptions), '[]'::json) AS options
     FROM pg_class c
     JOIN pg_namespace n ON n.oid = c.relnamespace
    WHERE n.nspname = $1 AND c.relkind IN ('v', 'm')
@@ -311,13 +299,7 @@ FROM (
          p.proname,
          p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')',
          pg_get_functiondef(p.oid),
-         '[]'::json,
-         pg_get_userbyid(p.proowner)::text,
-         (SELECT coalesce(json_agg(json_build_object(
-                   'grantee', CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee)::text END,
-                   'privilege', a.privilege_type) ORDER BY a.grantee, a.privilege_type), '[]'::json)
-            FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) AS a
-           WHERE a.grantee <> p.proowner)
+         '[]'::json
     FROM pg_proc p
     JOIN pg_namespace n ON n.oid = p.pronamespace
    WHERE n.nspname = $1 AND p.prokind IN ('f', 'p')
@@ -329,9 +311,7 @@ FROM (
          t.typname,
          'CREATE TYPE ' || quote_ident(n.nspname) || '.' || quote_ident(t.typname) || ' AS ENUM (' ||
            coalesce((SELECT string_agg(quote_literal(e.enumlabel), ', ' ORDER BY e.enumsortorder) FROM pg_enum e WHERE e.enumtypid = t.oid), '') || ')',
-         '[]'::json,
-         NULL::text,
-         NULL::json
+         '[]'::json
     FROM pg_type t
     JOIN pg_namespace n ON n.oid = t.typnamespace
    WHERE n.nspname = $1 AND t.typtype = 'e'
@@ -345,9 +325,7 @@ FROM (
            CASE WHEN t.typnotnull THEN ' NOT NULL' ELSE '' END ||
            coalesce((SELECT string_agg(' CONSTRAINT ' || quote_ident(c.conname) || ' ' || pg_get_constraintdef(c.oid), '' ORDER BY c.conname)
                        FROM pg_constraint c WHERE c.contypid = t.oid), ''),
-         '[]'::json,
-         NULL::text,
-         NULL::json
+         '[]'::json
     FROM pg_type t
     JOIN pg_namespace n ON n.oid = t.typnamespace
    WHERE n.nspname = $1 AND t.typtype = 'd'
@@ -386,10 +364,7 @@ export async function readCatalog(runner: QueryRunner, schema: string): Promise<
   const objectList: ObjectState[] = typeof rawObjects === 'string' ? JSON.parse(rawObjects) : rawObjects
   const objects: Record<string, ObjectState> = {}
   for (const o of objectList) {
-    objects[o.identity] = {
-      kind: o.kind, name: o.name, identity: o.identity, definition: o.definition, options: o.options ?? [],
-      ...(o.kind === 'function' && typeof o.owner === 'string' ? { owner: o.owner, grants: o.grants ?? [] } : {}),
-    }
+    objects[o.identity] = { kind: o.kind, name: o.name, identity: o.identity, definition: o.definition, options: o.options ?? [] }
   }
   const tables: Record<string, TableState> = {}
   for (const t of list) {
@@ -458,26 +433,7 @@ export function sameObject(a: ObjectState, b: ObjectState): boolean {
   // Any two versions of the realtime notify function are the same object: a
   // restore puts back the current body, whatever was recorded (plan.ts).
   if (isRealtimeNotifyFunction(a) && isRealtimeNotifyFunction(b)) return true
-  return (
-    a.kind === b.kind && a.definition === b.definition &&
-    JSON.stringify([...a.options].sort()) === JSON.stringify([...b.options].sort()) &&
-    sameCallers(a, b)
-  )
-}
-
-/** A function's grants in a form that compares equal exactly when the same roles may call it. */
-export function grantsKey(grants: GrantState[] | undefined): string {
-  return JSON.stringify([...(grants ?? [])].map((g) => `${g.grantee}\u0000${g.privilege}`).sort())
-}
-
-/**
- * Whether two states of a function have the same owner and callers. A snapshot
- * from before owners were captured says nothing about either, so it compares
- * equal to anything.
- */
-export function sameCallers(a: ObjectState, b: ObjectState): boolean {
-  if (a.kind !== 'function' || a.grants === undefined || b.grants === undefined) return true
-  return a.owner === b.owner && grantsKey(a.grants) === grantsKey(b.grants)
+  return a.kind === b.kind && a.definition === b.definition && JSON.stringify([...a.options].sort()) === JSON.stringify([...b.options].sort())
 }
 
 // ── Comparison ───────────────────────────────────────────────────────────────

@@ -58,7 +58,7 @@ export const PLATFORM_SURFACE_MAP = `WHERE THINGS LIVE IN THE PRODUCT (use these
 Org level (/app): Projects · Usage (credits, DB/storage, invocations, API requests this cycle) · Members (invite teammates, roles) · Billing & Credits (plan, credit history, invoices, upgrades) · Account Settings.
 Project level (/app/projects/<id>), one sidebar:
 - Overview — agent status, the Backend health advisor (Re-scan, severity filters, fix buttons), observability strip, change journal.
-- Database — tables + data browser. The ONLY place backend reality gets created (through the user's connected coding agent or the table UI). The project's own SQL functions are created by a coding agent with apply_migration (CREATE FUNCTION; on a branch when production is protected, reaching production through the approved merge) and called by the app at /rpc/{name} once RPC is on in Settings. Each runs as the project's function role, so the caller's row rules apply; signed-in users may call it, signed-out callers only once a GRANT names anon. Dropping one waits for a person.
+- Database — tables + data browser. The ONLY place backend reality gets created (through the user's connected coding agent or the table UI).
 - APIs — the generated REST contract, every endpoint governed and versioned.
 - Auth & Users — end-user list, sign-in methods (email/password, OAuth, magic links, email verification), RLS policies, branded email templates.
 - Storage · Functions · Realtime · Integrations (connector keys).

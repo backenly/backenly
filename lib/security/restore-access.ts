@@ -116,11 +116,6 @@ export interface RestoredAccess {
 
 const PROJECT_LOGIN = /^bkn_(ro|rw|fn)_[0-9a-f]{12}$/
 
-/** The role a project's own SQL functions run as (scripts/sql/sql-functions.sql). */
-const SQL_FUNCTION_ROLE = /^bkn_sqlfn_[0-9a-f]{16}$/
-
-const lit = (value: string): string => `'${value.replace(/'/g, "''")}'`
-
 const qi = (name: string): string => `"${name.replace(/"/g, '""')}"`
 const grantee = (name: string): string => (name === 'PUBLIC' ? 'PUBLIC' : qi(name))
 
@@ -293,23 +288,6 @@ export async function restoreAccess(
       // Its grants are known only from a counterpart of the same kind: an
       // invoker's EXECUTE grants say nothing about who may run a definer.
       const sameKind = counterpart !== undefined && counterpart.secdef === fn.secdef && counterpart.kind === fn.kind
-
-      // One of the project's own SQL functions (lib/sql-functions/): its
-      // function role has no CREATE on the schema, so ALTER ... OWNER TO it
-      // fails here. The installer's helper hands it back instead, checking it
-      // is written as Backenly runs project functions, and it gets the
-      // callers it had. One the helper refuses goes on below, where a SECURITY
-      // DEFINER function left the platform's is closed.
-      if (counterpart && sameKind && SQL_FUNCTION_ROLE.test(counterpart.owner)) {
-        if (await exec(db, `SELECT public.backenly_sqlfn_adopt(${lit(schema)}, ${lit(fn.name)})`, problems, `owner of ${signature}`)) {
-          result.functionsReowned.push(signature)
-          const adopted = (await readRoutines(db, schema)).find((r) => r.name === fn.name && r.args === fn.args) ?? fn
-          let ok = true
-          for (const s of aclStatements(routine, adopted.acl, counterpart.acl)) ok = (await exec(db, s, problems, `grants on ${signature}`)) && ok
-          if (ok) result.functionGrantsCopied++
-          continue
-        }
-      }
 
       // The owner it had, unless that was a login (it goes with the login) or
       // the platform's role; otherwise the project's owner role.

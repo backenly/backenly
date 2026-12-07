@@ -137,8 +137,6 @@ export interface AIAction {
     | 'ENABLE_VECTOR_SEARCH'
     // Team / org multi-tenancy primitive (orgs + members + invitations)
     | 'ENABLE_TEAMS'
-    // A project's own SQL functions (lib/sql-functions/execute.ts)
-    | 'CREATE_SQL_FUNCTION' | 'SET_FUNCTION_GRANTS' | 'DROP_SQL_FUNCTION'
     // Webhook secret rotation
     | 'ROTATE_WEBHOOK_SECRET'
     // Push notifications via OneSignal
@@ -3293,7 +3291,6 @@ const GOVERNED_ACTIONS = new Set<AIAction['action']>([
   'SET_PERMISSION', 'REMOVE_PERMISSION', 'ENABLE_REALTIME', 'DISABLE_REALTIME',
   'CREATE_TRIGGER', 'DELETE_TRIGGER', 'SYNC_COLUMN', 'REMOVE_SYNC_COLUMN',
   'FIX_TABLE', 'FIX_AUTH', 'FIX_REALTIME', 'REGISTER_TABLE', 'RUN_DATA_MIGRATION',
-  'CREATE_SQL_FUNCTION', 'SET_FUNCTION_GRANTS', 'DROP_SQL_FUNCTION',
   // Creates the table first when it is missing.
   'GENERATE_API',
   // The rest of the backend is one history with the schema (lib/changes/resources).
@@ -4005,22 +4002,6 @@ async function executeSingleAction(
       // ========== TEAM / ORG MULTI-TENANCY ==========
       case 'ENABLE_TEAMS':
         return await executeEnableTeams(action.params, projectId, apiKey)
-
-      // ========== A PROJECT'S OWN SQL FUNCTIONS ==========
-      // From apply_migration's CREATE FUNCTION and GRANT/REVOKE EXECUTE, and a
-      // person's approval of DROP FUNCTION (lib/sql-functions/execute.ts).
-      case 'CREATE_SQL_FUNCTION': {
-        const { createSqlFunction } = await import('@/lib/sql-functions/execute')
-        return (await createSqlFunction(action.params, projectId)) as ExecutionResult
-      }
-      case 'SET_FUNCTION_GRANTS': {
-        const { setSqlFunctionGrants } = await import('@/lib/sql-functions/execute')
-        return (await setSqlFunctionGrants(action.params, projectId)) as ExecutionResult
-      }
-      case 'DROP_SQL_FUNCTION': {
-        const { dropSqlFunction } = await import('@/lib/sql-functions/execute')
-        return (await dropSqlFunction(action.params, projectId)) as ExecutionResult
-      }
 
       // ========== WEBHOOK SECRET ROTATION ==========
       case 'ROTATE_WEBHOOK_SECRET':
@@ -10950,16 +10931,6 @@ export async function executeBranchSchemaAction(
     // Row security staged for the merge (lib/branches/staged-steps.ts): the
     // installer main's set_rls and add_rls use, into the branch's table.
     case 'SET_PERMISSION': return executeSetPermission(action.params, projectId, target)
-    // A project's own SQL functions, created in the branch's schema and
-    // replayed by the merge from the statement the branch logged.
-    case 'CREATE_SQL_FUNCTION': {
-      const { createSqlFunction } = await import('@/lib/sql-functions/execute')
-      return (await createSqlFunction(action.params, projectId, targetSchema)) as ExecutionResult
-    }
-    case 'SET_FUNCTION_GRANTS': {
-      const { setSqlFunctionGrants } = await import('@/lib/sql-functions/execute')
-      return (await setSqlFunctionGrants(action.params, projectId, targetSchema)) as ExecutionResult
-    }
     default:
       return {
         success: false,

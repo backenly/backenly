@@ -194,7 +194,7 @@ postgrest_install() {
 }
 
 # The PostgREST step's files: the installer, and every file it reads.
-POSTGREST_FILES="$ROOT/scripts/postgrest-install.sh|$ROOT/scripts/lib/db-admin.sh|$ROOT/scripts/sql/postgrest-schema-registry.sql|$ROOT/scripts/sql/postgrest-ddl-sync.sql|$ROOT/scripts/sql/function-roles.sql|$ROOT/scripts/sql/sql-functions.sql"
+POSTGREST_FILES="$ROOT/scripts/postgrest-install.sh|$ROOT/scripts/lib/db-admin.sh|$ROOT/scripts/sql/postgrest-schema-registry.sql|$ROOT/scripts/sql/postgrest-ddl-sync.sql|$ROOT/scripts/sql/function-roles.sql"
 
 # Which login roles have the password this procedure set: what a launcher needs
 # to know before deciding which verifiers to compute (sql/roles.sql).

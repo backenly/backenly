@@ -201,11 +201,6 @@ model Project {
   // POST /v1/{projectId}/rpc/{fn} (lib/postgrest/rpc.ts). Off until turned on;
   // a customer-managed project takes calls whatever this says.
   rpcEnabled              Boolean                @default(false)
-  // The PostgreSQL role this project's own SQL functions run as
-  // (scripts/sql/sql-functions.sql, lib/sql-functions/role.ts): random,
-  // bkn_sqlfn_<16 hex>, made when the first function is created. Not a login,
-  // and unrelated to the direct-connection logins (DatabaseCredential).
-  sqlFunctionRole         String?                @unique
   isDeployed              Boolean                @default(false)
   isBackendGenerated      Boolean                @default(false)
   isFrontendConnected     Boolean                @default(false)

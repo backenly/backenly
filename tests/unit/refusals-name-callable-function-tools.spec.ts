@@ -15,8 +15,7 @@
  */
 
 import { DOMAIN_TOOLS } from '@/lib/mcp/domains'
-import { parseMigration } from '@/lib/mcp/migration-parser'
-import { SQL_FUNCTIONS_UNAVAILABLE_MESSAGE } from '@/lib/sql-functions/execute'
+import { parseMigration, MigrationParseError } from '@/lib/mcp/migration-parser'
 import { NON_FEATURES } from '@/lib/ai/brain/capabilities'
 
 const functions = DOMAIN_TOOLS.find((t) => t.name === 'functions')
@@ -31,19 +30,22 @@ describe('the functions actions the refusals name', () => {
   })
 })
 
-describe('apply_migration and SQL functions', () => {
-  // CREATE FUNCTION used to be refused with a pointer to the functions
-  // actions. It is the project's own SQL function now (lib/sql-functions/),
-  // and the one answer that still sends an agent to a Backenly function, for
-  // a database that cannot hold SQL functions yet, names the action it has.
-  it('takes CREATE FUNCTION as the project\'s own SQL function', () => {
-    const planned = parseMigration("CREATE FUNCTION add_one(i int) RETURNS int LANGUAGE sql AS 'SELECT i + 1'")
-    expect(planned.map((p) => p.tool)).toEqual(['create_sql_function'])
-  })
+describe('apply_migration refusing CREATE FUNCTION', () => {
+  function refusalFor(sql: string): string {
+    try {
+      parseMigration(sql, { tableExists: () => true, columnsOf: () => [] } as any)
+    } catch (e) {
+      if (e instanceof MigrationParseError) return `${e.message} ${(e as any).hint ?? ''}`
+      throw e
+    }
+    throw new Error(`Expected a refusal for: ${sql}`)
+  }
 
-  it('names the functions action, not the brain tool behind it, where functions are not available', () => {
-    expect(SQL_FUNCTIONS_UNAVAILABLE_MESSAGE).toContain('functions { action: "deploy_code" }')
-    expect(SQL_FUNCTIONS_UNAVAILABLE_MESSAGE).not.toMatch(/generate_function|deploy_function_code/)
+  it('names the functions actions, not the brain tools behind them', () => {
+    const text = refusalFor("CREATE FUNCTION add_one(i int) RETURNS int LANGUAGE sql AS 'SELECT i + 1'")
+    expect(text).toContain('functions { action: "deploy_code" }')
+    expect(text).toContain('functions { action: "create" }')
+    expect(text).not.toMatch(/generate_function|deploy_function_code/)
   })
 })
 

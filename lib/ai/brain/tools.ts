@@ -107,12 +107,6 @@ export type ToolName =
   | 'generate_aggregate_api'
   | 'run_data_migration'
   | 'enable_teams'
-  // A project's own SQL functions. Dispatched from apply_migration's statements
-  // and from a person's approval, never offered to backend_chat's model: they
-  // are in TOOL_TO_ACTION and not in BRAIN_TOOLS (lib/sql-functions/).
-  | 'create_sql_function'
-  | 'set_function_grants'
-  | 'drop_sql_function'
   | 'enable_push_notifications'
   | 'send_push'
   | 'rotate_webhook_secret'
@@ -249,8 +243,6 @@ export const DESTRUCTIVE_TOOLS: ReadonlySet<ToolName> = new Set<ToolName>([
   'delete_trigger',
   'delete_ai_function',
   'delete_cron_job',
-  // Apps calling it at /rpc/{name} stop working (lib/sql-functions/execute.ts)
-  'drop_sql_function',
   'remove_integration_key',
   // Drops the endpoint and its delivery history; not undoable from the dashboard
   'delete_webhook',
@@ -2091,12 +2083,6 @@ export const TOOL_TO_ACTION: Record<string, (args: any) => AIAction> = {
     params: { operations: a.operations, dryRun: !!a.dryRun },
   }),
   enable_teams: () => ({ action: 'ENABLE_TEAMS', params: {} }),
-  create_sql_function: (a) => ({ action: 'CREATE_SQL_FUNCTION', params: { sql: a.sql } }),
-  set_function_grants: (a) => ({ action: 'SET_FUNCTION_GRANTS', params: { sql: a.sql } }),
-  drop_sql_function: (a) => ({
-    action: 'DROP_SQL_FUNCTION',
-    params: { name: a.name, argTypes: Array.isArray(a.argTypes) ? a.argTypes : null, ifExists: a.ifExists === true },
-  }),
   send_push: (a) => ({ action: 'SEND_PUSH', params: a }),
   rotate_webhook_secret: (a) => ({ action: 'ROTATE_WEBHOOK_SECRET', params: { triggerName: a.triggerName, triggerId: a.triggerId } }),
   drop_table: (a) => ({ action: 'DROP_TABLE', params: { tableName: a.tableName } }),
