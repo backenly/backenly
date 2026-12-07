@@ -98,10 +98,14 @@ describe('@backenly/functions (packages/functions) matches the runtime', () => {
     ])
     // Whom the resolver refuses without reading the database, as the package refuses them: another project's
     // token, one without a user, a typed token (a realtime ticket), another environment's (a preview branch's).
+    // rejected() also tells the door, so a data route can answer 401, and still returns no caller.
     const identity = read('server/lib/end-user-identity.ts')
-    expect(identity).toContain('if (payload?.projectId !== projectId || !payload.userId) return null')
-    expect(identity).toContain('if (payload.typ !== undefined) return null')
-    expect(identity).toContain('if ((payload.br ?? null) !== (branch?.id ?? null)) return null')
+    expect(identity).toContain(
+      'const rejected = (cause: unknown): null => {\n    caller.onTokenRejected?.(userTokenRejection(cause))\n    return null\n  }',
+    )
+    expect(identity).toContain('if (payload?.projectId !== projectId || !payload.userId) return rejected(null)')
+    expect(identity).toContain('if (payload.typ !== undefined) return rejected(null)')
+    expect(identity).toContain('if ((payload.br ?? null) !== (branch?.id ?? null)) return rejected(null)')
     // verifyToken: a token without a project claim on its signature alone, one naming the project only when live.
     expect(runner).toContain(
       "if (typeof (payload as { projectId?: unknown }).projectId !== 'string') {\n      answers.push({ token, verifies: Promise.resolve(true) })",
