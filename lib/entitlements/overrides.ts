@@ -47,10 +47,12 @@ function usable(value: bigint | number): number | null {
  * The entitlements with an account's overrides in place of the plan's numbers.
  * Pure: the entitlements given are not changed.
  *
- * The override wins over the plan's number, larger or smaller. A name this
- * build does not know, or a value that is not a positive whole number, is
- * ignored rather than guessed at, so a bad or newer row can never take a limit
- * away or make one unlimited.
+ * An override only ever raises a limit. A plan without one (null, unlimited)
+ * keeps none, and a number at or below the plan's changes nothing, so a typo
+ * cannot hold an account to less than its plan, and an account that later moves
+ * to a larger plan gets the larger number. A name this build does not know, or
+ * a value that is not a positive whole number, is ignored rather than guessed
+ * at, so a bad or newer row can never take a limit away or make one unlimited.
  *
  *   database_bytes   maxPostgresStorageMb, in whole MB, rounded up
  */
@@ -61,9 +63,12 @@ export function applyLimitOverrides(ent: UserEntitlements, overrides: readonly L
     const value = usable(o.value)
     if (value === null) continue
     switch (o.limit) {
-      case 'database_bytes':
-        out = { ...out, maxPostgresStorageMb: Math.ceil(value / MB) }
+      case 'database_bytes': {
+        const plan = out.maxPostgresStorageMb
+        const mb = Math.ceil(value / MB)
+        if (plan !== null && mb > plan) out = { ...out, maxPostgresStorageMb: mb }
         break
+      }
     }
   }
   return out

@@ -20,12 +20,14 @@ describe('applyLimitOverrides', () => {
   })
 
   it('rounds a size that is not a whole MB up, never down', () => {
-    expect(applyLimitOverrides(pro, [{ limit: 'database_bytes', value: 1024 * 1024 + 1 }]).maxPostgresStorageMb).toBe(2)
+    expect(applyLimitOverrides(pro, [{ limit: 'database_bytes', value: 24 * GIB + 1 }]).maxPostgresStorageMb).toBe(24 * 1024 + 1)
   })
 
-  it('wins over the plan’s number whether larger or smaller, and over an unlimited one', () => {
-    expect(applyLimitOverrides(pro, [{ limit: 'database_bytes', value: 4 * GIB }]).maxPostgresStorageMb).toBe(4 * 1024)
-    expect(applyLimitOverrides({ ...pro, maxPostgresStorageMb: null }, [{ limit: 'database_bytes', value: 24 * GIB }]).maxPostgresStorageMb).toBe(24 * 1024)
+  it('only raises: a number at or below the plan’s keeps the plan’s, and an unlimited plan stays unlimited', () => {
+    expect(applyLimitOverrides(pro, [{ limit: 'database_bytes', value: 4 * GIB }])).toBe(pro)
+    expect(applyLimitOverrides(pro, [{ limit: 'database_bytes', value: 8 * GIB }])).toBe(pro)
+    const unlimited = { ...pro, maxPostgresStorageMb: null }
+    expect(applyLimitOverrides(unlimited, [{ limit: 'database_bytes', value: 24 * GIB }]).maxPostgresStorageMb).toBeNull()
   })
 
   it('ignores a name it does not know, and a value that is not a positive whole number', () => {
