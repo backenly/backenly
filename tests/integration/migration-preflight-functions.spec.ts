@@ -279,6 +279,23 @@ describe('A — the application role owns the guard: the preflight passes', () =
     expect(r.output).toMatch(/PREFLIGHT PASSED/)
     expect(r.status).toBe(0)
   }, 180_000)
+
+  // The customer-managed security table scripts/sql/postgrest-schema-registry.sql installs, with the admin on purpose
+  // as on RDS: only its definer functions write it. v12.39's staging preflight refused on exactly this table.
+  it('passes with the customer-managed security table the admin owns in public', async () => {
+    await su.query(
+      `CREATE TABLE public.backenly_pgrst_security_mode (schema_name text PRIMARY KEY, mode text NOT NULL, set_at timestamptz NOT NULL DEFAULT now())`,
+    )
+    await su.query(`ALTER TABLE public.backenly_pgrst_security_mode OWNER TO ${ADMIN_ROLE}`)
+    const owner = await su.query<{ owner: string }>(
+      `SELECT pg_get_userbyid(relowner) AS owner FROM pg_class WHERE oid = 'public.backenly_pgrst_security_mode'::regclass`,
+    )
+    expect(owner.rows.map(r => r.owner)).toEqual([ADMIN_ROLE])
+    const r = runner(['preflight'])
+    expect(r.output).toMatch(/PREFLIGHT PASSED/)
+    expect(r.output).not.toContain('backenly_pgrst_security_mode')
+    expect(r.status).toBe(0)
+  }, 180_000)
 })
 
 describe('B — a guard owned by another role refuses the deploy before Prisma writes anything', () => {
@@ -290,6 +307,7 @@ describe('B — a guard owned by another role refuses the deploy before Prisma w
     expect(r.output).toMatch(/refusing: ownership preflight failed; nothing was applied and no migration history was written/)
     expect(r.output).toContain(`function public.backend_changes_guard() is owned by ${ADMIN_ROLE}`)
     expect(r.output).not.toContain('backenly_app_role')
+    expect(r.output).not.toContain('backenly_pgrst_security_mode')
     expect(r.output).not.toMatch(/Applying migration/)
   }, 180_000)
 
