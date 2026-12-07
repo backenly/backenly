@@ -43,6 +43,16 @@
 --                               provisioning, not migrations. It stays with the
 --                               elevated role on purpose (see
 --                               tools/managed-db/sql/app-role-cutover.sql).
+--   backenly_pgrst_security_mode
+--                               provisioning, not migrations, like the
+--                               registry: scripts/sql/postgrest-schema-registry.sql
+--                               creates it with the elevated role so that only
+--                               its SECURITY DEFINER functions write it, and
+--                               lib/recovery/restore.ts gives it back to that
+--                               role after a restore. No migration creates or
+--                               alters it. Before it was left out it refused
+--                               every deploy once installed (v12.39 staging,
+--                               2026-12-07).
 --   backenly_* functions        provisioning, not migrations: scripts/sql,
 --                               scripts/setup-direct-access.sql and
 --                               tools/managed-db/sql create them, several
@@ -82,7 +92,7 @@ BEGIN
       JOIN pg_namespace n ON n.oid = c.relnamespace
      WHERE n.nspname = 'public'
        AND c.relkind IN ('r', 'p', 'S', 'v', 'm', 'f')
-       AND c.relname <> 'backenly_pgrst_schema_registry'
+       AND c.relname NOT IN ('backenly_pgrst_schema_registry', 'backenly_pgrst_security_mode')
        AND NOT EXISTS (SELECT 1 FROM pg_depend d
                         WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype IN ('e', 'i'))
     UNION ALL

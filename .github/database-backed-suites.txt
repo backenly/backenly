@@ -3146,3 +3146,9 @@ tests/integration/magic-link-asks-before-signing-in.spec.ts
 # An agent's auth delete_user waits for a person, names the account by email on its card,
 # and deletes as the admin users API does. Needs a real Postgres.
 tests/integration/agents-can-delete-end-users.spec.ts
+# A billing account's own limit in place of its plan's (account_limit_overrides,
+# lib/entitlements/overrides.ts): an account with a 24 GB database override has
+# 24 GB as its limit, gets its notices at 12, 19.2 and 24 GB and is over its
+# limit only at 24 GB, while an account without one stops at 8 GB. Needs a real
+# Postgres for the usage reading, notices and over-limit state.
+tests/integration/account-limit-overrides.spec.ts
