@@ -123,6 +123,22 @@ describe('the runner image carries the checks the entrypoint runs', () => {
     expect(offenders).toEqual([])
     expect(read(RUNNER, 'checks', 'ownership-preflight.sql')).toContain("p.proname NOT LIKE 'backenly\\_%'")
   })
+
+  // It leaves out provisioning's two tables as well, the PostgREST schema registry and the customer-managed security
+  // table: scripts/sql/postgrest-schema-registry.sql creates both with the elevated role, and lib/recovery/restore.ts
+  // gives both back to it. Left in, the security table refused v12.39's staging preflight once v12.38 had installed
+  // it. Sound only while no migration touches either, so a migration that does fails here.
+  it('no canonical migration touches a provisioning table the preflight leaves out', () => {
+    const canonical = join(ROOT, 'prisma', 'migrations-canonical')
+    const ids = readdirSync(canonical, { withFileTypes: true }).filter(d => d.isDirectory()).map(d => d.name)
+    expect(ids.length).toBeGreaterThan(40)
+    const offenders = ids.filter(id =>
+      /backenly_pgrst_(schema_registry|security_mode)/i.test(readFileSync(join(canonical, id, 'migration.sql'), 'utf8')))
+    expect(offenders).toEqual([])
+    expect(read(RUNNER, 'checks', 'ownership-preflight.sql')).toContain(
+      "c.relname NOT IN ('backenly_pgrst_schema_registry', 'backenly_pgrst_security_mode')",
+    )
+  })
 })
 
 describe('the enum repair SQL stays inside its vocabulary', () => {
