@@ -740,7 +740,12 @@ describe('the critical email tells the truth', () => {
         notifyCritical(p.projectId, confirmed),
         notifyCritical(p.projectId, confirmed),
       ])
-      expect(send).toHaveBeenCalledTimes(1)
+      // Each channel has its own slot, so racing passes may split them: one
+      // sends the email and another saves the in-app notice. Either way the
+      // owner gets one email, and never a second notice.
+      const channels = send.mock.calls.map(([n]) => ({ ...(n as { channels?: { inApp?: boolean; email?: boolean } }).channels }))
+      expect(channels.filter(c => c.email)).toHaveLength(1)
+      expect(channels.filter(c => c.inApp).length).toBeLessThanOrEqual(1)
     } finally {
       await dropProject(p)
     }
