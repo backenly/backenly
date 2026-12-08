@@ -181,6 +181,8 @@ async function getTableColumns(
          FROM information_schema.key_column_usage kcu
          JOIN information_schema.table_constraints tc 
            ON kcu.constraint_name = tc.constraint_name
+          AND kcu.table_schema = tc.table_schema
+          AND kcu.table_name = tc.table_name
          WHERE tc.constraint_type = 'PRIMARY KEY'
            AND kcu.table_schema = c.table_schema
            AND kcu.table_name = c.table_name
@@ -218,20 +220,13 @@ async function getTableRelationships(
     const targetSchema = schema || postgresSchema
     
     // Query foreign key constraints
-    const relationships: any[] = await db.$queryRawUnsafe(`
-      SELECT 
-        kcu.column_name as "column",
-        ccu.table_name as "referencesTable",
-        ccu.column_name as "referencesColumn"
-      FROM information_schema.key_column_usage kcu
-      JOIN information_schema.table_constraints tc 
-        ON kcu.constraint_name = tc.constraint_name
-      JOIN information_schema.constraint_column_usage ccu 
-        ON ccu.constraint_name = tc.constraint_name
-      WHERE tc.constraint_type = 'FOREIGN KEY'
-        AND kcu.table_schema = '${targetSchema}'
-        AND kcu.table_name = '${tableName}'
-    `)
+    // One row per column pair, from pg_constraint (lib/db/foreign-keys.ts).
+    const { foreignKeysSql } = await import('@/lib/db/foreign-keys')
+    const relationships: any[] = await db.$queryRawUnsafe(
+      `SELECT column_name AS "column", foreign_table_name AS "referencesTable", foreign_column_name AS "referencesColumn"
+         FROM (${foreignKeysSql('table')}) fk`,
+      targetSchema, tableName,
+    )
     
     return Array.isArray(relationships) ? relationships : []
     

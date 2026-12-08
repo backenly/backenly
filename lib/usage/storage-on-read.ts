@@ -10,8 +10,8 @@
  * sweep covers stays the scheduler's.
  */
 import { prisma } from '@/lib/db/prisma'
-import { accountProjectsWhere } from '@/lib/usage/account'
-import { snapshotProjectDbStorage } from '@/lib/usage/db-storage'
+import { liveAccountProjectsWhere } from '@/lib/usage/account'
+import { dbSizeBasis, snapshotProjectDbStorage, type DbSizeBasis } from '@/lib/usage/db-storage'
 
 function thisMonth(): string {
   return new Date().toISOString().slice(0, 7) // YYYY-MM
@@ -41,7 +41,8 @@ const STORAGE_READ_MEASURE_LIMIT = 20
 export async function measureAccountDbStorage(billingAccountId: string, now: Date = new Date()): Promise<Date | null> {
   try {
     const projects = await prisma.project.findMany({
-      where: accountProjectsWhere(billingAccountId),
+      // A deleted project is not measured: its storage no longer counts or bills.
+      where: liveAccountProjectsWhere(billingAccountId),
       select: { id: true },
     })
     if (projects.length === 0) return null
@@ -70,4 +71,17 @@ export async function measureAccountDbStorage(billingAccountId: string, now: Dat
     console.error(`[UsageTracker] measuring storage for account ${billingAccountId} failed:`, err instanceof Error ? err.message : err)
     return null
   }
+}
+
+/**
+ * How database size is measured for an account's projects (lib/usage/
+ * db-storage.ts): leaving out reusable space only when it does for every
+ * project checked, since a text that says deleting rows helps must be true of
+ * each of them.
+ */
+export async function accountDbSizeBasis(billingAccountId: string): Promise<DbSizeBasis> {
+  const projects = await prisma.project.findMany({ where: liveAccountProjectsWhere(billingAccountId), select: { id: true }, take: 20 })
+  if (projects.length === 0) return 'on_disk'
+  for (const p of projects) if ((await dbSizeBasis(p.id)) !== 'reusable_excluded') return 'on_disk'
+  return 'reusable_excluded'
 }

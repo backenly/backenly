@@ -32,16 +32,18 @@ import {
   deleteFiles,
   getBucketsWithCaveat,
   getFiles,
+  getStorageQuota,
   getStorageStats,
+  updateBucketFileRules,
   updateBucketPolicy,
   updateBucketUploads,
   uploadFile,
   type StorageBucket,
   type StorageFile,
+  type StorageQuota,
   type StorageStats,
 } from '@/lib/api/storage'
 import { getCurrentProjectId } from '@/lib/api/client'
-import { getProject } from '@/lib/api/projects'
 import { useProjectRole } from '@/lib/hooks/useProjectRole'
 import { useAgentConnection } from '@/lib/hooks/useAgentConnection'
 import { CLOUD_CONTROL_PLANE } from '@cloud/control-plane'
@@ -53,6 +55,7 @@ import { FirstRun } from '@/components/console/FirstRun'
 import { FOCUS_INSET, RULE } from '@/components/console/tokens'
 import { BucketPolicyDialog } from './BucketPolicyDialog'
 import { BucketUploadsDialog } from './BucketUploadsDialog'
+import { BucketFileRulesDialog } from './BucketFileRulesDialog'
 import { BucketsRail } from './BucketsRail'
 import { FileDrawer } from './FileDrawer'
 import { FilesPane } from './FilesPane'
@@ -106,17 +109,20 @@ export function StorageWorkbench({ projectId: projectIdProp }: { projectId?: str
   // Phones show one pane at a time: the buckets first, unless a link named a bucket or a file.
   const [pane, setPane] = useState<'buckets' | 'files'>(() => (bucketParam || fileParam ? 'files' : 'buckets'))
 
-  // ── Buckets, their server counts, and the project's limit ──────────────────
+  // ── Buckets, their server counts, and the plan's storage pool ──────────────
   const [buckets, setBuckets] = useState<StorageBucket[] | null>(null)
   const [cdnServesPublicObjects, setCdnServesPublicObjects] = useState(false)
   const [stats, setStats] = useState<StorageStats | null>(null)
-  const [limit, setLimit] = useState<number | null>(null)
+  // The plan's storage, pooled across the account's projects, as uploads are
+  // checked against it (lib/services/storageQuota.ts). Null until read.
+  const [pool, setPool] = useState<StorageQuota | null>(null)
   const [metaFailed, setMetaFailed] = useState(false)
   const [metaAt, setMetaAt] = useState<number | null>(null)
 
   const loadMeta = useCallback(async (pid: string): Promise<boolean> => {
-    const [b, s] = await Promise.allSettled([getBucketsWithCaveat(pid), getStorageStats(pid)])
+    const [b, s, q] = await Promise.allSettled([getBucketsWithCaveat(pid), getStorageStats(pid), getStorageQuota()])
     if (s.status === 'fulfilled') setStats(s.value)
+    if (q.status === 'fulfilled') setPool(q.value)
     if (b.status === 'fulfilled') {
       setBuckets(b.value.buckets)
       setCdnServesPublicObjects(b.value.cdnServesPublicObjects)
@@ -131,9 +137,6 @@ export function StorageWorkbench({ projectId: projectIdProp }: { projectId?: str
   useEffect(() => {
     if (!projectId) return
     void loadMeta(projectId)
-    getProject(projectId)
-      .then((p) => setLimit(p.storageLimit ? toNum(p.storageLimit) : null))
-      .catch(() => setLimit(null))
   }, [projectId, loadMeta])
 
   // Bucket counts come from the SERVER's per-bucket stats, never from the
@@ -335,9 +338,14 @@ export function StorageWorkbench({ projectId: projectIdProp }: { projectId?: str
   // ── Who can read a bucket, and who can upload to it ────────────────────────
   const [policyTarget, setPolicyTarget] = useState<StorageBucket | null>(null)
   const [uploadsTarget, setUploadsTarget] = useState<StorageBucket | null>(null)
+  const [fileRulesTarget, setFileRulesTarget] = useState<StorageBucket | null>(null)
 
   // ── Uploading ──────────────────────────────────────────────────────────────
-  const quota = quotaOf(usedBytes ?? 0, limit)
+  // The pool's bytes against the plan's limit: the numbers an upload is
+  // checked against. This project's bytes were set against the account's
+  // limit, so the meter looked roomy while uploads were refused. Until the
+  // pool is read, the project's own bytes, with no limit claimed.
+  const quota = pool ? quotaOf(pool.used, pool.limit) : quotaOf(usedBytes ?? 0, null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const [uploading, setUploading] = useState(false)
   const [progress, setProgress] = useState<Record<string, number>>({})
@@ -412,7 +420,9 @@ export function StorageWorkbench({ projectId: projectIdProp }: { projectId?: str
   const free = useFreePlan(role.organizationId, quota.warning)
   const upgradeHref = free ? (role.organizationId ? `/app/org/${role.organizationId}/billing` : '/app/billing') : null
   const facts: Array<BarFact | null> = [
-    usedBytes !== null ? { text: <QuotaFact quota={quota} upgradeHref={upgradeHref} />, tone: quota.full ? 'danger' : quota.warning ? 'attention' : 'neutral' } : null,
+    pool || usedBytes !== null
+      ? { text: <QuotaFact quota={quota} projectUsed={pool ? pool.projectUsed : null} upgradeHref={upgradeHref} />, tone: quota.full ? 'danger' : quota.warning ? 'attention' : 'neutral' }
+      : null,
     role.role !== null && !canWrite ? { text: 'Read only' } : null,
   ]
 
@@ -526,6 +536,7 @@ export function StorageWorkbench({ projectId: projectIdProp }: { projectId?: str
                   onDeleteBucket={() => bucket && setBucketToDelete(bucket)}
                   onEditPolicy={() => bucket && setPolicyTarget(bucket)}
                   onEditUploads={() => bucket && setUploadsTarget(bucket)}
+                  onEditFileRules={() => bucket && setFileRulesTarget(bucket)}
                   onBack={() => setPane('buckets')}
                   actionError={actionError}
                   onDismissError={() => setActionError(null)}
@@ -644,6 +655,19 @@ export function StorageWorkbench({ projectId: projectIdProp }: { projectId?: str
           onSave={async (uploads) => {
             await updateBucketUploads(uploadsTarget.id, uploads)
             setUploadsTarget(null)
+            await refresh()
+          }}
+        />
+      )}
+
+      {fileRulesTarget && (
+        <BucketFileRulesDialog
+          bucketName={fileRulesTarget.name}
+          rules={fileRulesTarget.rules}
+          onClose={() => setFileRulesTarget(null)}
+          onSave={async (change) => {
+            await updateBucketFileRules(fileRulesTarget.id, change)
+            setFileRulesTarget(null)
             await refresh()
           }}
         />

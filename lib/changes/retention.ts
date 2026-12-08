@@ -31,9 +31,15 @@ export async function purgeExpiredVaults(
   now = new Date(),
 ): Promise<{ purged: string[]; kept: Array<{ vault: string; readers: VaultReader[] }> }> {
   const windowDays = await rollbackWindowDays(projectId)
-  const cutoff = new Date(now.getTime() - (windowDays + VAULT_GRACE_DAYS) * 24 * 60 * 60 * 1000)
   const purged: string[] = []
   const kept: Array<{ vault: string; readers: VaultReader[] }> = []
+  // An unknown window keeps everything: deleting for good on a guess is the
+  // one mistake this cannot take back. The next pass tries again.
+  if (windowDays === null) {
+    console.warn(`[ChangeRetention] project=${projectId}: kept every vault this pass, because the project's plan could not be read`)
+    return { purged, kept }
+  }
+  const cutoff = new Date(now.getTime() - (windowDays + VAULT_GRACE_DAYS) * 24 * 60 * 60 * 1000)
   // Vaults are schemas in the project's own database, in its region.
   const db = await workspaceRawClient(projectId)
   const readOutside = async (vault: string): Promise<boolean> => {

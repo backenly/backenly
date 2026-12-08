@@ -31,3 +31,11 @@ CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
 -- Unlike pg_stat_statements this needs no preload and no restart, so it is
 -- safe to add to an existing database with exactly this statement.
 CREATE EXTENSION IF NOT EXISTS pgstattuple;
+
+-- Database size leaves out the space PostgreSQL has marked free for reuse,
+-- read from the free space map with pg_freespace() (lib/usage/db-storage.ts).
+-- Without it size is the size on disk, which deleting rows does not lower.
+-- No preload and no restart. pg_freespace() runs for superusers and roles with
+-- the privileges of pg_stat_scan_tables; grant that to the application role if
+-- it is not the superuser: GRANT pg_stat_scan_tables TO <role>;
+CREATE EXTENSION IF NOT EXISTS pg_freespacemap;

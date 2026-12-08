@@ -363,14 +363,18 @@ export function filterRequests(rows: readonly RequestRow[], status: RequestFilte
   )
 }
 
-/** The log sources /api/logs can filter by, in words. */
+/**
+ * The log sources /api/logs can filter by, in words: requests (API), the
+ * requests to the end-user auth API among them (Auth), and function runs.
+ * Database and System are not offered: nothing records a project's database
+ * or system events as log lines (schema changes are History's, Backenly's own
+ * fixes are Autonomy's), so both were always empty.
+ */
 export const LOG_SOURCES: ReadonlyArray<{ value: string; label: string }> = [
   { value: 'all', label: 'All sources' },
   { value: 'api', label: 'API' },
   { value: 'auth', label: 'Auth' },
-  { value: 'database', label: 'Database' },
   { value: 'function', label: 'Functions' },
-  { value: 'system', label: 'System' },
 ]
 export const LOG_LEVELS: ReadonlyArray<{ value: string; label: string; key?: 'error' | 'warning' | 'info' | 'debug' }> = [
   { value: 'all', label: 'All levels' },

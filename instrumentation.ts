@@ -376,13 +376,15 @@ export async function register() {
       // matter it degrades to "as often as it can finish" instead of piling
       // overlapping sweeps onto the same projects. A guard, not a quota.
       //
-      // At second 40, not :00. Its probes stay together: it tells a platform
-      // fault from a tenant's by comparing projects probed at the same moment,
-      // which spreading them out would break. The reconciler and the
-      // infrastructure scan spread their projects over the first half of the
-      // minute instead (lib/scheduler/paced.ts), and the platform's own share
-      // runs at :30, so this burst meets neither in the process that also
-      // answers every request.
+      // At second 40, and spread: each project's probes start at their own
+      // moment over the next 45 seconds, two projects at most at once
+      // (lib/services/workspace-observer.ts, lib/scheduler/paced.ts). Probed
+      // five at a time back to back, the sweep slowed every request this
+      // process answered from second 40 for as long as the fleet took
+      // (production QA, 2026-12-03: seconds 40-49). A platform fault is still
+      // told from a tenant's: the pass compares its projects, and a failure
+      // that would be filed against a tenant is re-checked at one moment
+      // against projects that answered.
       cron.schedule('40 * * * * *', async () => {
         const g = globalThis as any
         if (g.__contractSweepRunning) return
@@ -458,14 +460,14 @@ export async function register() {
           const { getFleetScheduler } = await import('./lib/edition')
           const loadedProjects = await getFleetScheduler().activeTargets()
 
-          const { allSettledPaced, skippedKeys } = await import('./lib/scheduler/paced')
+          const { allSettledPaced, skippedKeys, reportPassBehind } = await import('./lib/scheduler/paced')
           const key = (p: (typeof loadedProjects)[number]) => p.id
           const results = await allSettledPaced(
             loadedProjects,
             (p) => runAndStoreInfraIntelligence(p.id, p.userId ?? '').catch((err: any) =>
               console.error(`[InfraIntelligence] project=${p.id} error:`, err?.message)
             ),
-            { pass: 'infra-intelligence', key, isLeader: isSchedulerLeader },
+            { pass: 'infra-intelligence', key, isLeader: isSchedulerLeader, onBehind: reportPassBehind },
           )
           const skipped = skippedKeys(loadedProjects, results, key)
           if (skipped.length) {
@@ -594,12 +596,13 @@ export async function register() {
         // skipped, not run twice at once, and five run at most at once across
         // minutes; a minute that finds the last one still starting its projects
         // is skipped whole, so passes never pile up behind each other.
-        const { allSettledPaced, skippedKeys } = await import('./lib/scheduler/paced')
+        const { allSettledPaced, skippedKeys, reportPassBehind } = await import('./lib/scheduler/paced')
         const key = (p: (typeof activeProjects)[number]) => p.id
         const results = await allSettledPaced(activeProjects, (p) => runReconciler(p.id), {
           pass: 'autonomy-reconciler',
           key,
           isLeader: isSchedulerLeader,
+          onBehind: reportPassBehind,
         })
         let applied = 0
         let frozen = 0

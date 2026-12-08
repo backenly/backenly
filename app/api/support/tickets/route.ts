@@ -25,11 +25,17 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: 'Authentication required' }, { status: 401 })
   }
 
-  const statusParam = new URL(request.url).searchParams.get('status')
+  const params = new URL(request.url).searchParams
+  const statusParam = params.get('status')
   const status = statusParam === 'open' || statusParam === 'resolved' ? statusParam : 'all'
 
   try {
-    const result = await listTickets(auth.userId, { status })
+    // ?projectId= / ?orgId=: the account a new case would be filed under, for its level.
+    const result = await listTickets(auth.userId, {
+      status,
+      projectId: params.get('projectId') || null,
+      orgId: params.get('orgId') || null,
+    })
     return NextResponse.json(result)
   } catch (err) {
     return supportErrorResponse(err)
@@ -63,6 +69,7 @@ export async function POST(request: NextRequest) {
       category: typeof body?.category === 'string' ? body.category : 'other',
       severity: typeof body?.severity === 'string' ? body.severity : 'normal',
       projectId: typeof body?.projectId === 'string' && body.projectId ? body.projectId : null,
+      orgId: typeof body?.orgId === 'string' && body.orgId ? body.orgId : null,
     })
     dispatchSupportFirstResponse(ticket.id)
     return NextResponse.json({ ticket }, { status: 201 })

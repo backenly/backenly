@@ -22,3 +22,22 @@ export function endUserBearerToken(authorization: string | null | undefined): st
     return undefined
   }
 }
+
+/**
+ * The session token a request to an end-user auth route carries, wherever the
+ * client put it: an end user's token in `Authorization: Bearer` (a project key
+ * there is not one), then `{ token }` in the body, then `X-User-Token`, the
+ * header the SDK sends on every request after sign-in and the docs teach for
+ * data requests. Null when none came.
+ */
+export function sentEndUserToken(sent: {
+  authorization?: string | null
+  bodyToken?: unknown
+  userTokenHeader?: string | null
+}): string | null {
+  const bearer = endUserBearerToken(sent.authorization)
+  if (bearer) return bearer
+  if (typeof sent.bodyToken === 'string' && sent.bodyToken.trim()) return sent.bodyToken.trim()
+  const header = sent.userTokenHeader?.trim()
+  return header ? header : null
+}

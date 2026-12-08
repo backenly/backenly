@@ -99,13 +99,21 @@ describe('one copy of the checks', () => {
   it.each(['lib/services/storage.ts', 'lib/services/s3Storage.ts'])('%s uses the shared policy', (file) => {
     const src = readFileSync(join(ROOT, file), 'utf8')
     expect(src).toMatch(/from '@\/lib\/storage\/upload-policy'/)
-    expect(src).toMatch(/assertFileAllowed\(bucket, file\)/)
+    // Through the bucket's file rules, which let a `type/*` family through and
+    // then run the one shared check (lib/storage/file-rules.ts).
+    expect(src).toMatch(/assertBucketAccepts\(bucket, file\)/)
     // One per-file rule: the bucket's limit under the shared ceiling, never the
     // unwritable Project.maxFileSize.
     expect(src).toMatch(/assertFileSize\(fileSize, \{ bucketMaxBytes: bucket\.maxFileSizeBytes \}\)/)
     expect(src).not.toMatch(/projectMaxBytes/)
     expect(src).not.toMatch(/const DANGEROUS_EXTENSIONS/)
     expect(src).not.toMatch(/extensionMimeMap/)
+  })
+
+  it('the bucket’s file rules run the shared check', () => {
+    const src = readFileSync(join(ROOT, 'lib/storage/file-rules.ts'), 'utf8')
+    expect(src).toMatch(/import \{ assertFileAllowed[^}]*\} from '@\/lib\/storage\/upload-policy'/)
+    expect(src).toMatch(/return assertFileAllowed\(bucket, file\)/)
   })
 
   it.each(['app/api/storage/upload/route.ts', 'app/api/v1/[projectId]/storage/upload/route.ts'])('%s answers a refusal with its status', (file) => {

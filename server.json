@@ -3,7 +3,7 @@
   "name": "io.github.backenly/backenly",
   "title": "Backenly",
   "description": "Postgres backend your coding agent builds over MCP; destructive actions wait for a person.",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "websiteUrl": "https://backenly.com/mcp",
   "repository": {
     "url": "https://github.com/backenly/backenly",
@@ -15,14 +15,14 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@backenly/mcp-server",
-      "version": "0.4.0",
+      "version": "0.4.1",
       "transport": {
         "type": "stdio"
       },
       "environmentVariables": [
         {
           "name": "BACKENLY_API_KEY",
-          "description": "Scoped Backenly MCP key (mcp_live_...). Create one at backenly.com/app under your project, Connect, MCP. Read-only keys are supported.",
+          "description": "Scoped Backenly MCP key (mcp_live_...). Create one at backenly.com/app under your project, Connect → Agents. Read-only keys are supported.",
           "isRequired": true,
           "isSecret": true
         },

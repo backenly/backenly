@@ -429,23 +429,55 @@ export async function createApprovalRequest(input: {
 /** One notice per burst of requests: see notifyOwnerOfRequest. */
 const NOTICE_COALESCE_MS = 10 * 60 * 1000
 
+const NOTICE_SLOT = { type: 'alerting', key: 'last_approval_notice' } as const
+
+/**
+ * Claim the project's approval-notice slot, atomically: a compare-and-set on
+ * one row, which exactly one concurrent caller wins (as the critical alert's,
+ * lib/services/workspace-observer.ts). Free ten minutes after the last notice,
+ * or once the owner has read it.
+ *
+ * It used to look for an unread in-app notice, and with in-app notices turned
+ * off for this type there never was one, so every parked call sent its own
+ * email.
+ */
+async function claimApprovalNoticeSlot(projectId: string, userId: string, now: Date): Promise<boolean> {
+  await prisma.projectPreference
+    .upsert({
+      where: { projectId_type_key: { projectId, ...NOTICE_SLOT } },
+      create: { projectId, ...NOTICE_SLOT, value: '', confidence: 1, lastSeen: new Date(0) },
+      update: {},
+    })
+    .catch(() => {
+      /* a concurrent creator won; the conditional update below still decides */
+    })
+  // Read since the last notice went out: the next request is news again.
+  const read = await prisma.platformNotification.findFirst({
+    where: { userId, type: 'approval_requested', readAt: { not: null }, metadata: { path: ['projectId'], equals: projectId } },
+    orderBy: { readAt: 'desc' },
+    select: { readAt: true },
+  })
+  const claimed = await prisma.projectPreference.updateMany({
+    where: {
+      projectId,
+      ...NOTICE_SLOT,
+      OR: [
+        { lastSeen: { lt: new Date(now.getTime() - NOTICE_COALESCE_MS) } },
+        ...(read?.readAt ? [{ lastSeen: { lte: read.readAt } }] : []),
+      ],
+    },
+    data: { lastSeen: now, value: now.toISOString() },
+  })
+  return claimed.count === 1
+}
+
 async function notifyOwnerOfRequest(row: { id: string; projectId: string; tool: string; target: string; expiresAt: Date }) {
   const project = await prisma.project.findUnique({ where: { id: row.projectId }, select: { userId: true, name: true } })
   if (!project?.userId) return
   // An agent that parks ten calls in a minute sends one notice, not ten: the
   // Review Queue lists every request. A new notice goes out once the owner has
-  // read the last one, or ten minutes after it.
-  const recent = await prisma.platformNotification.findFirst({
-    where: {
-      userId: project.userId,
-      type: 'approval_requested',
-      readAt: null,
-      createdAt: { gt: new Date(Date.now() - NOTICE_COALESCE_MS) },
-      metadata: { path: ['projectId'], equals: row.projectId },
-    },
-    select: { id: true },
-  })
-  if (recent) return
+  // read the last one, or ten minutes after it, whichever channels they chose.
+  if (!(await claimApprovalNoticeSlot(row.projectId, project.userId, new Date()))) return
   const { notifyApprovalRequested } = await import('@/lib/notifications/platform')
   await notifyApprovalRequested(project.userId, {
     projectId: row.projectId,
@@ -997,6 +1029,15 @@ export async function runApprovedCall(
         summary:
           `The approved call stopped for a further confirmation instead of running: ${result.summary}\n\n` +
           `Nothing was applied. Raise the request again once whatever it asks for is in place.`,
+      }
+    }
+    // A governed change Backenly restored and verified is known to have left
+    // nothing behind, and its summary says so (lib/ai/minimal-executor.ts):
+    // adding "not known" contradicted it (production audit, 2026-12-04).
+    if (result.code === 'CHANGE_RECOVERED') {
+      return {
+        status: 'failed',
+        summary: `${result.summary}\n\nNothing from the approved call is in effect. Fix what failed before raising it again.`,
       }
     }
     // Not "nothing was applied": a deploy, a merge or a data migration can stop

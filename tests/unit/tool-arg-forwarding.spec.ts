@@ -85,6 +85,11 @@ function flatten(value: unknown, acc: unknown[] = []): unknown[] {
  * invariant, so an unexplained addition to it is the bug re-entering.
  */
 const TRANSFORMS: Record<string, Record<string, string>> = {
+  enable_teams: {
+    // Read before the executor: with a branchId the call is built on that
+    // preview branch (lib/branches/teams-branch.ts) and never reaches ENABLE_TEAMS.
+    branchId: 'handled by dispatchTool before the executor',
+  },
   add_rls: {
     // Brain-side policy names are MAPPED onto executor template names
     // (owner_read_write → own_rows, participants → party_rows). The value is

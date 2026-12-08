@@ -308,8 +308,10 @@ function NextLine({ children }: { children: ReactNode }) {
  * common first report, and its answer was only in a doc that session could
  * not fetch.
  */
-function MidSessionLine({ projectId, signIn = false }: { projectId: string; signIn?: boolean }) {
-  const { link, call, doc } = midSessionCommands(projectId)
+function MidSessionLine({ projectId, signIn = false, rawKey = null }: { projectId: string; signIn?: boolean; rawKey?: string | null }) {
+  // The key just generated, as the install command above carries it; the
+  // placeholder only until there is one.
+  const { link, call, doc } = midSessionCommands(projectId, rawKey ?? undefined)
   // The CLI takes a key and the sign-in makes none: say so, instead of a command that cannot run.
   if (signIn) {
     return (
@@ -683,7 +685,7 @@ export function AgentSetup({
             </KitButton>
           )}
         </div>
-        <MidSessionLine projectId={projectId} signIn={signIn} />
+        <MidSessionLine projectId={projectId} signIn={signIn} rawKey={key?.rawKey ?? null} />
         {mintError && !signIn && (
           <div className={`border-t ${RULE} px-[16px] py-[10px]`}>
             <RefusedLine>{mintError}</RefusedLine>
@@ -852,7 +854,7 @@ export function AddAgentDialog({
           <div className={`border-t ${RULE} px-[16px] py-[10px]`}>
             <NextLine>{variantOf(agent, transport).next}</NextLine>
           </div>
-          <MidSessionLine projectId={projectId} />
+          <MidSessionLine projectId={projectId} rawKey={key.rawKey} />
           <KeyStatus projectId={projectId} rawKey={key.rawKey} test={test} onTest={runTest} followAgent={false} />
         </div>
       ) : (

@@ -48,6 +48,8 @@ export interface McpGuardAuth {
   scope: string
   /** Key was issued read-only. Every mutating route MUST call `refuseIfReadOnly`. */
   readOnly: boolean
+  /** An OAuth connection approved on the consent screen, or an MCP key (lib/mcp/auth.ts). */
+  via?: 'oauth' | 'key'
 }
 
 /**
@@ -133,6 +135,7 @@ export async function mcpGuard(request: NextRequest): Promise<McpGuardResult> {
       userId: auth.userId!,
       scope: auth.scope ?? 'mcp',
       readOnly: auth.readOnly === true,
+      ...(auth.via ? { via: auth.via } : {}),
     },
   }
 }
@@ -154,17 +157,24 @@ export function refuseIfReadOnly(
   toolName: string,
 ): NextResponse | null {
   if (!auth.readOnly) return null
+  // An OAuth connection is read-only because the person left "Read-only access"
+  // ticked on the consent screen, its default. It is widened by connecting
+  // again with the box unticked, not by issuing a key.
+  const oauth = auth.via === 'oauth'
   return NextResponse.json(
     {
       ok: false,
       code: 'READ_ONLY_KEY',
       error:
-        `This MCP key is read-only, so "${toolName}" was refused before it ran. ` +
-        'Nothing was changed.',
-      hint:
-        'Reads still work — use run_query for SQL and read_backend_state for structure. ' +
-        'To make changes, a human must issue a read-write MCP key from ' +
-        'the Backenly dashboard under the project → Connect → Agents. An agent cannot upgrade its own key.',
+        `${oauth ? 'This connection was approved with read-only access' : 'This MCP key is read-only'}, ` +
+        `so "${toolName}" was refused before it ran. Nothing was changed.`,
+      hint: oauth
+        ? 'Reads still work — use run_query for SQL and read_backend_state for structure. To make changes, a ' +
+          'project admin ends this connection under the project → Connect → Agents, then connects the MCP host ' +
+          'again and unticks "Read-only access" on the consent screen. An agent cannot widen its own access.'
+        : 'Reads still work — use run_query for SQL and read_backend_state for structure. ' +
+          'To make changes, a human must issue a read-write MCP key from ' +
+          'the Backenly dashboard under the project → Connect → Agents. An agent cannot upgrade its own key.',
     },
     { status: 403 },
   )

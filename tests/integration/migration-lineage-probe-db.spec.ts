@@ -37,7 +37,7 @@ describe('migration lineage probe against PostgreSQL', () => {
     const r = await runProbe({ mode: 'capture-staging', databaseUrl: DATABASE_URL, local: true })
 
     const capabilities = r.capabilities!
-    expect(capabilities.extensions.map(e => e.name)).toEqual(['pg_stat_statements', 'pgstattuple', 'vector'])
+    expect(capabilities.extensions.map(e => e.name)).toEqual(['pg_freespacemap', 'pg_stat_statements', 'pgstattuple', 'vector'])
     // Deliberately not asserting which are present: that is an environment fact,
     // and pinning it here would make this test a statement about one machine.
     for (const e of capabilities.extensions) {

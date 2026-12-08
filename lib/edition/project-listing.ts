@@ -18,15 +18,10 @@ export const PROJECT_LIST_SELECT = {
   apiUrlDev: true,
   apiUrlStaging: true,
   apiUrlProd: true,
-  apiRequests: true,
-  avgLatency: true,
-  errorCount: true,
   storageUsed: true,
   storageLimit: true,
   maxFileSize: true,
   maxFilesPerBucket: true,
-  activeUsers: true,
-  lastMetricsUpdate: true,
   createdAt: true,
   updatedAt: true,
   // So the chooser can mark a paused project before anyone opens it. Always
@@ -50,6 +45,9 @@ export const PROJECT_LIST_SELECT = {
   // Read so GET /api/projects can leave it out in every edition.
   deletedAt: true,
   purgeAfter: true,
-  // Counted, never fetched: a listing needs the number of tables, not the tables.
-  _count: { select: { tables: true, workspaces: true } },
+  // Counted, never fetched: a listing needs the number of tables and functions,
+  // not the rows. The usage columns (apiRequests, avgLatency, errorCount,
+  // activeUsers, lastMetricsUpdate) are not read: nothing ever writes them, so
+  // they could only answer 0 (production audit 2026-12-05, D15).
+  _count: { select: { tables: true, workspaces: true, aiFunctions: true } },
 } as const

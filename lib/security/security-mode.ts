@@ -290,6 +290,21 @@ async function writeMirror(projectId: string, mode: SecurityMode): Promise<void>
 }
 
 /**
+ * Whether the project's database can take customer-managed security: it has
+ * taken the release with the helpers the setting is written through. Null when
+ * the database cannot be asked right now. The console shows the choice as not
+ * available on false; switching is still refused there (writeMirror).
+ */
+export async function securityModeAvailable(projectId: string): Promise<boolean | null> {
+  try {
+    const { workspaceRawClient } = await import('@/lib/data-plane/regional')
+    return await mirrorHelpersPresent(await workspaceRawClient(projectId))
+  } catch {
+    return null
+  }
+}
+
+/**
  * Whether the project's database agrees with its row. Null when it cannot say
  * (no helpers yet, or the database cannot be reached).
  */

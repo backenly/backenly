@@ -73,8 +73,11 @@ beforeAll(async () => {
     data: { name: `auth-email-on-web-${randomUUID().slice(0, 8)}`, userId: ownerId, jwtSecret: randomBytes(32).toString('hex') },
   })).id
   // Magic links are offered only once they are switched on with an App URL to
-  // sign people in to (lib/services/end-user-auth-email.ts, magicLinksOffered).
-  await prisma.projectAuthConfig.create({ data: { projectId, appUrl: 'https://app.example.test', magicLinksEnabled: true } })
+  // sign people in to (lib/services/end-user-auth-email.ts, magicLinksOffered),
+  // and a verification link goes out only while sign-in requires a verified email.
+  await prisma.projectAuthConfig.create({
+    data: { projectId, appUrl: 'https://app.example.test', magicLinksEnabled: true, requireEmailVerification: true },
+  })
   await prisma.$executeRawUnsafe(`CREATE SCHEMA IF NOT EXISTS "${schema()}"`)
   await ensureAuthUsersTable(projectId, { email: 'owner@example.test' })
   await ensureEmailVerifiedColumn(projectId, schema())

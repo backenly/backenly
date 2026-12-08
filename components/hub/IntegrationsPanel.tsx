@@ -45,6 +45,7 @@ import { ConnectDialog, SecondCredentialDialog, type ApiBase } from './Integrati
 import { ConnectorPage, type Callers } from './ConnectorPage'
 import {
   canRecheck,
+  connectedSummary,
   functionsCount,
   providerStates,
   providerStatus,
@@ -360,7 +361,6 @@ export function IntegrationsPanel() {
   const connected = states
     .filter((s) => s.connected)
     .sort((a, b) => rank(a) - rank(b))
-  const completeCount = states.filter((s) => s.complete).length
   const q = query.trim().toLowerCase()
   const available = states
     .filter((s) => !s.connected)
@@ -376,7 +376,7 @@ export function IntegrationsPanel() {
         title="Integrations"
         meta={
           load.status === 'ready' ? (
-            <span className="text-[13px] tabular-nums text-faint">{completeCount > 0 ? `${completeCount} connected` : 'None connected'}</span>
+            <span className="text-[13px] tabular-nums text-faint">{connectedSummary(states)}</span>
           ) : undefined
         }
         description={

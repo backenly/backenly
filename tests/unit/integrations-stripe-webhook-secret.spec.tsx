@@ -106,11 +106,14 @@ async function openStripe() {
 }
 
 describe('the Stripe row', () => {
-  it('does not count Stripe as connected without its signing secret, and says which credential is missing', async () => {
+  it('counts Stripe as connected but needing setup without its signing secret, and says which credential is missing', async () => {
     render(<IntegrationsPanel />)
     await flush()
 
-    expect(screen.getByText('None connected')).toBeInTheDocument()
+    // The header and the Connected list read one definition: the key is stored,
+    // so functions can call Stripe; the missing secret is setup still to do.
+    expect(screen.getByText('1 connected, 1 needs setup')).toBeInTheDocument()
+    expect(screen.queryByText('None connected')).toBeNull()
     expect(within(connectedRow('Stripe')).getByText('Add the webhook secret')).toBeInTheDocument()
     // Its state is the missing secret, never the healthy "Connected" (its date fact aside).
     expect(within(connectedRow('Stripe')).queryByText('Connected')).toBeNull()
@@ -133,7 +136,7 @@ describe('the Stripe row', () => {
     render(<IntegrationsPanel />)
     await flush()
 
-    expect(screen.getByText('None connected')).toBeInTheDocument()
+    expect(screen.getByText('1 connected, 1 needs setup')).toBeInTheDocument()
     expect(within(connectedRow('OneSignal')).getByText('Add the App ID')).toBeInTheDocument()
   })
 })
@@ -223,5 +226,21 @@ describe('the connect dialog', () => {
     expect(within(dialog).getByText(ENDPOINT)).toBeInTheDocument()
     expect(input('STRIPE_SECRET_KEY')).not.toBeNull()
     expect(input('STRIPE_WEBHOOK_SECRET')).not.toBeNull()
+  })
+})
+
+describe('the header count', () => {
+  it('counts every connected provider and says how many still need a credential', () => {
+    const { providerStates, connectedSummary } = require('@/components/hub/integration-state')
+    const { integrationCatalog } = require('@/components/hub/integration-catalog')
+    const key = { maskedKey: 'k…1234', connectedAt: '2026-12-01T00:00:00.000Z', verification: 'verified' }
+    const summary = (keyVault: Record<string, unknown>) =>
+      connectedSummary(providerStates(integrationCatalog(), { integrations: {}, keyVault } as any))
+
+    expect(summary({})).toBe('None connected')
+    expect(summary({ stripe: key, stripe_webhook_secret: key })).toBe('1 connected')
+    expect(summary({ stripe: key })).toBe('1 connected, 1 needs setup')
+    expect(summary({ stripe: key, onesignal: key })).toBe('2 connected, 2 need setup')
+    expect(summary({ stripe: key, stripe_webhook_secret: key, onesignal: key })).toBe('2 connected, 1 needs setup')
   })
 })

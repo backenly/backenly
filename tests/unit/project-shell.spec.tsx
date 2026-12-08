@@ -23,7 +23,7 @@
 
 import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import { forgetSharedReads } from '@/lib/client/shared-read'
-import { forgetProjectReads, getProject } from '@/lib/api/projects'
+import { forgetProjectReads, getProject, updateProject } from '@/lib/api/projects'
 import { clearAgentConnectionCache } from '@/lib/hooks/useAgentConnection'
 import { clearProjectRoleCache, parseProjectRole, useProjectRole } from '@/lib/hooks/useProjectRole'
 import { clearWaitingCountCache, useWaitingCount, waitingFromHealth, WAITING_POLL_MS } from '@/lib/hooks/useWaitingCount'
@@ -163,6 +163,27 @@ describe('the project switcher', () => {
     render(<TopBar />)
     await settle()
     expect(screen.getByRole('button', { name: /Switch project/ })).toHaveAccessibleName('Project: shop, live. Switch project')
+  })
+
+  it('names the project anew once it is renamed, without a reload', async () => {
+    render(<TopBar />)
+    await settle()
+    expect(screen.getByRole('button', { name: /Switch project/ })).toHaveAccessibleName('Project: shop, live. Switch project')
+
+    // Settings saves the name through updateProject; the route answers the renamed project.
+    projectAnswer = { ...TEAM[0], name: 'storefront', role: 'OWNER', canWrite: true, canAdminister: true }
+    list = [{ ...TEAM[0], name: 'storefront' }, ...TEAM.slice(1), ELSEWHERE]
+    await act(async () => {
+      await updateProject('p1', { name: 'storefront' })
+    })
+    await settle()
+
+    expect(screen.getByRole('button', { name: /Switch project/ })).toHaveAccessibleName('Project: storefront, live. Switch project')
+    fireEvent.click(screen.getByRole('button', { name: /Switch project/ }))
+    await settle()
+    const menu = screen.getByRole('menu', { name: 'Projects' })
+    expect(within(menu).getAllByRole('menuitem').some((el) => visibleText(el).startsWith('storefront'))).toBe(true)
+    expect(within(menu).getAllByRole('menuitem').some((el) => visibleText(el).startsWith('shop'))).toBe(false)
   })
 
   it("lists only this team's projects", async () => {

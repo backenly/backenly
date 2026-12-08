@@ -20,3 +20,4 @@ CREATE DATABASE backenly_test;
 
 CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
 CREATE EXTENSION IF NOT EXISTS pgstattuple;
+CREATE EXTENSION IF NOT EXISTS pg_freespacemap;

@@ -10,8 +10,8 @@
  *   backenly link --project <id> --key <scoped-key>   save credentials for this repo
  *   backenly status                                   project overview
  *   backenly schema                                   tables + columns (+ FK graph)
- *   backenly types [--client] [--out <file>]          generate backenly.types.ts (+ typed client)
- *   backenly openapi [--out <file>]                   download OpenAPI 3.0 spec
+ *   backenly types [--client] [--out <file>|-]        generate backenly.types.ts (+ typed client)
+ *   backenly openapi [--out <file>|-]                 download OpenAPI 3.0 spec
  *   backenly diff                                     exit 1 if local types drifted from live schema
  *   backenly logs [--limit n] [--status 4xx] [--path /posts] [--follow]
  *   backenly query "select …"                         read-only SQL (SELECT/WITH/EXPLAIN)
@@ -135,6 +135,39 @@ function die(msg) {
   throw new SilentExit()
 }
 
+/** A line saying what a command did, on stderr: stdout may be carrying the output itself. */
+function done(msg) {
+  console.error((process.stderr.isTTY ? '\x1b[32m✔\x1b[0m' : '✔') + ` ${msg}`)
+}
+
+/**
+ * Where generated output goes: a file name, or null for stdout.
+ *
+ * `--out -` asks for stdout. So does no --out while stdout is redirected to a
+ * file, as in `backenly types > src/backenly.types.ts`: the types used to go to
+ * the default file and the redirect caught only the status line. A pipe or a
+ * terminal is not a file, so a run from an agent or CI without --out still
+ * writes the default file.
+ */
+function outputTarget(flags, fallback) {
+  if (flags.out === '-') return null
+  if (typeof flags.out === 'string') return flags.out
+  return stdoutIsFile() ? null : fallback
+}
+
+function stdoutIsFile() {
+  try {
+    return fs.fstatSync(process.stdout.fd).isFile()
+  } catch {
+    return false
+  }
+}
+
+function writeOutput(target, text) {
+  if (target === null) process.stdout.write(text)
+  else fs.writeFileSync(target, text)
+}
+
 // ── commands ───────────────────────────────────────────────────────────────────
 
 async function cmdLink(flags) {
@@ -155,7 +188,8 @@ async function cmdLink(flags) {
   fs.mkdirSync(CONFIG_DIR, { recursive: true })
   fs.writeFileSync(CONFIG_FILE, JSON.stringify({ projectId, key, url }, null, 2) + '\n')
 
-  // Keep the key out of git. Only touch .gitignore if one already exists.
+  // Keep the key out of git: add .backenly/ to .gitignore, creating the file
+  // when there is none.
   if (fs.existsSync('.gitignore')) {
     const gi = fs.readFileSync('.gitignore', 'utf8')
     if (!gi.split(/\r?\n/).some((l) => l.trim() === `${CONFIG_DIR}/` || l.trim() === CONFIG_DIR)) {
@@ -163,11 +197,17 @@ async function cmdLink(flags) {
       console.log(dim(`  added ${CONFIG_DIR}/ to .gitignore`))
     }
   } else {
-    console.log(dim(`  note: no .gitignore here — make sure ${CONFIG_DIR}/ never gets committed`))
+    fs.writeFileSync('.gitignore', `# Backenly CLI credentials (scoped key)\n${CONFIG_DIR}/\n`)
+    console.log(dim(`  created .gitignore with ${CONFIG_DIR}/`))
   }
 
   console.log(green('✔') + ` Linked to ${bold(overview.project.name)} (${projectId})`)
-  console.log(`  ${overview.schema.tableCount} tables · ${overview.counts.endpoints} endpoints · ${overview.counts.functions} functions`)
+  console.log(`  ${overview.schema.tableCount} tables · ${restTables(overview)} on the REST API · ${overview.counts.functions} functions`)
+}
+
+/** Tables on the REST API: `restTables` from servers that send it, `endpoints` (the same count) from older ones. */
+function restTables(o) {
+  return o.counts.restTables ?? o.counts.endpoints
 }
 
 async function cmdStatus(flags) {
@@ -178,8 +218,8 @@ async function cmdStatus(flags) {
   console.log(`  status       ${o.project.status ?? 'active'}${o.project.deployed ? ' · deployed' : ''}`)
   console.log(`  api base     ${o.apiBase}`)
   console.log(`  tables       ${o.schema.tableCount}`)
-  console.log(`  endpoints    ${o.counts.endpoints}`)
-  console.log(`  functions    ${o.counts.functions}`)
+  console.log(`  REST API     ${restTables(o)} ${restTables(o) === 1 ? 'table' : 'tables'}`)
+  console.log(`  functions    ${o.counts.functions}${typeof o.counts.httpFunctions === 'number' ? ` (${o.counts.httpFunctions} answer HTTP)` : ''}`)
   console.log(dim(`  schema read  ${o.schema.generatedAt}`))
 }
 
@@ -202,25 +242,25 @@ async function cmdSchema(flags) {
 
 async function cmdTypes(flags) {
   const auth = resolveAuth(flags)
-  const out = typeof flags.out === 'string' ? flags.out : 'backenly.types.ts'
+  const out = outputTarget(flags, 'backenly.types.ts')
   const { text, headers } = await api('/api/cli/types?format=dts', auth)
-  fs.writeFileSync(out, text)
-  console.log(green('✔') + ` ${out} ${dim(`(schema hash ${headers.get('x-backenly-schema-hash')})`)}`)
+  writeOutput(out, text)
+  done(`${out ?? 'Types written to stdout'} (schema hash ${headers.get('x-backenly-schema-hash')})`)
   if (flags.client) {
     const clientOut = 'backenly.client.ts'
     const client = await api('/api/cli/types?format=client', auth)
     fs.writeFileSync(clientOut, client.text)
-    console.log(green('✔') + ` ${clientOut}`)
+    done(clientOut)
   }
 }
 
 async function cmdOpenapi(flags) {
   const auth = resolveAuth(flags)
-  const out = typeof flags.out === 'string' ? flags.out : 'backenly.openapi.json'
+  const out = outputTarget(flags, 'backenly.openapi.json')
   const { text } = await api('/api/cli/types?format=openapi', auth)
   // Pretty-print for diffable specs in git.
-  fs.writeFileSync(out, JSON.stringify(JSON.parse(text), null, 2) + '\n')
-  console.log(green('✔') + ` ${out}`)
+  writeOutput(out, JSON.stringify(JSON.parse(text), null, 2) + '\n')
+  done(out ?? 'OpenAPI spec written to stdout')
 }
 
 async function cmdDiff(flags) {
@@ -536,8 +576,8 @@ function cmdHelp() {
   ${bold('backenly link')} --project <id> --key <scoped-key>   link this repo to a project
   ${bold('backenly status')}                                   project overview
   ${bold('backenly schema')}                                   tables, columns, FK graph
-  ${bold('backenly types')} [--client] [--out <file>]          generate TypeScript types
-  ${bold('backenly openapi')} [--out <file>]                   download OpenAPI 3.0 spec
+  ${bold('backenly types')} [--client] [--out <file>|-]        generate TypeScript types (- for stdout)
+  ${bold('backenly openapi')} [--out <file>|-]                 download OpenAPI 3.0 spec (- for stdout)
   ${bold('backenly diff')} [--against <file>]                  exit 1 on schema/type drift (CI gate)
   ${bold('backenly logs')} [--limit n] [--status 4xx|5xx] [--path <substr>] [--follow]
   ${bold('backenly query')} "select …"                    read-only SQL against your workspace

@@ -30,6 +30,9 @@ const NEXT_OWNED_SECTIONS = new Set([
   'storage',
   'orgs',
   'stats',
+  // The retired built-in cart and checkout answer 410 from Next
+  // (lib/api/v1/retired-commerce.ts); forwarded so this layout gives the same
+  // answer instead of reading /cart as a table.
   'cart',
   'checkout',
   'stripe',

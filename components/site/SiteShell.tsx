@@ -718,6 +718,15 @@ function MobileLink({
 /* ─────────────────────────────────────────────────────────────
    Footer
 ───────────────────────────────────────────────────────────── */
+/**
+ * The footer's fine print (the copyright line, Cookie preferences, the tagline)
+ * on every page but the landing, whose lit footer has its own brighter text.
+ * The closest grey to the zinc-600 and zinc-500 it replaced that reads at
+ * WCAG AA on the page colour: 4.69:1 on #08090a, where zinc-600 was 2.58:1 and
+ * zinc-500 4.12:1 (production audit 2026-12-05).
+ */
+const FOOTER_FINE_PRINT = 'text-[#7a7a83]'
+
 export function SiteFooter({ lit = false }: { lit?: boolean } = {}) {
   const product = [
     { label: 'Features', href: ROUTES.features },
@@ -809,17 +818,17 @@ export function SiteFooter({ lit = false }: { lit?: boolean } = {}) {
         </div>
 
         <div className={`flex flex-col items-center justify-between gap-4 border-t pt-7 md:flex-row ${lit ? 'border-white/[0.12]' : 'border-white/[0.08]'}`}>
-          <p className={`flex flex-wrap items-center justify-center gap-x-[16px] gap-y-1 text-xs ${lit ? 'text-zinc-400' : 'text-zinc-600'}`}>
+          <p className={`flex flex-wrap items-center justify-center gap-x-[16px] gap-y-1 text-xs ${lit ? 'text-zinc-400' : FOOTER_FINE_PRINT}`}>
             <span>&copy; {new Date().getFullYear()} Backenly. All rights reserved.</span>
             <button
               type="button"
               onClick={openCookiePreferences}
-              className={`rounded-[3px] underline decoration-current/30 underline-offset-[3px] transition-colors hover:text-zinc-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 ${lit ? '' : 'text-zinc-500'}`}
+              className={`rounded-[3px] underline decoration-current/30 underline-offset-[3px] transition-colors hover:text-zinc-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 ${lit ? '' : FOOTER_FINE_PRINT}`}
             >
               Cookie preferences
             </button>
           </p>
-          <p className={`text-xs ${lit ? 'text-zinc-400' : 'text-zinc-600'}`}>The autonomous backend platform</p>
+          <p className={`text-xs ${lit ? 'text-zinc-400' : FOOTER_FINE_PRINT}`}>The autonomous backend platform</p>
         </div>
       </div>
     </footer>

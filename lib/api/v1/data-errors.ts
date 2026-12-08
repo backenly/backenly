@@ -7,10 +7,17 @@
  * plane gives the same errors (lib/postgrest/translate.ts). Both servers
  * answered every one of them 500 "Failed to …".
  *
+ * A write the table's row-level security or grants refuse (PostgreSQL 42501)
+ * answers as /db and /api/v2 answer it (lib/postgrest/translate.ts): 401 with
+ * how to sign in for a caller with no signed-in user, 403 for any other. It
+ * answered 500 "Failed to insert data", and each one counted against the
+ * project's error rate (production audit 2026-12-05, D5).
+ *
  * Anything else is null: a fault on this side, answered as before.
  */
 
 import { explainDbError, type QueryContext } from '@/lib/db/query-errors'
+import { ANONYMOUS_REFUSAL } from '@/lib/postgrest/translate'
 import { FilterError } from './where'
 
 /** SQLSTATEs that mean the request asked for something its table cannot take. */
@@ -29,17 +36,29 @@ const REFUSED: Record<string, 400 | 409> = {
 }
 
 export interface DataRequestRefusal {
-  status: 400 | 409
-  code: 'VALIDATION_ERROR' | 'CONFLICT'
+  status: 400 | 401 | 403 | 409
+  code: 'VALIDATION_ERROR' | 'CONFLICT' | 'UNAUTHORIZED' | 'FORBIDDEN'
   message: string
   details?: { column?: string; expected?: string; example?: string }
 }
 
+/** Who made the request, as far as a refusal's status depends on it. */
+export interface DataCaller {
+  /** No service-role key and no signed-in end user. */
+  anonymous: boolean
+}
+
+/** The words /db gives a refusal of a caller who is signed in or holds a server key. */
+export const NOT_AUTHORIZED = 'Not authorized to perform this operation'
+
 /**
  * @param context what was bound (TypedParams.context), so a refusal can name
  *                the column PostgreSQL left out.
+ * @param caller  who asked, so a refusal by row-level security answers 401 or
+ *                403. Unknown is answered 403: signing in is never offered as
+ *                the fix unless the request was anonymous.
  */
-export function refusedDataRequest(error: unknown, context?: QueryContext): DataRequestRefusal | null {
+export function refusedDataRequest(error: unknown, context?: QueryContext, caller?: DataCaller): DataRequestRefusal | null {
   if (error instanceof FilterError) {
     return {
       status: 400,
@@ -50,6 +69,13 @@ export function refusedDataRequest(error: unknown, context?: QueryContext): Data
   }
 
   const { structured } = explainDbError(error, context)
+  // PostgreSQL's own message names the table, possibly not the one the caller
+  // asked for, so it is never passed on.
+  if (structured.code === '42501') {
+    return caller?.anonymous
+      ? { status: 401, code: 'UNAUTHORIZED', message: ANONYMOUS_REFUSAL }
+      : { status: 403, code: 'FORBIDDEN', message: NOT_AUTHORIZED }
+  }
   const status = REFUSED[structured.code]
   if (!status) return null
 

@@ -35,6 +35,7 @@ import {
   logPgrstClockDiagnostic,
 } from '@/lib/observability/pgrst-clock-diagnostic'
 import {
+  dbPagingRefusal,
   toApiError,
   toListEnvelope,
   toRecordEnvelope,
@@ -42,7 +43,7 @@ import {
   v2GrammarIn,
   wantsExactCount,
 } from '@/lib/postgrest/translate'
-import { checkExposure, operationFor, tableHasSoftDelete } from '@/lib/postgrest/exposure'
+import { checkExposure, operationFor, tableHasIdColumn, tableHasSoftDelete } from '@/lib/postgrest/exposure'
 import { ensureSchemaRegistered } from '@/lib/postgrest/registration'
 import { v1TableDeprecationHeaders } from '@/lib/api/v1/deprecation'
 import {
@@ -173,17 +174,22 @@ export async function handleViaPostgrest(
   if (path.length === 0 || path.length > 2) return false
 
   const [table, maybeId] = path
-  // Sub-resources like /search and /bulk are not CRUD and have no PostgREST
-  // equivalent in this shape, so they are refused rather than translated.
-  if (path.length === 2 && !UUID_RE.test(maybeId) && !/^\d+$/.test(maybeId)) return false
+  // A second segment that is not a UUID or a whole number is not a row id. A
+  // read, update or delete of one is answered 400 INVALID_ID below, once the
+  // table is known to be exposed (production audit 2026-12-05, D11: it was
+  // "No data-plane route…"). A POST there, such as /bulk, is no route at all.
+  const notAnId = path.length === 2 && !UUID_RE.test(maybeId) && !/^\d+$/.test(maybeId)
+  if (notAnId && req.method.toUpperCase() === 'POST') return false
 
   const recordId = path.length === 2 ? maybeId : undefined
   const operation = operationFor(req.method, recordId !== undefined)
   if (!operation) return false
   // PUT is the same partial update as PATCH here, as the API documents. Sent
   // through as PUT, PostgREST read it as its own full-row upsert and refused
-  // every one of them with 405 (found by fuzzing the data API).
-  const method = operation === 'update' ? 'PATCH' : req.method
+  // every one of them with 405 (found by fuzzing the data API). HEAD is read
+  // upstream as the GET it stands for, so a row that exists is not answered
+  // 404 for want of a body; Express sends no body for HEAD.
+  const method = operation === 'update' ? 'PATCH' : req.method.toUpperCase() === 'HEAD' ? 'GET' : req.method
 
   // The PostgREST serving the project's region. Without one, the request
   // falls through to the legacy handler, which also runs in the project's
@@ -248,10 +254,25 @@ export async function handleViaPostgrest(
     return answer(exposure.status ?? 404, { error: exposure.error, code: exposure.code })
   }
 
+  if (notAnId) {
+    const shown = maybeId.length > 100 ? `${maybeId.slice(0, 100)}…` : maybeId
+    return answer(400, {
+      error:
+        `"${shown}" is not a row id. /db/${table}/{id} takes the row's id, a UUID or a whole number; ` +
+        `to find rows by another column, filter the list: /db/${table}?<column>=<value>.`,
+      code: 'INVALID_ID',
+    })
+  }
+
   // /db reads filter by equality; /api/v2's grammar would be read as data and
   // answer a wrong 200, so it is refused with the request that would work.
   if (operation === 'list' || operation === 'get') {
     const refusal = v2GrammarIn(req.query as Record<string, string | string[] | undefined>, { projectId: ctx.projectId, table })
+    if (refusal) return answer(400, { error: refusal, code: 'UNSUPPORTED_QUERY' })
+  }
+  // page counts from 1, and a cursor continues only a list in id order.
+  if (operation === 'list') {
+    const refusal = dbPagingRefusal(req.query as Record<string, unknown>)
     if (refusal) return answer(400, { error: refusal, code: 'UNSUPPORTED_QUERY' })
   }
 
@@ -264,6 +285,9 @@ export async function handleViaPostgrest(
   let upstream: globalThis.Response
   let limit = 0
   let offset = 0
+  // The list continues after a cursor: no count is run for it, and its total
+  // is not known (toListEnvelope).
+  let cursorPage = false
   // A list counts its rows only when the caller asks (wantsExactCount); it
   // always reads one row past the page, so hasMore is exact either way.
   const exactCount =
@@ -279,6 +303,8 @@ export async function handleViaPostgrest(
   // JWT itself stays scoped to the block that builds the request, so no
   // credential is reachable from the error path below.
   let mintedTiming: ReturnType<typeof decodeTokenTiming> | null = null
+  // Whether the table soft-deletes, for the hint on a read that found no row.
+  let softDeletes = false
 
   try {
     const token = mintInternalToken(
@@ -296,14 +322,18 @@ export async function handleViaPostgrest(
 
     if (operation === 'list' || operation === 'get') {
       const hasSoftDelete = await tableHasSoftDelete(ctx.projectId, schema, table)
+      softDeletes = hasSoftDelete
       const translated = translateReadQuery({
         query: req.query as Record<string, string | string[] | undefined>,
         hasSoftDelete,
         recordId,
         extraRow: operation === 'list',
+        // A list with no sort is read in id order, which a cursor continues.
+        defaultOrder: operation === 'list' && (await tableHasIdColumn(ctx.projectId, schema, table)),
       })
       limit = translated.limit
       offset = translated.offset
+      cursorPage = translated.cursor
       url = upstreamUrl(baseUrl, table, translated.search)
     } else if (operation === 'create') {
       url = upstreamUrl(baseUrl, table, '')
@@ -335,7 +365,7 @@ export async function handleViaPostgrest(
     // time. `return=representation` makes writes echo the row the way the old
     // executor did.
     if (operation === 'list') {
-      if (exactCount) headers['prefer'] = 'count=exact'
+      if (exactCount && !cursorPage) headers['prefer'] = 'count=exact'
       else delete headers['prefer']
     } else {
       headers['prefer'] = 'return=representation'
@@ -544,7 +574,7 @@ export async function handleViaPostgrest(
       // reported with a diagnosis naming the auth layer — see
       // classifyRequestOutcome. A genuinely empty table for an authenticated
       // caller passes through untouched.
-      const envelope = toListEnvelope(rows, upstream.headers.get('content-range'), limit, offset, { extraRow: true })
+      const envelope = toListEnvelope(rows, upstream.headers.get('content-range'), limit, offset, { extraRow: true, cursor: cursorPage })
       return answer(200, envelope as unknown as Record<string, unknown>, {
         rowCount: envelope.data.length,
         tableHasRls: await tableHasRls(ctx.projectId, schema, table),
@@ -553,7 +583,18 @@ export async function handleViaPostgrest(
 
     case 'get':
       if (rows.length === 0) {
-        return answer(404, { error: 'Record not found', code: 'NOT_FOUND' })
+        const includesDeleted = (req.query as Record<string, unknown> | undefined)?.include_deleted === 'true'
+        return answer(
+          404,
+          {
+            error: 'Record not found',
+            code: 'NOT_FOUND',
+            ...(softDeletes && !includesDeleted
+              ? { hint: 'Rows with a deleted_at time are left out unless the request asks for include_deleted=true.' }
+              : {}),
+          },
+          { missingRow: true },
+        )
       }
       return answer(200, toRecordEnvelope(rows[0], 'fetched') as Record<string, unknown>)
 
@@ -567,13 +608,13 @@ export async function handleViaPostgrest(
       if (rows.length === 0) {
         // PostgREST cannot distinguish "no such row" from "RLS hid it", and
         // neither can this layer. 404 is correct for both and leaks less.
-        return answer(404, { error: 'Record not found', code: 'NOT_FOUND' })
+        return answer(404, { error: 'Record not found', code: 'NOT_FOUND' }, { missingRow: true })
       }
       return answer(200, toRecordEnvelope(rows[0], 'updated') as Record<string, unknown>)
 
     case 'delete':
       if (rows.length === 0) {
-        return answer(404, { error: 'Record not found', code: 'NOT_FOUND' })
+        return answer(404, { error: 'Record not found', code: 'NOT_FOUND' }, { missingRow: true })
       }
       return answer(200, { message: 'Record deleted successfully', data: rows[0] })
   }

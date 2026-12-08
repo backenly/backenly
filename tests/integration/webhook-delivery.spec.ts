@@ -50,6 +50,7 @@ import {
   updateWebhook,
   rotateWebhookSecret,
   sendTestDelivery,
+  retryFailedWebhooks,
 } from '@/lib/webhooks'
 import { syncWebhookCapture, listCapturedTables, drainWebhookOutbox, OUTBOX_TABLE } from '@/lib/webhooks/capture'
 import { BlockedOutboundError } from '@/lib/security/outbound-guard'
@@ -484,6 +485,61 @@ describe('delivery', () => {
     )
 
     await waitForLog(hook.id, l => l.status === 'SUCCESS')
+  }, 60_000)
+})
+
+describe('an event taken again after an interrupted drain', () => {
+  // A drain claims captured rows, logs and sends each one, and removes the rows
+  // at the end. Interrupted before that, the rows are claimed again five minutes
+  // later, and each was logged and sent again under a new X-Webhook-Delivery,
+  // the header receivers are told to de-duplicate on (production audit
+  // 2026-12-05, J12).
+  it('keeps its delivery id: no second log, and its retry sends the same id', async () => {
+    const hook = await createWebhook(projectId, 'row.inserted', receiver.url)
+    await syncWebhookCapture(projectId)
+    await prisma.$executeRawUnsafe(`INSERT INTO "${schema}"."${TABLE}" (label, qty) VALUES ('taken-again', 1)`)
+    const [captured] = await prisma.$queryRawUnsafe<any[]>(
+      `SELECT id, event_type, table_name, row_data, old_data, truncated, occurred_at
+         FROM "${schema}"."${OUTBOX_TABLE}"`,
+    )
+    expect(captured).toBeTruthy()
+
+    // First pass: the receiver is failing, so the delivery waits for a retry.
+    receiver.status = 500
+    await drainWebhookOutbox()
+    await waitForDeliveries(1)
+    const first = await waitForLog(hook.id, (l) => l.status === 'RETRYING')
+    expect(receiver.received[0].headers['x-webhook-delivery']).toBe(first.id)
+
+    // That pass stopped before removing the row: it is back, claimed long enough
+    // ago for the next pass to take it again.
+    await prisma.$executeRawUnsafe(
+      `INSERT INTO "${schema}"."${OUTBOX_TABLE}"
+         (id, event_type, table_name, row_data, old_data, truncated, occurred_at, claimed_at)
+       VALUES ($1::bigint, $2, $3, $4::jsonb, $5::jsonb, $6, $7::timestamptz, now() - interval '6 minutes')`,
+      String(captured.id),
+      captured.event_type,
+      captured.table_name,
+      captured.row_data === null ? null : JSON.stringify(captured.row_data),
+      captured.old_data === null ? null : JSON.stringify(captured.old_data),
+      captured.truncated,
+      captured.occurred_at,
+    )
+    receiver.status = 200
+    await drainWebhookOutbox()
+    await new Promise((r) => setTimeout(r, 300))
+
+    // One log for the event, and nothing new sent for it.
+    expect(await outboxRows()).toHaveLength(0)
+    expect(await prisma.webhookLog.count({ where: { webhookId: hook.id } })).toBe(1)
+    expect(receiver.received).toHaveLength(1)
+
+    // Its retry, when due, carries the same delivery id.
+    await prisma.webhookLog.update({ where: { id: first.id }, data: { nextRetryAt: new Date(Date.now() - 1_000) } })
+    await retryFailedWebhooks()
+    await waitForDeliveries(2)
+    expect([...new Set(receiver.received.map((r) => r.headers['x-webhook-delivery']))]).toEqual([first.id])
+    expect((await waitForLog(hook.id, (l) => l.status === 'SUCCESS')).id).toBe(first.id)
   }, 60_000)
 })
 

@@ -195,10 +195,19 @@ export async function applyApproval(
 
 // ── Dismiss ───────────────────────────────────────────────────────────────────
 
-export async function dismissFinding(projectId: string, findingId: string): Promise<void> {
+export async function dismissFinding(projectId: string, findingId: string, by?: string | null): Promise<void> {
+  // Who and when mark it a person's decision, which later scans keep
+  // (lib/core/finding-decisions.ts). Without them a dismissed finding was filed
+  // again by the next scan.
+  const finding = await prisma.healthFinding.findFirst({ where: { id: findingId, projectId }, select: { details: true } })
+  if (!finding) return
+  const { dismissalStamp } = await import('@/lib/core/finding-decisions')
   await prisma.healthFinding.updateMany({
     where: { id: findingId, projectId },
-    data: { status: 'dismissed' },
+    data: {
+      status: 'dismissed',
+      details: { ...((finding.details ?? {}) as Record<string, unknown>), ...dismissalStamp(by) } as any,
+    },
   })
 
   // Emit trace so the timeline shows the dismissal decision

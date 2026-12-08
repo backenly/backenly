@@ -158,10 +158,12 @@ describe('filters map one-to-one onto PostgREST operators', () => {
     expect(p).toMatchObject({ a: 'neq.1', b: 'gt.2', c: 'gte.3', d: 'lt.4', e: 'lte.5' })
   })
 
-  it('quotes a value containing a comma so it stays ONE filter', async () => {
+  it('sends a value containing a comma as written: PostgREST reads all of it after eq. as one value', async () => {
+    // Quotes are an escape only inside in.(…) and or=(…); after eq. they would
+    // be part of the value (tests/unit/supabase-compat-eq-values.spec.ts).
     const { sb, calls } = harness()
     await sb.from('t').select().eq('title', 'a,b')
-    expect(valueOf(calls[0].path, 'title')).toBe('eq."a,b"')
+    expect(valueOf(calls[0].path, 'title')).toBe('eq.a,b')
   })
 
   it('emits in.(…) for a list', async () => {

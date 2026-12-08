@@ -15,8 +15,10 @@ import { recordedV1 } from '@/lib/traffic/recorded-v1'
 import { cacheControlFor, clampIsPublic } from '@/lib/storage/access-policy'
 import { apiUploader, uploaderOf } from '@/lib/storage/uploader'
 import { forgetFileNames, keepFileNames, storedFileName, withFileName } from '@/lib/storage/file-names'
-import { assertFileAllowed, isUploadRejected } from '@/lib/storage/upload-policy'
+import { isUploadRejected } from '@/lib/storage/upload-policy'
+import { assertBucketAccepts, uploadRefusalCode } from '@/lib/storage/file-rules'
 import { confirmClaim, createClaimedRow, exactObjectName, fileExistsError, mustNotOverwrite, nameHeld } from '@/lib/storage/object-claims'
+import { objectName, storageKeyName } from '@/lib/storage/object-name'
 import { recordStorageObject } from '@/lib/storage/object-metadata'
 
 const CHUNK_UPLOAD_DIR = process.env.CHUNK_TEMP_DIR || path.join(os.tmpdir(), 'backenly-chunks')
@@ -27,6 +29,82 @@ const MAX_ASSEMBLED_BYTES = parseInt(
 )
 // Maximum individual chunk size (10 MB)
 const MAX_CHUNK_BYTES = 10 * 1024 * 1024
+// S3 takes parts of 5 MiB to 5 GiB, except the last, which may be smaller
+// (https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html). With the
+// 10 MB cap above, every part of an S3 upload but its last is 5 to 10 MiB.
+const MIN_S3_PART_BYTES = 5 * 1024 * 1024
+
+const PART_SIZE_RULE = 'Every part except the last must be at least 5 MiB (5,242,880 bytes) and at most 10 MiB; the last may be smaller.'
+
+/** The name S3 gives a refusal (the SDK's error name, its Code otherwise). */
+function s3ErrorName(err: unknown): string {
+  return String((err as { name?: unknown } | null)?.name ?? (err as { Code?: unknown } | null)?.Code ?? '')
+}
+
+/** UploadPart refusals that are the request's own mistake. */
+const PART_CLIENT_ERRORS = new Set(['InvalidArgument', 'EntityTooLarge', 'BadDigest', 'InvalidDigest', 'IncompleteBody', 'MissingContentLength'])
+
+/**
+ * What uploading one part answers when S3 refuses it (UploadPart's errors),
+ * and whether the upload is over. Every refusal was answered 500 with S3's own
+ * message. An upload S3 no longer has is over; a mistake in the part is the
+ * caller's to fix; anything else is S3's trouble, and the part can be sent again.
+ */
+function partRefusal(err: unknown, partNumber: number): { status: 400 | 409 | 503; code: string; message: string; reason: string; over: boolean } {
+  const name = s3ErrorName(err)
+  if (name === 'NoSuchUpload') {
+    return {
+      status: 409, code: ErrorCodes.CONFLICT, reason: 'UPLOAD_NOT_OPEN', over: true,
+      message: 'This upload is no longer open in storage: it was aborted, completed or it expired. Start a new one.',
+    }
+  }
+  if (PART_CLIENT_ERRORS.has(name)) {
+    return {
+      status: 400, code: ErrorCodes.BAD_REQUEST, reason: 'INVALID_PART', over: false,
+      message: `S3 refused part ${partNumber} (${name}). Send the part's bytes, whole, as the request body, with a partNumber from 1 to 10,000. The upload is still open.`,
+    }
+  }
+  return {
+    status: 503, code: ErrorCodes.SERVICE_UNAVAILABLE, reason: 'STORAGE_UNAVAILABLE', over: false,
+    message: `Storage could not take part ${partNumber} right now. Send it again in a moment.`,
+  }
+}
+
+/**
+ * What completing an S3 multipart upload answers when S3 refuses it
+ * (CompleteMultipartUpload's errors: EntityTooSmall, InvalidPart,
+ * InvalidPartOrder, NoSuchUpload, MalformedXML), and whether the upload is
+ * over. Nothing caught these, so every one left the route as an empty 500 and
+ * the upload stayed "uploading" (production audit, 2026-12-05, S9). Anything
+ * else S3 answers is its own trouble: 503, try again, the upload kept as it is.
+ */
+function completeRefusal(err: unknown): { status: 400 | 409 | 503; code: string; message: string; reason: string; over: boolean } {
+  const name = s3ErrorName(err)
+  switch (name) {
+    case 'EntityTooSmall':
+      return {
+        status: 400, code: ErrorCodes.BAD_REQUEST, reason: 'PART_TOO_SMALL', over: true,
+        message: `S3 refused the parts: one before the last is smaller than 5 MiB. ${PART_SIZE_RULE} This upload has been aborted; start a new one with larger parts.`,
+      }
+    case 'InvalidPart':
+    case 'InvalidPartOrder':
+    case 'MalformedXML':
+      return {
+        status: 400, code: ErrorCodes.BAD_REQUEST, reason: 'INVALID_PARTS', over: false,
+        message: 'S3 could not match the parts list to the uploaded parts. Send every part you uploaded, each with the ETag its upload answered, in ascending part order. The upload is still open.',
+      }
+    case 'NoSuchUpload':
+      return {
+        status: 409, code: ErrorCodes.CONFLICT, reason: 'UPLOAD_NOT_OPEN', over: true,
+        message: 'This upload is no longer open in storage: it was aborted or it expired. Start a new one.',
+      }
+    default:
+      return {
+        status: 503, code: ErrorCodes.SERVICE_UNAVAILABLE, reason: 'STORAGE_UNAVAILABLE', over: false,
+        message: 'Storage could not complete the upload right now. Try completing it again in a moment.',
+      }
+  }
+}
 
 // uploadId comes from the URL; without validation it can be `../../etc/...`
 // and path.join() won't confine it. We accept ONLY UUIDs (the form we mint).
@@ -80,6 +158,7 @@ function notTheUploader(fileRecord: { uploadedBy: string | null }, caller: Calle
  *
  * 1. INITIATE  POST ?action=initiate  → returns { uploadId }
  * 2. UPLOAD    PUT  ?action=upload&uploadId=...&partNumber=1&totalParts=N  → upload chunk
+ *              (at most 10 MB; with S3, every part but the last at least 5 MiB)
  * 3. COMPLETE  POST ?action=complete&uploadId=...&totalParts=N  → assemble + store
  *
  * Abort: DELETE ?uploadId=...  — cleans up temp chunks.
@@ -101,15 +180,19 @@ async function handleInitiate(request: NextRequest, context: { projectId: string
   // now and refused (409 FILE_EXISTS) if another file holds it or is being
   // uploaded to it (lib/storage/object-claims.ts).
   const exact = body.exact === true
-  if (exact) {
-    const checked = exactObjectName(filename)
-    if (typeof checked !== 'string') return createErrorResponse(ErrorCodes.BAD_REQUEST, checked.message, 400)
-  }
   const requestedPublic = body.isPublic === undefined || body.isPublic === null ? undefined : body.isPublic === true || body.isPublic === 'true'
 
   if (!filename || !contentType || !contentLength) {
     return createErrorResponse(ErrorCodes.BAD_REQUEST, 'filename, contentType, and contentLength are required', 400)
   }
+  // The file's name in the bucket, kept as given (folders with "/"), as every
+  // upload path keeps it (lib/storage/object-name.ts). It used to be the name
+  // with every other character replaced by "_".
+  const checkedName = exact ? exactObjectName(filename) : objectName(filename)
+  if (typeof checkedName !== 'string') {
+    return createErrorResponse(ErrorCodes.BAD_REQUEST, checkedName.message, 400, { reason: checkedName.code })
+  }
+  const nameInBucket: string = checkedName
   if (contentLength > MAX_ASSEMBLED_BYTES) {
     const limitGB = (MAX_ASSEMBLED_BYTES / (1024 ** 3)).toFixed(1)
     return createErrorResponse(ErrorCodes.BAD_REQUEST, `File exceeds ${limitGB} GB limit`, 400)
@@ -120,7 +203,7 @@ async function handleInitiate(request: NextRequest, context: { projectId: string
     await assertQuotaAvailable(context.projectId, contentLength)
   } catch (err) {
     if (err instanceof QuotaExceededError) {
-      return createErrorResponse(ErrorCodes.FORBIDDEN, err.message, 413)
+      return createErrorResponse(ErrorCodes.PLAN_LIMIT_EXCEEDED, err.message, 413)
     }
     throw err
   }
@@ -170,16 +253,15 @@ async function handleInitiate(request: NextRequest, context: { projectId: string
   // Who is sending it, recorded on the tracking row and carried to the file
   // (lib/storage/uploader.ts): the signed-in end user, else the key.
   const uploader = apiUploader(context)
-  // The name in the bucket, and whether it must not be written over: then the
-  // tracking row claims it under its lock, so a second upload of it is refused now.
-  const objectName: string = exact ? String(filename).trim().replace(/^\/+/, '') : filename.replace(/[^a-zA-Z0-9._\-]/g, '_')
+  // Whether the name must not be written over: then the tracking row claims it
+  // under its lock, so a second upload of it is refused now.
   const noOverwrite = mustNotOverwrite(bucketRecord, exact)
   const claimed = <T>(storedName: string, create: (db: Pick<typeof prisma, 'storageFile'>) => Promise<T>): Promise<T> =>
-    noOverwrite ? createClaimedRow(bucketRecord!.id, storedName, objectName, (tx) => create(tx)) : create(prisma)
+    noOverwrite ? createClaimedRow(bucketRecord!.id, storedName, nameInBucket, (tx) => create(tx)) : create(prisma)
   // Asked before anything is opened, so a name already held costs nothing;
   // the claim under the lock below settles a race.
-  if (noOverwrite && (await nameHeld(prisma, bucketRecord.id, await storedFileName(context.projectId, objectName)))) {
-    return createErrorResponse(ErrorCodes.CONFLICT, fileExistsError(objectName).message, 409)
+  if (noOverwrite && (await nameHeld(prisma, bucketRecord.id, await storedFileName(context.projectId, nameInBucket)))) {
+    return createErrorResponse(ErrorCodes.CONFLICT, fileExistsError(nameInBucket).message, 409)
   }
 
   // S3 multipart initiation
@@ -188,13 +270,12 @@ async function handleInitiate(request: NextRequest, context: { projectId: string
       const { CreateMultipartUploadCommand } = await import('@aws-sdk/client-s3')
       const s3 = getS3Client()
       const { bucket: s3Bucket } = getS3Config()
-      const safeFilename = filename.replace(/[^a-zA-Z0-9._\-]/g, '_')
       const uploadId = crypto.randomUUID()
       // The key is recorded on the platform row (its path), so a regional
       // project's names only by their stand-in (lib/storage/file-names.ts).
       // Its last part is always the cleaned file name: the key is unique by
       // its upload id, whatever the file's name in the bucket.
-      const s3Key = `projects/${context.projectId}/buckets/${bucketName}/${uploadId}/${await storedFileName(context.projectId, safeFilename)}`
+      const s3Key = `projects/${context.projectId}/buckets/${bucketName}/${uploadId}/${await storedFileName(context.projectId, storageKeyName(nameInBucket))}`
       // A public object says how long it may be kept, as the S3 driver's
       // uploads do (lib/services/s3Storage.ts): set here, on the object the
       // parts assemble into.
@@ -213,7 +294,7 @@ async function handleInitiate(request: NextRequest, context: { projectId: string
       // it verbatim as the Key). Storing the shorter `{uploadId}/{filename}`
       // made completed multipart uploads undownloadable → NoSuchKey.
       const fileId = crypto.randomUUID()
-      const stored = await keepFileNames(context.projectId, fileId, { name: objectName, originalName: '' })
+      const stored = await keepFileNames(context.projectId, fileId, { name: nameInBucket, originalName: '' })
       const fileRecord = await claimed(stored.name, (db) => db.storageFile.create({
         data: {
           id: fileId,
@@ -259,7 +340,7 @@ async function handleInitiate(request: NextRequest, context: { projectId: string
   if (bucketRecord.maxFileSizeBytes && requestedBytes > bucketRecord.maxFileSizeBytes) {
     const mb = (b: bigint) => (Number(b) / (1024 * 1024)).toFixed(2)
     return createErrorResponse(
-      ErrorCodes.PLAN_LIMIT_EXCEEDED,
+      ErrorCodes.FILE_TOO_LARGE,
       `File size (${mb(requestedBytes)}MB) exceeds bucket's maximum allowed size (${mb(bucketRecord.maxFileSizeBytes)}MB)`,
       413,
       { reason: 'FILE_TOO_LARGE' }
@@ -268,27 +349,20 @@ async function handleInitiate(request: NextRequest, context: { projectId: string
 
   // Validate filename and MIME type against bucket upload policy (executables, allowed types, spoofing)
   try {
-    assertFileAllowed(bucketRecord as any, { name: filename, mimeType: contentType })
+    assertBucketAccepts(bucketRecord as any, { name: filename, mimeType: contentType })
   } catch (err: any) {
     if (isUploadRejected(err)) {
-      const code =
-        err.status === 404 ? ErrorCodes.NOT_FOUND
-        : err.status === 403 ? ErrorCodes.FORBIDDEN
-        : err.status === 409 ? ErrorCodes.CONFLICT
-        : err.status === 413 ? ErrorCodes.PLAN_LIMIT_EXCEEDED
-        : ErrorCodes.VALIDATION_ERROR
-      return createErrorResponse(code, err.message, err.status, { reason: err.code })
+      return createErrorResponse(uploadRefusalCode(err), err.message, err.status, { reason: err.code })
     }
     throw err
   }
 
   const uploadId = crypto.randomUUID()
-  const safeFilename = filename.replace(/[^a-zA-Z0-9._\-]/g, '_')
   const chunkDir = path.join(CHUNK_UPLOAD_DIR, uploadId)
   await fs.mkdir(chunkDir, { recursive: true })
 
   const fileId = crypto.randomUUID()
-  const stored = await keepFileNames(context.projectId, fileId, { name: objectName, originalName: '' })
+  const stored = await keepFileNames(context.projectId, fileId, { name: nameInBucket, originalName: '' })
   try {
   await claimed(stored.name, (db) => db.storageFile.create({
     data: {
@@ -360,6 +434,16 @@ async function handleUploadChunk(request: NextRequest, uploadId: string, partNum
 
   // S3: upload part via pre-signed URL (fileRecord already fetched above)
   if (process.env.STORAGE_DRIVER === 's3' && isS3Configured()) {
+    // S3 refuses to complete an upload with a part before the last under
+    // 5 MiB: said at the part, not after every part is sent.
+    if (partNumber < totalParts && chunkBuffer.length < MIN_S3_PART_BYTES) {
+      return createErrorResponse(
+        ErrorCodes.BAD_REQUEST,
+        `Part ${partNumber} of ${totalParts} is ${chunkBuffer.length.toLocaleString('en-US')} bytes. ${PART_SIZE_RULE}`,
+        400,
+        { reason: 'PART_TOO_SMALL' },
+      )
+    }
     if (fileRecord) {
       const meta: any = fileRecord.metadata || {}
       try {
@@ -374,8 +458,15 @@ async function handleUploadChunk(request: NextRequest, uploadId: string, partNum
           Body: chunkBuffer,
         }))
         return createSuccessResponse({ partNumber, etag: result.ETag, uploaded: chunkBuffer.length })
-      } catch (err: any) {
-        return createErrorResponse(ErrorCodes.INTERNAL_ERROR, `S3 part upload failed: ${err.message}`, 500)
+      } catch (err: unknown) {
+        const refusal = partRefusal(err, partNumber)
+        console.warn(`[Multipart] S3 refused part ${partNumber} of upload ${uploadId}: ${refusal.reason}`, (err as { message?: string } | null)?.message)
+        // An upload S3 no longer has ends as an abort does: its tracking row and name gone.
+        if (refusal.over) {
+          await prisma.storageFile.delete({ where: { id: fileRecord.id } }).catch(() => null)
+          await forgetFileNames(projectId, [fileRecord.id]).catch(() => {})
+        }
+        return createErrorResponse(refusal.code, refusal.message, refusal.status, { reason: refusal.reason })
       }
     }
   }
@@ -431,8 +522,11 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
     } catch {
       return createErrorResponse(ErrorCodes.BAD_REQUEST, 'Body must be { parts: [{ partNumber, etag }] }', 400)
     }
+    if (!Array.isArray(etags) || etags.length === 0) {
+      return createErrorResponse(ErrorCodes.BAD_REQUEST, 'Body must be { parts: [{ partNumber, etag }] }, one entry for each part uploaded.', 400)
+    }
 
-    const { CompleteMultipartUploadCommand } = await import('@aws-sdk/client-s3')
+    const { CompleteMultipartUploadCommand, AbortMultipartUploadCommand } = await import('@aws-sdk/client-s3')
     const s3 = getS3Client()
     const { bucket: s3Bucket } = getS3Config()
     const completeCmd = new CompleteMultipartUploadCommand({
@@ -441,7 +535,21 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
       UploadId: meta.s3UploadId,
       MultipartUpload: { Parts: etags.map(p => ({ PartNumber: p.partNumber, ETag: p.etag })) },
     })
-    const completed = await s3.send(completeCmd)
+    let completed: { ETag?: string }
+    try {
+      completed = await s3.send(completeCmd)
+    } catch (err: unknown) {
+      const refusal = completeRefusal(err)
+      console.warn(`[Multipart] S3 refused to complete upload ${uploadId}: ${refusal.reason}`, (err as { message?: string } | null)?.message)
+      // An upload that can no longer complete ends as an abort does: S3 told
+      // to drop the parts, the tracking row and its name gone.
+      if (refusal.over) {
+        await s3.send(new AbortMultipartUploadCommand({ Bucket: s3Bucket, Key: meta.s3Key, UploadId: meta.s3UploadId })).catch(() => null)
+        await prisma.storageFile.delete({ where: { id: fileRecord.id } }).catch(() => null)
+        await forgetFileNames(projectId, [fileRecord.id]).catch(() => {})
+      }
+      return createErrorResponse(refusal.code, refusal.message, refusal.status, { reason: refusal.reason })
+    }
 
     // Real, resolvable URL — `path` equals the S3 key so getFileUrl presigns
     // (or returns the public CDN URL for) the exact assembled object. The old
@@ -470,11 +578,12 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
     }
     // Its record in the project's own database, for a customer-managed
     // project, before the upload reports success (lib/storage/object-metadata.ts).
+    const name = (await withFileName(projectId, fileRecord)).name
     await recordStorageObject(projectId, {
       id: fileRecord.id,
       bucketId: fileRecord.bucketId,
       bucketName: fileRecord.bucket.name,
-      path: (await withFileName(projectId, fileRecord)).name,
+      path: name,
       size: fileRecord.size,
       mimeType: fileRecord.mimeType,
       etag: completed.ETag ?? null,
@@ -488,7 +597,7 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
         (err: any) => console.warn('[Storage] Failed to increment storage usage:', err?.message)
       )
     }
-    return createSuccessResponse({ id: fileRecord.id, url, path: fileRecord.path })
+    return createSuccessResponse({ id: fileRecord.id, name, url, path: fileRecord.path })
   }
 
   // Local: assemble chunks into final file. We re-derive the chunk dir from
@@ -541,7 +650,7 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
     await cleanupRefusal()
     const limitGB = (MAX_ASSEMBLED_BYTES / (1024 ** 3)).toFixed(1)
     return createErrorResponse(
-      ErrorCodes.PLAN_LIMIT_EXCEEDED,
+      ErrorCodes.FILE_TOO_LARGE,
       `File exceeds ${limitGB} GB limit`,
       413,
       { reason: 'FILE_TOO_LARGE' }
@@ -553,7 +662,7 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
     await cleanupRefusal()
     const mb = (b: bigint) => (Number(b) / (1024 * 1024)).toFixed(2)
     return createErrorResponse(
-      ErrorCodes.PLAN_LIMIT_EXCEEDED,
+      ErrorCodes.FILE_TOO_LARGE,
       `File size (${mb(realTotalBytes)}MB) exceeds bucket's maximum allowed size (${mb(bucket.maxFileSizeBytes)}MB)`,
       413,
       { reason: 'FILE_TOO_LARGE' }
@@ -566,7 +675,7 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
   } catch (err: any) {
     await cleanupRefusal()
     if (err instanceof QuotaExceededError) {
-      return createErrorResponse(ErrorCodes.FORBIDDEN, err.message, 413)
+      return createErrorResponse(ErrorCodes.PLAN_LIMIT_EXCEEDED, err.message, 413)
     }
     throw err
   }
@@ -599,13 +708,7 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
     await cleanupRefusal()
 
     if (isUploadRejected(error)) {
-      const code =
-        error.status === 404 ? ErrorCodes.NOT_FOUND
-        : error.status === 403 ? ErrorCodes.FORBIDDEN
-        : error.status === 409 ? ErrorCodes.CONFLICT
-        : error.status === 413 ? ErrorCodes.PLAN_LIMIT_EXCEEDED
-        : ErrorCodes.VALIDATION_ERROR
-      return createErrorResponse(code, error.message, error.status, { reason: error.code })
+      return createErrorResponse(uploadRefusalCode(error), error.message, error.status, { reason: error.code })
     }
 
     throw error
@@ -624,7 +727,7 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
   )
   await forgetFileNames(projectId, [fileRecord.id]).catch(() => {})
 
-  return createSuccessResponse({ id: storedFile.id, url: storedFile.url, path: storedFile.path, size: Number(realTotalBytes) })
+  return createSuccessResponse({ id: storedFile.id, name: storedFile.name, url: storedFile.url, path: storedFile.path, size: Number(realTotalBytes) })
 }
 
 // ── Route dispatcher ───────────────────────────────────────────────────────────

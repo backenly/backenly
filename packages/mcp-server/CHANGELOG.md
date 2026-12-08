@@ -2,7 +2,7 @@
 
 All notable changes to `@backenly/mcp-server` are documented here. Follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.4.1] — Unreleased
+## [0.4.1] — 2026-12-06
 
 ### Changed
 - **A refused key says why.** When Backenly refuses the key, the server prints Backenly's own code and reason (a key that was never issued or was revoked, one that has expired, an SDK key, or one issued by someone who is no longer an admin). It used to say the key was "invalid, revoked, or scoped to a different project" whatever the cause. It also says that a host keeps one Backenly entry per folder (Claude Code keeps them in `~/.claude.json`), so an old entry for another project is the first thing to check, and that connecting through the browser keeps the key off the command line.

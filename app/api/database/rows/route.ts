@@ -7,6 +7,7 @@ import { getWorkspaceDatabaseNames } from '@/lib/services/databaseProvisioning'
 import { getWorkspaceMongoDB } from '@/lib/services/workspaceDatabase'
 import { invalidateTableStats } from '@/lib/services/workspace-table-stats'
 import { redactRows } from '@/lib/mcp/read-query'
+import { refusalForRowWrite, rowWriteRefusalBody } from '@/lib/db/row-write-errors'
 import { z } from 'zod'
 
 const querySchema = z.object({
@@ -254,6 +255,10 @@ export const POST = withProjectAccess(async (request: NextRequest, { user, proje
       try {
         result = await PostgresService.insertRow(projectId, expectedSchema, table, data)
       } catch (error: any) {
+        // A value the table cannot take is the caller's to correct: 400 or 409
+        // with the reason ("name" is required), never 500 "Failed to insert row".
+        const refusal = await refusalForRowWrite(error, { op: 'insert', table, data }, projectId, expectedSchema)
+        if (refusal) return NextResponse.json(rowWriteRefusalBody(refusal), { status: refusal.status })
         console.error('Error inserting row into workspace schema:', error)
         throw error
       }

@@ -48,6 +48,7 @@ import {
 import { checkExposure, type Operation } from '@/lib/postgrest/exposure'
 import { projectPostgrest } from '@/lib/data-plane/regional'
 import { stripUpstreamError } from '@/lib/postgrest/translate'
+import { namesRootRows, unfilteredWriteRefusal } from '@/lib/postgrest/unfiltered-writes'
 import { ensureSchemaRegistered } from '@/lib/postgrest/registration'
 import {
   isSchemaCacheRefusal,
@@ -57,9 +58,11 @@ import {
 import { authRefusalStatus, getProjectIdFromAuth, refuseIfKeyLacksMethodPermission } from './dynamic'
 import { ENVIRONMENT_HEADER, environmentHeaderValue } from '@/lib/branches/key-scope'
 import { dataAnswerType } from '@/lib/security/data-answers'
+import { invalidTokenChallenge, isUserTokenRefusal } from '@/lib/security/user-token-rejection'
 import { enforceKeyRateLimit, enforceRateLimitByKeyId } from '../lib/auth'
 import { clientIpFromNodeRequest } from '@/lib/security/client-ip'
 import { asyncRoute } from '../lib/async-route'
+import { handleRpcViaPostgrest } from './rpc-handler'
 import { touchProjectActivity } from '@/lib/projects/activity'
 import {
   isGrowingWrite,
@@ -71,10 +74,15 @@ import {
 
 const router = Router()
 
-/** HTTP verb → the operation name the exposure gate speaks. */
+/**
+ * HTTP verb → the operation name the exposure gate speaks. HEAD is the GET's
+ * headers without its body, as PostgREST serves it (Content-Range with
+ * `Prefer: count=exact`), so it is gated as the read it stands for.
+ */
 function operationFor(method: string, hasId: boolean): Operation | null {
   switch (method) {
-    case 'GET':    return hasId ? 'get' : 'list'
+    case 'GET':
+    case 'HEAD':   return hasId ? 'get' : 'list'
     case 'POST':   return 'create'
     case 'PATCH':  return 'update'
     case 'PUT':    return 'update'
@@ -124,6 +132,10 @@ router.all('/:projectId/*', asyncRoute(async (req: Request, res: Response) => {
     // wrong and send them to re-issue it, which is the opposite of the fix: the
     // key is fine, the place it is being used from is not.
     const status = auth.success ? 401 : authRefusalStatus(auth.code)
+    // A refused end-user token carries RFC 6750's challenge, as PostgREST's 401 does.
+    if (!auth.success && isUserTokenRefusal(auth.code)) {
+      res.setHeader('WWW-Authenticate', invalidTokenChallenge(auth.error ?? 'The end-user token is not valid.'))
+    }
     return res.status(status).json({
       code: auth.success ? 'PROJECT_MISMATCH' : (auth.code ?? 'UNAUTHORIZED'),
       message: auth.success ? 'This key does not belong to that project.' : (auth.error ?? 'Unauthorized'),
@@ -185,6 +197,26 @@ router.all('/:projectId/*', asyncRoute(async (req: Request, res: Response) => {
     }
   }
 
+  // /rpc/{function}: one of the project's own PostgreSQL functions, routed as
+  // PostgREST routes ["rpc", name] (v14.15 ApiRequest.hs); /rpc alone is still
+  // a table called rpc. It was read as table "rpc" with id {function} and
+  // answered 404 (production audit 2026-12-05, D12). The handler is the one
+  // /api/v1's /rpc uses (server/routes/rpc-handler.ts: the RPC switch, GET,
+  // HEAD and POST), after the same key, rate-limit, permission and read-only
+  // checks above; its refusals leave in PostgREST's shape through the v2 error
+  // middleware.
+  const segments = rest.split('/').filter(Boolean)
+  if (segments.length === 2 && segments[0] === 'rpc') {
+    await handleRpcViaPostgrest(req, res, segments[1], {
+      projectId,
+      endUserId: auth.endUserId,
+      endUser: auth.endUser ?? null,
+      isServiceRole: auth.isServiceRole,
+      branchSchema: auth.branchSchema,
+    })
+    return
+  }
+
   const operation = operationFor(req.method, Boolean(maybeId))
   if (!operation) {
     return res.status(405).json({ code: 'METHOD_NOT_ALLOWED', message: `${req.method} is not supported.` })
@@ -195,6 +227,18 @@ router.all('/:projectId/*', asyncRoute(async (req: Request, res: Response) => {
   const exposure = await checkExposure(projectId, table, operation)
   if (!exposure.allowed) {
     return res.status(exposure.status ?? 404).json({ error: exposure.error, code: exposure.code })
+  }
+
+  const qs = req.originalUrl.includes('?') ? req.originalUrl.slice(req.originalUrl.indexOf('?') + 1) : ''
+
+  // A PATCH or DELETE that names no rows is refused, for every caller, with
+  // the answer Supabase's pg-safeupdate gives (400, 21000, "DELETE requires a
+  // WHERE clause"). PostgREST would change every row: an unfiltered DELETE with
+  // a server key emptied a table (production audit 2026-12-05, D1), and with a
+  // user token it reaches every row the table's policy lets that user delete.
+  // The /{id} segment names its row. lib/postgrest/unfiltered-writes.ts.
+  if ((req.method === 'PATCH' || req.method === 'DELETE') && !maybeId && !namesRootRows(qs)) {
+    return res.status(400).json(unfilteredWriteRefusal(req.method))
   }
 
   const token = mintInternalToken(
@@ -213,7 +257,6 @@ router.all('/:projectId/*', asyncRoute(async (req: Request, res: Response) => {
   // The query string is forwarded UNTOUCHED — that is the entire point of v2.
   // A single-record path segment becomes PostgREST's own `id=eq.<id>` filter
   // rather than a bespoke route shape.
-  const qs = req.originalUrl.includes('?') ? req.originalUrl.slice(req.originalUrl.indexOf('?') + 1) : ''
   const idFilter = maybeId ? `id=eq.${encodeURIComponent(maybeId)}` : ''
   const search = [idFilter, qs].filter(Boolean).join('&')
   const url = `${baseUrl.replace(/\/$/, '')}/${encodeURIComponent(table)}${search ? `?${search}` : ''}`

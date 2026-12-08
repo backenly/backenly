@@ -43,19 +43,15 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
   }
 
   // And per TARGET address, so rotating sources cannot mail one person over and
-  // over. Answered as the flow answers, so the limit says nothing about whether
-  // the address has an account.
+  // over. Past it the flow answers as it answers any address and sends
+  // nothing, so the limit says nothing about whether the address has an account.
   const target = await consume(
     `v1:endUserResendVerify:target:${projectId}:${String(email ?? '').trim().toLowerCase().slice(0, 320)}`,
     AUTH_LIMITS.endUserRecover.ip.limit,
     AUTH_LIMITS.endUserRecover.ip.windowMs,
   )
-  if (!target.allowed) {
-    // The body requestEmailVerification answers for any address, exactly.
-    return NextResponse.json({ data: { message: 'If an account with that email exists, a verification link has been sent.' } }, { status: 200 })
-  }
 
-  const result = await requestEmailVerification(projectId, email)
+  const result = await requestEmailVerification(projectId, email, { throttled: !target.allowed })
   return NextResponse.json(result.body, { status: result.status })
 }
 

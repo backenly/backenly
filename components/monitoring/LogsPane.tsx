@@ -12,8 +12,9 @@
  * It follows the page's range (it used to read every log the project ever
  * had, whatever the range said), filters with the console's own selects, and
  * a row expands in place to what was recorded with it. Other pages link
- * straight to a filtered view: Functions' menu to type=function&q=<name>, the
- * Auth user drawer to type=auth&q=<email> (decision 11).
+ * straight to a filtered view: Functions' menu to type=function&q=<name>
+ * (decision 11). The Auth user drawer shows the person's sessions itself
+ * (components/auth/UserSessions.tsx): no log line carries an end user's email.
  */
 
 import { useEffect, useState } from 'react'

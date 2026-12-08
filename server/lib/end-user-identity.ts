@@ -19,6 +19,7 @@ import { crossEnvironmentToken, endUserTokenSecret } from '@/lib/branches/auth-e
 import { readEndUserBlocked } from '@/lib/services/end-user-blocked'
 import { checkEndUserSession, sessionRefusalMessage, type SessionClaims } from '@/lib/auth/end-user-sessions'
 import { isCustomerManagedForRequest } from '@/lib/security/security-mode'
+import { userTokenRejection, type UserTokenRejection } from '@/lib/security/user-token-rejection'
 
 export interface EndUserIdentity {
   userId: string
@@ -70,24 +71,37 @@ export async function resolveEndUserFromToken(
      * otherwise serve the request anonymously can answer 401 instead.
      */
     onSessionRefused?: (message: string) => void
+    /**
+     * Told when a token was sent but is not a session token of this project:
+     * expired, badly signed, malformed, another project's, another
+     * environment's, or a typed token such as a realtime ticket. A door that
+     * would otherwise serve the request as a signed-out visitor answers 401
+     * instead (lib/security/user-token-rejection.ts).
+     */
+    onTokenRejected?: (rejection: UserTokenRejection) => void
   } = {},
 ): Promise<EndUserIdentity | 'blocked' | null> {
   if (!rawTokenInput) return null
   const rawToken = bareToken(rawTokenInput)
+  const rejected = (cause: unknown): null => {
+    caller.onTokenRejected?.(userTokenRejection(cause))
+    return null
+  }
   // The region's copy while it is fresh, home otherwise (lib/auth-projection/read.ts).
   const project = await authorizingProject(projectId)
-  if (!project?.jwtSecret) return null
+  // Without a secret the project has issued no end-user token, so this is not one.
+  if (!project?.jwtSecret) return rejected(null)
   let payload: any
   try {
     payload = verify(rawToken, endUserTokenSecret(resolveJwtSecret(project.jwtSecret), branch), { algorithms: ['HS256'] })
-  } catch {
-    return null
+  } catch (err) {
+    return rejected(err)
   }
-  if (payload?.projectId !== projectId || !payload.userId) return null
+  if (payload?.projectId !== projectId || !payload.userId) return rejected(null)
   // A realtime ticket (typ 'sse'), or any other typed token, is not a session:
   // only the door it was minted for redeems it (lib/realtime/sse-ticket.ts).
-  if (payload.typ !== undefined) return null
-  if ((payload.br ?? null) !== (branch?.id ?? null)) return null
+  if (payload.typ !== undefined) return rejected(null)
+  if ((payload.br ?? null) !== (branch?.id ?? null)) return rejected(null)
   // The blacklist and the users table are in the project's database, in its
   // region. Resolved before the fail-open checks below: they accept a token
   // when its status cannot be read, which for a region this process cannot
@@ -102,7 +116,12 @@ export async function resolveEndUserFromToken(
         `SELECT jti FROM "${schemaName}"."_token_blacklist" WHERE jti = $1 LIMIT 1`,
         payload.jti,
       )
-      if (rows.length > 0) return null
+      if (rows.length > 0) {
+        // Signed out with /auth/logout: refused as a signed-out session is
+        // below, rather than read as a signed-out visitor.
+        caller.onSessionRefused?.(sessionRefusalMessage('revoked'))
+        return null
+      }
     } catch (err: any) {
       // A project that has never revoked a token has no `_token_blacklist`
       // table, so 42P01 genuinely means "nothing can have been revoked" and

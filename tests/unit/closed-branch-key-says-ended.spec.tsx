@@ -3,9 +3,10 @@
  */
 /**
  * API keys (Connect → API since 2026-11-16): a preview key whose branch was merged or discarded never
- * answers again, so it shows that it ended with its branch, not the far-off
- * expiry it was minted with. Production QA (2026-11-09) found five such keys
- * listed as live, "expiring" in February 2027.
+ * answers again. Production QA (2026-11-09) found five such keys listed as
+ * live, "expiring" in February 2027; they then said "Ended with branch" but
+ * were still listed among the live keys (production audit, 2026-12-05). They
+ * are now said on one line below the live keys, and not counted with them.
  */
 import { act, render, screen } from '@testing-library/react'
 import { ClientKeysPanel } from '@/components/hub/ClientKeysPanel'
@@ -35,12 +36,13 @@ beforeEach(() => {
   ) as unknown as typeof fetch
 })
 
-it('says a closed branch’s key ended with it, and keeps a live one’s date', async () => {
+it('lists live keys as rows and says a closed branch’s keys on one line', async () => {
   render(<ClientKeysPanel />)
   await act(async () => { for (let i = 0; i < 10; i++) await Promise.resolve() })
   const row = (name: string) => screen.getByText(name).closest('li') as HTMLElement
-  expect(row('scratch key')).toHaveTextContent('Ended with branch')
-  expect(row('scratch key')).not.toHaveTextContent('2027')
-  expect(row('staging key')).not.toHaveTextContent('Ended with branch')
   expect(row('staging key')).toHaveTextContent('2027')
+  // The ended key is not a row among the live ones, and its far-off expiry is not shown.
+  expect(screen.queryAllByRole('listitem').map((li) => li.textContent)).toEqual([expect.stringContaining('staging key')])
+  expect(screen.getByText(/1 preview key ended with its branch: scratch key \(discarded\)\. They no longer answer\./)).toBeInTheDocument()
+  expect(document.body).not.toHaveTextContent('Ended with branch')
 })
