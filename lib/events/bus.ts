@@ -25,7 +25,9 @@
  *   job.completed         — a background job completed successfully
  *   job.failed            — a background job failed (may retry or be dead_letter)
  *   job.timeout           — a background job exceeded its timeout and was killed
- *   webhook.dead_letter   — a webhook endpoint has exhausted all retry attempts
+ *   webhook.dead_letter   — a webhook delivery has exhausted all retry attempts;
+ *                           payload.firstOfOutage is false while its endpoint
+ *                           is already known to be failing
  */
 
 import { prisma } from '@/lib/db/prisma'
@@ -148,12 +150,44 @@ on('deploy.complete', (e) => {
 
 // ─── Job Lifecycle Listeners ──────────────────────────────────────────────────
 
+/**
+ * Jobs that run as a chain: each link is a job of its own that does one batch
+ * (1,000 rows) and queues the next (lib/structural-evolution/backfill-job.ts,
+ * lib/autonomy/maintenance/primitives/backfill-job.ts). Every link used to
+ * send "Background job completed", about one email a minute and some 200 for
+ * a 200,000-row table. The owner now hears once, when the last link reports
+ * it is done. A link that stopped sends nothing here: the change it belongs to
+ * reports the stop where it is followed, and it is not a job that succeeded.
+ */
+const CHAINED_JOB_TYPES = new Set(['evolution_backfill', 'maintenance_backfill'])
+
 on('job.completed', async (e) => {
   if (e.payload.type === 'cleanup') return  // internal housekeeping — don't notify
 
   console.log(
     `[EventBus] ✅ job.completed | project=${e.projectId} | jobId=${e.payload.jobId} | type=${e.payload.type}`
   )
+
+  const chained = CHAINED_JOB_TYPES.has(e.payload.type)
+  if (chained && e.payload.result?.done !== true) return
+
+  if (e.projectId && chained) {
+    const userId = e.payload.userId ?? await getProjectOwner(e.projectId)
+    if (userId) {
+      const { batches = 0, scanned = 0, updated = 0 } = e.payload.result as { batches?: number; scanned?: number; updated?: number }
+      const n = (v: number) => v.toLocaleString('en-US')
+      await createPlatformNotification({
+        userId,
+        type: 'job_completed',
+        title: 'Backfill finished',
+        body:
+          `The backfill for a change you approved has finished: ${n(scanned)} rows checked and ${n(updated)} written, ` +
+          `in ${n(batches)} ${batches === 1 ? 'batch' : 'batches'}.`,
+        metadata: { jobId: e.payload.jobId, type: 'backfill', jobType: e.payload.type, projectId: e.projectId, batches, scanned, updated },
+      })
+    }
+    return
+  }
 
   if (e.projectId) {
     const userId = e.payload.userId ?? await getProjectOwner(e.projectId)
@@ -225,6 +259,10 @@ on('webhook.dead_letter', async (e) => {
     `[EventBus] 💀 webhook.dead_letter | project=${e.projectId} | webhookId=${e.payload.webhookId} | url=${e.payload.targetUrl}`
   )
 
+  // Told once per outage: a later dead letter while the endpoint is still
+  // failing adds nothing, until a delivery to it succeeds (lib/webhooks/outage.ts).
+  if (e.payload.firstOfOutage === false) return
+
   if (e.projectId) {
     const userId = await getProjectOwner(e.projectId)
     if (userId) {
@@ -235,7 +273,8 @@ on('webhook.dead_letter', async (e) => {
         body:
           `Webhook to ${e.payload.targetUrl} has failed ${e.payload.attempts} time(s) and been moved to dead-letter. ` +
           `Last error: ${String(e.payload.error).slice(0, 200)}. ` +
-          `Check that your endpoint is reachable and returns a 2xx status.`,
+          `Check that your endpoint is reachable and returns a 2xx status. ` +
+          `You won’t get another notice about this endpoint until a delivery to it succeeds.`,
         metadata: {
           notice: 'webhook_failing',
           webhookId: e.payload.webhookId,
@@ -312,8 +351,10 @@ on('deploy.failed', (e) => {
   }
 })
 
-// webhook.dead_letter → re-scan so the broken_webhook finding is written
+// webhook.dead_letter → re-scan so the broken_webhook finding is written, once
+// per outage: later dead letters while it lasts find nothing new.
 on('webhook.dead_letter', (e) => {
+  if (e.payload.firstOfOutage === false) return
   if (e.projectId) {
     triggerObserverForProject(e.projectId, 'webhook.dead_letter')
   }

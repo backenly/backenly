@@ -43,6 +43,10 @@ export type WithdrawnBy =
   // The infrastructure scan no longer sees it: a table that fits in
   // PostgreSQL's cache again (lib/ai/infra-intelligence.ts).
   | 'infra_reaper'
+  // An integration's key was saved again, which is meant to clear its broken
+  // webhook findings; the observer raises any still broken on its next pass
+  // (app/api/projects/[id]/integrations/keys/route.ts).
+  | 'integration_reconnected'
 
 /**
  * Close findings whose condition is gone without Backenly repairing it:

@@ -243,22 +243,6 @@ export function previewStateMachineEndpoints(
 }
 
 /**
- * #57 — Determine whether a checkout flow should be auto-generated.
- * Returns true when the project tables imply a billing domain.
- */
-export function shouldAutoGenerateCheckout(tables: string[]): boolean {
-  const lower = tables.map(t => t.toLowerCase())
-  const hasBillingTable = lower.some(t =>
-    t === 'payments' || t === 'orders' || t === 'invoices' ||
-    t.includes('payment') || t.includes('checkout') || t.includes('transaction'),
-  )
-  const hasSubscription = lower.some(t =>
-    (t === 'subscriptions' || t.endsWith('_subscriptions')) && !t.includes('plan'),
-  )
-  return hasBillingTable || hasSubscription
-}
-
-/**
  * #97 — Determine whether admin endpoints should be generated.
  * Expanded detection: any prompt describing a management or admin surface.
  */
@@ -1895,6 +1879,7 @@ export async function GET(req: Request) {
              FROM information_schema.check_constraints cc
              JOIN information_schema.constraint_column_usage ccu
                ON cc.constraint_name = ccu.constraint_name
+              AND cc.constraint_schema = ccu.constraint_schema
             WHERE ccu.table_schema = $1
               AND ccu.table_name   = $2
               AND ccu.column_name  = c.column_name) AS check_clause

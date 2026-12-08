@@ -143,16 +143,27 @@ export const constraintCoverage: ProbeFn = async ctx => {
         AND c.table_name = ANY($2::text[])
         AND ${notReservedTableSql('c.table_name')}
         AND c.data_type IN ('text', 'character varying', 'character')
+        -- From pg_constraint, by the tables' own ids: a constraint name is
+        -- unique per table, so joined by name another table's constraint could
+        -- stand in. A CHECK or UNIQUE that uses the column, or a foreign key
+        -- that points at it, as constraint_column_usage listed them.
         AND NOT EXISTS (
           SELECT 1
-            FROM information_schema.constraint_column_usage u
-            JOIN information_schema.table_constraints tc
-              ON tc.constraint_name = u.constraint_name
-             AND tc.table_schema = u.table_schema
-           WHERE u.table_schema = c.table_schema
-             AND u.table_name = c.table_name
-             AND u.column_name = c.column_name
-             AND tc.constraint_type IN ('CHECK', 'UNIQUE', 'FOREIGN KEY')
+            FROM pg_constraint con
+            JOIN pg_class rel ON rel.oid = con.conrelid
+            JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+            JOIN pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = ANY(con.conkey)
+           WHERE con.contype IN ('c', 'u')
+             AND nsp.nspname = c.table_schema AND rel.relname = c.table_name AND att.attname = c.column_name
+        )
+        AND NOT EXISTS (
+          SELECT 1
+            FROM pg_constraint con
+            JOIN pg_class frel ON frel.oid = con.confrelid
+            JOIN pg_namespace fnsp ON fnsp.oid = frel.relnamespace
+            JOIN pg_attribute fatt ON fatt.attrelid = con.confrelid AND fatt.attnum = ANY(con.confkey)
+           WHERE con.contype = 'f'
+             AND fnsp.nspname = c.table_schema AND frel.relname = c.table_name AND fatt.attname = c.column_name
         )`,
     schema,
     tables,

@@ -10,8 +10,7 @@ import { signInSchema } from '@/lib/api/v1/schemas'
 import { validateRequestBody } from '@/lib/validation/schemas'
 import { workspaceRawClient } from '@/lib/data-plane/regional'
 import { checkEndUserPassword, endUserPasswordWriter, replaceImportedPasswordHash, startPasswordCheckTimer } from '@/lib/auth/end-user-password'
-import { executeWithUserContext } from '@/lib/services/workspace-rls'
-import { stampLastLogin } from '@/lib/services/end-user-auth-table'
+import { resolveEndUserByEmail, stampLastLogin } from '@/lib/services/end-user-auth-table'
 import { trackEndUserActive } from '@/lib/quota/kernel'
 import { sanitizeDiagnostic } from '@/lib/errors/diagnostic-sanitize'
 import { startSessionFor } from '@/lib/auth/end-user-session'
@@ -49,7 +48,7 @@ async function signIn(request: NextRequest, projectId: string, env: AuthEnvironm
     const mayBeProbe = carriesInternalToken(request)
     if (!mayBeProbe) {
       const limit = await admitSigninRequest(projectId, ip)
-      if (!limit.allowed) return throttledV1Response(limit)
+      if (!limit.allowed) return throttledV1Response(limit, 'RATE_LIMITED')
     }
 
     // Validate project exists. Existence and the signing secret are all this
@@ -80,7 +79,7 @@ async function signIn(request: NextRequest, projectId: string, env: AuthEnvironm
     const probe = mayBeProbe && isPlatformProbe(request, email)
     if (mayBeProbe && !probe) {
       const limit = await admitSigninRequest(projectId, ip)
-      if (!limit.allowed) return throttledV1Response(limit)
+      if (!limit.allowed) return throttledV1Response(limit, 'RATE_LIMITED')
     }
 
     // The failure budgets, per address and per account. The account one is
@@ -92,7 +91,7 @@ async function signIn(request: NextRequest, projectId: string, env: AuthEnvironm
     // the address as typed (normalised), never on whether it exists: a
     // different answer for real accounts would confirm which ones are real.
     const attempt = probe ? null : await admitSigninAttempt(projectId, ip, email)
-    if (attempt?.denied) return throttledV1Response(attempt.denied)
+    if (attempt?.denied) return throttledV1Response(attempt.denied, 'RATE_LIMITED')
     const schemaName = env.schemaName
     // The users table is in the project's database, in its region. Asked of
     // any other database it would not exist, and sign-in would answer that
@@ -139,15 +138,11 @@ async function signIn(request: NextRequest, projectId: string, env: AuthEnvironm
     // moment the caller has no session-context user id yet, so RLS would
     // hide the row. Run as service-role — sign-in is a platform-internal
     // privileged operation, exactly what the service-role escape hatch is for.
-    const users = await executeWithUserContext<any>(
-      projectId,
-      '',
-      true,
-      `SELECT ${selectCols} FROM "${schemaName}"."users" WHERE email = $1 LIMIT 1`,
-      [email],
-    )
-
-    const user = users[0]
+    //
+    // The account stored with exactly the spelling typed wins; otherwise the
+    // one whose address differs from it only in capitals. Two of those, and
+    // neither typed exactly, is no account: the same refusal as a wrong password.
+    const { user } = await resolveEndUserByEmail<any>(projectId, schemaName, email, selectCols)
     const storedHash: string | undefined = user
       ? (user[pwCol] ?? user.password ?? user.password_hash)
       : undefined

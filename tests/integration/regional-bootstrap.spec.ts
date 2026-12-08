@@ -369,6 +369,9 @@ beforeAll(async () => {
   // And pg_signal_backend, which roles.sql gives the database creator so that
   // DROP DATABASE ... WITH (FORCE) can end the sessions in a project database.
   await rows(superUrl('postgres'), `GRANT pg_signal_backend TO ${ADMIN} WITH ADMIN OPTION`)
+  // And pg_stat_scan_tables, which roles.sql gives the application so that it
+  // can read the free space map (pg_freespace) when it measures database size.
+  await rows(superUrl('postgres'), `GRANT pg_stat_scan_tables TO ${ADMIN} WITH ADMIN OPTION`)
   await rows(superUrl('postgres'), `CREATE DATABASE ${DB} OWNER ${ADMIN}`)
 
   vectorAvailable = (await rows(superUrl(), `SELECT 1 FROM pg_available_extensions WHERE name = 'vector'`)).length > 0
@@ -465,7 +468,7 @@ suite('a region’s first database', () => {
       `SELECT extname, extnamespace::regnamespace::text AS schema FROM pg_extension WHERE extname <> 'plpgsql' ORDER BY extname`,
     )
     expect(extensions).toEqual(
-      ['pg_stat_statements', 'pgstattuple', ...(vectorAvailable ? ['vector'] : [])].map((extname) => ({ extname, schema: 'public' })),
+      ['pg_freespacemap', 'pg_stat_statements', 'pgstattuple', ...(vectorAvailable ? ['vector'] : [])].map((extname) => ({ extname, schema: 'public' })),
     )
   })
 

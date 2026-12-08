@@ -9,6 +9,7 @@ import { prisma } from '@/lib/db'
 import { runMutation, mutationHttpStatus } from '@/lib/ai/build-runtime/mutate'
 import { isUploadRule, unknownRuleWords, uploadListOf, uploadRuleOf } from '@/lib/storage/upload-access'
 import { checkUploadList, listCheckRefusal } from '@/lib/storage/upload-list'
+import { columnsProblem, fileRuleColumns, rulesOf } from '@/lib/storage/file-rules'
 
 // GET /api/storage/buckets/[bucketId] — Get bucket info + stats
 export async function GET(request: NextRequest, props: { params: Promise<{ bucketId: string }> }) {
@@ -114,15 +115,30 @@ export async function PATCH(request: NextRequest, props: { params: Promise<{ buc
 
       const body = await request.json()
       const {
-        allowedMimeTypes,
-        allowedExtensions,
         blockExecutables,
-        maxFileSizeBytes,
         overwriteStrategy,
         isPublic,
         accessPolicy,
         uploads,
       } = body
+      // Which files it takes. The console's File rules dialog sends the
+      // rule as an agent gives it (allowedTypes, maxFileSizeMb); the raw
+      // columns are still taken, now checked: a value of the wrong shape
+      // reached the database and answered 500 (lib/storage/file-rules.ts).
+      const raw = {
+        allowedMimeTypes: body.allowedMimeTypes,
+        allowedExtensions: body.allowedExtensions,
+        maxFileSizeBytes: body.maxFileSizeBytes,
+        blockExecutables,
+      }
+      const problem = columnsProblem(raw)
+      if (problem) return NextResponse.json({ error: problem, code: 'INVALID_FILE_RULES' }, { status: 400 })
+      const friendly = fileRuleColumns({ allowedTypes: body.allowedTypes, maxFileSizeMb: body.maxFileSizeMb })
+      if ('error' in friendly) return NextResponse.json({ error: friendly.error, code: 'INVALID_FILE_RULES' }, { status: 400 })
+      const allowedMimeTypes: string[] | undefined = friendly.columns.allowedMimeTypes ?? raw.allowedMimeTypes
+      const allowedExtensions: string[] | undefined = friendly.columns.allowedExtensions ?? raw.allowedExtensions
+      const maxFileSizeBytes: bigint | undefined =
+        friendly.columns.maxFileSizeBytes ?? (raw.maxFileSizeBytes !== undefined ? BigInt(raw.maxFileSizeBytes) : undefined)
 
       const VALID_ACCESS_POLICIES = ['public_read', 'private', 'owner_only', 'cdn_cacheable']
 
@@ -179,7 +195,7 @@ export async function PATCH(request: NextRequest, props: { params: Promise<{ buc
               ...(allowedMimeTypes   !== undefined && { allowedMimeTypes }),
               ...(allowedExtensions  !== undefined && { allowedExtensions }),
               ...(blockExecutables   !== undefined && { blockExecutables }),
-              ...(maxFileSizeBytes   !== undefined && { maxFileSizeBytes: BigInt(maxFileSizeBytes) }),
+              ...(maxFileSizeBytes   !== undefined && { maxFileSizeBytes }),
               ...(overwriteStrategy  !== undefined && { overwriteStrategy }),
               ...(derivedIsPublic    !== undefined && { isPublic: derivedIsPublic }),
               ...(accessPolicy       !== undefined && { accessPolicy }),
@@ -209,6 +225,7 @@ export async function PATCH(request: NextRequest, props: { params: Promise<{ buc
           maxFileSizeBytes: updatedBucket.maxFileSizeBytes.toString(),
           overwriteStrategy:updatedBucket.overwriteStrategy,
           uploads:          uploadRuleOf(updatedBucket.uploadPolicy),
+          rules:            rulesOf(updatedBucket),
         },
       })
     })

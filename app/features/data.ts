@@ -251,14 +251,14 @@ const FEATURE_LIST: FeatureData[] = [
     subheadline:
       'Every table is served by PostgREST, straight from the PostgreSQL catalog. Nothing to regenerate: a table created a second ago is queryable now.',
     what: 'Every table in your project is served by PostgREST, the same engine Supabase runs, reading directly from the PostgreSQL catalog. There is no separate API registry to generate, deploy or keep in sync. The API is the schema, so a table created a second ago is queryable immediately, and a column renamed a second ago is reflected without a rebuild. You get filtering, ordering, pagination, full-text search and embedded resources, across two surfaces that share one engine and one authorization path.',
-    how: 'Backenly exposes two surfaces over the same engine. `/api/v1/{projectId}/db/{table}` is Backenly\'s stable REST contract: list, create, get, update and delete with typed responses. `/api/v2/{projectId}/{table}` passes PostgREST\'s native grammar through untouched: `?price=gte.100`, `?or=(a.eq.1,b.eq.2)`, `?order=created_at.desc`, and embedded resources, where `?select=*,author(*)` returns a post and its author in one round trip. If you already know Supabase or PostgREST, you know this API.',
+    how: 'Every table is served at `/api/v2/{projectId}/{table}` in PostgREST\'s native grammar, passed through untouched: `?price=gte.100`, `?or=(a.eq.1,b.eq.2)`, `?order=createdAt.desc`, and embedded resources, where `?select=*,author(*)` returns a post and its author in one round trip. If you already know Supabase or PostgREST, you know this API. The older `/api/v1/{projectId}/db/{table}` is deprecated and kept for existing apps: its answers say so and link to the same table on /api/v2.',
     why: 'Generated API layers drift. Once the code that serves your data is separate from the schema that defines it, the two can disagree, and that gap is where stale endpoints, forgotten authorization checks and "the table exists but the API does not" bugs live. Reading from the catalog removes the gap by construction. Authorization is enforced by PostgreSQL grants and row-level security rather than by application code, so a request for another tenant\'s rows fails on a missing database privilege instead of on a check somebody had to remember to write.',
     inPractice:
       'Every endpoint is testable from the dashboard the moment it exists. The APIs view lists each route per table, and an inline tester sends real requests to your live backend: type a JSON body into POST /auth/signup, send it, read the actual HTTP response, then open the users table and see the row it created. From code, the SDK mirrors the API: backend.tasks.list({ where: { status: \'todo\' }, orderBy: \'due_date\', limit: 25 }) for filtered queries, backend.projects.list({ include: [\'tasks\'] }) to resolve relations server-side in one request, and backend.tasks.count(...) when you need numbers without rows. Because row-level security lives in the database, all of these return only what the calling user may see. There is no authorization check to forget in client code.',
     details: [
       {
         title: 'Two API versions, one engine',
-        body: '/api/v1 is Backenly\'s stable REST contract, with typed responses. /api/v2 is PostgREST\'s native grammar, passed through untouched. Both read the same catalog and share one authorization path.',
+        body: '/api/v2 is the REST API: PostgREST\'s native grammar, passed through untouched. /api/v1\'s /db routes are deprecated and kept for existing apps; their answers carry a Deprecation header and a link to the same table on /api/v2. Both read the same catalog and share one authorization path.',
       },
       {
         title: 'Embedded resources in one round trip',
@@ -341,7 +341,7 @@ const FEATURE_LIST: FeatureData[] = [
       },
       {
         q: 'Can I use a custom domain?',
-        a: 'Custom domains are available on Pro ($25 a month) and Enterprise.',
+        a: 'Not yet. Every project is served at its own address on Backenly, and custom domains are not offered on any plan yet.',
       },
       {
         q: 'What is the uptime guarantee?',
@@ -670,10 +670,9 @@ export const ATLAS: AtlasGroup[] = [
   {
     id: 'platform',
     title: 'Teams and hosting',
-    lede: 'Roles for your team, logs, custom domains, single sign-on and self-hosting.',
+    lede: 'Roles for your team, logs, single sign-on and self-hosting.',
     items: [
       { icon: Users, name: 'Organizations and roles' },
-      { icon: Globe, name: 'Custom domains', plan: 'Pro' },
       { icon: ScrollText, name: 'Logs for 7, 30 or 90 days' },
       { icon: LockKeyhole, name: 'Single sign-on', plan: 'Enterprise' },
       { icon: Github, name: 'Open source' },

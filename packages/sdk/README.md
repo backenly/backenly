@@ -16,7 +16,7 @@ const backend = createClient({
   apiKey: process.env.BACKENLY_CLIENT_KEY!,
 })
 
-const { data } = await backend.from('posts').select().eq('published', true).order('created_at', { ascending: false })
+const { data } = await backend.from('posts').select().eq('published', true).order('createdAt', { ascending: false })
 ```
 
 `apiKey` is a client (publishable) key: Settings → API keys → New key → Client
@@ -94,6 +94,25 @@ await admin.auth.admin.deleteUser(user.id)
 For an app whose team creates the accounts, turn off "Allow new sign-ups" in
 the console: sign-up is then refused, and only your server creates accounts.
 
+## Reading many rows
+
+`list()` returns one page: up to `limit` rows, 100 unless you say, at most 1,000.
+`page()` also says how many rows match, whether more follow and where the next
+page starts, and `listAll()` reads every matching row, a page at a time:
+
+```ts
+import { createTypedClient } from '@backenly/sdk'
+import type { Database } from './backenly.types'
+
+const backend = createTypedClient<Database>({ projectId, apiKey })
+const first = await backend.posts.page({ limit: 50 }) // { data, total, hasMore, limit, page: 1, nextCursor }
+const second = await backend.posts.page({ limit: 50, page: 2 })
+const all = await backend.posts.listAll({ where: { published: true } })
+```
+
+`listAll()` throws `RESULT_TOO_LARGE` instead of returning part of the rows when more
+than 10,000 match; pass `max` to allow more, or read page by page.
+
 ## Database functions
 
 ```ts
@@ -163,7 +182,7 @@ uploaded them.
 service-role key, may.
 
 ```ts
-// Under exactly this name, or a 409 FILE_EXISTS: never renamed, never replaced.
+// Under exactly this name, or a 409 (code CONFLICT, details.reason FILE_EXISTS): never renamed, never replaced.
 const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer())
 const checksumSha256 = btoa(String.fromCharCode(...new Uint8Array(digest)))
 const receipt = await backend.storage.upload(file, 'reservations/r1/receipt.jpg', { bucket: 'receipts', exact: true, checksumSha256 })
@@ -200,7 +219,7 @@ const supabase = createClient('https://backenly.com/api/v1/<PROJECT_ID>', '<BACK
 `.overlaps()`, `upsert(..., { onConflict })`, `rpc(fn, args)`,
 `auth.signInWithPassword`, `auth.signInWithOtp` / `auth.verifyOtp` (an
 emailed code, with `options.shouldCreateUser`), `auth.signOut({ scope })`,
-`auth.admin` and channel subscriptions all work. `signOut()` with no scope
+`auth.admin`, `postgres_changes` and broadcast channels all work. `signOut()` with no scope
 signs out this device only. The
 `{ data, error }` contract is preserved and nothing throws.
 
@@ -214,8 +233,22 @@ account's last change).
 
 `channel().on('postgres_changes', …)` hands a handler the changed row in `new`,
 and a deleted row in `old`. A client without a service-role key receives a
-deleted row, and an update's previous row, as their primary key only. An error
-on the stream reaches `subscribe()`'s callback as `CHANNEL_ERROR`.
+deleted row, and an update's previous row, as their primary key only. A
+`filter` (`'room_id=eq.5'`) is applied to each change's row, with `eq`, `neq`,
+`lt`, `lte`, `gt`, `gte`, `in`, `is`, `like`, `ilike`, `isdistinct`, `not.` and
+commas for AND; a change whose row does not carry the filtered column is not
+handed over, as Supabase does not deliver it either. `subscribe()` reports
+`SUBSCRIBED` once the stream has connected, and an error on the stream as
+`CHANNEL_ERROR`.
+
+`on('broadcast', { event })` and `channel.send({ type: 'broadcast', event,
+payload })` go through Backenly broadcast for a channel named with letters,
+digits, hyphens and underscores; as in supabase-js, a client does not receive its
+own messages unless the channel is opened with `{ config: { broadcast: { self:
+true } } }`. Presence has no per-channel counterpart: a presence listener makes
+the channel `CHANNEL_ERROR`. Use `backend.presence` from `@backenly/sdk`
+(`join`, `leave`, `list`, `subscribe`), which keeps one list per project, keyed
+by the signed-in user.
 
 `storage.from(bucket).upload(path, file)` stores the file in that bucket under
 that path. The bucket must exist, except `default`, which is private. Backenly
@@ -231,7 +264,7 @@ to 100 files by id, or by name in the bucket, with a service-role key.
 ## Typed clients
 
 ```bash
-npx @backenly/cli types > src/backenly.types.ts
+npx @backenly/cli types --out src/backenly.types.ts
 ```
 
 Or, from an agent with MCP configured, call `generate_types`.

@@ -23,7 +23,7 @@
  * are the same answers the old code produced against an unseeded database: no
  * subscription, no bonus, nothing to record, nothing to initialize.
  */
-import type { OveragePolicy, UserEntitlements } from '@/lib/entitlements/types'
+import type { AccountDeletionBlocker, OveragePolicy, UserEntitlements } from '@/lib/entitlements/types'
 
 /**
  * `null` means "no active subscription", which every caller already treats as a
@@ -84,5 +84,10 @@ export async function initializeAccountEntitlements(_userId: string): Promise<vo
  * commercial half there is no spend limit to read and no mode to be in.
  */
 export async function overagePolicy(_billingAccountId: string): Promise<OveragePolicy | null> {
+  return null
+}
+
+/** Nothing is billed, so nothing has to be cancelled or settled before an account is deleted. */
+export async function accountDeletionBlocker(_userId: string): Promise<AccountDeletionBlocker | null> {
   return null
 }

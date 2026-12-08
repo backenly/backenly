@@ -1125,24 +1125,20 @@ export async function runAndStoreInfraIntelligence(
     // carry the column, so "Fix now" applies one through the same kernel.
 
     if (toCreate.length > 0) {
-      // Notify
-      await prisma.platformNotification.create({
-        data: {
-          userId,
-          projectId,
-          type: 'infra_intelligence',
-          title: `Infrastructure pressure detected (${report.overallPressure})`,
-          body: report.topRecommendations[0] ?? 'Review infra findings in your project dashboard.',
-          metadata: {
-            overallPressure: report.overallPressure,
-            findingCount: toCreate.length,
-            // Nothing is applied by this pass (see above).
-            autoFixed: 0,
-            source: 'infra_intelligence',
-          },
-          read: false,
-        } as any,
-      }).catch(() => {})
+      // In the app only, at most once a day (lib/notifications/advisory.ts).
+      const { notifyAdvisory } = await import('@/lib/notifications/advisory')
+      const n = toCreate.length
+      const first = String((toCreate[0].details as Record<string, unknown>)?.title ?? 'An infrastructure finding')
+      await notifyAdvisory(projectId, userId, 'infra_intelligence', {
+        title: `${n} new infrastructure ${n === 1 ? 'finding' : 'findings'}`,
+        body: `${first}${n > 1 ? `, and ${n - 1} more` : ''}. Details are on the Autonomy page.`,
+        metadata: {
+          overallPressure: report.overallPressure,
+          findingCount: n,
+          // Nothing is applied by this pass (see above).
+          autoFixed: 0,
+        },
+      })
     }
 
     console.log(`[InfraIntelligence] project=${projectId} pressure=${report.overallPressure} findings=${toCreate.length} applicableIndexes=${report.autoApplicableFixes.length}`)

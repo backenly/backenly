@@ -251,6 +251,21 @@ BEGIN
     RAISE NOTICE 'granted pg_read_all_stats to backenly_app';
   END IF;
 
+  -- The free space map. Database size leaves out the space PostgreSQL has
+  -- marked free for reuse (lib/usage/db-storage.ts), read with pg_freespace(),
+  -- which only superusers and roles with the privileges of pg_stat_scan_tables
+  -- may run. It reads page-level free space of relations the app already owns
+  -- or reaches, never a row.
+  IF NOT pg_has_role('backenly_app', 'pg_stat_scan_tables', 'USAGE') THEN
+    BEGIN
+      GRANT pg_stat_scan_tables TO backenly_app;
+    EXCEPTION WHEN insufficient_privilege THEN
+      RAISE EXCEPTION 'refusing: % cannot grant pg_stat_scan_tables to backenly_app; it needs the ADMIN option on pg_stat_scan_tables. Grant it as a role that has it, then run this again',
+        current_user;
+    END;
+    RAISE NOTICE 'granted pg_stat_scan_tables to backenly_app';
+  END IF;
+
   -- The installer must hold the application role's PRIVILEGES, not only ADMIN
   -- over it. The definer functions the next steps install (registry, DDL sync,
   -- direct access) run as their owner, the installer, on schemas the app owns:

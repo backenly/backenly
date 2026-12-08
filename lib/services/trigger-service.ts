@@ -20,25 +20,20 @@ import { REGIONAL_BODY_RETENTION_DAYS, failureWithoutReply, regionalBodiesFor, t
 import * as Sentry from '@sentry/nextjs'
 import crypto from 'crypto'
 
-// ── Idempotency ──────────────────────────────────────────────────────────────
-// Best-effort in-process deduplication (clears on restart, good enough for most cases)
-const recentEvents = new Map<string, number>()
-const DEDUP_WINDOW_MS = 5_000 // 5 seconds
-
-function isDuplicate(triggerId: string, event: TriggerEvent): boolean {
-  const key = `${triggerId}:${event.type}:${event.table}:${JSON.stringify(event.data).slice(0, 200)}`
-  const lastFired = recentEvents.get(key)
-  if (lastFired && Date.now() - lastFired < DEDUP_WINDOW_MS) return true
-  recentEvents.set(key, Date.now())
-  // Evict old entries to prevent unbounded growth
-  if (recentEvents.size > 1000) {
-    const cutoff = Date.now() - DEDUP_WINDOW_MS
-    for (const [k, ts] of recentEvents) {
-      if (ts < cutoff) recentEvents.delete(k)
-    }
-  }
-  return false
-}
+// ── One change, one delivery ─────────────────────────────────────────────────
+// Every call to fireTriggers is one committed row change: the /database insert,
+// update and delete routes (Next and the runtime, one of which serves a
+// request) call it once per row their statement returned, and checkout once for
+// the order it created. Nothing else calls it; a trigger's own row actions
+// write with SQL and do not come back here. So every call is delivered, and a
+// receiver tells attempts apart by X-Backenly-Delivery, which stays the same
+// across the retries of one delivery and its replay.
+//
+// There used to be a 5-second in-process filter keyed on the first 200
+// characters of the row's JSON. It had no duplicate to catch, and it dropped
+// real changes: two updates of one row that differed after that point, or a
+// row changed back to what it was, sent one webhook, logged no delivery for the
+// other, and answered success for it.
 
 // ── Retry helper ─────────────────────────────────────────────────────────────
 async function withRetry<T>(
@@ -103,13 +98,6 @@ export async function fireTriggers(
   console.log(`[Triggers] Firing ${triggers.length} trigger(s) for ${event.type} on ${event.table}`)
 
   for (const trigger of triggers) {
-    // Idempotency check — skip if we just fired this exact event
-    if (isDuplicate(trigger.id, event)) {
-      console.log(`[Triggers] Skipping duplicate event for trigger "${trigger.name}"`)
-      results.push({ triggerId: trigger.id, triggerName: trigger.name, success: true, action: 'skipped (duplicate)' })
-      continue
-    }
-
     if (trigger.actionType === 'webhook') {
       // Webhooks go through the DLQ-aware path
       const result = await fireWebhookWithDLQ(projectId, trigger, event)

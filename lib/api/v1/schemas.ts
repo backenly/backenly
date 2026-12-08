@@ -7,7 +7,13 @@ import { z } from 'zod'
 // End-user auth, in the words an app shows its users. Both runtimes parse with
 // these (app/api/v1/[projectId]/auth/*, server/routes/auth.ts), so the same body
 // is refused the same way by either.
-const email = z.string({ required_error: 'Email is required.' }).email('Email must be a valid email address.')
+const typedEmail = z.string({ required_error: 'Email is required.' }).trim().email('Email must be a valid email address.')
+
+// A new account's address is stored trimmed and lowercased, so `Ana@…` and
+// `ana@…` are one account (lib/services/end-user-auth-table.ts normalizeEndUserEmail).
+// Sign-in keeps the capitals as typed: the account stored with exactly that
+// spelling wins over one that differs only in capitals (resolveEndUserByEmail).
+const email = typedEmail.toLowerCase()
 
 export const signUpSchema = z.object({
   email,
@@ -19,7 +25,7 @@ export const signUpSchema = z.object({
 })
 
 export const signInSchema = z.object({
-  email,
+  email: typedEmail,
   password: z.string({ required_error: 'Password is required.' }).min(1, 'Password is required.'),
 })
 
@@ -31,20 +37,30 @@ export const refreshTokenSchema = z.object({
 export const PAGINATION_DEFAULT_LIMIT = 20
 export const PAGINATION_MAX_LIMIT     = 100
 
+// /database/query's own, on both servers (lib/api/v1/query-paging.ts): the
+// runtime's values, /db's maximum, and what a Function's ctx.db.query takes.
+export const QUERY_DEFAULT_LIMIT = 100
+export const QUERY_MAX_LIMIT     = 1000
+
 // Database schemas
 export const querySchema = z.object({
   table: z.string().min(1).max(100),
   select: z.array(z.string()).optional(),
   where: z.record(z.any()).optional(),
   orderBy: z.record(z.enum(['asc', 'desc'])).optional(),
-  // limit: default 20, max 100 (enforced for all generated endpoints)
-  limit: z.number().int().min(1).max(PAGINATION_MAX_LIMIT).optional().default(PAGINATION_DEFAULT_LIMIT),
-  // offset and page are mutually exclusive — page is 0-indexed and takes precedence
+  // 100 rows unless the request says, at most 1,000, as the runtime's copy
+  // reads (lib/api/v1/query-paging.ts).
+  limit: z.number().int().min(1).max(QUERY_MAX_LIMIT).optional().default(QUERY_DEFAULT_LIMIT),
+  // page is 1-based and takes precedence over offset.
   offset: z.number().int().min(0).optional(),
-  page: z.number().int().min(0).optional(),
-  // cursor-based pagination for large tables — use the value of the last row's `id` or sort column
+  page: z.number().int().min(1).optional(),
+  // The nextCursor of the page before: its last row's value of cursorColumn
+  // (id unless named), a column whose values are unique and never empty.
   cursor: z.string().optional(),
   cursorColumn: z.string().optional(),
+  // Related rows to attach, following the table's foreign keys:
+  // { comments: true, author: { include: { … } } } (lib/services/relational-include.ts).
+  include: z.record(z.any()).optional(),
 })
 
 /**
@@ -75,9 +91,17 @@ export function unknownQueryFieldsMessage(fields: string[]): string {
     `A query takes ${QUERY_FIELDS.slice(0, -1).join(', ')} and ${QUERY_FIELDS[QUERY_FIELDS.length - 1]}.`
 }
 
+/** A row of an insert: an object of column values. */
+const isRow = (value: unknown): boolean => value !== null && typeof value === 'object' && !Array.isArray(value)
+
 export const insertSchema = z.object({
   table: z.string().min(1).max(100),
-  data: z.record(z.any()),
+  // One row, or a list of rows inserted together: all of them or none
+  // (lib/api/v1/insert-rows.ts, which also caps the count before this runs).
+  data: z.custom<Record<string, any> | Array<Record<string, any>>>(
+    (value) => isRow(value) || (Array.isArray(value) && value.every(isRow)),
+    { message: 'data must be an object, or a list of objects.' },
+  ),
 })
 
 export const updateSchema = z.object({

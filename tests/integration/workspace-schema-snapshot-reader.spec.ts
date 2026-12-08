@@ -105,22 +105,23 @@ async function readTableByTable(postgresSchema: string): Promise<TableSnapshot[]
       postgresSchema, table_name,
     ) as Array<{ relname: string }>
     const constraintBackedIdx = new Set(conIdxRows.map(r => r.relname))
+    // Each column with the one it references, by position in the key: read
+    // through information_schema by name, a composite key paired every column
+    // with every referenced one.
     const fkRows = await db.$queryRawUnsafe(
-      `SELECT
-         tc.constraint_name,
-         kcu.column_name,
-         ccu.table_name AS foreign_table_name,
-         ccu.column_name AS foreign_column_name,
-         rc.delete_rule
-       FROM information_schema.table_constraints AS tc
-       JOIN information_schema.key_column_usage AS kcu
-         ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
-       JOIN information_schema.constraint_column_usage AS ccu
-         ON ccu.constraint_name = tc.constraint_name AND ccu.table_schema = tc.table_schema
-       LEFT JOIN information_schema.referential_constraints rc
-         ON rc.constraint_name = tc.constraint_name AND rc.constraint_schema = tc.table_schema
-       WHERE tc.constraint_type = 'FOREIGN KEY'
-         AND tc.table_schema = $1 AND tc.table_name = $2`,
+      `SELECT con.conname AS constraint_name,
+              (SELECT attname FROM pg_attribute WHERE attrelid = con.conrelid AND attnum = con.conkey[i]) AS column_name,
+              f.relname AS foreign_table_name,
+              (SELECT attname FROM pg_attribute WHERE attrelid = con.confrelid AND attnum = con.confkey[i]) AS foreign_column_name,
+              CASE con.confdeltype WHEN 'a' THEN 'NO ACTION' WHEN 'r' THEN 'RESTRICT' WHEN 'c' THEN 'CASCADE'
+                                   WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' END AS delete_rule
+         FROM pg_constraint con
+         JOIN pg_class c ON c.oid = con.conrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         JOIN pg_class f ON f.oid = con.confrelid
+         CROSS JOIN generate_subscripts(con.conkey, 1) AS i
+        WHERE con.contype = 'f' AND n.nspname = $1 AND c.relname = $2
+        ORDER BY con.conname, i`,
       postgresSchema, table_name,
     ) as Array<{ constraint_name: string; column_name: string; foreign_table_name: string; foreign_column_name: string; delete_rule: string }>
     const countRows = await db.$queryRawUnsafe(
@@ -293,6 +294,10 @@ describe('the schema snapshot reader', () => {
       ['books_isbn_known', true, false], ['books_pkey', true, true], ['books_title_idx', false, false],
     ])
     expect(table('reviews').foreignKeys.map((f) => f.onDelete)).toContain('SET NULL')
+    // The composite key is its two column pairs, not every column with every other.
+    expect(table('reviews').foreignKeys
+      .filter((f) => f.constraintName === 'reviews_book_id_edition_no_fkey')
+      .map((f) => `${f.column}->${f.referencedColumn}`)).toEqual(['book_id->book_id', 'edition_no->edition_no'])
     expect(table('no_columns').columns).toEqual([])
     expect(table('Quoted Name').columns.map((c) => c.name)).toEqual(['Mixed Case', 'plain'])
   })

@@ -43,8 +43,13 @@
  *     map onto sign-in by emailed six-digit code, and auth.admin onto the
  *     admin users API (a service-role key, from a server).
  *   • channel().on('postgres_changes', …) maps onto Backenly realtime, with the
- *     row in `new` (in `old` for a delete), and the stream's errors reported
- *     to subscribe()'s callback.
+ *     row in `new` (in `old` for a delete), its `filter` applied to each row
+ *     (eq, neq, lt, lte, gt, gte, in, is, like, ilike, isdistinct, `not.`, and
+ *     commas for AND), and the stream's errors reported to subscribe()'s
+ *     callback. on('broadcast') and send() map onto Backenly broadcast for a
+ *     channel named with letters, digits, hyphens and underscores; presence is
+ *     CHANNEL_ERROR (use backend.presence). subscribe() reports SUBSCRIBED
+ *     once the stream has connected.
  *   • storage.from(bucket).upload(path, file) stores the file in that bucket
  *     under that path; with { upsert: false } under exactly that path or not
  *     at all, for a path of letters, digits, ".", "_", "-" and "/" (any other
@@ -58,6 +63,7 @@
 import { BackenlyClient } from './client.js'
 import type { AdminUser } from './auth-admin.js'
 import type { ConnectedEvent, DBChangeEvent, StreamErrorEvent } from './realtime.js'
+import { parseRowFilter, type RowFilter } from './realtime-filter.js'
 
 // ── result & error shapes (supabase-js conventions) ───────────────────────────
 
@@ -88,22 +94,37 @@ function fromException(e: unknown): CompatError {
 // ── query builder ──────────────────────────────────────────────────────────────
 
 /**
- * Serialise a value into a PostgREST filter operand.
+ * A single-value operator's operand (eq, neq, gt, like, fts…), as written.
  *
- * PostgREST reserves `,` `.` `(` `)` and `"` inside filter values, and the escape
- * is a double-quoted string with backslash-escaped quotes. Getting this wrong is
- * how a value containing a comma silently becomes two filters.
+ * PostgREST takes everything after the operator as the value, quote marks
+ * included (v14.15 QueryParams.hs: a filter is parsed with pSingleVal, which is
+ * `many anyChar`), and the query string is percent-encoded when it is built,
+ * so nothing here needs escaping. postgrest-js sends these values as written
+ * too. Quoting them made `.eq('email', 'ana@example.com')` compare against the
+ * address in quote marks and match nothing.
  */
 function operand(value: unknown): string {
+  return value === null ? 'null' : String(value)
+}
+
+/**
+ * One element of a list operand, `in.(…)` and the like(any)/(all) family.
+ *
+ * Inside a list PostgREST ends a bare element at `,` or `)`, and reads a
+ * double-quoted one with backslash escapes (pListElement, pQuotedValue), so an
+ * element with a comma, a bracket, a quote, a dot or a space is quoted. That
+ * keeps a value with a comma one element instead of two.
+ */
+function listElement(value: unknown): string {
   if (value === null) return 'null'
   if (typeof value === 'boolean' || typeof value === 'number') return String(value)
   const s = String(value)
   return /[,.()"\s]/.test(s) ? `"${s.replace(/(["\\])/g, '\\$1')}"` : s
 }
 
-/** `{a: 1}` / `[1,2]` → the PostgREST array or JSON literal an operator expects. */
+/** `[1, 'a,b']` → the list a list operator expects: `(1,"a,b")`. */
 function listOperand(values: unknown[]): string {
-  return `(${values.map((v) => operand(v)).join(',')})`
+  return `(${values.map((v) => listElement(v)).join(',')})`
 }
 
 /** PostgREST array literal for the array operators: cs / cd / ov. */
@@ -252,12 +273,15 @@ export class CompatQueryBuilder<T = any> implements PromiseLike<CompatResult<T[]
     return this.push(column, `${op}${opts?.config ? `(${opts.config})` : ''}.${operand(query)}`)
   }
 
-  /** Raw escape hatch — `filter('col', 'gte', 5)`, same as supabase-js. */
+  /**
+   * Raw escape hatch — `filter('col', 'gte', 5)`, same as supabase-js: the
+   * operand goes as written, so `filter('id', 'in', '(1,2)')` is a list.
+   */
   filter(column: string, operator: string, value: unknown): this {
     return this.push(column, `${operator}.${operand(value)}`)
   }
 
-  /** Negation — `.not('status', 'eq', 'draft')`. */
+  /** Negation — `.not('status', 'eq', 'draft')`, `.not('id', 'in', '(1,2)')`; the operand as written. */
   not(column: string, operator: string, value: unknown): this {
     return this.push(column, `not.${operator}.${operand(value)}`)
   }
@@ -596,7 +620,12 @@ class CompatAuth {
 
   private sessionResult(res: any) {
     const user = res?.user ?? res?.data?.user ?? null
-    const token = res?.token ?? res?.data?.token ?? (this.backend as any).getUserToken?.() ?? null
+    // The answer's own token when it carries one, null included: a sign-up
+    // while the project requires a verified email answers token null, and
+    // supabase-js returns session null then. Falling back to the token this
+    // client already held reported someone else's session for the new user.
+    const answered = res && typeof res === 'object' && 'token' in res ? res.token : res?.data && 'token' in res.data ? res.data.token : undefined
+    const token = answered !== undefined ? answered : (this.backend as any).getUserToken?.() ?? null
     const session: CompatSession | null = token ? { access_token: token, token_type: 'bearer', user } : null
     return { data: { user, session }, error: null }
   }
@@ -730,6 +759,16 @@ class CompatAdmin {
 // The stream also sends `connected` and `error` frames, which the SDK hands to
 // every table subscriber. They are the channel's state, not changes, and
 // supabase-js reports that to subscribe()'s callback.
+//
+// supabase-js has a binding's `filter` ('room_id=eq.5') applied by Supabase's
+// server; Backenly's stream filters only by table, so the filter is applied
+// here, to the row each change carries (./realtime-filter.ts). Broadcast
+// listeners and send() go through Backenly broadcast on the channel's name.
+// Presence has no per-channel counterpart (Backenly presence is one list per
+// project, keyed by the signed-in user), so a presence listener is
+// CHANNEL_ERROR. A channel is SUBSCRIBED once the stream has connected, as
+// supabase-js reports it once the server has accepted the channel. All of
+// these used to be ignored while SUBSCRIBED was reported at once.
 
 type Row = Record<string, any>
 
@@ -744,6 +783,27 @@ type ChangePayload = {
 type ChangeCallback = (payload: ChangePayload) => void
 
 type ChannelStatus = 'SUBSCRIBED' | 'CHANNEL_ERROR'
+type StatusCallback = (status: ChannelStatus, err?: Error) => void
+type SendResult = 'ok' | 'timed out' | 'error'
+
+/** A broadcast as supabase-js hands it to a listener. */
+type BroadcastMessage = { type: 'broadcast'; event: string; payload: Record<string, any> }
+
+/** supabase.channel(name, opts): the options this client reads. */
+export interface CompatChannelOptions {
+  config?: { broadcast?: { self?: boolean; ack?: boolean }; presence?: { key?: string } }
+}
+
+/** The names Backenly's /broadcast route takes for a channel. */
+const BROADCAST_CHANNEL = /^[A-Za-z0-9_-]{1,64}$/
+
+const PRESENCE_UNAVAILABLE =
+  'Presence on a channel is not available through the Supabase-compatible client: Backenly keeps one presence ' +
+  'list per project, keyed by the signed-in user. Use backend.presence from @backenly/sdk (join, leave, list, subscribe).'
+
+const NO_BROWSER = 'Realtime runs in a browser: there is no window here, so no stream was opened.'
+
+const CHANGE_EVENTS = ['*', 'INSERT', 'UPDATE', 'DELETE']
 
 /** A change as supabase-js hands it over, or null for a frame that is not one. */
 function changePayload(event: DBChangeEvent): ChangePayload | null {
@@ -761,57 +821,181 @@ function changePayload(event: DBChangeEvent): ChangePayload | null {
   }
 }
 
+/** What this client sends as a broadcast's payload: the supabase-js event and payload, and who sent it. */
+interface BroadcastEnvelope {
+  event: string
+  payload: Record<string, any>
+  sender: string
+}
+
+function isEnvelope(payload: Record<string, unknown>): payload is Record<string, unknown> & BroadcastEnvelope {
+  return typeof payload?.event === 'string' && typeof payload?.sender === 'string' && typeof payload?.payload === 'object'
+}
+
 class CompatChannel {
   private unsubs: Array<() => void> = []
-  private pending: Array<{ table: string; event: string; cb: ChangeCallback }> = []
+  private changes: Array<{ table: string; event: string; matches: RowFilter | null; cb: ChangeCallback }> = []
+  private broadcasts: Array<{ event: string; cb: (message: BroadcastMessage) => void }> = []
+  /** Why the channel cannot be served as asked; said to subscribe()'s callback as CHANNEL_ERROR. */
+  private refusals: string[] = []
+  private statusCallback?: StatusCallback
+  private subscribed = false
   /** The stream sent an error and has not connected since. */
   private failed = false
 
-  constructor(private backend: BackenlyClient, private name: string) {}
+  constructor(
+    private backend: BackenlyClient,
+    private name: string,
+    private options: CompatChannelOptions,
+    /** This client's id on the messages it broadcasts, so it can leave out its own. */
+    private sender: string,
+  ) {}
 
-  on(
-    type: string,
-    filter: { event?: string; schema?: string; table?: string },
-    callback: ChangeCallback,
-  ): this {
-    if (type !== 'postgres_changes' || !filter?.table) return this
-    this.pending.push({ table: filter.table, event: (filter.event ?? '*').toUpperCase(), cb: callback })
-    return this
-  }
-
-  subscribe(statusCallback?: (status: ChannelStatus, err?: Error) => void): this {
-    this.pending.forEach((p, i) => {
-      const unsub = this.backend.realtime.subscribe(p.table, (event) => {
-        if (event.type === 'connected' || event.type === 'error') {
-          // Every listener on the channel receives the stream's frames: the first reports them.
-          if (i === 0) this.reportStream(event, statusCallback)
-          return
+  on(type: string, filter: Record<string, any> | undefined, callback: (payload: any) => void): this {
+    if (type === 'postgres_changes') {
+      const schema = filter?.schema ?? 'public'
+      if (schema !== 'public') {
+        this.refusals.push(`Backenly realtime streams the project's own tables, in the public schema, not "${schema}".`)
+        return this
+      }
+      const event = String(filter?.event ?? '*').toUpperCase()
+      if (!CHANGE_EVENTS.includes(event)) {
+        this.refusals.push(`"${filter?.event}" is not a postgres_changes event (*, INSERT, UPDATE or DELETE).`)
+        return this
+      }
+      let matches: RowFilter | null = null
+      if (typeof filter?.filter === 'string' && filter.filter.trim()) {
+        const parsed = parseRowFilter(filter.filter)
+        if ('error' in parsed) {
+          this.refusals.push(`The postgres_changes filter cannot be applied: ${parsed.error}.`)
+          return this
         }
-        const payload = changePayload(event)
-        if (!payload || (p.event !== '*' && p.event !== payload.eventType)) return
-        p.cb(payload)
-      })
-      this.unsubs.push(unsub)
-    })
-    statusCallback?.('SUBSCRIBED')
+        matches = parsed.matches
+      }
+      const table = typeof filter?.table === 'string' && filter.table ? filter.table : '*'
+      this.changes.push({ table, event, matches, cb: callback })
+      return this
+    }
+    if (type === 'broadcast') {
+      if (!BROADCAST_CHANNEL.test(this.name)) {
+        this.refusals.push(
+          `Backenly broadcasts on channels named with 1 to 64 letters, digits, hyphens and underscores; "${this.name}" is not one. ` +
+            'Name the channel that way to use broadcast.',
+        )
+        return this
+      }
+      this.broadcasts.push({ event: String(filter?.event ?? '*'), cb: callback })
+      return this
+    }
+    if (type === 'presence') {
+      this.refusals.push(PRESENCE_UNAVAILABLE)
+      return this
+    }
+    // supabase-js 'system' messages describe its own socket; there is nothing to relay.
+    if (type === 'system') return this
+    this.refusals.push(`"${type}" is not a channel event this client relays (postgres_changes and broadcast are).`)
     return this
   }
 
   /**
-   * An error frame is CHANNEL_ERROR, with the server's message. Unless the
-   * refusal is final, the SDK reconnects, and the next `connected` frame is
-   * SUBSCRIBED again, as supabase-js reports a channel that has rejoined.
+   * SUBSCRIBED once the stream has connected, as supabase-js reports it once
+   * the server has accepted the channel; CHANNEL_ERROR for a listener the
+   * channel cannot serve, without opening anything, and for every error the
+   * stream sends. After an error the SDK reconnects unless the refusal is
+   * final, and the next connection is SUBSCRIBED again.
    */
-  private reportStream(
-    event: ConnectedEvent | StreamErrorEvent,
-    statusCallback?: (status: ChannelStatus, err?: Error) => void,
-  ): void {
+  subscribe(statusCallback?: StatusCallback): this {
+    this.statusCallback = statusCallback
+    const report = (status: ChannelStatus, err?: Error) => void Promise.resolve().then(() => this.statusCallback?.(status, err))
+    if (this.refusals.length > 0) {
+      this.failed = true
+      report('CHANNEL_ERROR', new Error([...new Set(this.refusals)].join(' ')))
+      return this
+    }
+    if (this.changes.length === 0 && this.broadcasts.length === 0) {
+      // Nothing to listen to: a channel kept to send broadcasts, which go over HTTP.
+      this.subscribed = true
+      report('SUBSCRIBED')
+      return this
+    }
+    // The SDK streams only in a browser (EventSource).
+    if (typeof window === 'undefined') {
+      this.failed = true
+      report('CHANNEL_ERROR', new Error(NO_BROWSER))
+      return this
+    }
+
+    for (const binding of this.changes) {
+      const unsub = this.backend.realtime.subscribe(binding.table, (event) => {
+        if (event.type === 'connected' || event.type === 'error') return
+        const payload = changePayload(event)
+        if (!payload || (binding.event !== '*' && binding.event !== payload.eventType)) return
+        if (binding.matches && !binding.matches(payload.eventType === 'DELETE' ? payload.old : payload.new)) return
+        binding.cb(payload)
+      })
+      this.unsubs.push(unsub)
+    }
+    const hearsItself = this.options.config?.broadcast?.self === true
+    for (const binding of this.broadcasts) {
+      const unsub = this.backend.realtime.onBroadcast(this.name, (payload) => {
+        const envelope = isEnvelope(payload) ? payload : null
+        if (envelope && envelope.sender === this.sender && !hearsItself) return
+        // A message broadcast without this client (backend.broadcast) has no event name.
+        const event = envelope ? envelope.event : ''
+        if (binding.event !== '*' && binding.event.toLowerCase() !== event.toLowerCase()) return
+        binding.cb({ type: 'broadcast', event, payload: envelope ? envelope.payload : payload })
+      })
+      this.unsubs.push(unsub)
+    }
+    // Last, so a stream the subscriptions above reuse reports that it is connected.
+    this.unsubs.push(this.backend.realtime.onStatus((event) => this.reportStream(event)))
+    return this
+  }
+
+  /**
+   * channel.send({ type: 'broadcast', event, payload }): sent to everyone
+   * listening on this channel through Backenly's /broadcast, resolved 'ok' once
+   * the server accepted it and 'error' when it did not. Presence cannot be sent.
+   */
+  async send(message: { type: string; event?: string; payload?: Record<string, any> }): Promise<SendResult> {
+    if (message?.type !== 'broadcast') {
+      if (message?.type === 'presence') console.warn(`[Backenly] ${PRESENCE_UNAVAILABLE}`)
+      return 'error'
+    }
+    if (!BROADCAST_CHANNEL.test(this.name)) return 'error'
+    try {
+      const envelope: BroadcastEnvelope = { event: String(message.event ?? ''), payload: message.payload ?? {}, sender: this.sender }
+      await this.backend.broadcast(this.name, envelope as unknown as Record<string, unknown>)
+      return 'ok'
+    } catch {
+      return 'error'
+    }
+  }
+
+  /** Presence is not available here (see PRESENCE_UNAVAILABLE). */
+  async track(_state?: Record<string, unknown>): Promise<SendResult> {
+    console.warn(`[Backenly] ${PRESENCE_UNAVAILABLE}`)
+    return 'error'
+  }
+
+  async untrack(): Promise<SendResult> {
+    console.warn(`[Backenly] ${PRESENCE_UNAVAILABLE}`)
+    return 'error'
+  }
+
+  presenceState(): Record<string, never> {
+    return {}
+  }
+
+  /** An error frame is CHANNEL_ERROR, with the server's message; a connection is SUBSCRIBED, once per connection after an error. */
+  private reportStream(event: ConnectedEvent | StreamErrorEvent): void {
     if (event.type === 'error') {
       this.failed = true
-      statusCallback?.('CHANNEL_ERROR', new Error(event.message))
-    } else if (this.failed) {
+      this.statusCallback?.('CHANNEL_ERROR', new Error(event.message))
+    } else if (!this.subscribed || this.failed) {
+      this.subscribed = true
       this.failed = false
-      statusCallback?.('SUBSCRIBED')
+      this.statusCallback?.('SUBSCRIBED')
     }
   }
 
@@ -910,6 +1094,11 @@ export class BackenlySupabaseCompat {
   auth: CompatAuth
   storage: CompatStorage
   private channels: CompatChannel[] = []
+  /** Marks this client's broadcasts, so its channels leave out their own unless asked (config.broadcast.self). */
+  private readonly sender =
+    typeof globalThis.crypto?.randomUUID === 'function'
+      ? globalThis.crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
 
   constructor(private backend: BackenlyClient) {
     this.auth = new CompatAuth(backend)
@@ -920,8 +1109,8 @@ export class BackenlySupabaseCompat {
     return new CompatQueryBuilder<T>(this.backend, table)
   }
 
-  channel(name: string): CompatChannel {
-    const ch = new CompatChannel(this.backend, name)
+  channel(name: string, options: CompatChannelOptions = {}): CompatChannel {
+    const ch = new CompatChannel(this.backend, name, options ?? {}, this.sender)
     this.channels.push(ch)
     return ch
   }

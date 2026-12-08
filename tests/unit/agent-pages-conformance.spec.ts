@@ -395,7 +395,7 @@ describe('the CLI does what the pages say', () => {
     expect(SKILL).toContain('**The project key is never your MCP key.**')
   })
 
-  it('link stores the key, and gitignores it only when the repository has a .gitignore', async () => {
+  it('link stores the key and gitignores it, creating .gitignore when the repository has none', async () => {
     const link = CLI_FALLBACK.split('\n')[0]
     const withIgnore = tmp()
     fs.writeFileSync(path.join(withIgnore, '.gitignore'), 'node_modules\n')
@@ -406,7 +406,7 @@ describe('the CLI does what the pages say', () => {
 
     const without = tmp()
     expect((await cli(args, without)).code).toBe(0)
-    expect(fs.existsSync(path.join(without, '.gitignore'))).toBe(false)
+    expect(fs.readFileSync(path.join(without, '.gitignore'), 'utf8')).toMatch(/^\.backenly\/$/m)
 
     // A key from another project is refused before anything is stored.
     const other = tmp()
@@ -414,8 +414,8 @@ describe('the CLI does what the pages say', () => {
     expect((await cli(wrong, other)).code).toBe(1)
     expect(fs.existsSync(path.join(other, '.backenly'))).toBe(false)
 
-    expect(CLAUDE_CODE.session.now.note).toContain('when the repository has one')
-    expect(CURSOR.fallback.note).toContain('if the repository has a `.gitignore`')
+    expect(CLAUDE_CODE.session.now.note).toContain('creating the file when the repository has none')
+    expect(CURSOR.fallback.note).toContain('creating the file when the repository has none')
   })
 
   it.each(CLI_FALLBACK.split('\n').map((line) => [line]))('"%s" is a line client-setup.md gives agents', (line) => {

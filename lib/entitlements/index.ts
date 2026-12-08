@@ -24,6 +24,7 @@
  */
 import { currentEdition } from '@/lib/edition'
 import {
+  accountDeletionBlocker as cloudAccountDeletionBlocker,
   accountForCaller as cloudAccountForCaller,
   accountOfUser as cloudAccountOfUser,
   accountOwner as cloudAccountOwner,
@@ -33,9 +34,9 @@ import {
 } from '@cloud/entitlements'
 import { selfHostedEntitlements } from './self-hosted'
 import { applyLimitOverrides, limitOverridesOf } from './overrides'
-import type { OveragePolicy, UserEntitlements } from './types'
+import type { AccountDeletionBlocker, OveragePolicy, UserEntitlements } from './types'
 
-export type { UserEntitlements, CloudEntitlementsProvider, OveragePolicy } from './types'
+export type { AccountDeletionBlocker, UserEntitlements, CloudEntitlementsProvider, OveragePolicy } from './types'
 export { selfHostedEntitlements } from './self-hosted'
 
 /**
@@ -116,6 +117,17 @@ export async function accountOwner(billingAccountId: string): Promise<string | n
 export async function initializeAccountEntitlements(userId: string): Promise<void> {
   if (currentEdition() === 'single-tenant') return
   await cloudInitialize(userId)
+}
+
+/**
+ * Why a person's account cannot be deleted yet, or null when it can: on Cloud,
+ * a plan one of their accounts pays for, or money paid in advance, which the
+ * owner settles first, as when deleting an organization. Single-tenant bills
+ * nobody.
+ */
+export async function accountDeletionBlocker(userId: string): Promise<AccountDeletionBlocker | null> {
+  if (currentEdition() === 'single-tenant') return null
+  return cloudAccountDeletionBlocker(userId)
 }
 
 /**

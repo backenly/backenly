@@ -87,7 +87,7 @@ export async function getProjectQuota(projectId: string, incoming: bigint = BigI
   if (account) {
     const rows = await prisma.$queryRaw<Array<{ bytes: bigint | null }>>`
       SELECT COALESCE(SUM(GREATEST("storageUsed", 0)), 0)::bigint AS bytes
-      FROM "projects" WHERE COALESCE("organizationId", "userId") = ${account}`
+      FROM "projects" WHERE COALESCE("organizationId", "userId") = ${account} AND "deletedAt" IS NULL`
     used = BigInt(rows[0]?.bytes ?? 0)
   }
 

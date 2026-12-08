@@ -192,7 +192,8 @@ function General({ project, role, onSaved }: { project: Project; role: ProjectRo
     setError(null)
     try {
       const updated = await updateProject(project.id, { name: name.trim(), description: description.trim() || null })
-      // The top bar and the switcher read the same project: let them read it afresh.
+      // updateProject has told the top bar and the switcher the new name; the
+      // next read of this project asks the server again.
       forgetProjectReads(project.id)
       onSaved({ ...project, ...updated })
       setSaved(true)
@@ -332,7 +333,7 @@ function Security({ projectId, role }: { projectId: string; role: ProjectRoleSta
     setError(null)
     try {
       const result = await setSecurityModeSetting(projectId, choice, confirm)
-      setState({ mode: result.mode, databaseAgrees: true })
+      setState((prev) => ({ ...prev, mode: result.mode, databaseAgrees: true }))
       setChoice(result.mode)
       setConfirming(false)
       setSaved(true)
@@ -373,22 +374,34 @@ function Security({ projectId, role }: { projectId: string; role: ProjectRoleSta
       >
         <fieldset disabled={!role.canAdminister || saving} className="divide-y divide-white/[0.06]">
           <legend className="sr-only">Who writes this project’s access rules</legend>
-          {SECURITY_CHOICES.map((c) => (
-            <label key={c.mode} className="flex cursor-pointer items-start gap-[12px] px-[20px] py-[12px] has-[:disabled]:cursor-default">
-              <input
-                type="radio"
-                name={groupName}
-                value={c.mode}
-                checked={choice === c.mode}
-                onChange={() => setChoice(c.mode)}
-                className={`mt-[3px] h-[14px] w-[14px] shrink-0 accent-zinc-200 ${FOCUS}`}
-              />
-              <span className="min-w-0">
-                <span className="block text-[13px] leading-[20px] text-zinc-200">{c.label}</span>
-                <span className="block text-[12.5px] leading-[18px] text-zinc-400">{c.detail}</span>
-              </span>
-            </label>
-          ))}
+          {SECURITY_CHOICES.map((c) => {
+            // The database has not taken the release customer-managed security
+            // needs, so switching would be refused: shown, not offered. A
+            // project already on it keeps both choices, so it can switch back.
+            const notAvailable = c.mode === 'customer' && state.available === false && state.mode !== 'customer'
+            return (
+              <label key={c.mode} className="flex cursor-pointer items-start gap-[12px] px-[20px] py-[12px] has-[:disabled]:cursor-default">
+                <input
+                  type="radio"
+                  name={groupName}
+                  value={c.mode}
+                  checked={choice === c.mode}
+                  onChange={() => setChoice(c.mode)}
+                  disabled={notAvailable}
+                  className={`mt-[3px] h-[14px] w-[14px] shrink-0 accent-zinc-200 ${FOCUS}`}
+                />
+                <span className="min-w-0">
+                  <span className="block text-[13px] leading-[20px] text-zinc-200">{c.label}</span>
+                  <span className="block text-[12.5px] leading-[18px] text-zinc-400">{c.detail}</span>
+                  {notAvailable && (
+                    <span className="mt-[4px] block text-[12.5px] leading-[18px] text-zinc-300">
+                      Not available on this project yet: its database does not support it.
+                    </span>
+                  )}
+                </span>
+              </label>
+            )
+          })}
         </fieldset>
         {role.canAdminister && (
           <div className={`flex flex-wrap items-center justify-end gap-x-[12px] gap-y-[8px] border-t ${RULE} px-[20px] py-[12px]`}>

@@ -39,19 +39,19 @@ const capability = (name: string, patch: Partial<ExtensionCapability> = {}): Ext
 
 const report = (patch: Record<string, Partial<ExtensionCapability>> = {}): CapabilityReport => ({
   sharedPreloadLibraries: { setting: 'rdsutils,pg_stat_statements', source: 'configuration file', context: 'postmaster', pendingRestart: false },
-  extensions: ['pg_stat_statements', 'pgstattuple', 'vector'].map(n => capability(n, patch[n] ?? {})),
+  extensions: ['pg_stat_statements', 'pgstattuple', 'vector', 'pg_freespacemap'].map(n => capability(n, patch[n] ?? {})),
 })
 
 describe('the Layer 2 plan', () => {
   it('installs exactly what is available and not installed', () => {
     const plan = planExtensionProvisioning(report())
-    expect(plan.installable).toEqual(['pg_stat_statements', 'pgstattuple', 'vector'])
+    expect(plan.installable).toEqual(['pg_stat_statements', 'pgstattuple', 'vector', 'pg_freespacemap'])
     expect(plan.refusals).toEqual([])
   })
 
   it('does nothing for an extension that already works', () => {
     const plan = planExtensionProvisioning(report({ vector: { installedVersion: '0.8.1', operational: true } }))
-    expect(plan.installable).toEqual(['pg_stat_statements', 'pgstattuple'])
+    expect(plan.installable).toEqual(['pg_stat_statements', 'pgstattuple', 'pg_freespacemap'])
     expect(plan.steps.find(s => s.name === 'vector')).toMatchObject({ decision: 'already_operational' })
   })
 
@@ -74,7 +74,7 @@ describe('the Layer 2 plan', () => {
 
   it('refuses when an extension has no capability reading at all', () => {
     const plan = planExtensionProvisioning({ sharedPreloadLibraries: null, extensions: [] })
-    expect(plan.refusals.map(r => r.name)).toEqual(['pg_stat_statements', 'pgstattuple', 'vector'])
+    expect(plan.refusals.map(r => r.name)).toEqual(['pg_stat_statements', 'pgstattuple', 'vector', 'pg_freespacemap'])
   })
 })
 
@@ -109,16 +109,18 @@ describe('the provisioner executes only what it planned', () => {
       pg_stat_statements: { installedVersion: '1.10', operational: true },
       pgstattuple: { installedVersion: '1.5', operational: true },
       vector: { installedVersion: '0.8.1', operational: true },
+      pg_freespacemap: { installedVersion: '1.2', operational: true },
     })
     const outcome = await provisionExtensions(client, report(), async () => after)
 
-    expect(outcome.executed).toEqual(['pg_stat_statements', 'pgstattuple', 'vector'])
+    expect(outcome.executed).toEqual(['pg_stat_statements', 'pgstattuple', 'vector', 'pg_freespacemap'])
     expect(outcome.failures).toEqual([])
     const mutations = queries.filter(q => !/^SELECT/i.test(q))
     expect(mutations).toEqual([
       'CREATE EXTENSION IF NOT EXISTS "pg_stat_statements"',
       'CREATE EXTENSION IF NOT EXISTS "pgstattuple"',
       'CREATE EXTENSION IF NOT EXISTS "vector"',
+      'CREATE EXTENSION IF NOT EXISTS "pg_freespacemap"',
     ])
   })
 
@@ -135,11 +137,13 @@ describe('the provisioner executes only what it planned', () => {
       { name: 'pg_stat_statements', version: '1.10', schema: 'public' },
       { name: 'pgstattuple', version: '1.5', schema: 'extensions' },
       { name: 'vector', version: '0.8.1', schema: 'public' },
+      { name: 'pg_freespacemap', version: '1.2', schema: 'public' },
     ])
     const after = report({
       pg_stat_statements: { installedVersion: '1.10', operational: true },
       pgstattuple: { installedVersion: '1.5', operational: true },
       vector: { installedVersion: '0.8.1', operational: true },
+      pg_freespacemap: { installedVersion: '1.2', operational: true },
     })
     const outcome = await provisionExtensions(client, report(), async () => after)
     expect(outcome.failures).toEqual(['pgstattuple is installed in schema extensions, expected public'])
@@ -151,6 +155,7 @@ describe('the provisioner executes only what it planned', () => {
       pg_stat_statements: { installedVersion: '1.10', operational: true },
       pgstattuple: { installedVersion: '1.5', operational: false, operationalError: 'boom' },
       vector: { installedVersion: '0.8.1', operational: true },
+      pg_freespacemap: { installedVersion: '1.2', operational: true },
     })
     const outcome = await provisionExtensions(client, report(), async () => after)
     expect(outcome.failures).toEqual(['pgstattuple is installed_not_operational after provisioning'])
@@ -159,7 +164,7 @@ describe('the provisioner executes only what it planned', () => {
 
 describe('the parity repair refuses unless the database is what the plan assumed', () => {
   const expectations = {
-    availableVersions: { pg_stat_statements: '1.10', pgstattuple: '1.5', vector: '0.8.1' },
+    availableVersions: { pg_stat_statements: '1.10', pgstattuple: '1.5', vector: '0.8.1', pg_freespacemap: '1.2' },
   }
   const versioned = (patch: Record<string, Partial<ExtensionCapability>> = {}): CapabilityReport => ({
     sharedPreloadLibraries: { setting: 'rdsutils,pg_stat_statements,rds_casts', source: 'configuration file', context: 'postmaster', pendingRestart: false },
@@ -167,6 +172,7 @@ describe('the parity repair refuses unless the database is what the plan assumed
       capability('pg_stat_statements', { availableVersion: '1.10', ...(patch.pg_stat_statements ?? {}) }),
       capability('pgstattuple', { availableVersion: '1.5', ...(patch.pgstattuple ?? {}) }),
       capability('vector', { availableVersion: '0.8.1', ...(patch.vector ?? {}) }),
+      capability('pg_freespacemap', { availableVersion: '1.2', ...(patch.pg_freespacemap ?? {}) }),
     ],
   })
 

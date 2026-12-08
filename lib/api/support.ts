@@ -69,8 +69,19 @@ async function call<T>(url: string, init: RequestInit = {}): Promise<T> {
   return data as T
 }
 
-export function listSupportTickets(status: 'open' | 'resolved' | 'all' = 'all') {
-  return call<{ tickets: TicketSummary[]; level: SupportLevel }>(`/api/support/tickets?status=${status}`)
+/**
+ * The caller's cases, with the support level of the account a new case would
+ * be filed under: the project's organization, or the organization named, else
+ * the caller's own (lib/support/service.ts).
+ */
+export function listSupportTickets(
+  status: 'open' | 'resolved' | 'all' = 'all',
+  about: { projectId?: string | null; orgId?: string | null } = {},
+) {
+  const qs = new URLSearchParams({ status })
+  if (about.projectId) qs.set('projectId', about.projectId)
+  else if (about.orgId) qs.set('orgId', about.orgId)
+  return call<{ tickets: TicketSummary[]; level: SupportLevel }>(`/api/support/tickets?${qs}`)
 }
 
 export function createSupportTicket(input: {
@@ -79,6 +90,8 @@ export function createSupportTicket(input: {
   category: string
   severity: string
   projectId?: string | null
+  /** The organization the case is filed from, when it is not about a project. */
+  orgId?: string | null
 }) {
   return call<{ ticket: TicketSummary }>(`/api/support/tickets`, { method: 'POST', body: JSON.stringify(input) })
 }

@@ -60,7 +60,7 @@ export async function GET(request: NextRequest) {
       }, {}),
     },
     tools,
-    instructions: buildMcpInstructions(project?.name ?? auth.projectId, tools.length),
+    instructions: buildMcpInstructions(project?.name ?? auth.projectId, tools.length, { readOnly: auth.readOnly, via: auth.via }),
     resources: MCP_RESOURCES,
   }
 

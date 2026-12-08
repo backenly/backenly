@@ -40,6 +40,9 @@ export async function GET(request: NextRequest) {
             accessPolicy: bucket.accessPolicy,
             // Who may upload into it: 'signed_in', 'listed:<table>.<column>' or 'server_only'.
             uploads: bucket.uploads,
+            // Which files it takes: MIME types (`type/*` families; empty for any),
+            // extensions from before, and the largest file (lib/storage/file-rules.ts).
+            rules: bucket.rules,
             fileCount: bucket.fileCount,
             totalSize: bucket.totalSize.toString(), // BigInt to string
             // PHASE 3: Include provisioning status

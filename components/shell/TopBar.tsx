@@ -36,7 +36,7 @@ import { AnimatePresence, motion } from 'framer-motion'
 import { Cable, Check, ChevronsUpDown, FolderKanban, Inbox, MessageSquare, Plus, Search } from 'lucide-react'
 import { useAssistantStore } from '@/lib/stores/use-assistant-store'
 import { CLOUD_CONTROL_PLANE } from '@cloud/control-plane'
-import { getProject, getProjects, type Project } from '@/lib/api/projects'
+import { getProject, getProjects, PROJECT_CHANGED_EVENT, type Project } from '@/lib/api/projects'
 import {
   BUTTON_BASE,
   BUTTON_VARIANTS,
@@ -140,6 +140,19 @@ function ProjectSwitcher({ projectId }: { projectId: string }) {
     return () => {
       cancelled = true
     }
+  }, [projectId])
+
+  // A rename in Settings answers the renamed project (lib/api/projects.ts
+  // updateProject); this bar stays mounted, so it takes the new fields from there.
+  useEffect(() => {
+    const onChanged = (event: Event) => {
+      const changed = (event as CustomEvent<Project>).detail
+      if (!changed?.id) return
+      if (changed.id === projectId) setCurrent((c) => (c ? { ...c, ...changed } : c))
+      setList((all) => (all ? all.map((p) => (p.id === changed.id ? { ...p, ...changed } : p)) : all))
+    }
+    window.addEventListener(PROJECT_CHANGED_EVENT, onChanged)
+    return () => window.removeEventListener(PROJECT_CHANGED_EVENT, onChanged)
   }, [projectId])
 
   const here = current ?? list?.find((p) => p.id === projectId) ?? null

@@ -191,11 +191,16 @@ describe('exposure gate — runs before anything is forwarded', () => {
     expect(apiFindFirst).not.toHaveBeenCalled()
   })
 
-  it('declines paths that are not plain CRUD, leaving them to the legacy executor', async () => {
+  it('declines paths deeper than a row, and answers a segment that is not a row id with 400', async () => {
+    // There is no second engine behind /db: a read of /orders/search reads a
+    // row whose id is "search", which is not an id at all, so the caller is
+    // told so and how to filter instead (production audit 2026-12-05, D11).
     const res = mockRes()
-    // /orders/search is a sub-resource the legacy executor still owns.
-    expect(await handleViaPostgrest(mockReq('GET'), res, ['orders', 'search'], { projectId: PROJECT })).toBe(false)
-    expect(await handleViaPostgrest(mockReq('GET'), res, ['a', 'b', 'c'], { projectId: PROJECT })).toBe(false)
+    expect(await handleViaPostgrest(mockReq('GET'), res, ['orders', 'search'], { projectId: PROJECT })).toBe(true)
+    expect(res.statusCode).toBe(400)
+    expect(res.body.code).toBe('INVALID_ID')
+    expect(global.fetch).not.toHaveBeenCalled()
+    expect(await handleViaPostgrest(mockReq('GET'), mockRes(), ['a', 'b', 'c'], { projectId: PROJECT })).toBe(false)
   })
 
   it('refuses an unbounded DELETE', async () => {

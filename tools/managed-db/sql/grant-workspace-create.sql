@@ -57,6 +57,18 @@ GRANT pg_read_all_stats TO backenly_user;
 SELECT pg_has_role('backenly_user', 'pg_read_all_stats', 'USAGE')::text AS after_stats \gset
 \echo 'after:  pg_has_role(backenly_user, pg_read_all_stats, USAGE) =' :after_stats
 
+-- The free space map. Database size leaves out the space PostgreSQL has marked
+-- free for reuse (lib/usage/db-storage.ts), read with pg_freespace(), which
+-- only superusers and roles with the privileges of pg_stat_scan_tables may run.
+-- It reads page-level free space, never a row.
+SELECT pg_has_role('backenly_user', 'pg_stat_scan_tables', 'USAGE')::text AS before_scan \gset
+\echo 'before: pg_has_role(backenly_user, pg_stat_scan_tables, USAGE) =' :before_scan
+
+GRANT pg_stat_scan_tables TO backenly_user;
+
+SELECT pg_has_role('backenly_user', 'pg_stat_scan_tables', 'USAGE')::text AS after_scan \gset
+\echo 'after:  pg_has_role(backenly_user, pg_stat_scan_tables, USAGE) =' :after_scan
+
 -- Carried through a runtime setting, not a psql variable: psql does NOT
 -- interpolate `:vars` inside a dollar-quoted block, so the obvious form is a
 -- syntax error at run time and nowhere else.
@@ -86,6 +98,13 @@ BEGIN
       RAISE EXCEPTION 'the GRANT of pg_read_all_stats reported success but backenly_user does not hold its privileges';
     END IF;
     RAISE NOTICE 'backenly_user does NOT hold the privileges of pg_read_all_stats (measurement only)';
+  END IF;
+
+  IF NOT pg_has_role('backenly_user', 'pg_stat_scan_tables', 'USAGE') THEN
+    IF enforce THEN
+      RAISE EXCEPTION 'the GRANT of pg_stat_scan_tables reported success but backenly_user does not hold its privileges';
+    END IF;
+    RAISE NOTICE 'backenly_user does NOT hold the privileges of pg_stat_scan_tables (measurement only)';
   END IF;
 
   -- The narrow fix must stay narrow. If any of these is true, something else

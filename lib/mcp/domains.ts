@@ -75,7 +75,8 @@ export const DOMAIN_TOOLS: DomainTool[] = [
       reset_password: { tool: 'reset_end_user_password', gloss: 'send a password reset to one user (userId or email)', brief: 'userId or email' },
       block_user: { tool: 'block_end_user', gloss: 'stop one user from signing in' },
       unblock_user: { tool: 'unblock_end_user', gloss: 'let a blocked user sign in again' },
-      enable_teams: { tool: 'enable_teams', gloss: 'organizations with members and roles' },
+      delete_user: { tool: 'delete_end_user', gloss: 'delete one user\'s account' },
+      enable_teams: { tool: 'enable_teams', gloss: 'organizations with members and roles; with branchId, built on that preview branch for its merge' },
       email_settings: { tool: 'get_auth_email_settings', gloss: 'how verification and password-reset emails are sent, whether the last test worked, the templates, and the sign-in email policy' },
       set_email_policy: { tool: 'set_auth_email_policy', gloss: 'the app name and URL auth emails link to, whether sign-in requires a verified email (needs a working sender first), whether magic links are on (off until turned on; needs the app URL), whether six-digit email codes are on (off until turned on; needs a working sender) and how many minutes one lasts, whether anyone may sign up, and how many days a session lasts' },
       set_smtp: { tool: 'set_auth_smtp', gloss: 'the SMTP server auth emails are sent through (the password is stored encrypted and never returned)' },
@@ -89,7 +90,7 @@ export const DOMAIN_TOOLS: DomainTool[] = [
       clientId: '', clientSecret: '', requireEmailVerification: '', magicLinksEnabled: '',
       allowSignUps: '', sessionLifetimeDays: '', emailCodesEnabled: '', emailCodeMinutes: '',
       host: '', port: '', password: '', fromName: '', enabled: '', to: '',
-      appName: '', appUrl: 'Where reset links land.', fromAddress: 'A verified sender.',
+      appName: '', appUrl: 'Where reset links land.', fromAddress: 'A verified sender.', branchId: '',
     },
   },
   {
@@ -105,6 +106,7 @@ export const DOMAIN_TOOLS: DomainTool[] = [
       set_public: { tool: 'set_bucket_public', gloss: 'make a bucket public or private (shorthand for the public_read / private policies)' },
       set_policy: { tool: 'set_bucket_policy', gloss: 'set the enforced access policy: public_read, cdn_cacheable, private or owner_only' },
       set_uploads: { tool: 'set_bucket_uploads', gloss: 'who may upload into a bucket: signed_in (any signed-in user of the app), listed:<table>.<column> (only the users with a row in that table, such as listed:admins.user_id) or server_only (only your server, with a service-role key)' },
+      set_file_rules: { tool: 'set_bucket_file_rules', gloss: 'which files a bucket takes: allowedTypes and maxFileSizeMb' },
       list_buckets: { tool: 'list_buckets', gloss: 'every bucket with its visibility and who may upload' },
       list_files: { tool: 'list_files', gloss: 'the files in one bucket' },
       signed_url: { tool: 'generate_signed_url', gloss: 'a time-limited download link for one file' },
@@ -113,6 +115,8 @@ export const DOMAIN_TOOLS: DomainTool[] = [
     },
     argText: {
       bucketName: 'The bucket.', path: 'The file\'s path in the bucket.',
+      allowedTypes: 'MIME types; image/* for a family, [] for any.',
+      maxFileSizeMb: 'Largest file, in MB.',
       uploads: 'signed_in: any signed-in app user. listed:<table>.<column>: only signed-in users with a row in that table, their id in that column (listed:admins.user_id). server_only: your server only (service-role key).',
     },
   },
@@ -167,15 +171,15 @@ export const DOMAIN_TOOLS: DomainTool[] = [
     openWorld: true,
     actions: {
       list: { tool: 'list_integration_keys', gloss: 'connected providers, masked keys and verification state' },
-      capabilities: { tool: 'list_integration_capabilities', gloss: 'the exact ctx.integrations methods each provider gives a function, and for Stripe its receiver URL and signing-secret state', brief: 'the methods each provider gives' },
+      capabilities: { tool: 'list_integration_capabilities', gloss: 'the exact ctx.integrations methods each provider gives a function, and the webhook receiver of Stripe, Resend and Twilio', brief: 'the methods each provider gives' },
       verify: { tool: 'verify_integration_key', gloss: 'ask the provider again whether the stored key works' },
-      connect: { tool: 'store_integration_key', gloss: 'store a provider key (Stripe also takes webhookSecret, OneSignal also takes appId, Resend/SendGrid also takes fromEmail) and wire the first functions, which Backenly\'s model writes', brief: 'also wires the first functions, written by Backenly\'s model' },
+      connect: { tool: 'store_integration_key', gloss: 'store a provider key (Stripe and Resend also take webhookSecret, OneSignal also takes appId, Resend/SendGrid also takes fromEmail) and wire the first functions, which Backenly\'s model writes', brief: 'also wires the first functions, written by Backenly\'s model' },
       disconnect: { tool: 'remove_integration_key', gloss: 'remove a provider key' },
       send_push: { tool: 'send_push', gloss: 'a push notification through the connected OneSignal app', brief: 'through OneSignal' },
     },
     argText: {
       integrationId: '', apiKey: '', label: '',
-      webhookSecret: 'Stripe: the whsec_… secret; events are rejected until it is stored.',
+      webhookSecret: 'Stripe or Resend: the whsec_… secret; events are refused until it is stored.',
       appId: 'OneSignal: the App ID.',
       fromEmail: 'Resend or SendGrid: a verified sender.',
     },
@@ -356,8 +360,8 @@ export function readOnlyView(domain: DomainTool): DomainTool | null {
     name: domain.name,
     title: domain.title,
     summary:
-      `${domain.title}, read-only: every action here only reads. A change needs a read-write key, which only a ` +
-      'person can issue.',
+      `${domain.title}, read-only: every action here only reads. A change needs read-write access, which only a ` +
+      'person grants.',
     actions: Object.fromEntries(reads),
     openWorld: false,
     argText: domain.argText,
@@ -404,6 +408,7 @@ const REQUIRED_ALTERNATIVES: Record<string, string> = {
   rotate_webhook_secret: 'triggerName or triggerId',
   block_end_user: 'userId or email',
   unblock_end_user: 'userId or email',
+  delete_end_user: 'userId or email',
 }
 
 /** Whether `prop` is one of the arguments an action's line says it requires. */

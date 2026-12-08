@@ -9,7 +9,7 @@
  * The contract sweep keeps its probes together (it compares projects probed
  * at the same moment) and runs at second 40 instead.
  */
-import { FLEET_PASS_WINDOW_MS, allSettledPaced, pacedOrder, skippedKeys } from '@/lib/scheduler/paced'
+import { BEHIND_AFTER_MS, FLEET_PASS_WINDOW_MS, allSettledPaced, pacedOrder, skippedKeys, type PassBehind } from '@/lib/scheduler/paced'
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 1))
 const id = (s: string) => s
@@ -210,5 +210,99 @@ describe('allSettledPaced', () => {
 
   it('answers an empty list with an empty list', async () => {
     expect(await allSettledPaced([], async () => 1, { pass: 'empty', key: String })).toEqual([])
+  })
+})
+
+/**
+ * A pass that cannot start every project in its minute.
+ *
+ * Production fleets past about 275 projects (five at a time, about a second
+ * each, a 55-second deadline) left the same projects unstarted every minute in
+ * a fixed order: the tail of the fleet was never repaired or scanned, and only
+ * a log line said so. The minute's runs below take simulated time on a clock
+ * that moves only when the pass sleeps or a run finishes.
+ */
+describe('a pass with more projects than a minute can start', () => {
+  function minuteClock() {
+    let t = 0
+    return {
+      now: () => t,
+      sleep: async (ms: number) => { t += ms },
+      /** A run that takes `ms` of the clock once the loop has moved on. */
+      run: (ms: number) => async () => { await new Promise((r) => setImmediate(r)); t += ms },
+      at: (ms: number) => { t = ms },
+    }
+  }
+  const fleetOf = (n: number) => Array.from({ length: n }, (_, i) => `p${String(i).padStart(4, '0')}`)
+
+  it('reaches every project within two minutes, starting the ones a minute missed first', async () => {
+    const clock = minuteClock()
+    const fleet = fleetOf(300)
+    const started = new Set<string>()
+    const minute = async (k: number) => {
+      clock.at(k * 60_000)
+      const results = await allSettledPaced(fleet, async (p) => { started.add(p); await clock.run(200)() }, {
+        pass: 'behind-two-minutes', key: id, concurrency: 5, now: clock.now, sleep: clock.sleep,
+      })
+      return skippedKeys(fleet, results, id)
+    }
+    const firstSkipped = await minute(0)
+    expect(firstSkipped.length).toBeGreaterThan(0)
+    expect(started.size).toBe(300 - firstSkipped.length)
+
+    const secondSkipped = await minute(1)
+    expect(started.size).toBe(300)
+    // What the first minute could not reach was started in the second.
+    expect(secondSkipped.filter((p) => firstSkipped.includes(p))).toEqual([])
+  })
+
+  it('starts a pass that keeps up in the same order every minute', async () => {
+    const clock = minuteClock()
+    const items = ['a', 'b', 'c', 'd', 'e', 'f']
+    const orders: string[][] = []
+    for (let k = 0; k < 3; k++) {
+      clock.at(k * 60_000)
+      const order: string[] = []
+      await allSettledPaced(items, async (p) => { order.push(p) }, { pass: 'keeps-up', key: id, now: clock.now, sleep: clock.sleep })
+      orders.push(order)
+    }
+    const hashed = pacedOrder(items, 'keeps-up', id).map((i) => items[i])
+    expect(orders).toEqual([hashed, hashed, hashed])
+  })
+
+  it('reports the projects it has not started for five minutes, once in ten', async () => {
+    const clock = minuteClock()
+    const fleet = fleetOf(400)
+    const reports: PassBehind[] = []
+    for (let k = 0; k < 9; k++) {
+      clock.at(k * 60_000)
+      await allSettledPaced(fleet, clock.run(1_000), {
+        pass: 'behind-report', key: id, concurrency: 5, now: clock.now, sleep: clock.sleep,
+        onBehind: (r) => reports.push(r),
+      })
+    }
+    expect(reports).toHaveLength(1)
+    expect(reports[0].pass).toBe('behind-report')
+    expect(reports[0].total).toBe(400)
+    expect(reports[0].keys.length).toBeGreaterThan(0)
+    expect(reports[0].longestWaitMs).toBeGreaterThan(BEHIND_AFTER_MS)
+  })
+
+  it('reports nothing while it keeps up, or once it no longer leads', async () => {
+    const clock = minuteClock()
+    const reports: PassBehind[] = []
+    for (let k = 0; k < 7; k++) {
+      clock.at(k * 60_000)
+      await allSettledPaced(fleetOf(20), clock.run(100), {
+        pass: 'keeps-up-quietly', key: id, now: clock.now, sleep: clock.sleep, onBehind: (r) => reports.push(r),
+      })
+    }
+    for (let k = 0; k < 7; k++) {
+      clock.at(k * 60_000)
+      await allSettledPaced(fleetOf(20), clock.run(100), {
+        pass: 'not-leading', key: id, now: clock.now, sleep: clock.sleep, isLeader: () => false, onBehind: (r) => reports.push(r),
+      })
+    }
+    expect(reports).toEqual([])
   })
 })

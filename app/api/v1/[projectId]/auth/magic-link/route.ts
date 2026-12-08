@@ -18,7 +18,9 @@ import { recordedV1 } from '@/lib/traffic/recorded-v1'
  * no Next route, the catch-all forwarded it to the runtime on AWS, where a
  * project on Backenly's own email had its link logged and never sent.
  *
- * Body: { email }. Answers the same for addresses with and without an account.
+ * Body: { email, redirectTo? }. Answers the same for addresses with and
+ * without an account; a redirectTo the project does not allow is refused (400
+ * REDIRECT_NOT_ALLOWED) whatever the address.
  */
 async function handlePOST(request: NextRequest, props: { params: Promise<{ projectId: string }> }) {
   const { projectId } = await props.params
@@ -33,8 +35,11 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
   if (!limit.allowed) return throttledV1Response(limit, 'RATE_LIMITED')
 
   let email: unknown
+  let redirectTo: unknown
   try {
-    email = (await request.json())?.email
+    const body = await request.json()
+    email = body?.email
+    redirectTo = body?.redirectTo
   } catch {
     return NextResponse.json(
       { error: { code: 'BAD_REQUEST', message: 'Request body must be JSON with an "email" field.' } },
@@ -52,7 +57,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     return NextResponse.json({ data: { message: 'If that email is valid, a sign-in link has been sent.' } }, { status: 200 })
   }
 
-  const result = await requestMagicLink(projectId, email)
+  const result = await requestMagicLink(projectId, email, redirectTo)
   return NextResponse.json(result.body, { status: result.status })
 }
 

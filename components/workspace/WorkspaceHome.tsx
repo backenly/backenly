@@ -391,8 +391,17 @@ export function loopView(
   const sensors = health.sensors ?? null
   const blind = sensors?.errored.length ?? 0
   const found = Math.max(0, health.actionableTotal ?? 0)
-  const fixes = autonomy ? autonomy.autonomousFixes : null
-  const rechecked = autonomy && autonomy.verifiedRate !== null && fixes !== null ? Math.round(autonomy.verifiedRate * fixes) : null
+  // Every fix applied in 30 days, on Backenly's own or after a person approved
+  // it: the fixes "Last fix" is the newest of. A server that predates the count
+  // answers only the loop's own fixes, read as before.
+  const counted = autonomy?.appliedFixes ?? null
+  const fixes = autonomy ? (counted ?? autonomy.autonomousFixes) : null
+  const rechecked =
+    counted !== null
+      ? (autonomy?.appliedFixesVerified ?? 0)
+      : autonomy && autonomy.verifiedRate !== null && fixes !== null
+        ? Math.round(autonomy.verifiedRate * fixes)
+        : null
 
   const facts: ReactNode[] = []
   if (off) facts.push('Records issues, changes nothing')

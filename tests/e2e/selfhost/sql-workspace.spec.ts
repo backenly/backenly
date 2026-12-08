@@ -80,6 +80,6 @@ test('the history remembers a query that ran, and can be cleared', async ({ page
 
 test('a snippet fills the editor', async ({ page }) => {
   await page.getByRole('button', { name: 'Snippets', exact: true }).click()
-  await page.getByRole('menuitem', { name: 'Tables and row estimates' }).click()
-  await expect(page.getByLabel('SQL query')).toHaveValue(/pg_stat_user_tables/)
+  await page.getByRole('menuitem', { name: 'Row count' }).click()
+  await expect(page.getByLabel('SQL query')).toHaveValue(/count\(\*\) AS rows/)
 })
