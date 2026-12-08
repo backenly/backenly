@@ -468,7 +468,7 @@ suite('a region’s first database', () => {
       `SELECT extname, extnamespace::regnamespace::text AS schema FROM pg_extension WHERE extname <> 'plpgsql' ORDER BY extname`,
     )
     expect(extensions).toEqual(
-      ['pg_stat_statements', 'pgstattuple', ...(vectorAvailable ? ['vector'] : [])].map((extname) => ({ extname, schema: 'public' })),
+      ['pg_freespacemap', 'pg_stat_statements', 'pgstattuple', ...(vectorAvailable ? ['vector'] : [])].map((extname) => ({ extname, schema: 'public' })),
     )
   })
 
