@@ -70,8 +70,8 @@ export const V1_ROUTES: Record<string, string[]> = {
   ],
   storage: [
     'POST   /storage/upload            multipart: file, bucket, path, isPublic',
-    'POST   /storage/signed-upload     { bucket, path, contentType } → direct-to-S3 URL',
-    'POST   /storage/confirm-upload    { bucket, path } after a signed upload',
+    'POST   /storage/signed-upload     { filename, contentType, contentLength, bucket?, path? } → direct-to-S3 URL (bucket defaults to videos)',
+    'POST   /storage/confirm-upload    { fileId } after a signed upload',
     'POST   /storage/upload-multipart  large files, chunked',
     'GET    /storage/files             ?bucket=&prefix=&limit=',
     'GET    /storage/files/{fileId}    metadata or download',
