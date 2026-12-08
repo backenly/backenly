@@ -181,7 +181,9 @@ export function explainDbError(err: unknown, ctx?: QueryContext): QueryError {
     case '22P02': {
       // A value an enum does not list: `invalid input value for enum
       // "workspace_…".order_status: "lost"`. The value names the column.
-      const notListed = /invalid input value for enum (.+?):\s*"([^"]*)"/i.exec(inner)
+      // Anchored: PostgreSQL's message starts so, and unanchored the lazy group
+      // rescans the rest from every copy of the phrase a caller's value carries.
+      const notListed = /^(?:ERROR:\s*)?invalid input value for enum (.+?):\s*"([^"]*)"/i.exec(inner)
       if (notListed) {
         const value = notListed[2]
         const column = inferColumn(ctx, { value })
