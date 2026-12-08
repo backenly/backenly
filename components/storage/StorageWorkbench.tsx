@@ -357,21 +357,29 @@ export function StorageWorkbench({ projectId: projectIdProp }: { projectId?: str
   const performUpload = async (list: File[], target: StorageBucket) => {
     setUploading(true)
     setActionError(null)
+    const failures: string[] = []
     try {
       for (const file of list) {
         const id = `${Date.now()}-${file.name}`
-        await uploadFile({ file, bucketId: target.id }, (p) => setProgress((prev) => ({ ...prev, [id]: p })))
-        setProgress((prev) => {
-          const next = { ...prev }
-          delete next[id]
-          return next
-        })
+        try {
+          await uploadFile({ file, bucketId: target.id }, (p) => setProgress((prev) => ({ ...prev, [id]: p })))
+        } catch (err) {
+          // The server's words: a blocked type, a file over the bucket's limit, a full quota.
+          const reason = errorText(err, 'The upload did not finish.')
+          failures.push(list.length === 1 ? reason : `${file.name}: ${reason}`)
+        } finally {
+          setProgress((prev) => {
+            const next = { ...prev }
+            delete next[id]
+            return next
+          })
+        }
       }
-    } catch (err) {
-      // The server's words: a blocked type, a file over the bucket's limit, a full quota.
-      setActionError(errorText(err, 'The upload did not finish.'))
-      setProgress({})
+      if (failures.length > 0) {
+        setActionError(failures.join(' '))
+      }
     } finally {
+      setProgress({})
       setUploading(false)
       await refresh()
     }
