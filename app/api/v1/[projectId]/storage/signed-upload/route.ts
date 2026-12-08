@@ -14,7 +14,8 @@ import { apiUploader } from '@/lib/storage/uploader'
 import { keepFileNames, storedFileName } from '@/lib/storage/file-names'
 import { createClaimedRow, exactObjectName, fileExistsError, mustNotOverwrite, nameHeld } from '@/lib/storage/object-claims'
 import { objectName, storageKeyName } from '@/lib/storage/object-name'
-import { isUploadRejected } from '@/lib/storage/upload-policy'
+import { isUploadRejected, inferredMimeForExtension } from '@/lib/storage/upload-policy'
+import { assertBucketAccepts, uploadRefusalCode } from '@/lib/storage/file-rules'
 
 /** A SHA-256 as S3 takes it in x-amz-checksum-sha256: 32 bytes, base64. */
 const SHA256_BASE64 = /^[A-Za-z0-9+/]{43}=$/
@@ -176,6 +177,34 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     // The bucket says who may upload into it, before anything is signed.
     const uploadRuleCheck = await requireUploadRule(context, bucketRecord)
     if (uploadRuleCheck) return uploadRuleCheck
+
+    // Enforce the bucket's per-file size limit and allowed file types before signing.
+    const requestedBytes = BigInt(contentLength)
+    if (bucketRecord.maxFileSizeBytes && requestedBytes > bucketRecord.maxFileSizeBytes) {
+      const mb = (b: bigint) => (Number(b) / (1024 * 1024)).toFixed(2)
+      return createErrorResponse(
+        ErrorCodes.FILE_TOO_LARGE,
+        `File size (${mb(requestedBytes)}MB) exceeds bucket's maximum allowed size (${mb(bucketRecord.maxFileSizeBytes)}MB)`,
+        413,
+        { reason: 'FILE_TOO_LARGE' },
+      )
+    }
+    const effectiveMimeType =
+      contentType === 'application/octet-stream'
+        ? (inferredMimeForExtension(filename) ?? contentType)
+        : contentType
+    try {
+      assertBucketAccepts(bucketRecord, { name: filename, mimeType: effectiveMimeType })
+    } catch (err: any) {
+      if (isUploadRejected(err)) {
+        return createErrorResponse(uploadRefusalCode(err), err.message, err.status, { reason: err.code })
+      }
+      throw err
+    }
+
+    const effectiveMaxBytes = bucketRecord.maxFileSizeBytes
+      ? Math.min(MAX_SIGNED_UPLOAD_BYTES, Number(bucketRecord.maxFileSizeBytes))
+      : MAX_SIGNED_UPLOAD_BYTES
     // The file follows its bucket unless the upload says otherwise, and never
     // past it (lib/storage/access-policy.ts).
     const isPublic = clampIsPublic(requestedPublic, bucketRecord.accessPolicy)
@@ -289,7 +318,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
           fileId: fileRecord.id,
           expiresAt: expiresAt.toISOString(),
           method: 'PUT',
-          maxBytes: MAX_SIGNED_UPLOAD_BYTES,
+          maxBytes: effectiveMaxBytes,
           storagePath,
           name: objectNameInBucket,
           headers: { 'Content-Type': contentType, ...(checksumSha256 ? { 'x-amz-checksum-sha256': checksumSha256 } : {}) },
@@ -326,7 +355,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       fileId: uploadId,
       expiresAt: tokenExpiry,
       method: 'POST',
-      maxBytes: MAX_SIGNED_UPLOAD_BYTES,
+      maxBytes: effectiveMaxBytes,
       storagePath,
       name: objectNameInBucket,
       // What the upload sends with it: the file's name, exact when it must not
