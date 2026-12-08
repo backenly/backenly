@@ -184,6 +184,7 @@ export async function uploadFile(
       const { getCurrentProjectId } = await import('./client')
       const projectId = await getCurrentProjectId()
       const authToken = localStorage.getItem('auth-token')
+      
       const xhr = new XMLHttpRequest()
 
       xhr.upload.addEventListener('progress', (e) => {
@@ -204,7 +205,7 @@ export async function uploadFile(
         } else {
           try {
             const error = JSON.parse(xhr.responseText)
-            reject(new Error(error.message || error.error || 'Failed to upload file'))
+            reject(new Error(error.error || 'Failed to upload file'))
           } catch {
             reject(new Error('Failed to upload file'))
           }
@@ -218,6 +219,7 @@ export async function uploadFile(
       // Upload is its own route — /api/storage/files only has a GET (list).
       // Posting there returned 405 and silently broke every dashboard upload.
       xhr.open('POST', '/api/storage/upload')
+      
       // Add headers for tenant isolation
       if (projectId) {
         xhr.setRequestHeader('X-Project-Id', projectId)
@@ -225,6 +227,7 @@ export async function uploadFile(
       if (authToken) {
         xhr.setRequestHeader('Authorization', `Bearer ${authToken}`)
       }
+      
       xhr.send(formData)
     } catch (error) {
       reject(error instanceof Error ? error : new Error('Failed to setup upload'))
