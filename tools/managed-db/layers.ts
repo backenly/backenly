@@ -46,7 +46,7 @@ export const LAYER_OWNERSHIP: Record<ManagedDbLayer, LayerOwnership> = {
     owner: 'managed database provisioning',
     baselineMayMutate: false,
     strength: 'no',
-    contains: 'pg_stat_statements, pgstattuple, vector',
+    contains: 'pg_stat_statements, pgstattuple, vector, pg_freespacemap',
   },
   canonical_schema: {
     layer: 'canonical_schema',

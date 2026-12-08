@@ -268,9 +268,11 @@ async function buildCluster(c: Cluster, { pooler }: { pooler: boolean }): Promis
   await rows(superUrlOn(c, 'postgres'), `CREATE ROLE ${ADMIN} LOGIN CREATEROLE CREATEDB BYPASSRLS PASSWORD '${ADMIN_PW}'`)
   await rows(superUrlOn(c, 'postgres'), `GRANT pg_monitor TO ${ADMIN}`)
   // PostgreSQL 16 lets a role grant another only with the ADMIN option on it:
-  // roles.sql gives the application pg_read_all_stats and the database
-  // creator pg_signal_backend, as the RDS master can (regional-bootstrap.spec.ts).
+  // roles.sql gives the application pg_read_all_stats and pg_stat_scan_tables
+  // and the database creator pg_signal_backend, as the RDS master can
+  // (regional-bootstrap.spec.ts).
   await rows(superUrlOn(c, 'postgres'), `GRANT pg_read_all_stats TO ${ADMIN} WITH ADMIN OPTION`)
+  await rows(superUrlOn(c, 'postgres'), `GRANT pg_stat_scan_tables TO ${ADMIN} WITH ADMIN OPTION`)
   await rows(superUrlOn(c, 'postgres'), `GRANT pg_signal_backend TO ${ADMIN} WITH ADMIN OPTION`)
   await rows(superUrlOn(c, 'postgres'), `CREATE DATABASE ${c.db} OWNER ${ADMIN}`)
   vectorAvailable = (await rows(superUrlOn(c), `SELECT 1 FROM pg_available_extensions WHERE name = 'vector'`)).length > 0

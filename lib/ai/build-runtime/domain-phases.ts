@@ -122,7 +122,6 @@ export function ecommercePhases(): BuildPhase[] {
         node('flow.product_catalog',    'Product catalog APIs',     'flow', 3, ['schema.products', 'auth.jwt']),
         node('flow.category_management','Category APIs',           'flow', 3, ['schema.categories', 'auth.jwt']),
         node('flow.cart_management',   'Cart management APIs',     'flow', 3, ['schema.cart_items', 'auth.jwt']),
-        node('flow.checkout',          'Cart → Order checkout',    'flow', 3, ['schema.orders', 'schema.order_items', 'auth.jwt']),
         node('flow.order_management',  'Order management APIs',    'flow', 3, ['schema.orders', 'auth.jwt']),
         node('flow.order_status',      'Order status endpoint',    'flow', 3, ['schema.orders', 'auth.jwt']),
         node('flow.reviews',           'Review APIs',              'flow', 3, ['schema.reviews', 'auth.jwt']),

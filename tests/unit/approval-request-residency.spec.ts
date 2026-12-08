@@ -139,6 +139,8 @@ jest.mock('@/lib/db/prisma', () => {
       },
       correctionEvent: { findMany: jest.fn(async () => []) },
       platformNotification: { findFirst: jest.fn(async () => null) },
+      // The approval-notice slot (lib/mcp/approvals.ts): always free here.
+      projectPreference: { upsert: jest.fn(async () => ({})), updateMany: jest.fn(async () => ({ count: 1 })) },
       // The daily cleanup's other tables, which this suite does not fill.
       webhookLog: none,
       apiRequestLog: none,

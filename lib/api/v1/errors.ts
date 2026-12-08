@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server'
 import { ZodError } from 'zod'
 import type { QueryContext } from '@/lib/db/query-errors'
-import { refusedDataRequest } from './data-errors'
+import { refusedDataRequest, type DataCaller } from './data-errors'
 
 /**
  * Standard API error response format
@@ -126,11 +126,11 @@ export function regionErrorResponse(error: unknown): NextResponse<ApiError> | nu
 
 /**
  * The answer for a data request refused for what it asked
- * (lib/api/v1/data-errors.ts): 400 or 409 naming the column; null for any
- * other error.
+ * (lib/api/v1/data-errors.ts): 400 or 409 naming the column, 401 or 403 for a
+ * write the table's rules refuse; null for any other error.
  */
-export function dataRefusalResponse(error: unknown, context?: QueryContext): NextResponse<ApiError> | null {
-  const refused = refusedDataRequest(error, context)
+export function dataRefusalResponse(error: unknown, context?: QueryContext, caller?: DataCaller): NextResponse<ApiError> | null {
+  const refused = refusedDataRequest(error, context, caller)
   return refused ? createErrorResponse(refused.code, refused.message, refused.status, refused.details) : null
 }
 
@@ -144,6 +144,9 @@ export const ErrorCodes = {
   VALIDATION_ERROR: 'VALIDATION_ERROR',
   RATE_LIMIT_EXCEEDED: 'RATE_LIMIT_EXCEEDED',
   PLAN_LIMIT_EXCEEDED: 'PLAN_LIMIT_EXCEEDED',
+  // A file larger than its bucket takes, or than one upload carries: the
+  // bucket's own rule, not a plan's limit (413).
+  FILE_TOO_LARGE: 'FILE_TOO_LARGE',
   INTERNAL_ERROR: 'INTERNAL_ERROR',
   BAD_REQUEST: 'BAD_REQUEST',
   CONFLICT: 'CONFLICT',

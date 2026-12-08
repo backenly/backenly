@@ -21,9 +21,14 @@
  *   egressBytes  the usage ledger (usage_daily), the only record of egress,
  *                over the sources the close bills
  *
+ * A deleted project stops counting the moment it is deleted: its users, its
+ * database and its files (lib/usage/account.ts liveAccountProjectsWhere). It is
+ * kept seven days so it can be restored, and counts again if it is.
+ *
  * What is BILLED is the monthly close of the usage ledger (./close.ts). The two
- * can differ in the customer's favour (a deleted project's users stop counting
- * here, never in the ledger), never against them.
+ * can differ in the customer's favour (what a deleted project used before it
+ * was deleted stays in the ledger, and stops counting here), never against
+ * them.
  */
 import { prisma } from '@/lib/db/prisma'
 import { periodBounds, utcPeriod } from '@/lib/usage/axes'
@@ -52,7 +57,7 @@ export async function accountUsage(billingAccountId: string, at: Date = new Date
       SELECT count(*)::int AS n
       FROM "project_active_users" a
       JOIN "projects" p ON p."id" = a."projectId"
-      WHERE COALESCE(p."organizationId", p."userId") = ${billingAccountId} AND a."month" = ${period}`
+      WHERE COALESCE(p."organizationId", p."userId") = ${billingAccountId} AND p."deletedAt" IS NULL AND a."month" = ${period}`
   const aiUsage = await prisma.accountAiUsage.findUnique({
     where: { billingAccountId_date: { billingAccountId, date: period } },
     select: { aiFunctionInvocations: true },
@@ -70,13 +75,13 @@ export async function accountUsage(billingAccountId: string, at: Date = new Date
         SELECT DISTINCT ON (u."projectId") u."dbStorageUsedMb"
         FROM "project_usage" u
         JOIN "projects" p ON p."id" = u."projectId"
-        WHERE COALESCE(p."organizationId", p."userId") = ${billingAccountId}
+        WHERE COALESCE(p."organizationId", p."userId") = ${billingAccountId} AND p."deletedAt" IS NULL
         ORDER BY u."projectId", u."month" DESC
       ) latest`
   const fileRows = await prisma.$queryRaw<Array<{ bytes: bigint | null }>>`
       SELECT COALESCE(SUM(GREATEST("storageUsed", 0)), 0)::bigint AS bytes
       FROM "projects"
-      WHERE COALESCE("organizationId", "userId") = ${billingAccountId}`
+      WHERE COALESCE("organizationId", "userId") = ${billingAccountId} AND "deletedAt" IS NULL`
 
   return {
     billingAccountId,

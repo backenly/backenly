@@ -230,15 +230,10 @@ export interface ProjectListEntry {
   apiUrlDev: string | null
   apiUrlStaging: string | null
   apiUrlProd: string | null
-  apiRequests: number
-  avgLatency: number
-  errorCount: number
   storageUsed: bigint
   storageLimit: bigint
   maxFileSize: bigint
   maxFilesPerBucket: number
-  activeUsers: number
-  lastMetricsUpdate: Date | null
   createdAt: Date
   updatedAt: Date
   /** Set while the project is paused for inactivity (Backenly Cloud only). */
@@ -267,7 +262,7 @@ export interface ProjectListEntry {
    */
   deletedAt: Date | null
   purgeAfter: Date | null
-  _count: { tables: number; workspaces: number }
+  _count: { tables: number; workspaces: number; aiFunctions: number }
 }
 
 export interface ProjectCreateInput {

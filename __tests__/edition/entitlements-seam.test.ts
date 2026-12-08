@@ -28,6 +28,8 @@ const ROOT = process.cwd()
 const mockPrisma = {
   subscription: { findFirst: jest.fn() },
   plan: { findUnique: jest.fn() },
+  // An account's own limits in place of its plan's (lib/entitlements/overrides.ts).
+  accountLimitOverride: { findMany: jest.fn().mockResolvedValue([]) },
 }
 // The factory is hoisted above the const, so it must not touch mockPrisma at
 // factory time. Forwarding through arrow functions defers the reference to
@@ -37,6 +39,7 @@ jest.mock('@/lib/db/prisma', () => ({
   prisma: {
     subscription: { findFirst: (...a: unknown[]) => mockPrisma.subscription.findFirst(...a) },
     plan: { findUnique: (...a: unknown[]) => mockPrisma.plan.findUnique(...a) },
+    accountLimitOverride: { findMany: (...a: unknown[]) => mockPrisma.accountLimitOverride.findMany(...a) },
   },
 }))
 
@@ -78,6 +81,7 @@ describe('single-tenant entitlements', () => {
     // on an unseeded database, so any read here would break a fresh install.
     expect(mockPrisma.subscription.findFirst).not.toHaveBeenCalled()
     expect(mockPrisma.plan.findUnique).not.toHaveBeenCalled()
+    expect(mockPrisma.accountLimitOverride.findMany).not.toHaveBeenCalled()
   })
 
   it('does not consult the Cloud provider at all', async () => {
@@ -155,6 +159,31 @@ describe('cloud entitlements', () => {
     mockCloudEntitlements.mockResolvedValue(null)
 
     await expect(getAccountEntitlements('org-2')).resolves.toBeNull()
+    // An account with no plan has nothing to override, so nothing more is read.
+    expect(mockPrisma.accountLimitOverride.findMany).not.toHaveBeenCalled()
+  })
+
+  it('gives the account a limit its agreement sets in place of the plan’s, and only that one', async () => {
+    mockCloudEntitlements.mockResolvedValue({ ...selfHostedEntitlements(), planName: 'BUILDER', maxPostgresStorageMb: 8192, maxFileStorageMb: 102400 })
+    mockPrisma.accountLimitOverride.findMany.mockResolvedValueOnce([{ limit: 'database_bytes', value: BigInt(24) * BigInt(1024 ** 3) }])
+
+    const ent = (await getAccountEntitlements('org-3'))!
+
+    expect(mockPrisma.accountLimitOverride.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { billingAccountId: 'org-3' } }))
+    expect(ent.maxPostgresStorageMb).toBe(24 * 1024)
+    expect(ent.maxFileStorageMb).toBe(102400)
+    expect(ent.planName).toBe('BUILDER')
+  })
+
+  it("gives a person's own entitlements their account's limit too, not the plan's", async () => {
+    mockAccountOfUser.mockResolvedValue('org-of-user-4')
+    mockCloudEntitlements.mockResolvedValue({ ...selfHostedEntitlements(), planName: 'BUILDER', maxPostgresStorageMb: 8192 })
+    mockPrisma.accountLimitOverride.findMany.mockResolvedValueOnce([{ limit: 'database_bytes', value: BigInt(24) * BigInt(1024 ** 3) }])
+
+    const ent = (await getUserEntitlements('user-4'))!
+
+    expect(mockPrisma.accountLimitOverride.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { billingAccountId: 'org-of-user-4' } }))
+    expect(ent.maxPostgresStorageMb).toBe(24 * 1024)
   })
 })
 

@@ -88,6 +88,7 @@ export async function runBackgroundAgent(projectId: string): Promise<BackgroundC
           JOIN information_schema.table_constraints tc
             ON tc.constraint_name = kcu.constraint_name
             AND tc.table_schema = kcu.table_schema
+            AND tc.table_name = kcu.table_name
           WHERE tc.constraint_type = 'FOREIGN KEY'
             AND kcu.table_schema = $1
             AND NOT EXISTS (

@@ -631,11 +631,102 @@ export async function checkCustomRules(
   const plan = resolveCustomCommands(config, await customRuleValidator(projectId, schemaName, config.tableName))
   if (plan.kind === 'refused') return { ok: false, reason: (plan as { reason: string }).reason }
   const ok = plan as Extract<CustomPolicyPlan, { kind: 'ok' }>
+  const refused = await rulesRefusedByPostgres(projectId, schemaName, config.tableName, ok.rules)
+  if (refused) return { ok: false, reason: refused }
   return {
     ok: true,
     rules: ok.rules.map((r) => ({ command: r.command, using: r.using ?? null, check: r.check ?? null })),
     scoped: ok.scoped,
   }
+}
+
+/**
+ * SQLSTATE classes that mean the predicate itself is wrong for this table: a
+ * column, function or type that is not there, a predicate that is not a
+ * boolean, a literal of the wrong kind. Anything else (a lock that did not
+ * come, a timeout, a lost connection) says nothing about the rule, so the
+ * check passes it on and the installer checks again when it runs.
+ */
+const PREDICATE_ERROR = /^(42|22|0A)/
+
+/**
+ * PostgreSQL's own verdict on each rule, against the table as it is now,
+ * without installing anything.
+ *
+ * The grammar check reads the predicate's words and the EXISTS parents it
+ * names, never this table's own columns, so `no_such_col = 1` passed it, and
+ * so did the shorthand `insert: "public"`, which reads as a column named
+ * public. On a branch the installer's CREATE POLICY refuses either at once; on
+ * a protected production the call was parked for a person, and failed only
+ * after they approved it (production audit, 2026-12-04).
+ *
+ * Each predicate is planned exactly as the installer writes it, inside
+ * `SELECT 1 FROM <table> WHERE …`, by EXPLAIN: planning resolves every name and
+ * type and runs nothing. The transaction is read-only, takes only the ACCESS
+ * SHARE lock a read takes (a rolled-back CREATE POLICY would hold ACCESS
+ * EXCLUSIVE on a live table), and gives up after a few seconds.
+ *
+ * Returns the refusal in PostgreSQL's words, or null when PostgreSQL accepts
+ * every predicate or could not be asked.
+ */
+async function rulesRefusedByPostgres(
+  projectId: string,
+  schemaName: string,
+  tableName: string,
+  rules: ResolvedCommandRule[],
+): Promise<string | null> {
+  const svc = serviceRoleClause(schemaName)
+  const clauses = rules.flatMap((rule) => [
+    ...(rule.using ? [{ command: rule.command, clause: 'using' as const, expr: rule.using }] : []),
+    ...(rule.check ? [{ command: rule.command, clause: 'check' as const, expr: rule.check }] : []),
+  ])
+  if (clauses.length === 0) return null
+  const { sqlStateOf, postgresWords } = await import('@/lib/db/existing-rows')
+  let failing: (typeof clauses)[number] | null = null
+  try {
+    const db = await workspaceRawClient(projectId)
+    await db.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe(`SET TRANSACTION READ ONLY`)
+      await tx.$executeRawUnsafe(`SET LOCAL lock_timeout = '2s'`)
+      await tx.$executeRawUnsafe(`SET LOCAL statement_timeout = '5s'`)
+      await tx.$executeRawUnsafe(`SET LOCAL search_path = "${schemaName}"`)
+      for (const c of clauses) {
+        failing = c
+        await tx.$queryRawUnsafe(
+          `EXPLAIN (COSTS OFF) SELECT 1 FROM "${schemaName}"."${tableName}" ` +
+          `WHERE ${svc} OR (${qualifyClaimCalls(c.expr, schemaName)})`,
+        )
+      }
+      failing = null
+    }, { timeout: 15_000 })
+    return null
+  } catch (err) {
+    const state = sqlStateOf(err)
+    const at = failing as (typeof clauses)[number] | null
+    if (!at || !state || !PREDICATE_ERROR.test(state)) return null
+    const words = postgresWords(err)
+    return `PostgreSQL rejected the ${at.command} rule: ${words}.` + oneWordHint(at, tableName, state)
+  }
+}
+
+/**
+ * A rule sent as one bare word, such as `insert: "public"`, is the string
+ * shorthand for that command's clause, so PostgreSQL reads the word as a column.
+ * When the table has no such column, say what was probably meant.
+ */
+function oneWordHint(
+  at: { command: RlsCommand; clause: 'using' | 'check'; expr: string },
+  tableName: string,
+  state: string,
+): string {
+  const word = at.expr.trim()
+  if (state !== '42703' || !/^"?[A-Za-z_][A-Za-z0-9_]*"?$/.test(word)) return ''
+  const bare = word.replace(/"/g, '')
+  return (
+    ` A rule sent as a string is that command's predicate, so "${bare}" reads as a column of ${tableName}, ` +
+    `and ${tableName} has none by that name. To allow every caller, send ${at.command}: { ${at.clause}: "true" }; ` +
+    `to allow signed-in users only, send ${at.command}: { ${at.clause}: "backenly_jwt_claim('sub') IS NOT NULL" }.`
+  )
 }
 
 /**
@@ -2517,6 +2608,17 @@ async function installTeamsPolicy(projectId: string, tableName: TeamsTable, sche
   }
   const hashing = await hashesInvitationTokens(projectId, schemaName)
   await execStatements(projectId, teamsPoliciesSql(schemaName, tableName))
+  // The two uniques an invitation has: one pending invitation per address in
+  // an organization, and a token used once in it. enable_teams makes them too;
+  // here, the rules a preview branch stages for its merge bring them
+  // (lib/branches/teams-branch.ts). Each on its own and never fatal, as there:
+  // a table made before, whose rows may not satisfy one, keeps its rules.
+  for (const sql of [
+    `CREATE UNIQUE INDEX IF NOT EXISTS organization_invitations_pending_email_key ON "${schemaName}"."organization_invitations" (organization_id, lower(email)) WHERE accepted_at IS NULL`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS organization_invitations_org_token_key ON "${schemaName}"."organization_invitations" (organization_id, token)`,
+  ]) {
+    await executeInWorkspaceSchema(projectId, sql).catch(() => {})
+  }
   const withdrawn = hashing ? [] : await withdrawPreRuleInvitations(projectId, schemaName)
   try {
     await execStatements(projectId, teamsTriggerSql(schemaName, tableName))

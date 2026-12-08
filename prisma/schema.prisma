@@ -2624,6 +2624,8 @@ model Webhook {
   active    Boolean  @default(true)
   /// Row events only: the tables this endpoint receives events for. Empty means every table.
   tables    String[] @default([])
+  /// When its owner was told this endpoint is failing; cleared by its next successful delivery. One notice per outage (lib/webhooks/outage.ts).
+  failureNoticeAt DateTime?
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -3232,6 +3234,27 @@ model UsageSpendLimit {
   updatedAt        DateTime @updatedAt
 
   @@map("usage_spend_limits")
+}
+
+// A limit one billing account has in place of its plan's, for an agreement
+// that grants it (lib/entitlements/overrides.ts). One row per account and
+// limit; no row means the plan's number. `limit` names what is overridden
+// ("database_bytes"), and `value` is in that limit's own unit (bytes). Set and
+// removed only by a Backenly admin in Cloud's /admin, with the reason, and every
+// change writes an audit_logs row. Usage past it is billed like usage past the
+// plan, at published rates.
+model AccountLimitOverride {
+  id               String   @id @default(uuid())
+  billingAccountId String
+  limit            String
+  value            BigInt
+  reason           String
+  setByUserId      String
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@unique([billingAccountId, limit])
+  @@map("account_limit_overrides")
 }
 
 // A usage threshold an account crossed, recorded once per account, month, axis
@@ -3901,6 +3924,12 @@ model SupportTicket {
   // keeps the correspondence.
   projectId  String?
   project    Project? @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  // The billing account the case was filed under: its project's organization,
+  // or the organization it was filed from. Its plan sets the severities the
+  // case may take and the team's reply target (lib/support/service.ts). Null on
+  // cases filed before it was recorded. A plain string, as every account key is
+  // (lib/usage/account.ts): organization and user ids share one space.
+  billingAccountId String?
   subject    String
   message    String
   category   String   @default("other") // database | api | auth | storage | functions | realtime | deploy | agent | billing | account | security | other

@@ -20,6 +20,7 @@
  * algorithm.
  */
 import { createSign } from 'crypto'
+import { MIN_LINK_SECONDS } from '@/lib/storage/link-lifetime'
 
 export interface SignedCdnConfig {
   baseUrl: string
@@ -60,17 +61,35 @@ export function cannedPolicy(resource: string, expiresEpoch: number): string {
 }
 
 /**
- * A CloudFront signed URL for one object, valid for `ttlSeconds` (clamped to
- * between one minute and one day).
+ * How long a CDN link signed for `ttlSeconds` lasts: from the shortest link
+ * any route hands out (MIN_LINK_SECONDS, 10 seconds) to a day. The floor was
+ * a minute, so a link asked for 10 seconds lasted 60 while the answer said 10
+ * (production audit, 2026-12-05, S13). CloudFront's canned policy holds the
+ * link to the second it names, whatever that is.
  */
+export function cdnLinkSeconds(ttlSeconds: number): number {
+  return Math.min(Math.max(Math.floor(ttlSeconds), MIN_LINK_SECONDS), 86_400)
+}
+
+/** A CloudFront signed URL for one object, and when it stops working. */
+export function signCdnLink(
+  key: string,
+  ttlSeconds: number,
+  config: SignedCdnConfig,
+  now: Date = new Date(),
+): { url: string; expiresAt: Date } {
+  const expires = Math.floor(now.getTime() / 1000) + cdnLinkSeconds(ttlSeconds)
+  return { url: signCdnUrlUntil(key, expires, config), expiresAt: new Date(expires * 1000) }
+}
+
+/** A CloudFront signed URL for one object, valid for `ttlSeconds` (cdnLinkSeconds). */
 export function signCdnUrl(
   key: string,
   ttlSeconds: number,
   config: SignedCdnConfig,
   now: Date = new Date(),
 ): string {
-  const ttl = Math.min(Math.max(Math.floor(ttlSeconds), 60), 86_400)
-  return signCdnUrlUntil(key, Math.floor(now.getTime() / 1000) + ttl, config)
+  return signCdnLink(key, ttlSeconds, config, now).url
 }
 
 /** A CloudFront signed URL for one object, valid until `expires` (epoch seconds). */

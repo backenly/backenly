@@ -24,14 +24,17 @@
  */
 
 import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3'
-import { UploadRejectedError, assertFileAllowed, assertFileSize, uploadExtension } from '@/lib/storage/upload-policy'
+import { UploadRejectedError, assertFileSize } from '@/lib/storage/upload-policy'
+import { assertBucketAccepts, rulesOf, type FileRuleColumns } from '@/lib/storage/file-rules'
 import { cacheControlFor, clampIsPublic, policyAllowsPublic } from '@/lib/storage/access-policy'
 import { uploaderOf, type UploaderRecord } from '@/lib/storage/uploader'
 import { NEW_BUCKET_UPLOADS, uploadRuleOf, type UploadRule } from '@/lib/storage/upload-access'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import { prisma } from '@/lib/db'
 import crypto from 'crypto'
-import type { StorageService, UploadOptions } from './storage'
+import type { FileListFilter, StorageService, UploadOptions } from './storage'
+import type { Prisma } from '@prisma/client'
+import { STORED_FILES, likePattern } from '@/lib/storage/file-listing'
 import { checksumOf, fileExistsError, lockObjectName, mustNotOverwrite, nameHeld } from '@/lib/storage/object-claims'
 import { markStorageObjectDeleted, markStorageObjectRestored, recordStorageObject, removeStorageObject } from '@/lib/storage/object-metadata'
 import { generateUniqueStoragePath, enforceStorageQuota as enforceStorageLifecycleQuota, generatePresignedUrlExpiry } from '@/lib/storage/storage-lifecycle'
@@ -40,8 +43,22 @@ import { getS3Client, getS3Config, s3ConfigurationProblem, checkS3Configuration,
 import { projectRegion } from '@/lib/data-plane/regional'
 import { StorageUnavailableError } from '@/lib/storage/errors'
 import { projectRestriction } from '@/lib/usage/restrictions'
-import { signCdnUrl, signedCdnConfig } from '@/lib/storage/cdn'
+import { signCdnLink, signedCdnConfig } from '@/lib/storage/cdn'
 import { fileIdsNamed, forgetFileNames, keepFileNames, storedFileName, withFileName, withFileNames } from '@/lib/storage/file-names'
+import { metadataName } from '@/lib/storage/name-headers'
+import { nameWithSuffix } from '@/lib/storage/object-name'
+
+/** When the credentials an S3 client signs with expire; null for credentials that do not. */
+async function credentialsExpiry(client: S3Client): Promise<Date | null> {
+  try {
+    const provider = (client.config as { credentials?: unknown }).credentials
+    if (typeof provider !== 'function') return null
+    const identity = (await provider()) as { expiration?: unknown } | undefined
+    return identity?.expiration instanceof Date ? identity.expiration : null
+  } catch {
+    return null
+  }
+}
 
 /** Bucket writes are governed changes (lib/changes/ledger.ts); one made inside another change joins it. */
 const governed = async <T>(projectId: string, title: string, fn: () => Promise<T>) => (await import('@/lib/changes/ledger')).governedChange(projectId, title, fn)
@@ -151,11 +168,11 @@ export class S3StorageService implements StorageService {
   }
 
   /** One change in the project's history, whoever asks (lib/changes/resources/storage.ts). */
-  async createBucket(name: string, projectId: string, isPublic: boolean = false, uploads: UploadRule = NEW_BUCKET_UPLOADS) {
-    return governed(projectId, `Create bucket ${name}`, () => this.createBucketNow(name, projectId, isPublic, uploads))
+  async createBucket(name: string, projectId: string, isPublic: boolean = false, uploads: UploadRule = NEW_BUCKET_UPLOADS, rules: FileRuleColumns = {}) {
+    return governed(projectId, `Create bucket ${name}`, () => this.createBucketNow(name, projectId, isPublic, uploads, rules))
   }
 
-  private async createBucketNow(name: string, projectId: string, isPublic: boolean, uploads: UploadRule) {
+  private async createBucketNow(name: string, projectId: string, isPublic: boolean, uploads: UploadRule, rules: FileRuleColumns) {
     if (!projectId) {
       throw new Error('Project ID is required for tenant isolation')
     }
@@ -180,6 +197,9 @@ export class S3StorageService implements StorageService {
         accessPolicy: isPublic ? 'public_read' : 'private',
         // Who may upload into it, stated rather than left to the column's default.
         uploadPolicy: uploads,
+        // Which files it takes, when asked (lib/storage/file-rules.ts); the
+        // column defaults otherwise.
+        ...rules,
       },
     })
 
@@ -204,7 +224,9 @@ export class S3StorageService implements StorageService {
       where: { projectId },
       include: {
         files: {
-          where: { deletedAt: null }, // Only count active files
+          // Only stored files: not deleted, and not an upload still in flight
+          // (lib/storage/file-listing.ts), as the listings count them.
+          where: { deletedAt: null, AND: [STORED_FILES] },
           select: { size: true },
         },
       },
@@ -219,6 +241,8 @@ export class S3StorageService implements StorageService {
       accessPolicy: bucket.accessPolicy,
       // Who may upload into it (lib/storage/upload-access.ts).
       uploads: uploadRuleOf(bucket.uploadPolicy),
+      // Which files it takes (lib/storage/file-rules.ts).
+      rules: rulesOf(bucket),
       fileCount: bucket.files.length,
       totalSize: bucket.files.reduce((sum, file) => sum + file.size, BigInt(0)), // Keep as BigInt
     }))
@@ -322,10 +346,10 @@ export class S3StorageService implements StorageService {
       throw new UploadRejectedError('BUCKET_NOT_IN_PROJECT', 'Bucket does not belong to this project')
     }
 
-    // Type, extension and spoofing checks (lib/storage/upload-policy.ts, shared with the local driver)
-    assertFileAllowed(bucket, file)
-    // Used below for versioned names and the stored object's Content-Type.
-    const fileExt = uploadExtension(file.name)
+    // Type, extension and spoofing checks (lib/storage/upload-policy.ts, shared
+    // with the local driver), a bucket's `type/*` families included (lib/storage/file-rules.ts)
+    assertBucketAccepts(bucket, file)
+    // The stored object's Content-Type.
     const detectedMimeType = file.mimeType || 'application/octet-stream'
 
     // Get project quotas
@@ -430,18 +454,17 @@ export class S3StorageService implements StorageService {
 
         case 'version':
           version = existingFile.version + 1
-          const ext = fileExt
-          const baseName = file.name.substring(0, file.name.length - ext.length)
-          finalFileName = `${baseName}_v${version}${ext}`
+          finalFileName = nameWithSuffix(file.name, `_v${version}`)
           break
 
         case 'auto_rename':
         default:
-          const baseNameAuto = file.name.substring(0, file.name.length - fileExt.length)
+          // The same name, numbered, its folders and extension kept as they
+          // were (lib/storage/object-name.ts), on both drivers.
           let counter = 1
           
           while (true) {
-            const candidateName = `${baseNameAuto}_${counter}${fileExt}`
+            const candidateName = nameWithSuffix(file.name, `_${counter}`)
             const exists = await prisma.storageFile.findFirst({
               where: {
                 bucketId,
@@ -484,6 +507,7 @@ export class S3StorageService implements StorageService {
     const cacheControl = cacheControlFor(bucketPolicy, fileIsPublic)
 
     // Upload to S3, in the bucket of the project's own region.
+    const encodedName = metadataName(file.name)
     try {
       const at = await this.at(options.projectId)
       await at.client.send(
@@ -497,10 +521,13 @@ export class S3StorageService implements StorageService {
           // it as well. Not sent otherwise, since an S3-compatible store a
           // self-hoster runs may not take it.
           ...(options.checksumSha256 ? { ChecksumSHA256: checksumSha256 } : {}),
+          // Sent as headers, so ASCII only: the name percent-encoded
+          // (lib/storage/name-headers.ts). Sent as it was, a name with an
+          // accent or in another script failed every upload.
           Metadata: {
             projectId: options.projectId,
             bucketId: bucketId,
-            originalName: file.name,
+            ...(encodedName ? { originalName: encodedName } : {}),
             uploadedBy: options.uploadedBy || 'unknown',
           },
         })
@@ -621,22 +648,12 @@ export class S3StorageService implements StorageService {
     }
   }
 
-  async listFiles(bucketId: string | undefined, projectId: string, options?: { limit?: number; offset?: number; search?: string }) {
+  async listFiles(bucketId: string | undefined, projectId: string, options?: { limit?: number; offset?: number } & FileListFilter) {
     if (!projectId) {
       throw new Error('Project ID is required for tenant isolation')
     }
 
-    const where: any = {
-      projectId,
-      deletedAt: null,
-    }
-    if (bucketId) where.bucketId = bucketId
-    if (options?.search) {
-      // A regional project's names are in its region, so it is searched there.
-      const ids = await fileIdsNamed(projectId, options.search, 'contains')
-      if (ids) where.id = { in: ids }
-      else where.name = { contains: options.search, mode: 'insensitive' }
-    }
+    const where = await this.filesWhere(bucketId, projectId, options ?? {})
 
     const rows = await prisma.storageFile.findMany({
       where,
@@ -673,18 +690,32 @@ export class S3StorageService implements StorageService {
    * How many active files match — the same WHERE as listFiles. Counts the
    * metadata DB, not S3, so it is cheap and identical across blob drivers.
    */
-  async countFiles(bucketId: string | undefined, projectId: string, search?: string): Promise<number> {
+  async countFiles(bucketId: string | undefined, projectId: string, filter?: string | FileListFilter): Promise<number> {
     if (!projectId) {
       throw new Error('Project ID is required for tenant isolation')
     }
-    const where: any = { projectId, deletedAt: null }
-    if (bucketId) where.bucketId = bucketId
-    if (search) {
-      const ids = await fileIdsNamed(projectId, search, 'contains')
-      if (ids) where.id = { in: ids }
-      else where.name = { contains: search, mode: 'insensitive' }
-    }
+    const where = await this.filesWhere(bucketId, projectId, typeof filter === 'string' ? { search: filter } : filter ?? {})
     return prisma.storageFile.count({ where })
+  }
+
+  /**
+   * The rows a listing reads and counts: the project's (and bucket's) stored
+   * files, narrowed as asked (lib/storage/file-listing.ts). Active files only,
+   * never an upload still in flight. A regional project's names are kept in
+   * its region, so they are searched there (lib/storage/file-names.ts).
+   */
+  private async filesWhere(bucketId: string | undefined, projectId: string, filter: FileListFilter): Promise<Prisma.StorageFileWhereInput> {
+    const and: Prisma.StorageFileWhereInput[] = [STORED_FILES]
+    if (filter.search) {
+      const ids = await fileIdsNamed(projectId, filter.search, 'contains')
+      and.push(ids ? { id: { in: ids } } : { name: { contains: likePattern(filter.search), mode: 'insensitive' } })
+    }
+    if (filter.prefix) {
+      const ids = await fileIdsNamed(projectId, filter.prefix, 'starts')
+      and.push(ids ? { id: { in: ids } } : { name: { startsWith: likePattern(filter.prefix) } })
+    }
+    if (filter.readable) and.push(filter.readable)
+    return { projectId, deletedAt: null, ...(bucketId ? { bucketId } : {}), AND: and }
   }
 
   async getFile(fileId: string, projectId: string) {
@@ -732,6 +763,16 @@ export class S3StorageService implements StorageService {
   }
 
   async getFileUrl(fileId: string, projectId: string, expiresIn?: number): Promise<string> {
+    return (await this.getFileLink(fileId, projectId, expiresIn)).url
+  }
+
+  /**
+   * A link to the file and when it stops working, decided by the code that
+   * makes it: null for a link that does not expire (a public file's address),
+   * otherwise the moment its signature ends. Answers that worked the time out
+   * on their own disagreed with the links (production audit, 2026-12-05, S13).
+   */
+  async getFileLink(fileId: string, projectId: string, expiresIn?: number): Promise<{ url: string; expiresAt: Date | null }> {
     if (!projectId) {
       throw new Error('Project ID is required for tenant isolation')
     }
@@ -770,14 +811,14 @@ export class S3StorageService implements StorageService {
       // is the app route, which mints a fresh signed URL on every request.
       const cdnBase = !at.local || signedCdnConfig() ? null : this.publicCdnBase()
       if (cdnBase) {
-        return `${cdnBase}/${file.path}`
+        return { url: `${cdnBase}/${file.path}`, expiresAt: null }
       }
       // No real CDN → serve through the app's stable public download route
       // (auth-free for public files, never expires — same shape the local
       // driver uses, so public URLs are identical across drivers).
       const appUrl = (process.env.NEXT_PUBLIC_APP_URL || '').replace(/\/$/, '')
       if (appUrl) {
-        return `${appUrl}/api/storage/files/${fileId}/download`
+        return { url: `${appUrl}/api/storage/files/${fileId}/download`, expiresAt: null }
       }
       // Last resort (no app URL configured): fall through to a presigned URL.
     }
@@ -788,14 +829,14 @@ export class S3StorageService implements StorageService {
     // everyone except the project's members (lib/usage/restrictions.ts).
     const appUrlForRestriction = (process.env.NEXT_PUBLIC_APP_URL || '').replace(/\/$/, '')
     if (appUrlForRestriction && (await projectRestriction(projectId, 'egress_bytes')).restricted) {
-      return `${appUrlForRestriction}/api/storage/files/${fileId}/download`
+      return { url: `${appUrlForRestriction}/api/storage/files/${fileId}/download`, expiresAt: null }
     }
 
     // Served from the edge when a signed CDN fronts the bucket (lib/storage/cdn.ts):
     // the same short-lived grant, without the bucket's egress price.
     const cdn = at.local ? signedCdnConfig() : null
     if (cdn) {
-      return signCdnUrl(file.path, generatePresignedUrlExpiry(expiresIn), cdn)
+      return signCdnLink(file.path, generatePresignedUrlExpiry(expiresIn), cdn)
     }
 
     // ============ PRESIGNED URLs ONLY (HARDENED) ============
@@ -808,11 +849,18 @@ export class S3StorageService implements StorageService {
       Key: file.path,
     })
 
+    const signedAt = Date.now()
     const url = await getSignedUrl(at.client, command, {
       expiresIn: safeExpiry,
     })
 
-    return url
+    // A presigned URL stops working when the credentials that signed it
+    // expire, whatever expiry it names. A task role's credentials are
+    // temporary (ECS rotates them every 1 to 6 hours), so a link can end
+    // before its X-Amz-Expires (https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html).
+    const named = signedAt + safeExpiry * 1000
+    const credentialsEnd = await credentialsExpiry(at.client)
+    return { url, expiresAt: new Date(credentialsEnd ? Math.min(named, credentialsEnd.getTime()) : named) }
   }
 
   /**
@@ -906,6 +954,8 @@ export class S3StorageService implements StorageService {
       where: { 
         bucketId,
         deletedAt: null,
+        // Stored files only, as the listings count them (lib/storage/file-listing.ts).
+        AND: [STORED_FILES],
       },
       select: { size: true },
     })
@@ -921,7 +971,8 @@ export class S3StorageService implements StorageService {
       throw new Error('Project ID is required for tenant isolation')
     }
 
-    const where = { projectId, deletedAt: null }
+    // Stored files only, as the listings count them (lib/storage/file-listing.ts).
+    const where = { projectId, deletedAt: null, AND: [STORED_FILES] }
 
     const [files, buckets] = await Promise.all([
       prisma.storageFile.findMany({
@@ -938,7 +989,7 @@ export class S3StorageService implements StorageService {
         where: { projectId },
         include: {
           files: {
-            where: { deletedAt: null },
+            where: { deletedAt: null, AND: [STORED_FILES] },
             select: { size: true },
           },
         },

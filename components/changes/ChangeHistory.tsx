@@ -49,7 +49,8 @@ import { RESOURCES, awaitsDecision } from './present'
 
 interface Page {
   changes: ChangeSummary[]
-  windowDays: number
+  /** Null when the project's plan could not be read; then no window is shown. */
+  windowDays: number | null
   nextBeforeSeq: number | null
   canManage?: boolean
 }

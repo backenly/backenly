@@ -15,7 +15,7 @@
 
 import type { WorkspaceSchema, TableSchema, ColumnInfo } from './schema-reader'
 import { pgTypeToTs } from './type-generator'
-import { PAGINATION_DEFAULT_LIMIT, PAGINATION_MAX_LIMIT } from '@/lib/api/v1/schemas'
+import { QUERY_DEFAULT_LIMIT, QUERY_MAX_LIMIT } from '@/lib/api/v1/schemas'
 
 // ── PG type → OpenAPI schema type mapping ─────────────────────────────────────
 
@@ -135,10 +135,11 @@ function buildTablePaths(
       security: [{ ApiKeyAuth: [] }],
       parameters: [
         { name: 'table', in: 'query', required: true, schema: { type: 'string', enum: [name] } },
-        { name: 'limit', in: 'query', schema: { type: 'integer', default: PAGINATION_DEFAULT_LIMIT, maximum: PAGINATION_MAX_LIMIT } },
+        { name: 'limit', in: 'query', schema: { type: 'integer', default: QUERY_DEFAULT_LIMIT, maximum: QUERY_MAX_LIMIT } },
         { name: 'offset', in: 'query', schema: { type: 'integer', default: 0 } },
-        { name: 'cursor', in: 'query', description: 'Cursor value for efficient pagination on large tables', schema: { type: 'string' } },
-        { name: 'cursorColumn', in: 'query', description: 'Column to use for cursor pagination (default: id)', schema: { type: 'string', default: 'id' } },
+        { name: 'page', in: 'query', description: '1-based page of limit rows; takes precedence over offset', schema: { type: 'integer', minimum: 1 } },
+        { name: 'cursor', in: 'query', description: "The previous page's meta.nextCursor: the rows after it, in cursorColumn's order", schema: { type: 'string' } },
+        { name: 'cursorColumn', in: 'query', description: 'A column whose values are unique and never empty, that a cursor follows (default: id)', schema: { type: 'string', default: 'id' } },
         { name: 'sort', in: 'query', schema: { type: 'string', default: 'id' } },
         { name: 'order', in: 'query', schema: { type: 'string', enum: ['asc', 'desc'], default: 'asc' } },
         ...table.columns
@@ -193,8 +194,8 @@ function buildTablePaths(
                 table: { type: 'string', enum: [name] },
                 select: { type: 'array', items: { type: 'string' } },
                 where: { type: 'object', description: 'Filter conditions — use {gt, gte, lt, lte, not, contains, in} operators' },
-                orderBy: { type: 'object', description: 'e.g. {"created_at": "desc"}' },
-                limit: { type: 'integer', default: PAGINATION_DEFAULT_LIMIT, maximum: PAGINATION_MAX_LIMIT },
+                orderBy: { type: 'object', description: 'e.g. {"createdAt": "desc"}' },
+                limit: { type: 'integer', default: QUERY_DEFAULT_LIMIT, maximum: QUERY_MAX_LIMIT },
                 offset: { type: 'integer', default: 0 },
                 cursor: { type: 'string' },
               },

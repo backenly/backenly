@@ -9,7 +9,8 @@ import { maskFromPrefix, plaintextForStorage } from '@/lib/auth/api-key-plaintex
 import { canAccessProject, canAdministerProject } from '@/lib/edition/guard'
 import { keyKind, mintKey } from '@/lib/auth/key-prefix'
 import { clientWindowOf, isSharedKey } from '@/lib/security/shared-key-rate'
-import { apiKeyRateCeilingViolation } from '@/lib/quota/kernel'
+import { DEFAULT_KEY_RATE } from '@/lib/security/shared-key'
+import { apiKeyRateCeilingViolation, defaultServerKeyRate } from '@/lib/quota/kernel'
 import { governedChange } from '@/lib/changes/ledger'
 import { ADMIN_KEY_NEEDS_SERVICE_ROLE, ADMIN_KEY_NEEDS_SERVICE_ROLE_MESSAGE } from '@/lib/security/admin-key-placement'
 
@@ -27,8 +28,10 @@ const createApiKeySchema = z.object({
   // selector would be a cross-tenant bypass (see profileForBranchSchema).
   branchId: z.string().uuid().optional(),
   expiresAt: z.string().datetime().optional(),
-  rateLimit: z.number().int().positive().optional().default(1000),
-  rateLimitWindow: z.number().int().positive().optional().default(3600), // seconds
+  // Omitted: a server key gets its plan's per-minute rate, a browser key the
+  // schema's default, which is its per-address burst brake (see below).
+  rateLimit: z.number().int().positive().optional(),
+  rateLimitWindow: z.number().int().positive().optional(), // seconds
 })
 
 /**
@@ -217,12 +220,24 @@ export async function POST(request: NextRequest) {
       }
     }
 
+    // The rate. One the caller names is kept (a missing half takes the schema's
+    // default, as it always did). Otherwise a server key, held by one caller,
+    // gets the most its plan lets one key go, per minute; a browser key keeps
+    // the schema's default, which means the per-address burst brake
+    // (lib/security/shared-key.ts).
+    const named = data.rateLimit !== undefined || data.rateLimitWindow !== undefined
+    const rate = named
+      ? { rateLimit: data.rateLimit ?? DEFAULT_KEY_RATE.limit, rateLimitWindow: data.rateLimitWindow ?? DEFAULT_KEY_RATE.windowSeconds }
+      : isSharedKey(data)
+        ? { rateLimit: DEFAULT_KEY_RATE.limit, rateLimitWindow: DEFAULT_KEY_RATE.windowSeconds }
+        : await defaultServerKeyRate(projectId || null, auth.userId)
+
     // The plan's fair-use ceiling on how fast one key may go (never billed). A
     // shared (browser) key's rate is each address's (lib/security/shared-key.ts),
     // which a ceiling on one key's rate does not measure.
     const ceiling = isSharedKey(data)
       ? null
-      : await apiKeyRateCeilingViolation(projectId || null, auth.userId, data.rateLimit, data.rateLimitWindow)
+      : await apiKeyRateCeilingViolation(projectId || null, auth.userId, rate.rateLimit, rate.rateLimitWindow)
     if (ceiling) {
       return NextResponse.json({ error: ceiling, code: 'PLAN_LIMIT_EXCEEDED' }, { status: 400 })
     }
@@ -236,7 +251,7 @@ export async function POST(request: NextRequest) {
     
     const expiresAt = data.expiresAt ? new Date(data.expiresAt) : null
     const now = new Date()
-    const resetAt = new Date(now.getTime() + data.rateLimitWindow * 1000)
+    const resetAt = new Date(now.getTime() + rate.rateLimitWindow * 1000)
     
     // In the project's history, and revoked by restoring it (lib/changes/resources/keys.ts).
     const apiKey = await governedChange(projectId || null, `Create API key ${data.name}`, () => prisma.apiKey.create({
@@ -271,8 +286,8 @@ export async function POST(request: NextRequest) {
         userId: auth.userId,
         projectId: projectId || null, // Required for public, optional for dashboard
         expiresAt,
-        rateLimit: data.rateLimit,
-        rateLimitWindow: data.rateLimitWindow,
+        rateLimit: rate.rateLimit,
+        rateLimitWindow: rate.rateLimitWindow,
         resetAt,
       },
     }), { actorUserId: auth.userId })

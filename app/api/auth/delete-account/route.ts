@@ -2,10 +2,20 @@ import { NextRequest, NextResponse } from 'next/server'
 import { withAuth } from '@/lib/auth/route-protection'
 import { deleteAccountCompletely, TooManyProjectsError } from '@/lib/projects/delete'
 import { clearSessionCookies } from '@/lib/auth/session'
+import { accountDeletionBlocker } from '@/lib/entitlements'
 import { CONFIRMATION_REQUIRED, confirmationOf, reauthRefusal, signedInRecently } from '@/lib/auth/recent-sign-in'
 
 export const DELETE = withAuth(async (request: NextRequest, { user }) => {
   try {
+    // A plan one of the person's accounts pays for, or money they paid in
+    // advance, is not deleted with the account: the subscription would keep
+    // charging an account that no longer exists. Said first, before the
+    // confirmation and the fresh sign-in, so nobody does both for nothing.
+    const blocker = await accountDeletionBlocker(user.userId)
+    if (blocker) {
+      return NextResponse.json({ error: blocker.message, code: blocker.code }, { status: 409 })
+    }
+
     // Nothing here can be undone, so the caller confirms with the account's
     // email and has signed in within the last ten minutes
     // (lib/auth/recent-sign-in.ts).

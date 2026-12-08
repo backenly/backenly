@@ -25,20 +25,23 @@ const ROOT = join(__dirname, '..', '..')
 const SQL = readFileSync(join(ROOT, GRANT_SQL_PATH), 'utf8')
 
 describe('the manifest', () => {
-  it('asks for two privileges, both for the application role', () => {
-    expect(REQUIRED_ROLE_PRIVILEGES).toHaveLength(2)
+  it('asks for three privileges, all for the application role', () => {
+    expect(REQUIRED_ROLE_PRIVILEGES).toHaveLength(3)
     expect(REQUIRED_ROLE_PRIVILEGES).toEqual([
       expect.objectContaining({ role: 'backenly_user', privilege: 'CREATE' }),
       expect.objectContaining({ role: 'backenly_user', privilege: 'pg_read_all_stats' }),
+      expect.objectContaining({ role: 'backenly_user', privilege: 'pg_stat_scan_tables' }),
     ])
   })
 
   it('records what breaks without each one, with repository evidence', () => {
-    const [create, stats] = REQUIRED_ROLE_PRIVILEGES
+    const [create, stats, freeSpace] = REQUIRED_ROLE_PRIVILEGES
     expect(create.requiredBy).toMatch(/42501|project creation throws/)
     expect(create.evidence).toContain('lib/projects/provision.ts')
     expect(stats.requiredBy).toMatch(/<insufficient privilege>/)
     expect(stats.evidence).toContain('lib/autonomy/slow-query-index.ts')
+    expect(freeSpace.requiredBy).toMatch(/pg_freespace\(\)/)
+    expect(freeSpace.evidence).toContain('lib/usage/db-storage.ts')
   })
 })
 
@@ -47,11 +50,12 @@ describe('the shipped SQL passes its own audit', () => {
     expect(auditGrantSql(SQL)).toEqual([])
   })
 
-  it('grants CREATE on the database and the statistics role to the named role, and nothing else', () => {
+  it('grants CREATE on the database and the two statistics roles to the named role, and nothing else', () => {
     const grants = SQL.split(/\r?\n/).filter(l => /^\s*GRANT\b/i.test(l))
     expect(grants).toEqual([
       'GRANT CREATE ON DATABASE :"dbname" TO backenly_user;',
       'GRANT pg_read_all_stats TO backenly_user;',
+      'GRANT pg_stat_scan_tables TO backenly_user;',
     ])
   })
 
@@ -60,13 +64,14 @@ describe('the shipped SQL passes its own audit', () => {
     // never checked it, which is why a failure there would have been invisible.
     expect(SQL).toMatch(/the GRANT reported success but the privilege is still absent/)
     expect(SQL).toMatch(/the GRANT of pg_read_all_stats reported success but backenly_user does not hold its privileges/)
+    expect(SQL).toMatch(/the GRANT of pg_stat_scan_tables reported success but backenly_user does not hold its privileges/)
     expect(SQL).toMatch(/ON_ERROR_STOP on/)
   })
 
   it('grants nothing when run as a check', () => {
     const check = withoutGrants(SQL)
     expect(check.split(/\r?\n/).filter(l => /^\s*GRANT\b/i.test(l))).toEqual([])
-    expect(check.match(/check mode: GRANT skipped/g)).toHaveLength(2)
+    expect(check.match(/check mode: GRANT skipped/g)).toHaveLength(3)
   })
 
   it('refuses to proceed if the role has been widened elsewhere', () => {

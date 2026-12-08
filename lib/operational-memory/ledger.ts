@@ -234,7 +234,7 @@ function eventTypeForTool(tool: string): BackendEventType | null {
   }
   if (['generate_api', 'generate_aggregate_api'].includes(tool)) return 'api_created'
   if (['enable_auth', 'add_rls', 'set_rls', 'add_oauth_provider'].includes(tool)) return 'auth_rule_created'
-  if (['disable_oauth_provider', 'remove_permission', 'block_end_user', 'unblock_end_user', 'reset_end_user_password'].includes(tool)) {
+  if (['disable_oauth_provider', 'remove_permission', 'block_end_user', 'unblock_end_user', 'delete_end_user', 'reset_end_user_password'].includes(tool)) {
     return 'auth_changed'
   }
   if (['create_bucket', 'set_bucket_public', 'delete_bucket', 'delete_file'].includes(tool)) return 'storage_created'
@@ -570,7 +570,7 @@ export async function recordToolExecutionMemory(input: RecordToolExecutionMemory
 const HIGH_RISK_EXECUTOR_ACTIONS = new Set([
   'DROP_TABLE', 'TRUNCATE_TABLE', 'DROP_COLUMN', 'ROLLBACK_DEPLOY',
   'DELETE_FILE', 'DELETE_BUCKET', 'ROLLBACK_TO_VERSION', 'DELETE_ENV_VAR',
-  'DISCONNECT_FRONTEND',
+  'DISCONNECT_FRONTEND', 'DELETE_USER',
 ])
 
 const MEDIUM_RISK_EXECUTOR_ACTIONS = new Set([
@@ -612,7 +612,7 @@ function eventTypeForExecutorAction(action: string): BackendEventType {
     return 'schema_changed'
   }
   if (action === 'GENERATE_API') return 'api_changed'
-  if (['ENABLE_AUTH', 'ADD_PROVIDER', 'DISABLE_PROVIDER', 'SET_PERMISSION', 'REMOVE_PERMISSION', 'BLOCK_USER', 'UNBLOCK_USER', 'RESET_PASSWORD', 'CREATE_KEY', 'REVOKE_KEY', 'ROTATE_KEY'].includes(action)) {
+  if (['ENABLE_AUTH', 'ADD_PROVIDER', 'DISABLE_PROVIDER', 'SET_PERMISSION', 'REMOVE_PERMISSION', 'BLOCK_USER', 'UNBLOCK_USER', 'DELETE_USER', 'RESET_PASSWORD', 'CREATE_KEY', 'REVOKE_KEY', 'ROTATE_KEY'].includes(action)) {
     return 'auth_changed'
   }
   if (['CREATE_BUCKET', 'DELETE_BUCKET', 'DELETE_FILE', 'SET_BUCKET_PUBLIC'].includes(action)) return 'storage_created'

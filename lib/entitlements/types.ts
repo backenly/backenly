@@ -92,6 +92,18 @@ export interface UserEntitlements {
  *                    answers the owner's limit, up to what they have paid in
  *                    advance. 0 (the default) keeps every quota a hard cap.
  */
+/**
+ * Why a person's account cannot be deleted yet. Deleting the account removes
+ * its subscription rows without stopping the payment provider, so a plan
+ * someone pays for would keep charging an account that no longer exists, and
+ * money paid in advance would be lost with it.
+ */
+export interface AccountDeletionBlocker {
+  code: 'ACCOUNT_HAS_LIVE_PLAN' | 'ACCOUNT_HOLDS_BALANCE'
+  /** What to do first, as the account's owner should read it. */
+  message: string
+}
+
 export interface OveragePolicy {
   mode: 'off' | 'shadow' | 'enforce'
   spendLimitCents: number

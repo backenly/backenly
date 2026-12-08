@@ -168,3 +168,32 @@ function joinAnd(items: string[]): string {
 function capitalize(s: string): string {
   return s.charAt(0).toUpperCase() + s.slice(1)
 }
+
+/** The base form of each verb a summary begins with, so a change that failed reads as an attempt. */
+const BASE_FORM: Record<string, string> = {
+  added: 'add', applied: 'apply', changed: 'change', created: 'create', deleted: 'delete', dropped: 'drop',
+  installed: 'install', made: 'make', moved: 'move', recreated: 'recreate', removed: 'remove', renamed: 'rename',
+  restored: 'restore', rewrote: 'rewrite', set: 'set', took: 'take', turned: 'turn', updated: 'update',
+}
+
+/**
+ * A summary of a change that failed, as an attempt: "Changed the access
+ * policies on orders" becomes "Tried to change the access policies on orders".
+ *
+ * A failed change is recorded with its footprint at the moment it stopped, and
+ * its summary was written as if it had happened, so a change Backenly then
+ * restored read "Changed the access policies on orders" in History, though
+ * nothing of it was kept (production audit, 2026-12-04). Whether it was
+ * restored is the row's own state; the summary says only what was tried.
+ */
+export function asAttempt(summary: string): string {
+  const parts = summary.split('. ').map((p) => p.trim()).filter(Boolean)
+  if (parts.length === 0 || summary === 'Changed nothing') return summary
+  const based = parts.map((part) => {
+    const m = /^([A-Za-z]+)\b([\s\S]*)$/.exec(part)
+    const base = m ? BASE_FORM[m[1].toLowerCase()] : undefined
+    return base ? `${base}${m![2]}` : null
+  })
+  if (based.some((b) => b === null)) return `Failed: ${summary}`
+  return `Tried to ${based.join(', and ')}`
+}

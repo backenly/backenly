@@ -42,6 +42,7 @@ async function main() {
     ['GET', `/${UUID}`, 'proxied'],
     ['GET', `/${UUID}/storage/files`, 'proxied'],
     ['POST', `/${UUID}/db/posts/vector-search`, 'proxied'],
+    // Retired (410 from Next), still forwarded so this layout answers the same.
     ['POST', `/${UUID}/checkout`, 'proxied'],
     // Express-native surfaces → must fall through untouched
     ['POST', `/${UUID}/database/query`, 'fallthrough'],

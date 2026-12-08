@@ -8,6 +8,8 @@ export interface StorageBucket {
   accessPolicy?: string
   /** Who may upload into it: 'signed_in' | 'listed:<table>.<column>' | 'server_only' (lib/storage/upload-access.ts). */
   uploads?: string
+  /** Which files it takes (lib/storage/file-rules.ts): MIME types (empty for any), extensions from before, the largest file. */
+  rules?: { allowedTypes: string[]; allowedExtensions: string[]; maxFileSizeBytes: number; maxFileSizeMb: number }
   fileCount?: number
   totalSize?: number // BigInt converted to number for JSON
 }
@@ -137,6 +139,23 @@ export async function updateBucketUploads(bucketId: string, uploads: string): Pr
   return res.bucket
 }
 
+/**
+ * Change which files a bucket takes: `allowedTypes` (MIME types, `image/*`
+ * for a family, [] for any) and `maxFileSizeMb`. Only what is sent changes;
+ * sending the types also empties the bucket's extension list. It applies from
+ * the next upload.
+ */
+export async function updateBucketFileRules(
+  bucketId: string,
+  change: { allowedTypes?: string[]; maxFileSizeMb?: number },
+): Promise<StorageBucket> {
+  const res = await apiRequest<{ bucket: StorageBucket }>(`/api/storage/buckets/${bucketId}`, {
+    method: 'PATCH',
+    body: JSON.stringify(change),
+  })
+  return res.bucket
+}
+
 export async function deleteBucket(bucketId: string): Promise<void> {
   await apiRequest(`/api/storage/buckets/${bucketId}`, {
     method: 'DELETE',
@@ -203,12 +222,21 @@ export async function uploadFile(
             reject(new Error('Failed to parse response'))
           }
         } else {
+          // The upload route answers a refusal as { message, code } (a blocked
+          // type, a file over the bucket's limit, a full quota); only a
+          // tenant refusal answers { error }. Reading `error` alone turned
+          // every refusal into "Failed to upload file".
+          let reason: string | null = null
           try {
-            const error = JSON.parse(xhr.responseText)
-            reject(new Error(error.error || 'Failed to upload file'))
+            const body = JSON.parse(xhr.responseText)
+            reason =
+              typeof body?.message === 'string' && body.message ? body.message
+              : typeof body?.error === 'string' && body.error ? body.error
+              : null
           } catch {
-            reject(new Error('Failed to upload file'))
+            /* not JSON */
           }
+          reject(new Error(reason ?? 'Failed to upload file'))
         }
       })
 
@@ -248,6 +276,28 @@ export async function deleteFiles(fileIds: string[]): Promise<void> {
     method: 'DELETE',
     body: JSON.stringify({ fileIds }),
   })
+}
+
+/**
+ * Storage against the plan's limit, as uploads are checked: the plan's
+ * storage is pooled across every project of the account, so `used` is all of
+ * them and `projectUsed` this one.
+ */
+export interface StorageQuota {
+  used: number
+  limit: number
+  projectUsed: number
+}
+
+export async function getStorageQuota(): Promise<StorageQuota> {
+  const res = await apiRequest<{ used?: string; limit?: string; projectUsed?: string }>('/api/storage/quota')
+  const used = Number(res?.used)
+  const limit = Number(res?.limit)
+  const projectUsed = Number(res?.projectUsed ?? 0)
+  if (!Number.isFinite(used) || !Number.isFinite(limit) || !Number.isFinite(projectUsed)) {
+    throw new Error('The storage quota could not be read.')
+  }
+  return { used, limit, projectUsed }
 }
 
 // Get storage stats

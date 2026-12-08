@@ -62,10 +62,9 @@ import { getAuthEmailContext, sendEndUserEmailCode } from '@/lib/services/end-us
 import {
   afterAnswering,
   endUserExists,
-  ensureEmailVerifiedColumn,
   type AuthFlowResult,
 } from '@/lib/services/end-user-auth-flows'
-import { buildUserInsert, ensureAuthUsersTable, stampLastLogin } from '@/lib/services/end-user-auth-table'
+import { buildUserInsert, ensureAuthUsersTable, resolveEndUserByEmail, stampLastLogin } from '@/lib/services/end-user-auth-table'
 import { JWTSecretManager, resolveJwtSecret } from '@/lib/services/jwtSecretManager'
 import { signUpsAllowed } from '@/lib/services/end-user-signup-policy'
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
@@ -270,8 +269,11 @@ async function issueEmailCode(
   const key = codeKey(a.secret, a.env)
   const code = generateEmailCode()
   // A preview branch's code carries no link: the page a link opens serves
-  // production, and a branch is reached only with its own key.
-  const linkToken = a.env.branch ? null : randomBytes(32).toString('hex')
+  // production, and a branch is reached only with its own key. Nor does a code
+  // for an app with no App URL: signing in on that page takes nobody back to
+  // the app, and pressing it used the code up, so the code typed in the app was
+  // refused. Magic links stay off without an App URL for the same reason.
+  const linkToken = a.env.branch || !a.emailCtx.appUrl ? null : randomBytes(32).toString('hex')
   const table = qs(a.env.schemaName)
 
   const write = () =>
@@ -444,18 +446,20 @@ async function signInByEmail(
 ): Promise<CodeFlowResult> {
   const { env } = ctx
   const usersSchema = await ensureAuthUsersTable(projectId, { email }, env.schemaName)
-  await ensureEmailVerifiedColumn(projectId, env.schemaName)
+  // Recorded only where the table records verification; without the column
+  // every account already counts as verified, and none is added here.
+  const tracksVerification = usersSchema.columns.has('email_verified')
   const cols = ['id', 'email']
   if (usersSchema.hasName) cols.push('name')
   if (usersSchema.hasRole) cols.push('role')
   if (usersSchema.hasIsBlocked) cols.push('is_blocked')
-  let users = await executeWithUserContext<any>(
-    projectId,
-    '',
-    true,
-    `SELECT ${cols.map((c) => `"${c}"`).join(', ')} FROM "${env.schemaName}"."users" WHERE email = $1 LIMIT 1`,
-    [email],
-  )
+  // The account the address names, whatever its capitals: a code for `ana@…`
+  // signs in the account made as `Ana@…` instead of creating a second one.
+  const found = await resolveEndUserByEmail<any>(projectId, env.schemaName, email, cols.map((c) => `"${c}"`).join(', '))
+  // Two accounts that differ only in capitals: the code names neither, and no
+  // third one is made.
+  if (found.ambiguous) return refused()
+  let users: any[] = found.user ? [found.user] : []
 
   // A suspended account is refused with the answer every sign-in gives it.
   if (users[0]?.is_blocked) return err('FORBIDDEN', 'This account has been suspended.', 403)
@@ -478,10 +482,10 @@ async function signInByEmail(
     if (!env.branch) {
       void emitEndUserCreated(projectId, { id: users[0]?.id, email, name: users[0]?.name ?? null, created_at: users[0]?.created_at })
     }
-  } else {
+  } else if (tracksVerification) {
     // Typing the emailed code proves the inbox, as clicking a link does.
     await executeWithUserContext(projectId, '', true, `UPDATE "${env.schemaName}"."users" SET "email_verified" = TRUE WHERE email = $1`, [
-      email,
+      users[0].email,
     ]).catch(() => {})
   }
 

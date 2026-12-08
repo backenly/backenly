@@ -1389,7 +1389,17 @@ function translateAlterAction(tableName: string, action: string, stmt: string): 
     // As written, like CREATE TABLE: the column gets the type, NOT NULL, DEFAULT,
     // UNIQUE and REFERENCES it declares and nothing its name suggests, so
     // `ADD COLUMN customer_email text` is not made UNIQUE.
-    const actions: PlannedAction[] = [{ tool: 'add_column', args: { tableName, column, asWritten: true }, source: stmt }]
+    // IF NOT EXISTS is kept: on a column the table has, Postgres leaves the
+    // column, its default and its constraints as they are, and without it
+    // refuses (42701). It was dropped here, so the first failed with a raw
+    // 42701 and the second said "Added" and changed nothing (production audit,
+    // 2026-12-05). lib/mcp/apply-migration.ts checkPlan holds both.
+    const ifNotExists = /^add\s+(?:column\s+)?if\s+not\s+exists\s/i.test(action)
+    const actions: PlannedAction[] = [{
+      tool: 'add_column',
+      args: { tableName, column, asWritten: true, ...(ifNotExists ? { ifNotExists: true } : {}) },
+      source: stmt,
+    }]
     for (const check of checks) actions.push(checkAction(tableName, check, `${stmt} → CHECK (${check.expression})`))
     return actions
   }

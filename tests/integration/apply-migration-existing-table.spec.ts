@@ -178,3 +178,73 @@ it('still creates a table that does not exist', async () => {
   expect(r.body.ok).toBe(true)
   expect(await columns('authors')).toContain('name')
 }, 60_000)
+
+describe('ADD COLUMN of a column the table already has', () => {
+  // `ALTER TABLE qa_cols ADD COLUMN views integer` on a text column came back
+  // "✅ Added" and the column stayed text, and ADD COLUMN IF NOT EXISTS with a
+  // default failed with a raw 42701 (production audit, 2026-12-05). PostgreSQL
+  // refuses the first (42701) and leaves the column as it is for the second.
+  async function typeOf(table: string, name: string) {
+    const rows = await prisma.$queryRaw<Array<{ data_type: string; column_default: string | null }>>`
+      SELECT data_type, column_default FROM information_schema.columns
+      WHERE table_schema = ${schema} AND table_name = ${table} AND column_name = ${name}`
+    return rows[0] ?? null
+  }
+
+  beforeAll(async () => {
+    const r = await migrate('CREATE TABLE qa_cols (views text)')
+    expect(r.body.ok).toBe(true)
+  }, 60_000)
+
+  it('refuses it in Postgres\'s words, before anything runs, and the column keeps its type', async () => {
+    const r = await migrate('ALTER TABLE qa_cols ADD COLUMN views integer')
+    expect(r.status).toBe(400)
+    expect(r.body).toMatchObject({ ok: false, code: 'COLUMN_EXISTS', sqlstate: '42701', applied: [] })
+    expect(r.body.error).toContain('column "views" of relation "qa_cols" already exists')
+    expect(r.body.hint).toContain('ALTER TABLE qa_cols ALTER COLUMN views TYPE integer')
+    expect(await typeOf('qa_cols', 'views')).toMatchObject({ data_type: 'text' })
+  }, 60_000)
+
+  it('refuses the whole migration when the clash is not its first statement', async () => {
+    const r = await migrate('CREATE TABLE qa_first (body text);\nALTER TABLE qa_cols ADD COLUMN views integer')
+    expect(r.body).toMatchObject({ ok: false, code: 'COLUMN_EXISTS', applied: [] })
+    expect(await tables()).not.toContain('qa_first')
+  }, 60_000)
+
+  it('leaves the column, its default and its constraints as they are for IF NOT EXISTS, and says so', async () => {
+    const r = await migrate("ALTER TABLE qa_cols ADD COLUMN IF NOT EXISTS views text DEFAULT 'x' CHECK (length(views) < 5)")
+    expect(r.status).toBe(200)
+    expect(r.body.ok).toBe(true)
+    expect(r.body.summary).toContain('Nothing changed: qa_cols already has a column views; ADD COLUMN IF NOT EXISTS left it unchanged.')
+    expect(await typeOf('qa_cols', 'views')).toMatchObject({ data_type: 'text', column_default: null })
+    const checks = await prisma.$queryRaw<Array<{ n: number }>>`
+      SELECT count(*)::int AS n FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid JOIN pg_namespace s ON s.oid = t.relnamespace
+      WHERE s.nspname = ${schema} AND t.relname = 'qa_cols' AND c.contype = 'c'`
+    expect(checks[0].n).toBe(0)
+  }, 60_000)
+
+  it('runs the rest of a migration around an IF NOT EXISTS that changes nothing', async () => {
+    const r = await migrate('ALTER TABLE qa_cols ADD COLUMN IF NOT EXISTS views text;\nALTER TABLE qa_cols ADD COLUMN clicks integer')
+    expect(r.body.ok).toBe(true)
+    expect(r.body.data.applied.map((a: any) => a.statement)).toEqual(['ALTER TABLE qa_cols ADD COLUMN clicks integer'])
+    expect(await typeOf('qa_cols', 'clicks')).toMatchObject({ data_type: 'integer' })
+  }, 60_000)
+
+  it('counts a column renamed earlier in the same migration as free', async () => {
+    const r = await migrate('ALTER TABLE qa_cols RENAME COLUMN views TO views_text;\nALTER TABLE qa_cols ADD COLUMN views integer')
+    expect(r.body.ok).toBe(true)
+    expect(await typeOf('qa_cols', 'views_text')).toMatchObject({ data_type: 'text' })
+    expect(await typeOf('qa_cols', 'views')).toMatchObject({ data_type: 'integer' })
+  }, 60_000)
+
+  it('does not report a column the table already had as added, from the typed tool either', async () => {
+    const { dispatchTool } = await import('@/lib/ai/brain/tools')
+    const r = await dispatchTool('add_column', { tableName: 'qa_cols', column: { name: 'clicks', type: 'text' } }, {
+      projectId, userId: ownerId, sessionToken: undefined, destructiveConfirmed: false, mcpOwnerConfirmed: true,
+      createdThisTurn: new Set<string>(),
+    } as any)
+    expect(r.summary).not.toMatch(/Added/)
+    expect(r.summary).toContain('"clicks" (integer) was already on "qa_cols" and left unchanged')
+    expect(await typeOf('qa_cols', 'clicks')).toMatchObject({ data_type: 'integer' })
+  }, 60_000)
+})

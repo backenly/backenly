@@ -19,6 +19,7 @@
 import crypto from 'crypto'
 import { prisma } from '@/lib/db/prisma'
 import { mintKey } from '@/lib/auth/key-prefix'
+import { defaultServerKeyRate } from '@/lib/quota/kernel'
 import { plaintextForStorage } from '@/lib/auth/api-key-plaintext'
 import { resolvePublicBaseUrl } from '@/lib/services/public-url'
 import { BRANCH_SCOPED_SURFACES, ENVIRONMENT_HEADER, environmentHeaderValue } from '@/lib/branches/key-scope'
@@ -174,6 +175,9 @@ export async function mintPreviewKey(
 
   const serviceRole = opts.serviceRole === true
   const { key } = mintKey({ serviceRole, branchId: branch.id })
+  // A service-role key is one caller's and gets its plan's per-minute rate; a
+  // browser key keeps the schema's default, its per-address burst brake.
+  const keyRate = serviceRole ? await defaultServerKeyRate(projectId, project.userId) : {}
   const keyPrefix = key.substring(0, 16)
   // history: a preview branch's key ends with its branch (lib/changes/resources/keys.ts)
   const row = await prisma.apiKey.create({
@@ -189,6 +193,7 @@ export async function mintPreviewKey(
       serviceRole,
       branchId: branch.id,
       role: serviceRole ? 'service' : 'client',
+      ...keyRate,
       // The branch, not the clock, ends this key: a merged or discarded branch
       // refuses it outright. The expiry is a backstop for a branch left open.
       expiresAt: new Date(Date.now() + 90 * 24 * 60 * 60 * 1000),

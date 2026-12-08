@@ -31,6 +31,7 @@ import { Kbd, KIT, KitButton, Spinner } from '@/components/inspector/kit'
 import { GRID_HEAD, RULE } from '@/components/console/tokens'
 import { TextMenu, type TextMenuItem } from './Popover'
 import { isMac } from './values'
+import { SQL_SNIPPETS } from './sql-snippets'
 
 interface QueryField {
   name: string
@@ -52,14 +53,6 @@ interface QueryFailure {
   code?: string
   suggestion?: string
 }
-
-/** Starting points, not a library. Each is one statement, as the route requires. */
-const SNIPPETS: Array<{ label: string; sql: (table: string) => string }> = [
-  { label: 'Recent rows', sql: (t) => `SELECT *\nFROM ${t}\nORDER BY 1 DESC\nLIMIT 50` },
-  { label: 'Count by a column', sql: (t) => `SELECT status, count(*) AS n\nFROM ${t}\nGROUP BY status\nORDER BY n DESC` },
-  { label: 'Columns of a table', sql: (t) => `SELECT column_name, data_type, is_nullable\nFROM information_schema.columns\nWHERE table_name = '${t}'` },
-  { label: 'Tables and row estimates', sql: () => 'SELECT relname AS table, n_live_tup AS approx_rows\nFROM pg_stat_user_tables\nORDER BY n_live_tup DESC' },
-]
 
 const HISTORY_LIMIT = 20
 const EDITOR_MIN = 96
@@ -188,7 +181,7 @@ export function SqlWorkspace({ projectId, table = null }: { projectId: string; t
   }
 
   const target = table ?? 'your_table'
-  const snippetItems: TextMenuItem[] = SNIPPETS.map((s) => ({ label: s.label, onClick: () => applyText(s.sql(target)) }))
+  const snippetItems: TextMenuItem[] = SQL_SNIPPETS.map((s) => ({ label: s.label, onClick: () => applyText(s.sql(target)) }))
   const historyItems: TextMenuItem[] =
     history.length === 0
       ? []

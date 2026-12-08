@@ -658,23 +658,19 @@ export async function runAndStoreFrontendCoevolution(
     }
 
     if (toCreate.length > 0) {
-      await prisma.platformNotification.create({
-        data: {
-          userId, projectId,
-          type: 'frontend_coevolution',
-          title: `${toCreate.length} frontend-backend alignment suggestion${toCreate.length > 1 ? 's' : ''} ready`,
-          body: sdkGaps?.topMissingFields[0]
-            ? `Frontend requests field "${sdkGaps.topMissingFields[0].field}" on "${sdkGaps.topMissingFields[0].table}" ${sdkGaps.topMissingFields[0].occurrences}× but it doesn't exist`
-            : signals[0]?.evidence ?? 'Review coevolution hints in your dashboard.',
-          metadata: {
-            // This pass applies nothing (Layers 2 and 3 above).
-            autoApplied: 0,
-            pendingReview: toCreate.length,
-            source: 'frontend_coevolution',
-          },
-          read: false,
-        } as any,
-      }).catch(() => {})
+      // In the app only, at most once a day (lib/notifications/advisory.ts).
+      const { notifyAdvisory } = await import('@/lib/notifications/advisory')
+      await notifyAdvisory(projectId, userId, 'frontend_coevolution', {
+        title: `${toCreate.length} frontend-backend alignment suggestion${toCreate.length > 1 ? 's' : ''} ready`,
+        body: sdkGaps?.topMissingFields[0]
+          ? `Frontend requests field "${sdkGaps.topMissingFields[0].field}" on "${sdkGaps.topMissingFields[0].table}" ${sdkGaps.topMissingFields[0].occurrences}× but it doesn't exist`
+          : signals[0]?.evidence ?? 'They are on the Autonomy page.',
+        metadata: {
+          // This pass applies nothing (Layers 2 and 3 above).
+          autoApplied: 0,
+          pendingReview: toCreate.length,
+        },
+      })
     }
 
     console.log(`[Coevolution] project=${projectId} pending=${toCreate.length}`)

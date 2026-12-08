@@ -43,7 +43,7 @@ import { prisma } from '@/lib/db/prisma'
 import { endUserPseudonym, quotesKeptHere } from '@/lib/data-plane/residency'
 import { accountOfUser, getAccountEntitlements } from '@/lib/entitlements'
 import { isCheckAccountAddress } from '@/lib/services/check-accounts'
-import { accountOf, accountProjectsWhere } from '@/lib/usage/account'
+import { accountOf, liveAccountProjectsWhere } from '@/lib/usage/account'
 import { recordUsage } from '@/lib/usage/ledger'
 import { recordQuotaWarning } from '@/lib/usage/alerts'
 import { effectiveCap } from '@/lib/usage/overage'
@@ -119,9 +119,9 @@ async function accountEntitlements(projectId: string): Promise<{ accountId: stri
   return { accountId, ent }
 }
 
-/** Distinct end users this month across every project that bills to the account. */
+/** Distinct end users this month across every project that bills to the account, deleted ones left out. */
 async function accountMau(accountId: string, month: string): Promise<number> {
-  return prisma.projectActiveUser.count({ where: { month, project: accountProjectsWhere(accountId) } })
+  return prisma.projectActiveUser.count({ where: { month, project: liveAccountProjectsWhere(accountId) } })
 }
 
 /**
@@ -256,7 +256,7 @@ export async function enforceRealtimeConnection(
       // The billing account's projects, read from the account. This is not an
       // access decision (the connection was already authorized for this
       // project); it is which live streams share the account's quota.
-      const projects = await prisma.project.findMany({ where: accountProjectsWhere(accountId), select: { id: true } })
+      const projects = await prisma.project.findMany({ where: liveAccountProjectsWhere(accountId), select: { id: true } })
       const others = projects.map((p) => p.id).filter((id) => id !== projectId)
       existing += countProjects(others)
     }
@@ -343,7 +343,7 @@ export async function accountDbStorage(projectId: string): Promise<{ usedBytes: 
   return { usedBytes: await accountDbBytes(info.accountId), includedBytes: maxMb * MB }
 }
 
-/** Each of the account's projects' latest measured database size, summed, in bytes. */
+/** Each of the account's projects' latest measured database size, summed, in bytes. A deleted project is left out. */
 async function accountDbBytes(accountId: string): Promise<number> {
   const rows = await prisma.$queryRaw<Array<{ mb: number | null }>>`
     SELECT COALESCE(SUM(latest."dbStorageUsedMb"), 0)::float8 AS mb
@@ -351,7 +351,7 @@ async function accountDbBytes(accountId: string): Promise<number> {
       SELECT DISTINCT ON (u."projectId") u."dbStorageUsedMb"
       FROM "project_usage" u
       JOIN "projects" p ON p."id" = u."projectId"
-      WHERE COALESCE(p."organizationId", p."userId") = ${accountId}
+      WHERE COALESCE(p."organizationId", p."userId") = ${accountId} AND p."deletedAt" IS NULL
       ORDER BY u."projectId", u."month" DESC
     ) latest`
   return Math.round((rows[0]?.mb ?? 0) * MB)
@@ -381,6 +381,49 @@ export async function getFileStorageLimitBytes(projectId: string): Promise<bigin
 // ─── API key rate ceiling (fair use, never billed) ───────────────────────────
 
 /**
+ * Requests per minute a new server key gets where no plan sets a ceiling: a
+ * self-hosted install, whose entitlements leave `apiRateLimitPerMin` unset. The
+ * same as Pro's on Backenly Cloud. Nothing caps what an operator sets a key to.
+ */
+export const SERVER_KEY_RATE_WITHOUT_A_PLAN_PER_MIN = 1_000
+
+/** The plan a key answers to: the project's account's for a project key, the caller's own for an account-level key. */
+async function keyPlan(projectId: string | null, callerUserId: string | null): Promise<UserEntitlements | null> {
+  let accountId: string | null = null
+  if (projectId) {
+    const project = await prisma.project.findUnique({ where: { id: projectId }, select: { organizationId: true, userId: true } })
+    accountId = project ? accountOf(project) : null
+  }
+  if (!accountId && callerUserId) accountId = await accountOfUser(callerUserId)
+  return accountId ? getAccountEntitlements(accountId) : null
+}
+
+/**
+ * The rate a new server key gets when its creator names none: the most its
+ * plan lets one key go, per minute (Free 60, Pro 1,000, Enterprise 2,000 on
+ * Backenly Cloud), or SERVER_KEY_RATE_WITHOUT_A_PLAN_PER_MIN where no plan sets
+ * a ceiling. A server key (the service role, or a dashboard key) is held by
+ * one caller, so its own window decides (lib/security/shared-key-rate.ts).
+ *
+ * It used to be the schema's 1,000 an hour, below even Free's ceiling, while
+ * Pricing said API requests are unlimited. A browser key is limited per
+ * address instead and keeps the schema's default, which means the burst brake
+ * (lib/security/shared-key.ts sharedKeyWindow). When the plan cannot be read,
+ * the schema's default stands.
+ */
+export async function defaultServerKeyRate(
+  projectId: string | null,
+  callerUserId: string | null,
+): Promise<{ rateLimit: number; rateLimitWindow: number }> {
+  try {
+    const perMin = (await keyPlan(projectId, callerUserId))?.apiRateLimitPerMin ?? null
+    return { rateLimit: perMin ?? SERVER_KEY_RATE_WITHOUT_A_PLAN_PER_MIN, rateLimitWindow: 60 }
+  } catch {
+    return { rateLimit: 1000, rateLimitWindow: 3600 }
+  }
+}
+
+/**
  * Refuse an API key rate its account's plan does not allow, or return null.
  *
  * API requests are never billed; the plan's `apiRateLimitPerMin` is a fair-use
@@ -397,14 +440,7 @@ export async function apiKeyRateCeilingViolation(
   rateLimitWindowSec: number,
 ): Promise<string | null> {
   try {
-    // A project key answers to the project's account; an account-level key
-    // to the caller's own.
-    let accountId: string | null = null
-    if (projectId) {
-      const project = await prisma.project.findUnique({ where: { id: projectId }, select: { organizationId: true, userId: true } })
-      accountId = project ? accountOf(project) : null
-    }
-    const ent = await getAccountEntitlements(accountId ?? (await accountOfUser(callerUserId)))
+    const ent = await keyPlan(projectId, callerUserId)
     const perMin = ent?.apiRateLimitPerMin ?? null
     if (perMin === null || rateLimitWindowSec <= 0) return null
     const requested = (rateLimit * 60) / rateLimitWindowSec

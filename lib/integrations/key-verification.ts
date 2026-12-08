@@ -207,6 +207,12 @@ const PROBES: Record<string, Probe> = {
     'Stripe has no endpoint that can confirm a webhook signing secret. It is validated the first time Stripe delivers an event — until then, treat signature verification as unproven.',
   ),
 
+  // Resend signs its webhooks with Svix; nothing can confirm a signing secret
+  // but an event it signed.
+  resend_webhook_secret: UNVERIFIABLE(
+    'Resend has no endpoint that can confirm a webhook signing secret. It is checked the first time Resend delivers an event; until then, treat signature verification as unproven.',
+  ),
+
   openai: (k) => probeGet('https://api.openai.com/v1/models', { Authorization: `Bearer ${k}` }, 'OpenAI'),
 
   anthropic: (k) => probeGet('https://api.anthropic.com/v1/models', { 'x-api-key': k, 'anthropic-version': '2023-06-01' }, 'Anthropic'),
@@ -248,6 +254,7 @@ const PROVIDER_NAMES: Record<string, string> = {
   openai: 'OpenAI',
   anthropic: 'Anthropic',
   resend: 'Resend',
+  resend_webhook_secret: 'Resend',
   sendgrid: 'SendGrid',
   posthog: 'PostHog',
   twilio: 'Twilio',

@@ -155,7 +155,7 @@ describe.each(Object.keys(runtimes) as Array<keyof typeof runtimes>)('%s runtime
 
     const locked = await signin('victim@example.test', WRONG, freshIp())
     expect(locked.status).toBe(429)
-    expect(locked.body.error.code).toBe('RATE_LIMIT_EXCEEDED')
+    expect(locked.body.error.code).toBe('RATE_LIMITED')
 
     // Refused before the password is looked at: the right one does not get
     // through a lock the guesses caused.

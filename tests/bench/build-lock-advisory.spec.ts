@@ -22,7 +22,9 @@
 
 import { Pool } from 'pg'
 import { prisma } from '@/lib/db/prisma'
-import { acquireBuildLock, releaseBuildLock } from '@/lib/ai/build-runtime/build-lock'
+import { acquireBuildLock, releaseBuildLock, refreshHeldLockRecords } from '@/lib/ai/build-runtime/build-lock'
+import { detectAndTimeoutStuckJobs } from '@/lib/queue'
+import { on } from '@/lib/events/bus'
 
 const CONN = process.env.BENCH_DATABASE_URL || process.env.DATABASE_URL || ''
 const projectId = `lock-test-${Date.now()}`
@@ -173,5 +175,104 @@ describe('a live holder keeps the lock', () => {
       errors.mockRestore()
     }
     await releaseBuildLock(build.handle)
+  }, 30_000)
+})
+
+/**
+ * The lock's record is bookkeeping, never a job that failed.
+ *
+ * Each acquisition writes a `build_lock` BackgroundJob row with a ten-minute
+ * deadline, and the queue's stuck-job sweep failed every running row past its
+ * deadline. A build holding the lock longer than that (many tables, an index
+ * built online on a large table), or a row left behind by a deploy, was swept
+ * as a dead job: its owner was emailed that a "build_lock job" had permanently
+ * failed and had been terminated, while nothing had failed and nothing was
+ * terminated.
+ */
+describe('the stuck-job sweep and a lock record', () => {
+  const swept = `${projectId}-swept`
+  const failures: string[] = []
+  on('job.failed', (e) => {
+    if (String(e.projectId).startsWith(swept)) failures.push(`failed:${e.payload.type}`)
+  })
+  on('job.timeout', (e) => {
+    if (String(e.projectId).startsWith(swept)) failures.push(`timeout:${e.payload.type}`)
+  })
+  const record = (id: string) => prisma.backgroundJob.findUnique({ where: { id } })
+
+  beforeEach(() => {
+    failures.length = 0
+  })
+
+  afterAll(async () => {
+    await prisma.backgroundJob.deleteMany({ where: { projectId: { startsWith: swept } } }).catch(() => {})
+  })
+
+  it('keeps a live holder past ten minutes: its record moves on and is never swept', async () => {
+    const key = `${swept}-live`
+    const build = await acquireBuildLock(key, 'build')
+    expect(build.acquired).toBe(true)
+    // Eleven minutes into the build: the deadline the record was written with
+    // has passed.
+    await prisma.backgroundJob.update({
+      where: { id: build.handle!.lockId },
+      data: { timeoutAt: new Date(Date.now() - 60 * 1000) },
+    })
+
+    // One beat of the holder's heartbeat, then the sweep.
+    expect(await refreshHeldLockRecords()).toBeGreaterThanOrEqual(1)
+    await detectAndTimeoutStuckJobs()
+
+    const row = await record(build.handle!.lockId)
+    expect(row?.status).toBe('running')
+    expect(row!.timeoutAt!.getTime()).toBeGreaterThan(Date.now() + 9 * 60 * 1000)
+    await new Promise((r) => setTimeout(r, 50))
+    expect(failures).toEqual([])
+    await releaseBuildLock(build.handle)
+    expect((await record(build.handle!.lockId))?.status).toBe('completed')
+  }, 30_000)
+
+  it('closes the record a stopped holder left behind, and tells no one a job failed', async () => {
+    // What a process that stopped mid-build leaves: the lock ended with its
+    // session, the row still says running.
+    const left = await prisma.backgroundJob.create({
+      data: {
+        projectId: `${swept}-left`,
+        type: 'build_lock',
+        status: 'running',
+        payload: { kind: 'build' },
+        maxAttempts: 1,
+        startedAt: new Date(Date.now() - 15 * 60 * 1000),
+        timeoutAt: new Date(Date.now() - 5 * 60 * 1000),
+      },
+    })
+
+    await detectAndTimeoutStuckJobs()
+    await new Promise((r) => setTimeout(r, 50))
+
+    const row = await record(left.id)
+    expect(row?.status).toBe('completed')
+    expect(row?.result).toEqual({ closedBy: 'stuck-job sweep', reason: 'the holder stopped without releasing the lock' })
+    expect(failures).toEqual([])
+  }, 30_000)
+
+  it('still fails a real job that ran past its deadline', async () => {
+    const job = await prisma.backgroundJob.create({
+      data: {
+        projectId: `${swept}-job`,
+        type: 'maintenance_backfill',
+        status: 'running',
+        payload: {},
+        maxAttempts: 1,
+        startedAt: new Date(Date.now() - 15 * 60 * 1000),
+        timeoutAt: new Date(Date.now() - 5 * 60 * 1000),
+      },
+    })
+
+    await detectAndTimeoutStuckJobs()
+    await new Promise((r) => setTimeout(r, 50))
+
+    expect((await record(job.id))?.status).toBe('dead_letter')
+    expect(failures).toEqual(['failed:maintenance_backfill', 'timeout:maintenance_backfill'])
   }, 30_000)
 })

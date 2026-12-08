@@ -24,6 +24,7 @@
  */
 import { currentEdition } from '@/lib/edition'
 import {
+  accountDeletionBlocker as cloudAccountDeletionBlocker,
   accountForCaller as cloudAccountForCaller,
   accountOfUser as cloudAccountOfUser,
   accountOwner as cloudAccountOwner,
@@ -32,9 +33,10 @@ import {
   overagePolicy as cloudOveragePolicy,
 } from '@cloud/entitlements'
 import { selfHostedEntitlements } from './self-hosted'
-import type { OveragePolicy, UserEntitlements } from './types'
+import { applyLimitOverrides, limitOverridesOf } from './overrides'
+import type { AccountDeletionBlocker, OveragePolicy, UserEntitlements } from './types'
 
-export type { UserEntitlements, CloudEntitlementsProvider, OveragePolicy } from './types'
+export type { AccountDeletionBlocker, UserEntitlements, CloudEntitlementsProvider, OveragePolicy } from './types'
 export { selfHostedEntitlements } from './self-hosted'
 
 /**
@@ -46,10 +48,15 @@ export { selfHostedEntitlements } from './self-hosted'
  *
  * The edition is read per call rather than captured at module load, so a test
  * that changes it does not end up holding a stale provider.
+ *
+ * A limit an agreement gives the account in place of its plan's (a larger
+ * database, say) is applied by `resolveCloud`, which both ways of asking go
+ * through, so every reader of the entitlements uses the account's number
+ * (lib/entitlements/overrides.ts).
  */
 export async function getAccountEntitlements(billingAccountId: string): Promise<UserEntitlements | null> {
   if (currentEdition() === 'single-tenant') return selfHostedEntitlements()
-  return cloudEntitlements(billingAccountId)
+  return resolveCloud(billingAccountId)
 }
 
 /**
@@ -60,7 +67,14 @@ export async function getAccountEntitlements(billingAccountId: string): Promise<
  */
 export async function getUserEntitlements(userId: string): Promise<UserEntitlements | null> {
   if (currentEdition() === 'single-tenant') return selfHostedEntitlements()
-  return cloudEntitlements(await cloudAccountOfUser(userId))
+  return resolveCloud(await cloudAccountOfUser(userId))
+}
+
+/** The plan's entitlements with the account's own limits in place of the plan's. */
+async function resolveCloud(billingAccountId: string): Promise<UserEntitlements | null> {
+  const ent = await cloudEntitlements(billingAccountId)
+  // An account with no plan has nothing to override, so nothing more is read.
+  return ent ? applyLimitOverrides(ent, await limitOverridesOf(billingAccountId)) : null
 }
 
 /** A person's own billing account: their own organization on Cloud, themselves elsewhere. */
@@ -103,6 +117,17 @@ export async function accountOwner(billingAccountId: string): Promise<string | n
 export async function initializeAccountEntitlements(userId: string): Promise<void> {
   if (currentEdition() === 'single-tenant') return
   await cloudInitialize(userId)
+}
+
+/**
+ * Why a person's account cannot be deleted yet, or null when it can: on Cloud,
+ * a plan one of their accounts pays for, or money paid in advance, which the
+ * owner settles first, as when deleting an organization. Single-tenant bills
+ * nobody.
+ */
+export async function accountDeletionBlocker(userId: string): Promise<AccountDeletionBlocker | null> {
+  if (currentEdition() === 'single-tenant') return null
+  return cloudAccountDeletionBlocker(userId)
 }
 
 /**
