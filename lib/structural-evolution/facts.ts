@@ -38,6 +38,7 @@
 import { createHash } from 'node:crypto'
 import type { WorkspaceRawClient } from '@/lib/data-plane/regional'
 import type { WorkspaceAt } from './workspace'
+import { notReservedTableSql } from '@/lib/security/workspace-schema'
 import { PLATFORM_OBJECTS } from '@/lib/changes/catalog'
 
 /** Every object a ladder creates carries this prefix, and nothing else may. */
@@ -195,14 +196,19 @@ const on = (db: WorkspaceRawClient): Q => (sql, ...params) => db.$queryRawUnsafe
 const num = (v: unknown): number => (v === null || v === undefined ? 0 : Number(v))
 const strs = (v: unknown): string[] => (Array.isArray(v) ? v.map(String) : [])
 
-/** The base tables in a schema, excluding Backenly's own bookkeeping tables. */
+/**
+ * The base tables in a schema, without Backenly's own tables or system ones
+ * (isReservedWorkspaceTable). Hack Hour rehearsal on production, 2026-12-10:
+ * the review analysed _sessions, the end users' sign-in sessions Backenly
+ * keeps, because this listed only `_backenly_` and `_bkn_` as Backenly's.
+ */
 export async function listBaseTables(at: WorkspaceAt): Promise<string[]> {
   const { schema } = at
   const rows = await on(at.db)<{ name: string }>(
     `SELECT c.relname::text AS name
        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
       WHERE n.nspname = $1 AND c.relkind IN ('r', 'p') AND NOT c.relispartition
-        AND c.relname NOT LIKE '\\_backenly\\_%' AND c.relname NOT LIKE '\\_bkn\\_%'
+        AND ${notReservedTableSql('c.relname')}
       ORDER BY 1`,
     schema,
   )
