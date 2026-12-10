@@ -44,7 +44,7 @@ Every key and OAuth connection is bound to exactly one project. `connect { actio
 1. `read_backend_state`: what exists.
 2. `get_table_schema` on any table you are about to touch.
 3. Change it: `apply_migration`, `set_rls`, a section tool, or describe the outcome to `backend_chat`.
-4. Read it back, then `generate_types` for the frontend.
+4. Read it back (`read_backend_state { section: "conformance" }` compares each column with what you asked for), then `generate_types` for the frontend.
 
 ## Tools
 
@@ -52,7 +52,7 @@ Exactly **23** tools are advertised; `tools/list` is the authority. Every tool e
 
 | Tool | What it is for |
 | --- | --- |
-| `read_backend_state` | The read door for state. No arguments: the overview. `section` drills in: `schema`, `instructions`, `tables`, `apis`, `buckets`, `files`, `keys`, `users`, `rls`, `triggers`, `functions`, `cron`, `integrations`, `apps`, `env`, `webhooks`, `deliveries`, `findings`, `incidents`, `metrics`, `errors`, `usage`, `deploy`, `readiness`, `autonomy`, `maintenance`, `evolution`, `realtime`. |
+| `read_backend_state` | The read door for state. No arguments: the overview. `section` drills in: `schema`, `instructions`, `tables`, `apis`, `buckets`, `files`, `keys`, `users`, `rls`, `triggers`, `functions`, `cron`, `integrations`, `apps`, `env`, `webhooks`, `deliveries`, `findings`, `incidents`, `metrics`, `errors`, `usage`, `deploy`, `readiness`, `autonomy`, `maintenance`, `evolution`, `realtime`, `conformance` (each column's type, nullability and foreign key against what was asked for), `sensors` (whether each health probe can still detect anything). |
 | `get_table_schema` | One table in full: columns, keys, indexes, CHECK constraints with their permitted values, triggers, RLS policies. |
 | `run_query` | Read-only SQL over the project's schema, as a SELECT-only role. |
 | `apply_migration` | Schema changes as SQL. Every statement is checked before any runs, and anything it cannot map is refused with the tool to use instead; a statement that fails while running stops the migration, and the response lists what was applied and what remains. With `branchId`, it changes that preview branch only. |
