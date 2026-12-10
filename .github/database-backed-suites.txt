@@ -3117,3 +3117,8 @@ tests/integration/agents-can-delete-end-users.spec.ts
 # limit only at 24 GB, while an account without one stops at 8 GB. Needs a real
 # Postgres for the usage reading, notices and over-limit state.
 tests/integration/account-limit-overrides.spec.ts
+# db_insert, db_update and db_delete refused under FORCE ROW LEVEL SECURITY, as the
+# application role: a duplicate, a missing value and a foreign key each name the
+# rule, the column and the value instead of "N/A". Needs a real Postgres and
+# NOSUPERUSER roles.
+tests/integration/row-tool-refusals-name-the-rule.spec.ts
