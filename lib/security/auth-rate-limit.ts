@@ -92,23 +92,76 @@ export function clientIp(request: { headers: { get: (n: string) => string | null
 // ── Preset policies — pick one per surface to keep things consistent ────────
 
 export const AUTH_LIMITS = {
-  // Login is handled in /api/auth/login itself (already IP-limited).
-  // These cover the surfaces that weren't previously protected.
+  // ── Signing up and signing in to Backenly itself ─────────────────────────
+  //
+  // A conference room, a classroom, an office or a mobile carrier puts
+  // everyone behind one public address, and a budget keyed on the address
+  // alone is shared by all of them. So none of these is sized for one person:
+  // the guessing controls count failures, guessing one account's password is
+  // the account lockout's job (five wrong passwords lock it for 30 minutes,
+  // from whichever addresses they came), and the rest are ceilings sized for
+  // a room. lib/security/platform-auth-limits.ts holds the keys and the order
+  // the routes spend them in.
+  //
+  // Password sign-in, POST /api/auth/login: every attempt from one address,
+  // and failed attempts from one address, as end-user sign-in counts them.
+  login: {
+    ip:         { limit: 300, windowMs: 15 * 60_000 },
+    ipFailures: { limit: 30,  windowMs: 15 * 60_000 },
+  },
+  // Sign-up, POST /api/auth/register.
+  signup: {
+    // Every attempt from one address, counted before the captcha: a ceiling
+    // on the captcha checks and password hashing one address can buy.
+    ip:                 { limit: 300, windowMs: 60 * 60_000 },
+    // Sign-ups that mail something (a code, or the note that the address
+    // already has an account), from one address. Two hundred an hour when a
+    // captcha was solved for each; the ten an hour it always was when no
+    // captcha provider is configured.
+    mailed:             { limit: 200, windowMs: 60 * 60_000 },
+    mailedUnchallenged: { limit: 10,  windowMs: 60 * 60_000 },
+  },
+  // A fresh code for a sign-up already started, POST /api/auth/register/resend.
+  // It mails only an address a sign-up above admitted, and each address at
+  // most once a minute and five times an hour (emailCode.send).
+  signupResend: { ip: { limit: 100, windowMs: 60 * 60_000 } },
+  // Checking a sign-up code, POST /api/auth/register/verify: every check from
+  // one address, and wrong or expired codes from one address across codes.
+  // A code that proves the address gives its unit back. Each code also dies
+  // after its own five wrong tries.
+  signupCode: {
+    ip:         { limit: 300, windowMs: 15 * 60_000 },
+    ipFailures: { limit: 30,  windowMs: 15 * 60_000 },
+  },
+  // Google and GitHub sign-in callbacks and Google One Tap, per provider.
+  // The state is signed and only a sign-in the provider completed gets
+  // anywhere, so this is not a guessing control: it is a ceiling on the token
+  // exchanges one address can start.
+  oauthCallback: { ip: { limit: 300, windowMs: 15 * 60_000 } },
+  // MCP dynamic client registration, POST /api/mcp/oauth/register. Each one
+  // can cost a row. A room's agents register within minutes of each other,
+  // since an MCP host registers before its first browser sign-in, so the
+  // minute allows a burst; the hour holds the daily ceiling where five a
+  // minute put it, 7,200.
+  mcpRegistration: {
+    minute: { limit: 60,  windowMs: 60_000 },
+    hour:   { limit: 300, windowMs: 60 * 60_000 },
+  },
+
   forgotPassword: { ip: { limit: 5, windowMs: 15 * 60_000 }, email: { limit: 3, windowMs: 60 * 60_000 } },
   resetPassword: { ip: { limit: 10, windowMs: 15 * 60_000 } },
-  signup:        { ip: { limit: 10, windowMs: 60 * 60_000 } },
   verifyEmail:   { ip: { limit: 20, windowMs: 60 * 60_000 } },
   twoFactor:     { ip: { limit: 10, windowMs: 15 * 60_000 } },
-  // Emailed signup and reset codes (lib/auth/email-code.ts). `send` is keyed
-  // on the address before any lookup, so it answers the same whether or not an
-  // account exists, and it is what stops the form being used to flood a
-  // stranger's inbox. `verify` caps guessing from one IP across many codes;
+  // Emailed codes (lib/auth/email-code.ts). `send` is keyed on the address
+  // before any lookup, so it answers the same whether or not an account
+  // exists, and it is what stops a form being used to flood a stranger's
+  // inbox. `verify` counts every check from one address across codes, for the
+  // code checks that have no budget of their own (sign-up's is signupCode);
   // each code also dies after its own five wrong tries.
   emailCode: {
     send:   { cooldown: { limit: 1, windowMs: 60_000 }, email: { limit: 5, windowMs: 60 * 60_000 } },
     verify: { ip: { limit: 30, windowMs: 15 * 60_000 } },
   },
-  oauthCallback: { ip: { limit: 20, windowMs: 15 * 60_000 } },
 
   // ── The END-USER auth surface, /api/v1/{projectId}/auth/* ────────────────
   //

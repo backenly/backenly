@@ -49,6 +49,7 @@ const OAUTH_ERRORS: Record<string, string> = {
   token_failed: 'Sign-in with that provider did not complete. Please try again.',
   userinfo_failed: 'Sign-in with that provider did not complete. Please try again.',
   oauth_failed: 'Sign-in with that provider did not complete. Please try again.',
+  rate_limited: 'Too many sign-in attempts from your network. Wait a few minutes and try again.',
 }
 
 function LoginForm() {
