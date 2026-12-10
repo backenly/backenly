@@ -107,10 +107,10 @@ describe('the Claude Code page gives the commands agents are told', () => {
     const signIn = GUIDE_AGENTS.find((a) => a.id === 'claude-code')!.browser!
     expect(signIn.build('<id>', '<scoped-key>')).toBe(oauth.code)
     expect(CLIENT_SETUP).toContain('run `/mcp`, pick `backenly` and choose Authenticate')
-    // "Read-only access starts checked": the consent screen's box is on by default.
-    expect(oauth.body).toContain('Read-only access starts checked')
-    expect(CONSENT).toMatch(/name="read_only"\s+defaultChecked/)
-    expect(CONSENT).toContain('Read-only access')
+    // "Read only is selected to start": the consent screen's two options, Read only checked by default.
+    expect(oauth.body).toContain('Read only is selected to start: choose Read and write')
+    expect(CONSENT).toMatch(/value="read" title="Read only" detail=\{READ_ONLY_ALLOWS\} defaultChecked/)
+    expect(CONSENT).toContain('title="Read and write"')
   })
 
   it('states the stdio package’s Node requirement and its project check', () => {
