@@ -171,6 +171,19 @@ export async function computeReconciliationPlan(projectId: string): Promise<Reco
 }
 
 /**
+ * Notify-only gaps are recorded by the observer, never by this loop, and the
+ * ones the data opens have no event to ask for a pass (observeGapsTheLoopSaw,
+ * lib/services/workspace-observer.ts). Hand it this tick's gaps; it runs a pass
+ * only for one no finding records yet. Shadow and live alike: a finding that
+ * needs a person reaches them whatever the dial says. Never fails the tick.
+ */
+async function recordWhatOnlyTheObserverWrites(projectId: string, report: DesiredStateReport): Promise<void> {
+  await import('@/lib/services/workspace-observer')
+    .then(m => m.observeGapsTheLoopSaw(projectId, report.violations))
+    .catch(err => console.warn(`[Reconciler] project=${projectId} observer pass for the loop's gaps failed:`, err?.message ?? err))
+}
+
+/**
  * Run the reconciler in SHADOW mode: compute the plan and persist a single
  * audit row capturing exactly what the loop would have done and why. Acts on
  * nothing. Never throws — one project's failure must never stall the cron.
@@ -184,6 +197,7 @@ export async function runReconcilerShadow(projectId: string): Promise<Reconcilia
     // What this pass could and could not check, for surfaces that must not call
     // a backend healthy when some checks were blind (lib/autonomy/sensor-state).
     await recordSensorState(projectId, plan.report)
+    await recordWhatOnlyTheObserverWrites(projectId, plan.report)
 
     // Skip the audit write entirely when there is nothing to decide — keeps
     // the ledger signal-dense for the precision analysis.
@@ -802,6 +816,7 @@ export async function runReconcilerLive(projectId: string): Promise<LiveReconcil
     const base = { projectId, level: plan.level, plan }
     // What this pass could and could not check (lib/autonomy/sensor-state).
     await recordSensorState(projectId, plan.report)
+    await recordWhatOnlyTheObserverWrites(projectId, plan.report)
 
     // Withdraw invariant findings the probes no longer support — the same tick
     // that can CREATE findings must also be able to CLOSE them, or a gap whose

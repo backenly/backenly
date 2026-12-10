@@ -1164,7 +1164,7 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     "Apply the project's active Proposal (recommendation list the agent emitted earlier). scope: executable_only | all. Use when the user says 'apply' / 'implement all those'.",
     { scope: { type: 'string', enum: ['executable_only', 'all'] } }),
   fn('list_findings',
-    'List open / pending health findings (issues the platform detected) for this project — id, type, severity, target table/column, reason. Use to map a problem (e.g. a pasted error screenshot or "fix this") to a concrete issue before resolve_finding. Side-effect free.',
+    'List open / pending health findings (issues the platform detected) for this project — id, type, severity, target table/column, reason, and `sql` on advice Backenly leaves to the owner (run it with apply_migration). Use to map a problem (e.g. a pasted error screenshot or "fix this") to a concrete issue before resolve_finding. Side-effect free.',
     {}),
   fn('resolve_finding',
     'Resolve a detected health finding through the governed fix engine. Pass findingId (from list_findings or the diagnostic context). If you only know the kind of problem, pass findingType and/or tableName/columnName and the closest match is resolved. Safe/additive fixes (FK, RLS, index, API) apply immediately and are verified. Auth/destructive/irreversible fixes are not applied here: the result says the fix needs a person\'s approval in the Review Queue (Autonomy page). Relay that, and do not call again for the same finding: no message can approve it.',
@@ -3856,19 +3856,36 @@ export async function dispatchTool(
       // A finding Backenly holds for a person says so, why, and until when: the
       // agent otherwise reads a held fix as one Backenly never makes.
       const { holdsOf, holdLine } = await import('@/lib/autonomy/finding-holds')
+      const { suggestedStatementOf } = await import('@/lib/core/fix-actions')
       const holds = await holdsOf(ctx.projectId, findings).catch(() => null)
       const rows = findings.map((f) => {
         const det = (f.details ?? {}) as Record<string, unknown>
         const target = [det.tableName, det.columnName].filter(Boolean).join('.')
         const hold = holds?.get(f.id)
-        return { id: f.id, type: f.type, severity: f.severity, status: f.status, target: target || undefined, reason: det.reason, ...(hold ? { hold } : {}) }
+        // The statement a finding Backenly does not repair hands over, such as
+        // the migration that makes a column match its data.
+        const sql = suggestedStatementOf(f.type, det)
+        return {
+          id: f.id,
+          type: f.type,
+          severity: f.severity,
+          status: f.status,
+          target: target || undefined,
+          reason: det.reason,
+          ...(hold ? { hold } : {}),
+          ...(sql ? { sql } : {}),
+        }
       })
       const listLines = rows.map(
         (r) => `- id=${r.id} | ${r.type} | ${r.severity}${r.hold ? ` | ${holdLine(r.hold)}` : ''}${r.target ? ` | ${r.target}` : ''}${r.reason ? ` | ${r.reason}` : ''}`,
       )
       const waiting = rows.filter((r) => r.hold).length
       const head = waiting > 0 ? `Open issues (${waiting} waiting for a person; why is in each one's hold.why):` : 'Open issues:'
-      return finalize({ ok: true, summary: clip([head, ...listLines].join('\n')), data: { findings: rows } })
+      // Said before the list, which the clip may cut.
+      const advice = rows.some((r) => 'sql' in r)
+        ? ['Backenly does not apply the issues that carry `sql`: that statement is the fix, run with apply_migration once the owner agrees.']
+        : []
+      return finalize({ ok: true, summary: clip([head, ...advice, ...listLines].join('\n')), data: { findings: rows } })
     }
 
     // ── Findings: resolve_finding ─────────────────────────────────────────

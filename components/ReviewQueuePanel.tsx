@@ -1294,6 +1294,7 @@ function ApprovalRow({
       {!settled && !fixable && state.phase !== 'error' && g.manualHint && (
         <p className={ROW_TEXT}>{g.manualHint}</p>
       )}
+      {!settled && !fixable && state.phase !== 'error' && g.manualSql && <CodeBlock>{g.manualSql}</CodeBlock>}
 
       {/* The fold is never a hiding place: every member is one click away,
           and the count is stated before you click. */}
