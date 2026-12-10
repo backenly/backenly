@@ -2085,7 +2085,8 @@ tests/integration/column-copies-see-every-row.spec.ts
 # A dropped table's kept rows, under the same NOSUPERUSER NOBYPASSRLS owner:
 # counted and checksummed as Backenly sees them (a 609-row drop said "Its 0
 # rows are kept", and its checksum covered no row), a vault altered afterwards
-# is refused, and a drop recorded the old way still restores.
+# is refused, a drop recorded the old way still restores, and a restore says
+# which table it brings back with how many rows, counted where it puts them.
 tests/integration/dropped-table-counts-every-row.spec.ts
 
 # Restore to a point proves every step, each against the schema the newer steps
