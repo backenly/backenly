@@ -913,13 +913,17 @@ async function intentConformanceAnswer(
   const only = typeof tableName === 'string' ? tableName.toLowerCase().trim() : ''
   const findings = only ? report.findings.filter((f) => f.table === only) : report.findings
 
-  const summary = findings.length === 0
+  const summary = (findings.length === 0
     ? `No drift across ${report.checked} recorded column intent(s).` +
       (report.unverifiable > 0
         ? ` ${report.unverifiable} column(s) have no recorded intent and are unverified, not proven healthy.`
         : '')
     : `${findings.length} conformance issue(s):\n` +
-      findings.map((f) => `  • ${f.detail}`).join('\n')
+      findings.map((f) => `  • ${f.detail}`).join('\n')) +
+    // Said with every answer, so a pass is not read as more than it checked
+    // (Hack Hour rehearsal, 2026-12-10).
+    '\nCompared: each column\'s type, nullability and foreign key with what was asked for. ' +
+    'CHECK constraints and unique keys are not compared; get_table_schema shows them.'
 
   recordMcpCall(
     { ...auth, endpoint: ENDPOINT, startedAt },
