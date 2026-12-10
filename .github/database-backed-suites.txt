@@ -2082,6 +2082,11 @@ tests/integration/platform-checks-see-every-row.spec.ts
 # service role may read (they kept none of them), and restoring puts each
 # value back.
 tests/integration/column-copies-see-every-row.spec.ts
+# A dropped table's kept rows, under the same NOSUPERUSER NOBYPASSRLS owner:
+# counted and checksummed as Backenly sees them (a 609-row drop said "Its 0
+# rows are kept", and its checksum covered no row), a vault altered afterwards
+# is refused, and a drop recorded the old way still restores.
+tests/integration/dropped-table-counts-every-row.spec.ts
 
 # Restore to a point proves every step, each against the schema the newer steps
 # leave, in one rolled-back transaction before running any: a step that would

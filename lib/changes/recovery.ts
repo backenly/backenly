@@ -224,6 +224,25 @@ async function candidateEntries(projectId: string, change: LoadedChange): Promis
   return found.sort((a, b) => b.seq - a.seq).flatMap((f) => f.entries)
 }
 
+/**
+ * A vault table's checksum taken the way its entry says it was: in Backenly's
+ * own session for a table counted that way (archiveTable), which every policy
+ * Backenly writes admits; otherwise with no claims, as every table was counted
+ * before 2026-12-10, so a record from then still checks against what it holds.
+ * The session lives in a read-only transaction of its own, rolled back: every
+ * caller runs outside a transaction.
+ */
+async function vaultChecksum(client: PoolClient, e: PreservedEntry): Promise<{ rows: number; checksum: string }> {
+  if (e.kind !== 'table' || e.countedAs !== 'platform') return tableChecksum(client, e.vault, e.vaultTable)
+  await client.query('BEGIN READ ONLY')
+  try {
+    await client.query(rlsSessionSql(), rlsSessionParams(PLATFORM_CONTEXT))
+    return await tableChecksum(client, e.vault, e.vaultTable)
+  } finally {
+    await client.query('ROLLBACK').catch(() => {})
+  }
+}
+
 /** The entries whose vault table is still there and unaltered; and what is not. */
 async function intactEntries(client: PoolClient, entries: PreservedEntry[]): Promise<{ intact: PreservedEntry[]; altered: string[] }> {
   if (entries.length === 0) return { intact: [], altered: [] }
@@ -239,7 +258,7 @@ async function intactEntries(client: PoolClient, entries: PreservedEntry[]): Pro
   for (const e of entries) {
     if (!e.vaultTable || !present.has(`${e.vault}.${e.vaultTable}`)) continue
     if (e.checksum) {
-      const now = await tableChecksum(client, e.vault, e.vaultTable)
+      const now = await vaultChecksum(client, e)
       if (now.checksum !== e.checksum || (e.rows !== null && now.rows !== e.rows)) {
         altered.push(e.kind === 'column' ? `${e.table}.${e.column}` : e.table)
         continue
