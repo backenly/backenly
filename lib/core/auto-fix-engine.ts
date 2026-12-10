@@ -1992,6 +1992,9 @@ async function _executeAutoFix(
     // literal string "a table" and 30 distinct fixes rendered as 30 dupes.
     tableName: (details.tableName ?? details.table ?? details.location ?? null) as string | null,
     columnName: (details.columnName ?? details.column ?? null) as string | null,
+    // A filter column guessed from its name is told apart from a foreign key
+    // in the feed's sentence (lib/autonomy/because-copy.ts).
+    ...(typeof details.subtype === 'string' ? { subtype: details.subtype } : {}),
     fixAction: recorded.fixAction,
     message: recorded.message,
     snapshotId: pre.preSnapshotId,

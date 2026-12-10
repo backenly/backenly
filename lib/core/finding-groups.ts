@@ -162,6 +162,13 @@ function causeSignature(f: GroupableFinding): string {
   const discriminator =
     str(d.policyName) ??      // rls_expression_invalid — the offending policy
     str(d.detail) ??          // contract_surface_broken — the probe error
+    // missing_fk_index — a common filter column guessed from its name
+    // (subtype 'hot_path') is not the same defect as a column that joins
+    // tables. Folded into one group, one "Approve & fix all" built the
+    // guessed indexes along with the one a person was fixing (Hack Hour
+    // rehearsal, 2026-12-10: "Approve & fix all 6" added indexes on
+    // createdAt and updatedAt beside the dropped order_id index).
+    str(d.subtype) ??
     ''
   return `${base}::${discriminator}`
 }
@@ -199,9 +206,12 @@ const GROUP_TITLES: Record<string, (n: number, d: Record<string, unknown>) => st
   missing_fk: (n) =>
     `${n} ${plural(n, 'relation')} ${plural(n, 'has', 'have')} no foreign key constraint`,
   // One finding per column, from the catalog or a common filter: nothing here
-  // measures a scan, so none is claimed (finding-summaries.ts).
-  missing_fk_index: (n) =>
-    `${n} ${plural(n, 'column')} used to join or filter ${plural(n, 'has', 'have')} no index`,
+  // measures a scan, so none is claimed (finding-summaries.ts). The two are
+  // grouped apart (causeSignature), so each title names one of them.
+  missing_fk_index: (n, d) =>
+    d.subtype === 'hot_path'
+      ? `${n} common filter ${plural(n, 'column')} ${plural(n, 'has', 'have')} no index`
+      : `${n} ${plural(n, 'column')} used to join tables ${plural(n, 'has', 'have')} no index`,
   missing_api_definition: (n) =>
     `${n} ${plural(n, 'table')} ${plural(n, 'has', 'have')} no generated API`,
   missing_api_crud: (n) =>

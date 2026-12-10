@@ -39,6 +39,8 @@ export interface AutonomyEventDetails {
   location?: string
   columnName?: string
   column?: string
+  /** 'hot_path': an index gap guessed from a column's name (lib/autonomy/invariant-probes.ts). */
+  subtype?: string
   reason?: string
   message?: string
   title?: string
@@ -108,7 +110,14 @@ function resolveKind(d: AutonomyEventDetails): string {
     // reach the `unbounded_pagination` branch instead of the default.
     const alias = ALIAS_SAYS_IT_BETTER.find((a) => direct.startsWith(a))
     if (alias) return alias
-    return normalizeFindingType(direct, d as Record<string, unknown>)?.base ?? direct
+    const base = normalizeFindingType(direct, d as Record<string, unknown>)?.base ?? direct
+    // The hot-path probe files a common filter column under missing_fk_index
+    // so the same index repair runs; the sentence is about a filter column,
+    // not a relationship. Its index was explained as "the unindexed
+    // relationship would have turned every JOIN … into a full table scan" for
+    // createdAt, which joins nothing (Hack Hour rehearsal, 2026-12-10).
+    if (base === 'missing_fk_index' && d.subtype === 'hot_path') return 'missing_index'
+    return base
   }
   // Map plan-executor action names to the closest finding-type concept so the
   // copy module's switch can route them through the same branches.
@@ -195,9 +204,13 @@ export function explainAutonomyEvent(details: AutonomyEventDetails | null | unde
       const what = col
         ? `Backenly added an index on "${t}.${col}"`
         : `Backenly added a missing index on "${t}"`
-      const why =
-        `that column is filtered on a hot read path — without an index the ` +
-        `query would have slowed to a crawl as the table grew.`
+      // A column chosen by its name was not measured being filtered on, so
+      // its sentence does not say it was.
+      const why = d.subtype === 'hot_path'
+        ? `list and lookup queries commonly filter or sort on ${col ? `"${col}"` : 'that column'}, and "${t}" ` +
+          `holds enough rows that, without an index, those queries scan the whole table as it grows.`
+        : `that column is filtered on a hot read path — without an index the ` +
+          `query would have slowed to a crawl as the table grew.`
       return { what, why, full: `${what} because ${why}`, kind }
     }
 
