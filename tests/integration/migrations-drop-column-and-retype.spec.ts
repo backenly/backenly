@@ -254,6 +254,29 @@ describe('on an unprotected production', () => {
     expect((await columnTypes(mainSchema)).note).toBe('character varying(20)')
   }, 60_000)
 
+  it('counts every statement of a held migration and names the ones a person reviews', async () => {
+    // Card 6 of the Hack Hour rehearsal on production (2026-12-10): four
+    // statements, two of them retypes, read "A person reviews "…" and 1 more
+    // statement before they run", as if two were waiting. All four wait.
+    const statements = [
+      'ALTER TABLE orders ALTER COLUMN note TYPE text',
+      'ALTER TABLE orders ALTER COLUMN refunded_at TYPE timestamptz',
+      'ALTER TABLE orders ADD COLUMN shipped_at timestamptz',
+      'CREATE INDEX orders_note_idx ON orders (note)',
+    ]
+    const r = await call('apply_migration', { sql: statements.join(';\n') })
+    expect(r.body).toMatchObject({ ok: true, status: 'awaiting_approval', data: { statements } })
+    const opening =
+      'A person reviews this migration before any of its 4 statements run on production, because 2 of them need review: ' +
+      `"${statements[0]}" and "${statements[1]}". It changes a column's type`
+    expect(r.body.summary.slice(0, opening.length)).toBe(opening)
+    expect(r.body.summary).not.toMatch(/1 more statement/)
+
+    const decided = await decideApproval({ projectId, approvalId: r.body.approval.id, approverUserId: ownerId, decision: 'reject' })
+    expect(decided.status).toBe('rejected')
+    expect((await columnTypes(mainSchema)).shipped_at).toBeUndefined()
+  }, 60_000)
+
   it('creates the declared type exactly, and the intent ledger takes it as the request', async () => {
     const out = await migrated("ALTER TABLE orders ALTER COLUMN total TYPE numeric(10,2) USING NULLIF(total, '')::numeric(10,2)")
     expect(out.change).toMatchObject({ status: 'healthy', verified: true })
