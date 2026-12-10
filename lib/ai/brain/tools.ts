@@ -2199,6 +2199,13 @@ function toolFor(ctx: Pick<ToolDispatchContext, 'vocabulary'>, brain: string, ag
   return ctx.vocabulary === 'brain' ? brain : agent
 }
 
+/** How many rows a branch's data copy brought over, and from how many tables: "13 rows from 5 tables". */
+function copiedRowsLine(rowsCopied: Record<string, number> | null | undefined): string {
+  const counts = Object.values(rowsCopied ?? {})
+  const rows = counts.reduce((sum, n) => sum + n, 0)
+  return `${rows} row${rows === 1 ? '' : 's'} from ${counts.length} table${counts.length === 1 ? '' : 's'}`
+}
+
 /**
  * How the reader of a refusal creates a table that does not exist yet.
  * `takesBranch`: the refused call takes a branchId (set_rls), so it can follow
@@ -3118,7 +3125,7 @@ export async function dispatchTool(
             `${res.policiesReplicated} row-security policy/policies replicated, ` +
             `${res.sequencesIsolated} sequence(s) isolated from main. ` +
             (res.dataCopied
-              ? 'Production rows WERE copied into it.'
+              ? `Production rows WERE copied into it: ${copiedRowsLine(res.rowsCopied)}.`
               : 'It is EMPTY — production rows were not copied. Seed what you need.') +
             `\n\n${d.summary}\n\n` +
             (ctx.vocabulary === 'brain'
@@ -3128,6 +3135,7 @@ export async function dispatchTool(
             branch: res.branch,
             tablesCloned: res.tablesCloned,
             dataCopied: res.dataCopied,
+            ...(res.rowsCopied ? { rowsCopied: res.rowsCopied } : {}),
             policiesReplicated: res.policiesReplicated,
             sequencesIsolated: res.sequencesIsolated,
             ...d.data,
