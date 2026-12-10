@@ -129,7 +129,7 @@ export const CLAUDE_CODE: ClaudeCodePage = {
     {
       id: 'claude-code-oauth',
       title: 'Remote, with a browser sign-in',
-      body: 'No key in the command. Run `/mcp`, pick `backenly` and choose Authenticate. On backenly.com you pick the project, and Read-only access starts checked: clear it to let Claude Code make changes.',
+      body: 'No key in the command. Run `/mcp`, pick `backenly` and choose Authenticate. On backenly.com you pick the project, and Read only is selected to start: choose Read and write to let Claude Code make changes.',
       code: installCode('claude-code-oauth'),
     },
     {
