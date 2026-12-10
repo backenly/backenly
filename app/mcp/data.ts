@@ -46,7 +46,7 @@ export const INSTALLS: Install[] = [
     id: 'claude-code-oauth',
     client: 'Claude Code',
     title: 'Remote, with a browser sign-in',
-    note: 'No key. Run /mcp, pick backenly and choose Authenticate. You approve the connection on backenly.com and choose the project there; read-only is an option on that screen.',
+    note: 'No key. Run /mcp, pick backenly and choose Authenticate. You approve the connection on backenly.com and choose the project there. Read only is selected to start; choose Read and write to let Claude Code make changes.',
     language: 'bash',
     code: `claude mcp add --transport http backenly ${MCP_ENDPOINT}`,
   },

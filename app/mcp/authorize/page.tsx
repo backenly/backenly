@@ -15,9 +15,11 @@ export const dynamic = 'force-dynamic'
  * component (./ConsentForm) only so it can submit with fetch and navigate to the
  * MCP client's callback, which a form-redirect cannot do under the CSP.
  *
- * Read-only defaults to ON. An agent that only needs to read should not be the
- * one that has to ask for less, and the safer default is the one a user
- * clicking through without reading ends up with.
+ * Read only is selected to start. An agent that only needs to read should not
+ * be the one that has to ask for less, and the safer default is the one a user
+ * clicking through without reading ends up with. Read and write sits beside it
+ * as an option of its own (ConsentForm), so choosing it is never a matter of
+ * parsing a double negative.
  */
 
 import type { Metadata } from 'next'
