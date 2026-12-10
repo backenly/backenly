@@ -49,6 +49,37 @@ export function postgresWords(err: unknown): string {
   return (inner ?? text).replace(/^ERROR:\s*/i, '').trim()
 }
 
+const PRISMA_INVOCATION = /\s*Invalid\s+`?prisma\.\$?\w+\(\)`?\s+invocation:\s*/i
+
+/**
+ * A message with Prisma's wrapper around PostgreSQL's words taken out, for
+ * text that already carries it: an executor's "Failed to create index: …"
+ * built from the error's message. "Failed to create index: \nInvalid
+ * `prisma.$executeRawUnsafe()` invocation:\n\n\nRaw query failed. Code:
+ * `23505`. Message: `Duplicate keys exist.`" reads "Failed to create index:
+ * Duplicate keys exist. (SQLSTATE 23505)". Prisma says "N/A" where PostgreSQL
+ * gave it no words to keep; only the SQLSTATE is said then. Text without the
+ * wrapper is returned as it is.
+ */
+export function withoutPrismaWrapper(text: string): string {
+  const at = text.search(PRISMA_INVOCATION)
+  if (at < 0) return text
+  const before = text.slice(0, at).trimEnd()
+  const rest = text.slice(at).replace(PRISMA_INVOCATION, '')
+  const raw = /Raw query failed\.\s*Code:\s*`([0-9A-Z]{5})`\.\s*Message:\s*`([\s\S]*)`\s*$/.exec(rest)
+  const connector = /PostgresError \{ code: "([0-9A-Z]{5})", message: "((?:[^"\\]|\\.)*)"/.exec(rest)
+  let words: string
+  if (raw) {
+    const said = raw[2].replace(/^ERROR:\s*/i, '').trim()
+    words = said && said !== 'N/A' ? `${said} (SQLSTATE ${raw[1]})` : `SQLSTATE ${raw[1]}`
+  } else if (connector) {
+    words = `${connector[2].replace(/\\(.)/g, '$1').trim()} (SQLSTATE ${connector[1]})`
+  } else {
+    words = rest.replace(/\s+/g, ' ').trim()
+  }
+  return before ? `${before} ${words}` : words
+}
+
 /** Whether rows already in the table refused the rule this error is about. */
 export function refusedByExistingRows(err: unknown): boolean {
   const state = sqlStateOf(err)
