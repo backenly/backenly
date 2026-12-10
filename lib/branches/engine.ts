@@ -27,6 +27,7 @@
  * (replayMerge), and one created before logging merges the older additive way.
  */
 
+import type { PoolClient } from 'pg'
 import { projectDatabase, projectPool, workspaceRawClient } from '@/lib/data-plane/regional'
 import { prisma } from '@/lib/db/prisma'
 import { executeAction } from '@/lib/ai/minimal-executor'
@@ -34,7 +35,7 @@ import { readWorkspaceSchema } from '@/lib/typegen/schema-reader'
 import { mapPgType } from '@/lib/import/supabase-map'
 import { computeSchemaDiff, validateBranchName, branchSchemaName, type SchemaDiff } from './diff'
 import { replicateRls, verifyRlsParity, type RlsCloneResult } from './rls-clone'
-import { isolateBranchSequences, verifySequenceIsolation } from './sequence-isolation'
+import { isolateBranchSequences, levelIdentitySequences, verifySequenceIsolation } from './sequence-isolation'
 import { replicateForeignKeys, verifyForeignKeyParity, type ForeignKeyCloneResult } from './fk-clone'
 import { tablesHidingRows } from './copy-visibility'
 import { PLATFORM_IDENTITY } from '@/lib/data-plane/as-owner'
@@ -43,6 +44,7 @@ import { registerSchemaByName } from '@/lib/postgrest/registration'
 import { BranchCreateBusyError, withBranchCreateLock } from './create-lock'
 import type { StagedStep } from './staged-steps'
 import { authorsOf, displayPrefix, type MergeAuthorship, type RecordedAuthor } from '@/lib/changes/authorship'
+import { quoteIdent } from '@/lib/changes/names'
 
 /** How many branches a project may have active at once. */
 export const MAX_ACTIVE_BRANCHES = 5
@@ -129,6 +131,30 @@ export async function createBranch(
     if (err instanceof BranchCreateBusyError) return { ok: false as const, error: err.message }
     throw err
   }
+}
+
+/**
+ * Each table's columns that an insert may set, in column order, and whether
+ * one of them is an identity column GENERATED ALWAYS. A generated column is
+ * left out: the database computes it and refuses a value for it.
+ */
+async function writableColumns(
+  client: PoolClient,
+  schema: string,
+  tables: string[],
+): Promise<Map<string, { names: string[]; alwaysIdentity: boolean }>> {
+  const { rows } = await client.query<{ table_name: string; names: string[] | null; always_identity: boolean | null }>(
+    `SELECT c.relname AS table_name,
+            array_agg(a.attname::text ORDER BY a.attnum) FILTER (WHERE a.attgenerated = '') AS names,
+            bool_or(a.attidentity = 'a') AS always_identity
+       FROM pg_catalog.pg_class c
+       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace AND n.nspname = $1
+       LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+      WHERE c.relname = ANY($2::text[])
+      GROUP BY c.relname`,
+    [schema, tables],
+  )
+  return new Map(rows.map((r) => [r.table_name, { names: r.names ?? [], alwaysIdentity: r.always_identity === true }]))
 }
 
 /** createBranch, under the project's branch-creation lock. */
@@ -223,6 +249,10 @@ async function cutBranch(projectId: string, userId: string, name: string, option
     // Ordered before the data copy so the sequence is level with main before any
     // row lands, and so the very first branch write already uses a local counter.
     const seq = await isolateBranchSequences(client, schemaName)
+    // An identity column has a counter of its own already, but at its start:
+    // level it with main's too, or the first insert after a copy with data
+    // takes an id a copied row holds.
+    await levelIdentitySequences(client, mainSchema, schemaName)
 
     if (includeData) {
       // Every row or none: a table whose policies would show the copy only
@@ -237,11 +267,26 @@ async function cutBranch(projectId: string, userId: string, name: string, option
           'or let the service role read those tables.',
         )
       }
+      // Only the columns an insert may set, by name. The database computes a
+      // generated column itself and refuses a value for one, so copying every
+      // column failed on any table with full-text search ("cannot insert a
+      // non-DEFAULT value into column "search_vector""); an identity column
+      // GENERATED ALWAYS refuses one too, unless the insert overrides it. The
+      // branch computes its generated values from the copied columns, and
+      // keeps main's ids.
+      const writable = await writableColumns(client, mainSchema, main.tables.map((t) => t.tableName))
       rowsCopied = {}
       for (const t of main.tables) {
+        const columns = writable.get(t.tableName)
+        if (!columns) throw new Error(`"${t.tableName}" was not found on main to copy its rows`)
+        const list = columns.names.map(quoteIdent).join(', ')
         try {
           const res = await client.query(
-            `INSERT INTO "${schemaName}"."${t.tableName}" SELECT * FROM "${mainSchema}"."${t.tableName}"`,
+            list
+              ? `INSERT INTO "${schemaName}"."${t.tableName}" (${list})${columns.alwaysIdentity ? ' OVERRIDING SYSTEM VALUE' : ''} ` +
+                `SELECT ${list} FROM "${mainSchema}"."${t.tableName}"`
+              // No column an insert may set: each copied row takes its defaults.
+              : `INSERT INTO "${schemaName}"."${t.tableName}" SELECT FROM "${mainSchema}"."${t.tableName}"`,
           )
           rowsCopied[t.tableName] = res.rowCount ?? 0
         } catch (err: any) {
