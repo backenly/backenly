@@ -2916,14 +2916,22 @@ export async function dispatchTool(
           })
         }
       }
-      const { getTableSchema } = await import('@/lib/mcp/schema-introspection')
+      const { getTableSchema, indexCoverage } = await import('@/lib/mcp/schema-introspection')
       try {
         const s = await getTableSchema(ctx.projectId, table, { branchSchema: branch?.schemaName })
+        // The declared type, numeric(12,2) and not numeric: the summary is what
+        // an agent reads back to confirm a change it made.
         const cols = s.columns
-          .map((c) => `  • ${c.name} ${c.type}${c.primaryKey ? ' PK' : ''}${c.nullable ? '' : ' NOT NULL'}${c.default ? ` default ${c.default}` : ''}`)
+          .map((c) => `  • ${c.name} ${c.sqlType}${c.primaryKey ? ' PK' : ''}${c.nullable ? '' : ' NOT NULL'}${c.default ? ` default ${c.default}` : ''}`)
           .join('\n')
         const checks = s.checkConstraints.length
           ? '\n**Constraints:**\n' + s.checkConstraints.map((c) => `  • ${c.definition}`).join('\n')
+          : ''
+        // What else the table refuses: every unique index but the primary key's,
+        // a UNIQUE constraint's included. Only data.indexes held them.
+        const uniqueIndexes = s.indexes.filter((i) => i.unique && !i.primary)
+        const unique = uniqueIndexes.length
+          ? '\n**Unique:**\n' + uniqueIndexes.map((i) => `  • ${i.name} ${indexCoverage(i.definition)}`).join('\n')
           : ''
         const fks = s.foreignKeys.length
           ? '\n**Foreign keys:**\n' + s.foreignKeys.map((f) => `  • ${f.column} → ${f.references}`).join('\n')
@@ -2933,7 +2941,7 @@ export async function dispatchTool(
           : '\n**RLS:** disabled'
         const where = branch ? ` on preview branch "${branch.name}"` : ''
         const summary =
-          `**${s.table}**${where} — ${s.recordCount} rows\n\n**Columns:**\n${cols}${fks}${checks}${rls}`
+          `**${s.table}**${where} — ${s.recordCount} rows\n\n**Columns:**\n${cols}${fks}${checks}${unique}${rls}`
         return finalize({ ok: true, summary: clip(summary), data: branch ? { branch: branch.name, ...s } : s })
       } catch (e: any) {
         return finalize({ ok: false, summary: e?.message ?? `Could not read schema for "${table}".` })

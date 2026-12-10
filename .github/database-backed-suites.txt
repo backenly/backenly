@@ -2865,3 +2865,8 @@ __tests__/database/template-rules-force-row-security.test.ts
 # limit only at 24 GB, while an account without one stops at 8 GB. Needs a real
 # Postgres for the usage reading, notices and over-limit state.
 tests/integration/account-limit-overrides.spec.ts
+# get_table_schema gives each column its declared type (numeric(12,2),
+# character varying(12), text[]) beside information_schema's data_type, and
+# its summary lists the unique indexes other than the primary key's. Real
+# provisioned project, through the MCP tool route.
+tests/integration/table-schema-declared-types.spec.ts

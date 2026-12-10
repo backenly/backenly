@@ -144,7 +144,16 @@ async function recordCount(projectId: string, schema: string, table: string): Pr
 
 export interface TableColumn {
   name: string
+  /** information_schema's data_type: the type's family, without its length, precision or element type. */
   type: string
+  /**
+   * The type as SQL declares it (format_type): numeric(12,2), character
+   * varying(80), text[], timestamp(3) with time zone, an enum's name. `type`
+   * says only numeric, character varying or ARRAY, so an agent that changed a
+   * column to numeric(12,2) could not read back the precision it asked for
+   * (Hack Hour rehearsal on production, 2026-12-10).
+   */
+  sqlType: string
   nullable: boolean
   default: string | null
   primaryKey: boolean
@@ -189,7 +198,8 @@ export interface TableSchema {
   }
   primaryKey: string[]
   foreignKeys: Array<{ column: string; references: string; onDelete?: string }>
-  indexes: Array<{ name: string; definition: string; unique: boolean }>
+  /** `primary` marks the primary key's own index, so the rest of the unique ones can be told apart. */
+  indexes: Array<{ name: string; definition: string; unique: boolean; primary: boolean }>
   checkConstraints: Array<{ name: string; definition: string }>
   triggers: Array<{ name: string; timing: string; event: string }>
   /**
@@ -342,6 +352,15 @@ function splitFirstTopLevelOr(s: string): [string, string] | null {
   return null
 }
 
+/**
+ * What an index covers, from its definition: `(email)`, `(lower(email))`,
+ * `(code, quantity) WHERE (deleted_at IS NULL)`. The name, schema and method
+ * before it say nothing a reader of one table needs.
+ */
+export function indexCoverage(definition: string): string {
+  return / USING \w+ (\(.*)$/.exec(definition)?.[1] ?? definition
+}
+
 /** Full, RLS-aware schema for a single workspace table. */
 export async function getTableSchema(
   projectId: string,
@@ -363,10 +382,14 @@ export async function getTableSchema(
   const [colsRaw, pkRaw, fksRaw, idxRaw, checksRaw, trigRaw, rlsRaw, polRaw, count] =
     await Promise.all([
       db.$queryRawUnsafe<Array<any>>(
-        `SELECT column_name, data_type, is_nullable, column_default, character_maximum_length
-           FROM information_schema.columns
-          WHERE table_schema = $1 AND table_name = $2
-          ORDER BY ordinal_position`,
+        `SELECT c.column_name, c.data_type, c.is_nullable, c.column_default, c.character_maximum_length,
+                format_type(a.atttypid, a.atttypmod) AS sql_type
+           FROM information_schema.columns c
+           JOIN pg_namespace n ON n.nspname = c.table_schema
+           JOIN pg_class r ON r.relnamespace = n.oid AND r.relname = c.table_name
+           JOIN pg_attribute a ON a.attrelid = r.oid AND a.attname = c.column_name AND NOT a.attisdropped
+          WHERE c.table_schema = $1 AND c.table_name = $2
+          ORDER BY c.ordinal_position`,
         schema, table,
       ),
       db.$queryRawUnsafe<Array<{ column_name: string }>>(
@@ -392,8 +415,13 @@ export async function getTableSchema(
           WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = $1 AND tc.table_name = $2`,
         schema, table,
       ),
-      db.$queryRawUnsafe<Array<{ indexname: string; indexdef: string }>>(
-        `SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = $1 AND tablename = $2`,
+      db.$queryRawUnsafe<Array<{ indexname: string; indexdef: string; indisprimary: boolean | null }>>(
+        `SELECT i.indexname, i.indexdef, x.indisprimary
+           FROM pg_indexes i
+           LEFT JOIN pg_namespace n ON n.nspname = i.schemaname
+           LEFT JOIN pg_class ic ON ic.relnamespace = n.oid AND ic.relname = i.indexname
+           LEFT JOIN pg_index x ON x.indexrelid = ic.oid
+          WHERE i.schemaname = $1 AND i.tablename = $2`,
         schema, table,
       ),
       db.$queryRawUnsafe<Array<{ conname: string; def: string }>>(
@@ -427,6 +455,7 @@ export async function getTableSchema(
   const columns: TableColumn[] = colsRaw.map((c) => ({
     name: c.column_name,
     type: c.data_type,
+    sqlType: c.sql_type ?? c.data_type,
     nullable: c.is_nullable === 'YES',
     default: c.column_default ?? null,
     primaryKey: pkCols.has(c.column_name),
@@ -469,6 +498,7 @@ export async function getTableSchema(
       name: i.indexname,
       definition: i.indexdef,
       unique: /CREATE UNIQUE/i.test(i.indexdef),
+      primary: i.indisprimary === true,
     })),
     checkConstraints: checksRaw.map((c) => ({ name: c.conname, definition: c.def })),
     triggers: trigRaw.map((t) => ({
