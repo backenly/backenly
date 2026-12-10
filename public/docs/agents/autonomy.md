@@ -22,6 +22,8 @@ Call as `autonomy { action: "<action>", … }`.
 
 `set_level { level }` takes `OFF`, `CONSERVATIVE`, `BALANCED` or `AGGRESSIVE`. Approving what the loop queued is for a human only; there is no agent action for it.
 
+`read_backend_state { section: "sensors" }` says whether each health probe can still detect anything: `fired`, `clean`, `errored`, `disabled` (with what to install), or `unverified`, a probe that has never produced a finding, whose silence proves nothing. Read it before trusting a quiet findings list.
+
 ## Architecture changes
 
 Self-healing keeps a backend working; architecture changes keep it well shaped. When a group of columns in a table behaves as a job of its own (the refund columns on `orders`) and keeping it there has a measured cost, Backenly proposes moving it into a table of its own, rehearsed on a copy first. An organization admin approves the exact plan on the **Autonomy** page; there is no agent action for it. The new table is kept in step with the old one in both directions while the data is copied, so code that uses the old table keeps working, and who can read or change the data stays the same. Undo leaves the original table exactly as it was, and dropping the old columns is shown in the plan but never run by Backenly. Most of the time the answer is that no change is recommended.

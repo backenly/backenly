@@ -51,6 +51,11 @@
  * name in the action list and its line in the description, "delete_user
  * (userId or email) [waits for approval]", 68 bytes on a read-write key's list
  * and 68 handed to the model, nothing on a read-only one (2026-12-05).
+ * Then read_backend_state's conformance and sensors sections (the route's own
+ * conformance and sensor-health reads, which no listed tool reached; Hack Hour
+ * rehearsal 2026-12-10), the two names in its section enum and no other text:
+ * 24 bytes on every list and 24 handed to the model, the read-only lists still
+ * inside their budgets (2026-12-10).
  */
 import { mcpTools } from '@/lib/mcp/protocol/remote-server'
 
@@ -64,16 +69,16 @@ const wire = (readOnly: boolean) => bytes({ tools: tools(readOnly) })
 const model = (readOnly: boolean) =>
   bytes({ tools: tools(readOnly).map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) })
 
-it('fits a read-write key’s tools/list in 31.65 KB', () => {
-  expect(wire(false)).toBeLessThanOrEqual(31_653)
+it('fits a read-write key’s tools/list in 31.68 KB', () => {
+  expect(wire(false)).toBeLessThanOrEqual(31_677)
 })
 
 it('fits a read-only key’s tools/list in 12.62 KB', () => {
   expect(wire(true)).toBeLessThanOrEqual(12_619)
 })
 
-it('hands the model at most 28.05 KB of tool definitions on a read-write key, and 10.22 KB on a read-only one', () => {
-  expect(model(false)).toBeLessThanOrEqual(28_053)
+it('hands the model at most 28.08 KB of tool definitions on a read-write key, and 10.22 KB on a read-only one', () => {
+  expect(model(false)).toBeLessThanOrEqual(28_077)
   expect(model(true)).toBeLessThanOrEqual(10_219)
 })
 
