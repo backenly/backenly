@@ -47,6 +47,17 @@ function brainArguments(tool: string): string[] {
   return Object.keys(def?.parameters?.properties ?? {})
 }
 
+/**
+ * The keys the tool behind a read_backend_state section declares. Two are the
+ * route's own tools (check_intent_conformance, check_sensor_health), with no
+ * brain definition: their catalog schema says what they take.
+ */
+function sectionArguments(target: string): string[] {
+  return BRAIN_TOOLS.some((t) => t.function?.name === target)
+    ? brainArguments(target)
+    : Object.keys(catalogByName().get(target)?.inputSchema.properties ?? {})
+}
+
 function routingKey(value: unknown): string {
   return typeof value === 'string' ? value.trim().toLowerCase() : ''
 }
@@ -81,7 +92,7 @@ export function toolArguments(tool: string, args: Record<string, unknown>): Tool
     if (!target) return null
     return {
       label: `read_backend_state section "${section}"`,
-      supported: ['section', 'branchId', ...brainArguments(target).filter((k) => k !== 'section' && k !== 'branchId')],
+      supported: ['section', 'branchId', ...sectionArguments(target).filter((k) => k !== 'section' && k !== 'branchId')],
     }
   }
 

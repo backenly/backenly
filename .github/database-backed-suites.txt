@@ -1912,6 +1912,12 @@ tests/integration/index-names-follow-renames.spec.ts
 # what it removed, and a restore the reconciler finds done drops its declarations.
 tests/integration/schema-freshness.spec.ts
 
+# read_backend_state's conformance and sensors sections answer as
+# check_intent_conformance and check_sensor_health do by name, to read-write
+# and read-only keys, and are recorded as read_backend_state. Real provisioned
+# project, intent ledger and probes, through the MCP tool route.
+tests/integration/read-backend-state-conformance-and-sensors.spec.ts
+
 # A branch merge is one governed change: checkpointed, verified, restorable
 # with what was written since kept, recovered automatically when the merged
 # result fails verification or the replay fails part-way, and the branch stays

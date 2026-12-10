@@ -39,6 +39,11 @@
  * emailCodesEnabled and emailCodeMinutes the same way, the email_code template
  * kind and its {{code}} in the template brief: 194 bytes on a read-write key
  * (2026-12-02).
+ * Then read_backend_state's conformance and sensors sections (the route's own
+ * conformance and sensor-health reads, which no listed tool reached; Hack Hour
+ * rehearsal 2026-12-10), the two names in its section enum and no other text:
+ * 24 bytes on every list and 24 handed to the model, the read-only lists still
+ * inside their budgets (2026-12-10).
  */
 import { mcpTools } from '@/lib/mcp/protocol/remote-server'
 
@@ -52,16 +57,16 @@ const wire = (readOnly: boolean) => bytes({ tools: tools(readOnly) })
 const model = (readOnly: boolean) =>
   bytes({ tools: tools(readOnly).map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) })
 
-it('fits a read-write key’s tools/list in 31.21 KB', () => {
-  expect(wire(false)).toBeLessThanOrEqual(31_210)
+it('fits a read-write key’s tools/list in 31.23 KB', () => {
+  expect(wire(false)).toBeLessThanOrEqual(31_234)
 })
 
 it('fits a read-only key’s tools/list in 12.62 KB', () => {
   expect(wire(true)).toBeLessThanOrEqual(12_619)
 })
 
-it('hands the model at most 27.61 KB of tool definitions on a read-write key, and 10.22 KB on a read-only one', () => {
-  expect(model(false)).toBeLessThanOrEqual(27_610)
+it('hands the model at most 27.63 KB of tool definitions on a read-write key, and 10.22 KB on a read-only one', () => {
+  expect(model(false)).toBeLessThanOrEqual(27_634)
   expect(model(true)).toBeLessThanOrEqual(10_219)
 })
 

@@ -494,7 +494,11 @@ export function buildCatalog(opts?: { readOnly?: boolean }): McpToolDescriptor[]
  *                       already; named here so the omission reads as deliberate
  *                       rather than forgotten.
  */
-const READ_ONLY_SYNTHETIC = new Set(['fetch_docs', 'generate_types', 'check_approval', 'db_query'])
+const READ_ONLY_SYNTHETIC = new Set([
+  'fetch_docs', 'generate_types', 'check_approval', 'db_query',
+  // Read-only keys reach them as read_backend_state sections; by name too.
+  'check_intent_conformance', 'check_sensor_health',
+])
 
 /**
  * True when `name` may be served to a read-only key. A domain tool is when
@@ -894,7 +898,8 @@ export function buildDispatchable(): McpToolDescriptor[] {
 }
 
 /**
- * `section` → the brain tool that answers it.
+ * `section` → the tool that answers it: a brain tool, or one the route serves
+ * itself (check_intent_conformance, check_sensor_health).
  *
  * Exported so the dispatcher routes from the same table the schema advertises;
  * a section the manifest offers but dispatch cannot serve would be a blind
@@ -954,6 +959,11 @@ export const STATE_SECTIONS: Record<string, string> = {
   // restructures production tables, and its consent belongs to a person.
   evolution: 'get_evolution_proposals',
   realtime: 'get_realtime_status',
+  // Answered by the route's own tools, which tools/list never showed, so agents
+  // did not find them (Hack Hour rehearsal, 2026-12-10): does each column match
+  // what was asked for, and can the health probes still detect anything.
+  conformance: 'check_intent_conformance',
+  sensors: 'check_sensor_health',
 }
 
 /**
