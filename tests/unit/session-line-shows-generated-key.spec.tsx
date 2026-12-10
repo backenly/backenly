@@ -11,6 +11,11 @@
  * key in the Add agent dialog, the install command above it carried the new
  * key while that line still read `--key <SCOPED_KEY>` (4 Dec report), so the
  * one command a person copies as it stands could not run.
+ *
+ * The line then showed the key whole, right under the install command that
+ * masks it (Hack Hour rehearsal, 2026-12-10): on a shared or projected screen
+ * the key was in plain sight. It is masked there too, as the agents list shows
+ * it, and a copy of the line carries the whole key.
  */
 
 import { act, fireEvent, render, screen } from '@testing-library/react'
@@ -28,6 +33,7 @@ jest.mock('next/navigation', () => ({
 }))
 
 const RAW_KEY = 'mcp_live_' + 'k'.repeat(24)
+const MASKED = `${RAW_KEY.slice(0, 16)}…`
 let listedKeys: Array<Record<string, unknown>> = []
 
 function json(status: number, body: unknown) {
@@ -59,6 +65,19 @@ function sessionLine(): string {
   return line.textContent ?? ''
 }
 
+/** Select the whole line and copy it, as a person would; what reaches the clipboard. */
+function copySessionLine(): string | null {
+  const line = screen.getByText(/Already in a session\?/)
+  const range = document.createRange()
+  range.selectNodeContents(line)
+  const selection = window.getSelection()!
+  selection.removeAllRanges()
+  selection.addRange(range)
+  const setData = jest.fn()
+  fireEvent.copy(line, { clipboardData: { setData } })
+  return setData.mock.calls.length ? (setData.mock.calls[0][1] as string) : null
+}
+
 it('the setup shown before any agent carries the generated key', async () => {
   render(<AgentKeysPanel projectId="p1" />)
   await act(async () => {})
@@ -67,8 +86,12 @@ it('the setup shown before any agent carries the generated key', async () => {
 
   fireEvent.click(screen.getByRole('button', { name: 'Generate key' }))
   await act(async () => {})
-  expect(sessionLine()).toContain(`--key ${RAW_KEY}`)
+  expect(sessionLine()).toContain(`--key ${MASKED}`)
+  expect(sessionLine()).not.toContain(RAW_KEY)
   expect(sessionLine()).not.toContain(KEY_PLACEHOLDER)
+  const copied = copySessionLine()
+  expect(copied).toContain(`--key ${RAW_KEY}`)
+  expect(copied).not.toContain('…')
 })
 
 it('the Add agent dialog carries the key it created', async () => {
@@ -80,6 +103,10 @@ it('the Add agent dialog carries the key it created', async () => {
   fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'ci server' } })
   fireEvent.click(screen.getByText('Create key'))
   await act(async () => {})
-  expect(sessionLine()).toContain(`--key ${RAW_KEY}`)
+  expect(sessionLine()).toContain(`--key ${MASKED}`)
+  expect(sessionLine()).not.toContain(RAW_KEY)
   expect(sessionLine()).not.toContain(KEY_PLACEHOLDER)
+  const copied = copySessionLine()
+  expect(copied).toContain(`--key ${RAW_KEY}`)
+  expect(copied).not.toContain('…')
 })
