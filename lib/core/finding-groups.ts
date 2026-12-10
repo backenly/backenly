@@ -31,7 +31,7 @@
 
 import { normalizeFindingType } from './types'
 import { summariseFinding } from './finding-summaries'
-import { hasExecutableFix, getManualRemediationHint } from './fix-actions'
+import { hasExecutableFix, getManualRemediationHint, suggestedStatementOf } from './fix-actions'
 
 // ── Shape ────────────────────────────────────────────────────────────────────
 
@@ -81,6 +81,12 @@ export interface FindingGroup<T extends GroupableFinding = GroupableFinding> {
    * button rather than nothing at all.
    */
   manualHint: string | null
+  /**
+   * The statement `manualHint` hands over, when it ends with one, taken out of
+   * the sentence so the row can show it as code. Null otherwise; the hint then
+   * says everything.
+   */
+  manualSql: string | null
 }
 
 // ── Classification (the single copy) ─────────────────────────────────────────
@@ -251,25 +257,27 @@ function titleForBase(
  */
 function repairability<T extends GroupableFinding>(
   members: T[],
-): Pick<FindingGroup<T>, 'fixableCount' | 'actionable' | 'manualHint'> {
+): Pick<FindingGroup<T>, 'fixableCount' | 'actionable' | 'manualHint' | 'manualSql'> {
   const fixableCount = members.reduce(
     (n, m) => n + (hasExecutableFix(m.type, m.details) ? 1 : 0),
     0,
   )
   if (fixableCount > 0) {
-    return { fixableCount, actionable: true, manualHint: null }
+    return { fixableCount, actionable: true, manualHint: null, manualSql: null }
   }
   // Nothing here is auto-repairable. A row with no button and no explanation is
   // a dead end of a quieter kind, so carry the same hint the approve route would
   // have returned had the user clicked.
   const head = members[0]
-  return {
-    fixableCount: 0,
-    actionable: false,
-    manualHint:
-      getManualRemediationHint(head.type, head.details) ??
-      'This one needs your judgement — open the relevant section of your dashboard, or ask your coding agent to walk through it with you.',
+  const hint =
+    getManualRemediationHint(head.type, head.details) ??
+    'This one needs your judgement — open the relevant section of your dashboard, or ask your coding agent to walk through it with you.'
+  // A statement at the end of the hint is shown as code, not run into the prose.
+  const sql = suggestedStatementOf(head.type, head.details)
+  if (sql && hint.endsWith(sql)) {
+    return { fixableCount: 0, actionable: false, manualHint: hint.slice(0, -sql.length).trimEnd(), manualSql: sql }
   }
+  return { fixableCount: 0, actionable: false, manualHint: hint, manualSql: null }
 }
 
 // ── The fold ─────────────────────────────────────────────────────────────────
