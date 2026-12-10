@@ -3148,3 +3148,10 @@ tests/integration/failed-migration-answer.spec.ts
 # rule, the column and the value instead of "N/A". Needs a real Postgres and
 # NOSUPERUSER roles.
 tests/integration/row-tool-refusals-name-the-rule.spec.ts
+# A branch created with data holds every row of every table, under the same
+# NOSUPERUSER NOBYPASSRLS owner production connects as: the copy runs as
+# Backenly's service role, so owner-scoped and service-role-only tables are
+# copied in full (they were copied empty) and a table only the service role may
+# write no longer refuses the branch; a table whose own policies hide rows from
+# Backenly refuses the branch by name, and nothing is created.
+tests/integration/branch-copies-every-row.spec.ts
