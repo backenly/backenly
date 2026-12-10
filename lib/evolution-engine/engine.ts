@@ -105,6 +105,7 @@ import { servedHere } from '@/lib/data-plane/serving'
 import { enqueueRegionalJob, REGIONAL_STATUS } from '@/lib/queue'
 import { regionLabel, type CloudRegionId } from '@/lib/regions'
 import { EVOLUTION_FINDING_TYPE } from '@/lib/core/types'
+import { isReservedWorkspaceTable } from '@/lib/security/workspace-schema'
 import './installed'
 
 /**
@@ -1717,6 +1718,14 @@ export interface SweepResult {
 }
 
 /**
+ * Whether the scheduler looks for changes in this project by itself, once a
+ * day (sweepArchitecture's own conditions). Otherwise only "Look now" does.
+ */
+export async function reviewsDaily(projectId: string): Promise<boolean> {
+  return FLAGS.ENABLE_EVOLUTION_SCHEDULER && evolutionAllowedFor(projectId) && (await getProjectAutonomyLevel(projectId)) !== 'OFF'
+}
+
+/**
  * One scheduler pass for a project: observe what is cut over, re-judge old
  * outcomes, resume what a person approved (only if unattended resumption is
  * allowed), and — at most daily — look for new changes worth proposing.
@@ -1940,8 +1949,10 @@ export async function architectureSummary(projectId: string, opts: { detail?: bo
   return {
     changes,
     waitingOnYou,
-    recommendations: p.recommendations ?? [],
-    noChange: p.noChange ?? [],
+    // A pass recorded before facts.ts left Backenly's own tables out may still
+    // name them; the next pass does not.
+    recommendations: (p.recommendations ?? []).filter(r => !isReservedWorkspaceTable(r.subject)),
+    noChange: (p.noChange ?? []).filter(n => !isReservedWorkspaceTable(n.subject)),
     watching: p.watching ?? 0,
     execution: executionEnabled(projectId),
     analyzedAt: lastPass ? lastPass.at.toISOString() : null,

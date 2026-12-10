@@ -3491,11 +3491,23 @@ export async function dispatchTool(
         }
         data = { ...data, analyses }
       }
+      // When the review behind these lines ran, and how often it runs: without
+      // it an agent read a night-old review as the backend now (Hack Hour
+      // rehearsal on production, 2026-12-10). detail's analyses are read now.
+      const ran = summary.analyzedAt
+        ? `The architecture review behind this ran ${summary.analyzedAt.slice(0, 16).replace('T', ' ')} UTC.`
+        : 'The architecture review has not run yet.'
+      const cadence = (await engine.reviewsDaily(ctx.projectId))
+        ? 'It runs once a day; Look now on the Autonomy page runs it sooner.'
+        : 'It runs when someone presses Look now on the Autonomy page.'
+      const head = lines.length
+        ? ['Architecture evolution:', ...lines.filter(Boolean)].join('\n')
+        : summary.analyzedAt
+          ? 'No architecture changes, requests or recommendations: the shape of this backend is right as it stands.'
+          : 'No architecture changes, requests or recommendations yet.'
       return finalize({
         ok: true,
-        summary: lines.length
-          ? ['Architecture evolution:', ...lines.filter(Boolean)].join('\n')
-          : 'No architecture changes, requests or recommendations: the shape of this backend is right as it stands.',
+        summary: [head, [ran, cadence, args.detail === true ? 'data.analyses was read just now.' : ''].filter(Boolean).join(' ')].join('\n'),
         data,
       })
     }
