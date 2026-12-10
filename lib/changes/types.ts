@@ -108,6 +108,16 @@ export type PreservedEntry =
       rows: number | null
       /** Order-independent content checksum, taken when it was filled. */
       checksum?: string | null
+      /**
+       * How `rows` and `checksum` were read, so a later check reads them the
+       * same way. A moved table keeps its own row-level security.
+       *   'platform'  in Backenly's own session, which every policy Backenly
+       *               writes admits: every row.
+       *   absent      with no claims set, as every table was counted before
+       *               2026-12-10: a table only the service role may read
+       *               counted 0 rows, and its record is checked as it was taken.
+       */
+      countedAs?: 'platform'
     }
   | {
       kind: 'column'
