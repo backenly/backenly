@@ -515,17 +515,37 @@ function whyReviewed(step: PlannedAction): string {
   }
 }
 
+const statementOf = (p: PlannedAction) => p.source.split(' → ')[0]
+
+/**
+ * What waits, and why. The whole migration waits and runs as sent once a
+ * person approves it, so the sentence counts every statement and names the
+ * ones that need review. It used to name the first of those and count only the
+ * rest: four statements, two of them retypes, read "A person reviews "…" and
+ * 1 more statement before they run on production" (Hack Hour rehearsal on
+ * production, 2026-12-10), as if two were waiting.
+ */
+export function reviewSentence(statements: string[], reviewed: string[]): string {
+  const quoted = reviewed.map((s) => `"${s}"`)
+  const named = quoted.length > 3
+    ? `${quoted.slice(0, 3).join(', ')} and ${quoted.length - 3} more`
+    : quoted.length > 1 ? `${quoted.slice(0, -1).join(', ')} and ${quoted[quoted.length - 1]}` : quoted[0]
+  if (statements.length === 1) return `A person reviews ${named} before it runs on production.`
+  const which =
+    reviewed.length === 1 ? `${named} needs review`
+    : reviewed.length === statements.length ? `${reviewed.length === 2 ? 'both' : `all ${reviewed.length}`} need review: ${named}`
+    : `${reviewed.length} of them need review: ${named}`
+  return `A person reviews this migration before any of its ${statements.length} statements run on production, because ${which}.`
+}
+
 function needsReview(planned: PlannedAction[], held: PlannedAction[]): MigrationNeedsReview {
-  const first = held[0].source.split(' → ')[0]
-  const more = new Set(held.map((p) => p.source.split(' → ')[0])).size - 1
+  const statements = [...new Set(planned.map(statementOf))]
   return {
     ok: false,
     code: 'NEEDS_REVIEW',
-    error:
-      `A person reviews "${first}"${more > 0 ? ` and ${more} more statement${more === 1 ? '' : 's'}` : ''} ` +
-      `before ${more > 0 ? 'they run' : 'it runs'} on production. Nothing was applied.`,
+    error: `${reviewSentence(statements, [...new Set(held.map(statementOf))])} Nothing was applied.`,
     reasons: [...new Set(held.map(whyReviewed))],
-    statements: [...new Set(planned.map((p) => p.source.split(' → ')[0]))],
+    statements,
     applied: [],
   }
 }
