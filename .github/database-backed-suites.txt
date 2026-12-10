@@ -541,6 +541,11 @@ __tests__/auth/deployment-claim.test.ts
 __tests__/auth/email-code.test.ts
 __tests__/auth/email-code-routes.test.ts
 
+# Sixty people behind one address sign up, enter their codes and sign in
+# through the real routes, while one account or one address hammering from it
+# is still stopped.
+__tests__/auth/shared-address-room.test.ts
+
 # Signing out ends this browser's sessions from any state: live, access expired
 # with a live refresh cookie, cookie-only, Bearer and cookie drifted apart, or
 # already signed out. It ends only what the request presents, refuses
