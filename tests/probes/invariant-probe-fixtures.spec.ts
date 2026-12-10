@@ -186,6 +186,23 @@ describe('detectMissingHotPathIndexes', () => {
       expect(columns).toEqual(expect.arrayContaining(['createdAt']))
     }, 120_000)
 
+    // Hack Hour rehearsal, 2026-12-10: a seeded 609-row order_items got
+    // "missing_fk_index | warning" for createdAt AND updatedAt, rated above
+    // the real gap, a foreign key with no index ('info').
+    it('leaves "updatedAt" alone and rates the guess no higher than a foreign key with no index', async () => {
+      const hits = (await detectMissingHotPathIndexes(projectId))
+        .filter((f) => (f.details as any)?.tableName === camel)
+
+      // Every UPDATE rewrites it, so an index on it costs every update its
+      // in-place (HOT) path, and nothing Backenly generates filters on it.
+      expect(hits.map((f) => (f.details as any).columnName)).not.toContain('updatedAt')
+      expect(hits.length).toBeGreaterThan(0)
+      for (const f of hits) {
+        expect(f.severity).toBe('info')
+        expect((f.details as any).subtype).toBe('hot_path')
+      }
+    }, 120_000)
+
     it('goes QUIET once the camelCase column is indexed', async () => {
       // Quoted on purpose — unquoted createdAt folds to lowercase and would
       // index a column that does not exist.
