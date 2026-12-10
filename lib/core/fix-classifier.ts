@@ -560,7 +560,7 @@ export function classifyFix(
     return {
       decision: 'approval',
       reason: APPROVAL_REASON_MAP[type] ?? 'This fix requires human review before execution.',
-      riskNote: RISK_NOTE_MAP[type],
+      riskNote: (type === 'missing_fk' && fkRiskNote(details)) || RISK_NOTE_MAP[type],
     }
   }
 
@@ -622,6 +622,21 @@ const APPROVAL_REASON_MAP: Partial<Record<FindingType, string>> = {
   auth_users_table_missing:     'Creating the users table bootstraps the entire auth subsystem — project owner must confirm before activation.',
   unused_index:                 'Backenly measured that PostgreSQL never used this index, but only you know whether something that runs rarely still needs it.',
   guessed_constraint:           'Removing a rule changes which rows production accepts, and only you know whether your app relies on it by now.',
+}
+
+/**
+ * A missing_fk finding's risk under the delete rule it names (details.onDelete,
+ * drift-detector.ts), so the note cannot say CASCADE beside a finding that
+ * installs NO ACTION. Null for a finding recorded without the rule.
+ */
+function fkRiskNote(details: Record<string, unknown> | null | undefined): string | null {
+  const rule = typeof details?.onDelete === 'string' ? details.onDelete : null
+  if (!rule) return null
+  const effect =
+    rule === 'CASCADE' ? 'deleting a parent row also deletes every row referencing it'
+    : rule === 'SET NULL' ? 'deleting a parent row blanks this column on every row referencing it'
+    : 'deleting a parent row is refused while rows still reference it'
+  return `Under ON DELETE ${rule}, ${effect}. Existing rows pointing at a missing parent will make the constraint fail until they are cleaned up.`
 }
 
 const RISK_NOTE_MAP: Partial<Record<FindingType, string>> = {
