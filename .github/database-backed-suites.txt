@@ -2898,3 +2898,9 @@ tests/integration/branch-copies-every-row.spec.ts
 # FORCE ROW LEVEL SECURITY, answers DUPLICATE_ROWS in PostgreSQL's words, never
 # Prisma's wrapper. Needs a real Postgres and NOSUPERUSER roles.
 tests/integration/failed-migration-answer.spec.ts
+# A branch created with data copies a table with Backenly's full-text search
+# column and tables whose ids are identity columns: the copy writes only the
+# columns an insert may set (the search column refused the whole branch), keeps
+# main's ids, and the branch's identity counters start level with main's, so
+# the first insert on the branch does not take a copied row's id.
+tests/integration/branch-copies-generated-columns.spec.ts
