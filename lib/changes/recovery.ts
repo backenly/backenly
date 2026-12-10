@@ -480,6 +480,8 @@ async function runPlan(
      * platform database. If it throws, nothing commits.
      */
     beforeCommit?: () => Promise<void>
+    /** Filled with the tables the restore brought back from the vault (runPlanSteps). */
+    broughtBack?: BroughtBack[]
   },
 ): Promise<Impact> {
   await client.query('BEGIN')
@@ -528,7 +530,7 @@ async function runPlan(
 async function runPlanSteps(
   client: PoolClient,
   plan: RestorePlan & { schema: string },
-  opts: { vault: string | null; measure: () => Promise<Impact>; gate: (impact: Impact) => void },
+  opts: { vault: string | null; measure: () => Promise<Impact>; gate: (impact: Impact) => void; broughtBack?: BroughtBack[] },
 ): Promise<Impact> {
   for (const t of plan.lockTables) {
     await client.query(`LOCK TABLE ${qualified(plan.schema, t)} IN ACCESS EXCLUSIVE MODE`)
@@ -550,6 +552,16 @@ async function runPlanSteps(
   for (const check of plan.checks) {
     const r = await client.query<{ n: string }>(check.sql)
     if (Number(r.rows[0]?.n ?? 0) !== 0) throw new RecoveryStepError(-1, null, `${check.describe} — ${r.rows[0]?.n} did not.`)
+  }
+  // What came back out of the vault, counted where it now is, in this
+  // transaction and its context, so the number is what the restore put back
+  // whatever its record says (one written before 2026-12-10 can say 0 rows).
+  if (opts.broughtBack) {
+    for (const r of plan.restores) {
+      if (r.from !== 'vault' || r.column) continue
+      const n = await client.query<{ n: string }>(`SELECT count(*)::bigint AS n FROM ${qualified(plan.schema, r.table)}`)
+      opts.broughtBack.push({ table: r.table, rows: Number(n.rows[0]?.n ?? 0) })
+    }
   }
   return impact
 }
@@ -709,6 +721,19 @@ export interface RecoveryCheckRow {
   detail: string
 }
 
+/** A table a restore brings back out of the vault, with the rows it comes back with. */
+export interface BroughtBack {
+  table: string
+  rows: number
+}
+
+/** "orders with its 240 rows and order_items with no rows". Null when nothing comes back. */
+export function describeBroughtBack(items: BroughtBack[]): string | null {
+  if (items.length === 0) return null
+  const parts = items.map((b) => `${b.table} ${b.rows === 0 ? 'with no rows' : `with its ${b.rows} ${b.rows === 1 ? 'row' : 'rows'}`}`)
+  return parts.length === 1 ? parts[0] : `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}`
+}
+
 export interface RecoveryPreview {
   changeId: string
   seq: number
@@ -725,6 +750,8 @@ export interface RecoveryPreview {
   impact: Impact | null
   /** What approving would cover, when it needs approval. */
   acknowledgement: AcknowledgedImpact | null
+  /** The tables it brings back from the vault, counted in its proof. Empty when the proof did not finish. */
+  broughtBack: BroughtBack[]
   conflicts: PlanConflict[]
   /** Later changes to the same tables: restoring those first clears a conflict. */
   blockedBy: Array<{ id: string; seq: number; summary: string }>
@@ -828,6 +855,7 @@ export async function previewRecovery(projectId: string, changeId: string): Prom
     checks: [],
     impact: null,
     acknowledgement: null,
+    broughtBack: [],
     conflicts: [],
     blockedBy: [],
     unrecoverable: [],
@@ -878,10 +906,12 @@ export async function previewRecovery(projectId: string, changeId: string): Prom
     // The proof: everything the real restore does, rolled back.
     const started = Date.now()
     let impact: Impact | null = null
+    const back: BroughtBack[] = []
     try {
       impact = await runPlan(client, plan, {
         commit: false,
         vault: plan.archives.length > 0 ? vault : null,
+        broughtBack: back,
         measure: async () => withResourceItems(
           await measureImpact(runner(client), { schema, footprint: change.footprint, checkpoint: change.checkpoint, resultState: change.resultState, preserved: intact }),
           resources,
@@ -891,6 +921,7 @@ export async function previewRecovery(projectId: string, changeId: string): Prom
         beforeCommit: resources.apply.length > 0 ? () => rehearseResources(projectId, resources.apply) : undefined,
       })
       out.details.proof = { ok: true, ms: Date.now() - started }
+      out.broughtBack = back
     } catch (err: any) {
       if (err instanceof VaultReadersConflict) {
         out.conflicts = err.conflicts
@@ -959,6 +990,8 @@ export type RecoveryOutcome =
       recoverySeq: number
       verification: ChangeVerification
       impact: Impact
+      /** The tables it brought back from the vault, counted before it committed. */
+      broughtBack: BroughtBack[]
     }
   | {
       ok: false
@@ -1029,6 +1062,7 @@ export async function recoverChange(projectId: string, changeId: string, opts: R
 
   let committed = false
   let measured: Impact | null = null
+  const broughtBack: BroughtBack[] = []
   let restoreRecord: { id: string; seq: number } | null = null
   try {
     const { change: closed } = await withChangeAttribution(attr, () =>
@@ -1051,6 +1085,7 @@ export async function recoverChange(projectId: string, changeId: string, opts: R
           measured = await runPlan(open.client, plan, {
             commit: true,
             vault: plan.archives.length > 0 ? open.vault : null,
+            broughtBack,
             beforeCommit: resources.apply.length > 0
               ? async () => {
                   await prisma.$transaction((tx) => applyResources(tx, projectId, resources.apply))
@@ -1152,6 +1187,7 @@ export async function recoverChange(projectId: string, changeId: string, opts: R
       recoverySeq: record.seq,
       verification: closed.verification!,
       impact: measured ?? { items: [], blockers: [], needsApproval: false, fingerprint: '' },
+      broughtBack,
     }
   } catch (caught: any) {
     const back = claim.from
@@ -1843,11 +1879,13 @@ export async function describeRestoreRequest(
   }
   const affected = preview.impact?.items.filter((i) => i.needsApproval) ?? []
   const rows = affected.reduce((n, i) => n + i.count, 0)
+  const back = describeBroughtBack(preview.broughtBack)
   return {
     ok: true,
     target:
-      `Restore the state before change #${preview.seq}: ${preview.summary}` +
-      (affected.length > 0 ? `. ${affected.map((i) => i.detail).join(' ')}` : '. No data written since would be affected.'),
+      `Restore the state before change #${preview.seq}: ${preview.summary}.` +
+      (back ? ` It brings back ${back}.` : '') +
+      (affected.length > 0 ? ` ${affected.map((i) => i.detail).join(' ')}` : ' No data written since would be affected.'),
     rowCount: affected.length > 0 ? rows : null,
     toolArgs: { changeId: preview.changeId, acknowledged: preview.acknowledgement ?? {} },
   }

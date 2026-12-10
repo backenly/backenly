@@ -247,6 +247,30 @@ describe('DROP TABLE on its own', () => {
     expect(model.calls).toHaveLength(0)
   }, 240_000)
 
+  it("an agent's request to undo the drop says what comes back, and so does the answer once a person approves it", async () => {
+    const drop = await call('apply_migration', { sql: 'drop table reviews' })
+    expect(drop.body).toMatchObject({ ok: true, status: 'awaiting_approval' })
+    expect(await decideApproval({ projectId, approvalId: drop.body.approval.id, approverUserId: ownerId, decision: 'approve' }))
+      .toMatchObject({ ok: true, status: 'executed' })
+    const dropped = await prisma.backendChange.findFirstOrThrow({ where: { projectId }, orderBy: { seq: 'desc' } })
+
+    // The card measures the restore before a person sees it (Hack Hour
+    // rehearsal, 2026-12-10: it said only "No data written since would be
+    // affected", and its sentence ran on into "affected. needs a human's").
+    const asked = await call('deploy', { action: 'revert_change', changeId: dropped.id })
+    expect(asked.body).toMatchObject({ ok: true, status: 'awaiting_approval' })
+    expect(asked.body.summary).toBe(
+      `Restore the state before change #${dropped.seq}: Dropped table reviews. It brings back reviews with its 3 rows. ` +
+      `No data written since would be affected. It needs a human's approval and is waiting on the project's Autonomy page. Nothing has changed yet.`,
+    )
+
+    const decided = await decideApproval({ projectId, approvalId: asked.body.approval.id, approverUserId: ownerId, decision: 'approve' })
+    expect(decided).toMatchObject({ ok: true, status: 'executed' })
+    expect(decided.resultSummary).toMatch(/^Restored the state before this change, and verified it \(recorded as #\d+\)\. It brought back reviews with its 3 rows\.$/)
+    expect(await reviewBodies()).toEqual(['fine', 'good', 'poor'])
+    expect(model.calls).toHaveLength(0)
+  }, 240_000)
+
   it('changes nothing when a person rejects it', async () => {
     const r = await call('apply_migration', { sql: 'drop table if exists products' })
     expect(r.body).toMatchObject({ ok: true, status: 'awaiting_approval', data: { tableName: 'products' } })
