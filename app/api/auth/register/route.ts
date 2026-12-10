@@ -18,7 +18,8 @@ import {
   setupTokenRequired,
 } from '@/lib/auth/setup-token'
 import { currentEdition } from '@/lib/edition'
-import { consume, AUTH_LIMITS, clientIp } from '@/lib/security/auth-rate-limit'
+import { AUTH_LIMITS, clientIp, type RateLimitResult } from '@/lib/security/auth-rate-limit'
+import { admitSignupMail, admitSignupRequest } from '@/lib/security/platform-auth-limits'
 import {
   EMAIL_CODE_TTL_MS,
   issueEmailCode,
@@ -75,6 +76,22 @@ export async function GET() {
   return NextResponse.json({ setupTokenRequired: required })
 }
 
+/** The answer when one address has used a sign-up budget up, also put on the Security tab. */
+async function tooManySignups(email: string, ip: string, result: RateLimitResult): Promise<NextResponse> {
+  await recordSecurityEvent({
+    kind: 'signup_rate_limited',
+    severity: 'warn',
+    userEmail: email,
+    ip,
+    summary: `Signup rate limit tripped for ${ip}`,
+    detail: { ip, email, retryAfter: result.retryAfter },
+  }).catch(() => {})
+  return NextResponse.json(
+    { error: 'Too many sign-up attempts. Please try again later.' },
+    { status: 429, headers: { 'Retry-After': String(result.retryAfter) } },
+  )
+}
+
 /**
  * POST /api/auth/register
  *
@@ -92,24 +109,12 @@ export async function POST(request: NextRequest) {
 
     const ip = clientIp(request)
 
-    // Rate limit before anything expensive. The policy already existed in
-    // AUTH_LIMITS but this route never consumed it, so a script could register
-    // unlimited accounts from one address at full speed.
-    const ipLimit = await consume(`signup:ip:${ip}`, AUTH_LIMITS.signup.ip.limit, AUTH_LIMITS.signup.ip.windowMs)
-    if (!ipLimit.allowed) {
-      await recordSecurityEvent({
-        kind: 'signup_rate_limited',
-        severity: 'warn',
-        userEmail: email,
-        ip,
-        summary: `Signup rate limit tripped for ${ip}`,
-        detail: { ip, email, retryAfter: ipLimit.retryAfter },
-      }).catch(() => {})
-      return NextResponse.json(
-        { error: 'Too many sign-up attempts. Please try again later.' },
-        { status: 429, headers: { 'Retry-After': String(ipLimit.retryAfter) } },
-      )
-    }
+    // A ceiling on the work one address can buy, before anything expensive.
+    // Sized for a room behind one address, not for one person; what limits
+    // mail is counted further down, once the captcha has been solved
+    // (lib/security/platform-auth-limits.ts).
+    const ipLimit = await admitSignupRequest(ip)
+    if (!ipLimit.allowed) return tooManySignups(email, ip, ipLimit)
 
     // Proof of humanity. This is the control that actually stops scripted
     // signups — the domain heuristics below are a second layer, because a bot
@@ -205,9 +210,16 @@ export async function POST(request: NextRequest) {
       return await completeEmailSignup({ email, ...pending, emailVerified: false })
     }
 
-    // Everything else proves the address first.
+    // Everything else proves the address first, which mails it. Mail from
+    // one address is budgeted per hour: two hundred when a captcha was solved
+    // for each sign-up, the ten it always was when no captcha provider is
+    // configured. A request that ends up mailing nothing gives its unit back.
+    const mail = await admitSignupMail(ip, botCheck.ok && !botCheck.unconfigured)
+    if (mail.denied) return tooManySignups(email, ip, mail.denied)
+
     const throttle = await throttleEmailCodeSend('signup', email)
     if (!throttle.allowed) {
+      await mail.nothingSent()
       return NextResponse.json(
         { error: 'A code was sent to this address moments ago. Wait a minute before asking for another.' },
         { status: 429, headers: { 'Retry-After': String(throttle.retryAfter) } },
@@ -237,6 +249,7 @@ export async function POST(request: NextRequest) {
       }
     } catch (error) {
       if (error instanceof EmailDeliveryUnavailableError) {
+        await mail.nothingSent()
         return NextResponse.json(emailUnavailableBody('failed'), { status: 503 })
       }
       throw error

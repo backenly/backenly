@@ -6,8 +6,15 @@
  * adds actual FOREIGN KEY constraints if the referenced table exists but the
  * constraint is missing.
  *
- * Uses ON DELETE CASCADE ON UPDATE CASCADE as the default rule.
+ * Uses ON DELETE CASCADE ON UPDATE CASCADE as the default rule here.
  * Uses ON DELETE SET NULL for optional assignment columns (assigned_to, actor_id).
+ *
+ * A key added for one finding, after a person approves it (repairForeignKeyColumn,
+ * previewed by plannedCascadeRule), defaults to ON DELETE NO ACTION instead:
+ * PostgreSQL's own default, so deleting a parent is refused while rows still
+ * point at it. Hack Hour rehearsal on production, 2026-12-10: the finding for
+ * a reporting column offered ON DELETE CASCADE, so approving it would have made
+ * deleting a customer delete their order items too, inferred from a column name.
  */
 
 import { deriveFkBase, foreignKeyTypesMatch } from '@/lib/db/fk-shape'
@@ -203,14 +210,16 @@ export function plannedCascadeRule(
   tableName: string,
   opts?: { selfRef?: boolean; nullable?: boolean },
 ): { onDelete: string; onUpdate: string } {
-  return getCascadeRule(columnName, tableName, opts)
+  return getCascadeRule(columnName, tableName, { ...opts, otherwise: 'NO ACTION' })
 }
 
 function getCascadeRule(
   columnName: string,
   tableName: string,
-  opts?: { selfRef?: boolean; nullable?: boolean },
+  /** `otherwise`: the rule when nothing below names one (see the header). */
+  opts?: { selfRef?: boolean; nullable?: boolean; otherwise?: 'CASCADE' | 'NO ACTION' },
 ): { onDelete: string; onUpdate: string } {
+  const otherwise = opts?.otherwise ?? 'CASCADE'
   const colLower = columnName.toLowerCase()
   const tableLower = tableName.toLowerCase()
 
@@ -222,7 +231,7 @@ function getCascadeRule(
   // NOT NULL and SET NULL is physically impossible.
   if (opts?.selfRef) {
     return opts.nullable === false
-      ? { onDelete: 'CASCADE', onUpdate: 'CASCADE' }
+      ? { onDelete: otherwise, onUpdate: 'CASCADE' }
       : { onDelete: 'SET NULL', onUpdate: 'CASCADE' }
   }
 
@@ -238,8 +247,8 @@ function getCascadeRule(
     return { onDelete: 'SET NULL', onUpdate: 'CASCADE' }
   }
 
-  // Default: CASCADE (child records cascade with parent)
-  return { onDelete: 'CASCADE', onUpdate: 'CASCADE' }
+  // Default: `otherwise` (CASCADE for a build's keys, NO ACTION for a finding's)
+  return { onDelete: otherwise, onUpdate: 'CASCADE' }
 }
 
 export interface FKRepairResult {
@@ -435,7 +444,7 @@ export async function repairForeignKeyColumn(
     nullable = nn[0]?.is_nullable !== 'NO'
   }
 
-  const cascade = getCascadeRule(columnName, tableName, { selfRef: isSelfRef, nullable })
+  const cascade = getCascadeRule(columnName, tableName, { selfRef: isSelfRef, nullable, otherwise: 'NO ACTION' })
   const cascadeStr = `ON DELETE ${cascade.onDelete} ON UPDATE ${cascade.onUpdate}`
   const constraintName = `fk_${tableName}_${base}`.replace(/[^a-z0-9_]/gi, '_').slice(0, 63)
 

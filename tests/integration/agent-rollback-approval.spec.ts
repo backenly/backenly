@@ -303,6 +303,12 @@ describe('a migration that fails part-way', () => {
     expect(r.status).toBe(400)
     expect(r.body).toMatchObject({ ok: false, code: 'MIGRATION_FAILED', applied: [], recovered: true })
     expect(r.body.rolledBack.map((a: any) => a.statement)).toEqual(['CREATE TABLE ledger_tags (tag text)'])
+    // What ran and was put back reads as put back, never with the ✅ it was
+    // done with (Hack Hour rehearsal on production, 2026-12-10), and the
+    // failure is PostgreSQL's, without Prisma's wrapper.
+    expect(r.body.rolledBack.map((a: any) => a.summary)).toEqual([expect.stringMatching(/^Rolled back: \S/)])
+    expect(r.body.detail).toMatch(/ledger_short/)
+    expect(r.body.detail).not.toMatch(/prisma|invocation|Raw query failed/i)
     expect(await tableExists('ledger_tags')).toBe(false)
 
     const failed = await prisma.backendChange.findUniqueOrThrow({ where: { id: r.body.change.id } })

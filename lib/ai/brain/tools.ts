@@ -1179,7 +1179,7 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     "Apply the project's active Proposal (recommendation list the agent emitted earlier). scope: executable_only | all. Use when the user says 'apply' / 'implement all those'.",
     { scope: { type: 'string', enum: ['executable_only', 'all'] } }),
   fn('list_findings',
-    'List open / pending health findings (issues the platform detected) for this project — id, type, severity, target table/column, reason. Use to map a problem (e.g. a pasted error screenshot or "fix this") to a concrete issue before resolve_finding. Side-effect free.',
+    'List open / pending health findings (issues the platform detected) for this project — id, type, severity, target table/column, reason, and `sql` on advice Backenly leaves to the owner (run it with apply_migration). Use to map a problem (e.g. a pasted error screenshot or "fix this") to a concrete issue before resolve_finding. Side-effect free.',
     {}),
   fn('resolve_finding',
     'Resolve a detected health finding through the governed fix engine. Pass findingId (from list_findings or the diagnostic context). If you only know the kind of problem, pass findingType and/or tableName/columnName and the closest match is resolved. Safe/additive fixes (FK, RLS, index, API) apply immediately and are verified. Auth/destructive/irreversible fixes are not applied here: the result says the fix needs a person\'s approval in the Review Queue (Autonomy page). Relay that, and do not call again for the same finding: no message can approve it.',
@@ -2243,6 +2243,13 @@ function toolFor(ctx: Pick<ToolDispatchContext, 'vocabulary'>, brain: string, ag
   return ctx.vocabulary === 'brain' ? brain : agent
 }
 
+/** How many rows a branch's data copy brought over, and from how many tables: "13 rows from 5 tables". */
+function copiedRowsLine(rowsCopied: Record<string, number> | null | undefined): string {
+  const counts = Object.values(rowsCopied ?? {})
+  const rows = counts.reduce((sum, n) => sum + n, 0)
+  return `${rows} row${rows === 1 ? '' : 's'} from ${counts.length} table${counts.length === 1 ? '' : 's'}`
+}
+
 /**
  * How the reader of a refusal creates a table that does not exist yet.
  * `takesBranch`: the refused call takes a branchId (set_rls), so it can follow
@@ -3057,14 +3064,22 @@ export async function dispatchTool(
           })
         }
       }
-      const { getTableSchema } = await import('@/lib/mcp/schema-introspection')
+      const { getTableSchema, indexCoverage } = await import('@/lib/mcp/schema-introspection')
       try {
         const s = await getTableSchema(ctx.projectId, table, { branchSchema: branch?.schemaName })
+        // The declared type, numeric(12,2) and not numeric: the summary is what
+        // an agent reads back to confirm a change it made.
         const cols = s.columns
-          .map((c) => `  • ${c.name} ${c.type}${c.primaryKey ? ' PK' : ''}${c.nullable ? '' : ' NOT NULL'}${c.default ? ` default ${c.default}` : ''}`)
+          .map((c) => `  • ${c.name} ${c.sqlType}${c.primaryKey ? ' PK' : ''}${c.nullable ? '' : ' NOT NULL'}${c.default ? ` default ${c.default}` : ''}`)
           .join('\n')
         const checks = s.checkConstraints.length
           ? '\n**Constraints:**\n' + s.checkConstraints.map((c) => `  • ${c.definition}`).join('\n')
+          : ''
+        // What else the table refuses: every unique index but the primary key's,
+        // a UNIQUE constraint's included. Only data.indexes held them.
+        const uniqueIndexes = s.indexes.filter((i) => i.unique && !i.primary)
+        const unique = uniqueIndexes.length
+          ? '\n**Unique:**\n' + uniqueIndexes.map((i) => `  • ${i.name} ${indexCoverage(i.definition)}`).join('\n')
           : ''
         const fks = s.foreignKeys.length
           ? '\n**Foreign keys:**\n' + s.foreignKeys.map((f) => `  • ${f.column} → ${f.references}`).join('\n')
@@ -3074,7 +3089,7 @@ export async function dispatchTool(
           : '\n**RLS:** disabled'
         const where = branch ? ` on preview branch "${branch.name}"` : ''
         const summary =
-          `**${s.table}**${where} — ${s.recordCount} rows\n\n**Columns:**\n${cols}${fks}${checks}${rls}`
+          `**${s.table}**${where} — ${s.recordCount} rows\n\n**Columns:**\n${cols}${fks}${checks}${unique}${rls}`
         return finalize({ ok: true, summary: clip(summary), data: branch ? { branch: branch.name, ...s } : s })
       } catch (e: any) {
         return finalize({ ok: false, summary: e?.message ?? `Could not read schema for "${table}".` })
@@ -3251,7 +3266,7 @@ export async function dispatchTool(
             `${res.policiesReplicated} row-security policy/policies replicated, ` +
             `${res.sequencesIsolated} sequence(s) isolated from main. ` +
             (res.dataCopied
-              ? 'Production rows WERE copied into it.'
+              ? `Production rows WERE copied into it: ${copiedRowsLine(res.rowsCopied)}.`
               : 'It is EMPTY — production rows were not copied. Seed what you need.') +
             `\n\n${d.summary}\n\n` +
             (ctx.vocabulary === 'brain'
@@ -3261,6 +3276,7 @@ export async function dispatchTool(
             branch: res.branch,
             tablesCloned: res.tablesCloned,
             dataCopied: res.dataCopied,
+            ...(res.rowsCopied ? { rowsCopied: res.rowsCopied } : {}),
             policiesReplicated: res.policiesReplicated,
             sequencesIsolated: res.sequencesIsolated,
             ...d.data,
@@ -3616,11 +3632,23 @@ export async function dispatchTool(
         }
         data = { ...data, analyses }
       }
+      // When the review behind these lines ran, and how often it runs: without
+      // it an agent read a night-old review as the backend now (Hack Hour
+      // rehearsal on production, 2026-12-10). detail's analyses are read now.
+      const ran = summary.analyzedAt
+        ? `The architecture review behind this ran ${summary.analyzedAt.slice(0, 16).replace('T', ' ')} UTC.`
+        : 'The architecture review has not run yet.'
+      const cadence = (await engine.reviewsDaily(ctx.projectId))
+        ? 'It runs once a day; Look now on the Autonomy page runs it sooner.'
+        : 'It runs when someone presses Look now on the Autonomy page.'
+      const head = lines.length
+        ? ['Architecture evolution:', ...lines.filter(Boolean)].join('\n')
+        : summary.analyzedAt
+          ? 'No architecture changes, requests or recommendations: the shape of this backend is right as it stands.'
+          : 'No architecture changes, requests or recommendations yet.'
       return finalize({
         ok: true,
-        summary: lines.length
-          ? ['Architecture evolution:', ...lines.filter(Boolean)].join('\n')
-          : 'No architecture changes, requests or recommendations: the shape of this backend is right as it stands.',
+        summary: [head, [ran, cadence, args.detail === true ? 'data.analyses was read just now.' : ''].filter(Boolean).join(' ')].join('\n'),
         data,
       })
     }
@@ -3966,15 +3994,39 @@ export async function dispatchTool(
       if (findings.length === 0) {
         return finalize({ ok: true, summary: 'No open issues — the backend is healthy.', data: { findings: [] } })
       }
+      // A finding Backenly holds for a person says so, why, and until when: the
+      // agent otherwise reads a held fix as one Backenly never makes.
+      const { holdsOf, holdLine } = await import('@/lib/autonomy/finding-holds')
+      const { suggestedStatementOf } = await import('@/lib/core/fix-actions')
+      const holds = await holdsOf(ctx.projectId, findings).catch(() => null)
       const rows = findings.map((f) => {
         const det = (f.details ?? {}) as Record<string, unknown>
         const target = [det.tableName, det.columnName].filter(Boolean).join('.')
-        return { id: f.id, type: f.type, severity: f.severity, target: target || undefined, reason: det.reason }
+        const hold = holds?.get(f.id)
+        // The statement a finding Backenly does not repair hands over, such as
+        // the migration that makes a column match its data.
+        const sql = suggestedStatementOf(f.type, det)
+        return {
+          id: f.id,
+          type: f.type,
+          severity: f.severity,
+          status: f.status,
+          target: target || undefined,
+          reason: det.reason,
+          ...(hold ? { hold } : {}),
+          ...(sql ? { sql } : {}),
+        }
       })
       const listLines = rows.map(
-        (r) => `- id=${r.id} | ${r.type} | ${r.severity}${r.target ? ` | ${r.target}` : ''}${r.reason ? ` | ${r.reason}` : ''}`,
+        (r) => `- id=${r.id} | ${r.type} | ${r.severity}${r.hold ? ` | ${holdLine(r.hold)}` : ''}${r.target ? ` | ${r.target}` : ''}${r.reason ? ` | ${r.reason}` : ''}`,
       )
-      return finalize({ ok: true, summary: clip(['Open issues:', ...listLines].join('\n')), data: { findings: rows } })
+      const waiting = rows.filter((r) => r.hold).length
+      const head = waiting > 0 ? `Open issues (${waiting} waiting for a person; why is in each one's hold.why):` : 'Open issues:'
+      // Said before the list, which the clip may cut.
+      const advice = rows.some((r) => 'sql' in r)
+        ? ['Backenly does not apply the issues that carry `sql`: that statement is the fix, run with apply_migration once the owner agrees.']
+        : []
+      return finalize({ ok: true, summary: clip([head, ...advice, ...listLines].join('\n')), data: { findings: rows } })
     }
 
     // ── Findings: resolve_finding ─────────────────────────────────────────
@@ -4406,7 +4458,7 @@ export async function dispatchTool(
       if (!ctx.destructiveConfirmed) {
         return finalize({ ok: false, summary: 'A restore runs only once a person approves it.', code: 'DESTRUCTIVE_NEEDS_APPROVAL' })
       }
-      const { recoverChange } = await import('@/lib/changes/recovery')
+      const { recoverChange, describeBroughtBack } = await import('@/lib/changes/recovery')
       const acknowledged = (args.acknowledged && typeof args.acknowledged === 'object' ? args.acknowledged : null) as Record<string, number> | null
       const out = await recoverChange(ctx.projectId, changeId, {
         mode: 'approved',
@@ -4421,10 +4473,12 @@ export async function dispatchTool(
       }
       const done = out as Extract<typeof out, { ok: true }>
       const kept = done.impact.items.filter((i) => i.needsApproval)
+      const back = describeBroughtBack(done.broughtBack ?? [])
       return finalize({
         ok: true,
         summary:
           `Restored the state before this change, and verified it (recorded as #${done.recoverySeq}).` +
+          (back ? ` It brought back ${back}.` : '') +
           (kept.length ? ` Kept in a recovery snapshot, as approved: ${kept.map((i) => i.detail).join(' ')}` : ''),
         data: done,
       })

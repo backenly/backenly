@@ -28,6 +28,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db/prisma'
 import { quotesKeptHere } from '@/lib/data-plane/residency'
 import { withholdSecrets } from '@/lib/mcp/withhold-secrets'
+import { READ_WRITE_BY_SIGNING_IN_AGAIN } from '@/lib/mcp/protocol/shared'
 import {
   authenticateMcp,
   mcpAuthFailureResponse,
@@ -157,9 +158,9 @@ export function refuseIfReadOnly(
   toolName: string,
 ): NextResponse | null {
   if (!auth.readOnly) return null
-  // An OAuth connection is read-only because the person left "Read-only access"
-  // ticked on the consent screen, its default. It is widened by connecting
-  // again with the box unticked, not by issuing a key.
+  // An OAuth connection is read-only because the person kept Read only, the
+  // consent screen's default. It is widened by signing in again and choosing
+  // Read and write (READ_WRITE_BY_SIGNING_IN_AGAIN), not by issuing a key.
   const oauth = auth.via === 'oauth'
   return NextResponse.json(
     {
@@ -169,9 +170,8 @@ export function refuseIfReadOnly(
         `${oauth ? 'This connection was approved with read-only access' : 'This MCP key is read-only'}, ` +
         `so "${toolName}" was refused before it ran. Nothing was changed.`,
       hint: oauth
-        ? 'Reads still work — use run_query for SQL and read_backend_state for structure. To make changes, a ' +
-          'project admin ends this connection under the project → Connect → Agents, then connects the MCP host ' +
-          'again and unticks "Read-only access" on the consent screen. An agent cannot widen its own access.'
+        ? 'Reads still work — use run_query for SQL and read_backend_state for structure. To make changes, ' +
+          `${READ_WRITE_BY_SIGNING_IN_AGAIN}. An agent cannot widen its own access.`
         : 'Reads still work — use run_query for SQL and read_backend_state for structure. ' +
           'To make changes, a human must issue a read-write MCP key from ' +
           'the Backenly dashboard under the project → Connect → Agents. An agent cannot upgrade its own key.',

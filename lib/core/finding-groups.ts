@@ -31,7 +31,7 @@
 
 import { normalizeFindingType } from './types'
 import { summariseFinding } from './finding-summaries'
-import { hasExecutableFix, getManualRemediationHint } from './fix-actions'
+import { hasExecutableFix, getManualRemediationHint, suggestedStatementOf } from './fix-actions'
 
 // ── Shape ────────────────────────────────────────────────────────────────────
 
@@ -81,6 +81,12 @@ export interface FindingGroup<T extends GroupableFinding = GroupableFinding> {
    * button rather than nothing at all.
    */
   manualHint: string | null
+  /**
+   * The statement `manualHint` hands over, when it ends with one, taken out of
+   * the sentence so the row can show it as code. Null otherwise; the hint then
+   * says everything.
+   */
+  manualSql: string | null
 }
 
 // ── Classification (the single copy) ─────────────────────────────────────────
@@ -162,6 +168,13 @@ function causeSignature(f: GroupableFinding): string {
   const discriminator =
     str(d.policyName) ??      // rls_expression_invalid — the offending policy
     str(d.detail) ??          // contract_surface_broken — the probe error
+    // missing_fk_index — a common filter column guessed from its name
+    // (subtype 'hot_path') is not the same defect as a column that joins
+    // tables. Folded into one group, one "Approve & fix all" built the
+    // guessed indexes along with the one a person was fixing (Hack Hour
+    // rehearsal, 2026-12-10: "Approve & fix all 6" added indexes on
+    // createdAt and updatedAt beside the dropped order_id index).
+    str(d.subtype) ??
     ''
   return `${base}::${discriminator}`
 }
@@ -199,9 +212,12 @@ const GROUP_TITLES: Record<string, (n: number, d: Record<string, unknown>) => st
   missing_fk: (n) =>
     `${n} ${plural(n, 'relation')} ${plural(n, 'has', 'have')} no foreign key constraint`,
   // One finding per column, from the catalog or a common filter: nothing here
-  // measures a scan, so none is claimed (finding-summaries.ts).
-  missing_fk_index: (n) =>
-    `${n} ${plural(n, 'column')} used to join or filter ${plural(n, 'has', 'have')} no index`,
+  // measures a scan, so none is claimed (finding-summaries.ts). The two are
+  // grouped apart (causeSignature), so each title names one of them.
+  missing_fk_index: (n, d) =>
+    d.subtype === 'hot_path'
+      ? `${n} common filter ${plural(n, 'column')} ${plural(n, 'has', 'have')} no index`
+      : `${n} ${plural(n, 'column')} used to join tables ${plural(n, 'has', 'have')} no index`,
   missing_api_definition: (n) =>
     `${n} ${plural(n, 'table')} ${plural(n, 'has', 'have')} no generated API`,
   missing_api_crud: (n) =>
@@ -251,25 +267,27 @@ function titleForBase(
  */
 function repairability<T extends GroupableFinding>(
   members: T[],
-): Pick<FindingGroup<T>, 'fixableCount' | 'actionable' | 'manualHint'> {
+): Pick<FindingGroup<T>, 'fixableCount' | 'actionable' | 'manualHint' | 'manualSql'> {
   const fixableCount = members.reduce(
     (n, m) => n + (hasExecutableFix(m.type, m.details) ? 1 : 0),
     0,
   )
   if (fixableCount > 0) {
-    return { fixableCount, actionable: true, manualHint: null }
+    return { fixableCount, actionable: true, manualHint: null, manualSql: null }
   }
   // Nothing here is auto-repairable. A row with no button and no explanation is
   // a dead end of a quieter kind, so carry the same hint the approve route would
   // have returned had the user clicked.
   const head = members[0]
-  return {
-    fixableCount: 0,
-    actionable: false,
-    manualHint:
-      getManualRemediationHint(head.type, head.details) ??
-      'This one needs your judgement — open the relevant section of your dashboard, or ask your coding agent to walk through it with you.',
+  const hint =
+    getManualRemediationHint(head.type, head.details) ??
+    'This one needs your judgement — open the relevant section of your dashboard, or ask your coding agent to walk through it with you.'
+  // A statement at the end of the hint is shown as code, not run into the prose.
+  const sql = suggestedStatementOf(head.type, head.details)
+  if (sql && hint.endsWith(sql)) {
+    return { fixableCount: 0, actionable: false, manualHint: hint.slice(0, -sql.length).trimEnd(), manualSql: sql }
   }
+  return { fixableCount: 0, actionable: false, manualHint: hint, manualSql: null }
 }
 
 // ── The fold ─────────────────────────────────────────────────────────────────

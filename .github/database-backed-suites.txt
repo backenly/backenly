@@ -565,6 +565,11 @@ __tests__/auth/deployment-claim.test.ts
 __tests__/auth/email-code.test.ts
 __tests__/auth/email-code-routes.test.ts
 
+# Sixty people behind one address sign up, enter their codes and sign in
+# through the real routes, while one account or one address hammering from it
+# is still stopped.
+__tests__/auth/shared-address-room.test.ts
+
 # Signing out ends this browser's sessions from any state: live, access expired
 # with a live refresh cookie, cookie-only, Bearer and cookie drifted apart, or
 # already signed out. It ends only what the request presents, refuses
@@ -1949,6 +1954,12 @@ tests/integration/index-names-follow-renames.spec.ts
 # what it removed, and a restore the reconciler finds done drops its declarations.
 tests/integration/schema-freshness.spec.ts
 
+# read_backend_state's conformance and sensors sections answer as
+# check_intent_conformance and check_sensor_health do by name, to read-write
+# and read-only keys, and are recorded as read_backend_state. Real provisioned
+# project, intent ledger and probes, through the MCP tool route.
+tests/integration/read-backend-state-conformance-and-sensors.spec.ts
+
 # A branch merge is one governed change: checkpointed, verified, restorable
 # with what was written since kept, recovered automatically when the merged
 # result fails verification or the replay fails part-way, and the branch stays
@@ -2082,6 +2093,12 @@ tests/integration/platform-checks-see-every-row.spec.ts
 # service role may read (they kept none of them), and restoring puts each
 # value back.
 tests/integration/column-copies-see-every-row.spec.ts
+# A dropped table's kept rows, under the same NOSUPERUSER NOBYPASSRLS owner:
+# counted and checksummed as Backenly sees them (a 609-row drop said "Its 0
+# rows are kept", and its checksum covered no row), a vault altered afterwards
+# is refused, a drop recorded the old way still restores, and a restore says
+# which table it brings back with how many rows, counted where it puts them.
+tests/integration/dropped-table-counts-every-row.spec.ts
 
 # Restore to a point proves every step, each against the schema the newer steps
 # leave, in one rolled-back transaction before running any: a step that would
@@ -3004,6 +3021,11 @@ tests/integration/approval-cards-name-what-runs.spec.ts
 # generated types, the SDK include and the change snapshot, from pg_constraint.
 # Real provisioned project and catalog.
 tests/integration/foreign-keys-with-the-same-name.spec.ts
+# get_table_schema gives each column its declared type (numeric(12,2),
+# character varying(12), text[]) beside information_schema's data_type, and
+# its summary lists the unique indexes other than the primary key's. Real
+# provisioned project, through the MCP tool route.
+tests/integration/table-schema-declared-types.spec.ts
 # generate_types' schemaHash and the CLI's X-Backenly-Schema-Hash are a hash
 # of the schema: the same twice in a row and in every format, new once the
 # schema changes; the tool's description names only types it generates.
@@ -3117,3 +3139,25 @@ tests/integration/agents-can-delete-end-users.spec.ts
 # limit only at 24 GB, while an account without one stops at 8 GB. Needs a real
 # Postgres for the usage reading, notices and over-limit state.
 tests/integration/account-limit-overrides.spec.ts
+# create_index over rows that already repeat, built as the application role under
+# FORCE ROW LEVEL SECURITY, answers DUPLICATE_ROWS in PostgreSQL's words, never
+# Prisma's wrapper. Needs a real Postgres and NOSUPERUSER roles.
+tests/integration/failed-migration-answer.spec.ts
+# db_insert, db_update and db_delete refused under FORCE ROW LEVEL SECURITY, as the
+# application role: a duplicate, a missing value and a foreign key each name the
+# rule, the column and the value instead of "N/A". Needs a real Postgres and
+# NOSUPERUSER roles.
+tests/integration/row-tool-refusals-name-the-rule.spec.ts
+# A branch created with data holds every row of every table, under the same
+# NOSUPERUSER NOBYPASSRLS owner production connects as: the copy runs as
+# Backenly's service role, so owner-scoped and service-role-only tables are
+# copied in full (they were copied empty) and a table only the service role may
+# write no longer refuses the branch; a table whose own policies hide rows from
+# Backenly refuses the branch by name, and nothing is created.
+tests/integration/branch-copies-every-row.spec.ts
+# A branch created with data copies a table with Backenly's full-text search
+# column and tables whose ids are identity columns: the copy writes only the
+# columns an insert may set (the search column refused the whole branch), keeps
+# main's ids, and the branch's identity counters start level with main's, so
+# the first insert on the branch does not take a copied row's id.
+tests/integration/branch-copies-generated-columns.spec.ts

@@ -14,6 +14,14 @@
  * `form-action 'self'` stays as strict as it is on every other page.
  *
  * Without JavaScript the same form still posts the ordinary way.
+ *
+ * Access is two options, both on screen, with Read only selected to start
+ * (page.tsx says why). It used to be one ticked "Read-only access" box whose
+ * line read "<client> asked for write access — unchecking grants it", so a
+ * person who clicked Approve without parsing that got an agent that could
+ * change nothing, and did not know why (Hack Hour rehearsal, 2026-12-10).
+ * A client that asked only to read is shown Read only and nothing to choose:
+ * its token could not write whatever was picked here.
  */
 
 import { useState, type FormEvent } from 'react'
@@ -28,6 +36,46 @@ const field = {
   padding: '.6rem .7rem',
   font: 'inherit',
 } as const
+const box = { background: '#1c1d23', border: '1px solid #2e2f37', borderRadius: 8, marginBottom: '1.25rem' } as const
+const optionTitle = { display: 'block', fontSize: '.9rem' } as const
+const optionDetail = { display: 'block', fontSize: '.8rem', color: '#9a9aa2', marginTop: '.15rem' } as const
+
+/** What each access allows. */
+const READ_ONLY_ALLOWS = 'The agent can inspect the schema, run read queries and read logs. It cannot change anything.'
+const READ_WRITE_ALLOWS = 'The agent can also change this project: its tables, rows and settings.'
+
+function AccessOption({
+  value,
+  title,
+  detail,
+  defaultChecked = false,
+  divided = false,
+}: {
+  value: 'read' | 'write'
+  title: string
+  detail: string
+  defaultChecked?: boolean
+  divided?: boolean
+}) {
+  return (
+    <label
+      style={{
+        display: 'flex',
+        gap: '.6rem',
+        alignItems: 'flex-start',
+        cursor: 'pointer',
+        padding: '.8rem .85rem',
+        borderTop: divided ? '1px solid #2e2f37' : 0,
+      }}
+    >
+      <input type="radio" name="access" value={value} defaultChecked={defaultChecked} style={{ marginTop: '.25rem', accentColor: '#8B5CF6' }} />
+      <span>
+        <span style={optionTitle}>{title}</span>
+        <span style={optionDetail}>{detail}</span>
+      </span>
+    </label>
+  )
+}
 
 export default function ConsentForm({
   confirm,
@@ -81,18 +129,21 @@ export default function ConsentForm({
         ))}
       </select>
 
-      <div style={{ background: '#1c1d23', border: '1px solid #2e2f37', borderRadius: 8, padding: '.8rem .85rem', marginBottom: '1.25rem' }}>
-        <label style={{ display: 'flex', gap: '.6rem', alignItems: 'flex-start', cursor: 'pointer' }}>
-          <input type="checkbox" name="read_only" defaultChecked style={{ marginTop: '.25rem', accentColor: '#8B5CF6' }} />
-          <span>
-            <span style={{ display: 'block', fontSize: '.9rem' }}>Read-only access</span>
-            <span style={{ display: 'block', fontSize: '.8rem', color: '#9a9aa2', marginTop: '.15rem' }}>
-              The agent can inspect schema, run read queries and read logs, but cannot
-              change anything. {wantsWrite ? `${clientName} asked for write access — unchecking grants it.` : ''}
-            </span>
-          </span>
-        </label>
-      </div>
+      <fieldset style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
+        <legend style={{ ...label, padding: 0 }}>Access</legend>
+        {wantsWrite ? (
+          <div style={box}>
+            <AccessOption value="read" title="Read only" detail={READ_ONLY_ALLOWS} defaultChecked />
+            <AccessOption value="write" title="Read and write" detail={`${clientName} asked for this. ${READ_WRITE_ALLOWS}`} divided />
+          </div>
+        ) : (
+          <div style={{ ...box, padding: '.8rem .85rem' }}>
+            <input type="hidden" name="access" value="read" />
+            <span style={optionTitle}>Read only</span>
+            <span style={optionDetail}>{clientName} asked to read only. {READ_ONLY_ALLOWS}</span>
+          </div>
+        )}
+      </fieldset>
 
       {error && (
         <p role="alert" style={{ color: '#f2a1a1', fontSize: '.85rem', margin: '0 0 1rem' }}>{error}</p>

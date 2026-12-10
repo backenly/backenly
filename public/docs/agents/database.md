@@ -9,6 +9,7 @@ Every table lives in the project's own PostgreSQL schema. Structure changes only
 - `read_backend_state { section: "schema" }` (or `tables`, `rls`, `triggers`): what exists.
 - `get_table_schema { tableName }`: one table in full: columns (type, nullability, default, primary key), foreign keys with `ON DELETE`, indexes including `UNIQUE`, CHECK constraints with their permitted values, triggers, and live RLS policies with their roles. Read it before any write.
 - `run_query { sql }`: read-only SQL: joins, `GROUP BY`, aggregates, window functions, CTEs, `EXPLAIN`. It runs as a SELECT-only role scoped to the project, one statement per call; tables are already in scope (`SELECT * FROM posts`). The PostgreSQL system catalogs are refused; use the two tools above for schema. Results are capped (default 200 rows, at most 1000) and secret-bearing columns come back redacted.
+- `read_backend_state { section: "conformance" }`: after a build, each column's type, nullability and foreign key against what was asked for. CHECK constraints and unique keys are not compared; `get_table_schema` shows them.
 
 ## Change structure
 
