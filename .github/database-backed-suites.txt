@@ -3143,3 +3143,8 @@ tests/integration/account-limit-overrides.spec.ts
 # FORCE ROW LEVEL SECURITY, answers DUPLICATE_ROWS in PostgreSQL's words, never
 # Prisma's wrapper. Needs a real Postgres and NOSUPERUSER roles.
 tests/integration/failed-migration-answer.spec.ts
+# db_insert, db_update and db_delete refused under FORCE ROW LEVEL SECURITY, as the
+# application role: a duplicate, a missing value and a foreign key each name the
+# rule, the column and the value instead of "N/A". Needs a real Postgres and
+# NOSUPERUSER roles.
+tests/integration/row-tool-refusals-name-the-rule.spec.ts
