@@ -26,6 +26,7 @@
 
 import { workspaceRawClient } from '@/lib/data-plane/regional'
 import { loneTableDrop, MigrationParseError, parseMigration, type PlannedAction } from '@/lib/mcp/migration-parser'
+import { withoutPrismaWrapper } from '@/lib/db/existing-rows'
 
 export interface MigrationRefusal {
   ok: false
@@ -286,6 +287,22 @@ export async function refusedExtension(projectId: string, planned: PlannedAction
 const KEPT_BY_RESTORE = new Set(['install_extension'])
 const keptByRestore = (steps: AppliedStep[]) => steps.filter((s) => KEPT_BY_RESTORE.has(s.tool))
 const undoneByRestore = (steps: AppliedStep[]) => steps.filter((s) => !KEPT_BY_RESTORE.has(s.tool))
+
+/** A summary's leading marks: ✅ and its kin, and emoji outside the BMP. */
+const LEADING_MARKS = /^(?:[\u2600-\u27BF\u2B00-\u2BFF\uFE0F\s]|[\uD83C-\uD83E][\uDC00-\uDFFF])+/
+
+/**
+ * The steps a restore took back, as `rolledBack` lists them. Each summary is
+ * what the step said when it ran ("✅ Added …"), which read as in effect next
+ * to "Nothing was applied" (rehearsal on production, 2026-12-10); each now
+ * says it was rolled back, without the mark.
+ */
+export function rolledBackSteps(steps: AppliedStep[]): AppliedStep[] {
+  return undoneByRestore(steps).map((s) => ({
+    ...s,
+    summary: `Rolled back: ${s.summary.replace(LEADING_MARKS, '')}`,
+  }))
+}
 const EXTENSIONS_STAY = ' The extensions it installed stay installed: an extension is database-wide, and Backenly never removes one.'
 
 const tableOf = (p: { args: Record<string, unknown> }) => String(p.args.tableName ?? '')
@@ -441,7 +458,10 @@ export async function runPlan(
         ok: false,
         code: 'MIGRATION_FAILED',
         error: `Migration stopped at: ${step.source}`,
-        detail: result.summary,
+        // PostgreSQL's words and SQLSTATE, never Prisma's wrapper around them:
+        // "Invalid `prisma.$executeRawUnsafe()` invocation: … Raw query failed"
+        // reached agents in the detail (rehearsal on production, 2026-12-10).
+        detail: withoutPrismaWrapper(result.summary),
         applied,
         remaining: planned.slice(i + 1).map((p) => p.source),
         hint: applied.length
@@ -724,7 +744,7 @@ export async function applyMigrationToMain(
         return {
           ...base,
           applied: stays,
-          rolledBack: undoneByRestore(ranSteps),
+          rolledBack: rolledBackSteps(ranSteps),
           recovered: true,
           hint:
             `Nothing from this migration${stays.length ? ' but its extensions' : ''} is in effect: Backenly restored the state before it and verified it ` +
@@ -764,7 +784,7 @@ export async function applyMigrationToMain(
       return {
         ...failure,
         applied: stays,
-        rolledBack: undone,
+        rolledBack: rolledBackSteps(failure.applied),
         recovered: true,
         change: recorded,
         hint:
