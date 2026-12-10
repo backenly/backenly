@@ -3117,3 +3117,7 @@ tests/integration/agents-can-delete-end-users.spec.ts
 # limit only at 24 GB, while an account without one stops at 8 GB. Needs a real
 # Postgres for the usage reading, notices and over-limit state.
 tests/integration/account-limit-overrides.spec.ts
+# create_index over rows that already repeat, built as the application role under
+# FORCE ROW LEVEL SECURITY, answers DUPLICATE_ROWS in PostgreSQL's words, never
+# Prisma's wrapper. Needs a real Postgres and NOSUPERUSER roles.
+tests/integration/failed-migration-answer.spec.ts

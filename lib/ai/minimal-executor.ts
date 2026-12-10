@@ -10,7 +10,7 @@
 import { isReservedWorkspaceTable } from '@/lib/security/workspace-schema'
 import type { RelatedRowsVia } from '@/lib/services/rls-ownership'
 import { addForeignKeySql, columnForeignKeySql, describeTarget, isDeclaredForeignKey } from '@/lib/db/declared-foreign-key'
-import { postgresWords } from '@/lib/db/existing-rows'
+import { postgresWords, sqlStateOf } from '@/lib/db/existing-rows'
 import { ruleChecksFor, uniqueByName } from '@/lib/db/name-rules'
 import { getActiveGraph, saveNewGraph } from '@/lib/orchestration/graph-pointer'
 import { withoutTables } from '@/lib/orchestration/graph-tables'
@@ -10557,7 +10557,11 @@ async function executeCreateIndex(params: any, projectId: string, target: Schema
     // A duplicate-key failure on CREATE UNIQUE INDEX means the table already
     // holds rows that violate the requested uniqueness. That is the single most
     // useful thing to say, and "Failed to create index: <pg error>" buried it.
-    if (error?.code === '23505' || /duplicate key value|could not create unique index/i.test(error?.message ?? '')) {
+    // The SQLSTATE is read through Prisma's wrapper (sqlStateOf): its `code` is
+    // P2010, and under row-level security PostgreSQL leaves the key out, so
+    // Prisma's message is only "Duplicate keys exist." and neither test below
+    // matched. Production answered the wrapper itself (rehearsal, 2026-12-10).
+    if (sqlStateOf(error) === '23505' || /duplicate key value|could not create unique index/i.test(error?.message ?? '')) {
       return {
         success: false,
         message:
@@ -10569,18 +10573,24 @@ async function executeCreateIndex(params: any, projectId: string, target: Schema
         code: 'DUPLICATE_ROWS',
       }
     }
-    if (error?.code === '42703' || /column .* does not exist/i.test(error?.message ?? '')) {
+    if (sqlStateOf(error) === '42703' || /column .* does not exist/i.test(error?.message ?? '')) {
       return {
         success: false,
         message:
           `Cannot index ${tableName} (${columns.join(', ')}) — one of those columns does not exist. ` +
           `Call get_table_schema { tableName: "${tableName}" } for the real column list. ` +
-          `Original error: ${error.message}`,
-        error: error.message,
+          `PostgreSQL: ${postgresWords(error)}`,
+        error: postgresWords(error),
         code: 'COLUMN_NOT_FOUND',
       }
     }
-    return { success: false, message: `Failed to create index: ${error.message}`, error: error.message, code: 'INDEX_FAILED' }
+    const state = sqlStateOf(error)
+    return {
+      success: false,
+      message: `Failed to create index: ${postgresWords(error)}${state ? ` (SQLSTATE ${state})` : ''}`,
+      error: postgresWords(error),
+      code: 'INDEX_FAILED',
+    }
   }
 }
 
@@ -11133,14 +11143,15 @@ async function executeAddConstraint(params: any, projectId: string, schemaTarget
       try {
         await db.$executeRawUnsafe(`ALTER TABLE ${qualified} ALTER COLUMN "${columnName}" ${verb}`)
       } catch (err: any) {
-        if (err?.code === '23502' || /contains null values/i.test(err?.message ?? '')) {
+        // Through Prisma the SQLSTATE is in its wrapper, not err.code (P2010),
+        // and its message for a 23502 is only PostgreSQL's DETAIL, or "N/A".
+        if (sqlStateOf(err) === '23502' || /contains null values/i.test(err?.message ?? '')) {
           return {
             success: false,
             message:
               `Cannot set ${tableName}.${columnName} NOT NULL — it already contains NULL rows. ` +
-              `Backfill them first (db_update with a filter on ${columnName} IS NULL), then retry. ` +
-              `Original error: ${err.message}`,
-            error: err.message,
+              `Backfill them first (db_update with a filter on ${columnName} IS NULL), then retry.`,
+            error: postgresWords(err),
             code: 'NULL_ROWS_PRESENT',
           }
         }
