@@ -10525,10 +10525,11 @@ async function executeCreateIndex(params: any, projectId: string, target: Schema
             `on the REST API) can target it.`
           : '') +
         (softDelete && asWritten
-          ? `\n\nIt covers every row, soft-deleted ones too: a client DELETE on ${tableName} sets "deleted_at" and ` +
-            `keeps the row, so its value stays taken. An upsert (ON CONFLICT, or on_conflict on the REST API) can ` +
-            `target it. For uniqueness among live rows only, declare it WHERE deleted_at IS NULL: on_conflict ` +
-            `cannot target that one, and an ON CONFLICT in SQL has to repeat its WHERE.`
+          ? `\n\nIt covers every row, soft-deleted ones too: the SDK's delete() on ${tableName} sets "deleted_at" ` +
+            `and keeps the row, so its value stays taken (a DELETE on /db or /api/v2 removes the row and frees it). ` +
+            `An upsert (ON CONFLICT, or on_conflict on the REST API) can target it. For uniqueness among live rows ` +
+            `only, declare it WHERE deleted_at IS NULL: on_conflict cannot target that one, and an ON CONFLICT in ` +
+            `SQL has to repeat its WHERE.`
           : '') +
         (softDeleteScoped
           ? `\n\nScoped to \`WHERE deleted_at IS NULL\`, because "${tableName}" uses soft delete: the SDK's ` +

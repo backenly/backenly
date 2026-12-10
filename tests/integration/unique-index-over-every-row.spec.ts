@@ -201,8 +201,9 @@ describe('a unique index declared in SQL', () => {
 
     // What soft delete means for it, and how to get the other kind.
     expect(out.summary).toContain(
-      'It covers every row, soft-deleted ones too: a client DELETE on cart_items sets "deleted_at" and keeps the row, ' +
-      'so its value stays taken. An upsert (ON CONFLICT, or on_conflict on the REST API) can target it.',
+      'It covers every row, soft-deleted ones too: the SDK\'s delete() on cart_items sets "deleted_at" and keeps the ' +
+      'row, so its value stays taken (a DELETE on /db or /api/v2 removes the row and frees it). An upsert (ON ' +
+      'CONFLICT, or on_conflict on the REST API) can target it.',
     )
   }, 120_000)
 
