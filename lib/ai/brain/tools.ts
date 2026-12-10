@@ -4288,7 +4288,7 @@ export async function dispatchTool(
       if (!ctx.destructiveConfirmed) {
         return finalize({ ok: false, summary: 'A restore runs only once a person approves it.', code: 'DESTRUCTIVE_NEEDS_APPROVAL' })
       }
-      const { recoverChange } = await import('@/lib/changes/recovery')
+      const { recoverChange, describeBroughtBack } = await import('@/lib/changes/recovery')
       const acknowledged = (args.acknowledged && typeof args.acknowledged === 'object' ? args.acknowledged : null) as Record<string, number> | null
       const out = await recoverChange(ctx.projectId, changeId, {
         mode: 'approved',
@@ -4303,10 +4303,12 @@ export async function dispatchTool(
       }
       const done = out as Extract<typeof out, { ok: true }>
       const kept = done.impact.items.filter((i) => i.needsApproval)
+      const back = describeBroughtBack(done.broughtBack ?? [])
       return finalize({
         ok: true,
         summary:
           `Restored the state before this change, and verified it (recorded as #${done.recoverySeq}).` +
+          (back ? ` It brought back ${back}.` : '') +
           (kept.length ? ` Kept in a recovery snapshot, as approved: ${kept.map((i) => i.detail).join(' ')}` : ''),
         data: done,
       })

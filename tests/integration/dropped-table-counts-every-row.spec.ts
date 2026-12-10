@@ -14,6 +14,9 @@
  * restore covered no row at all. Column copies were already counted as
  * Backenly (column-copies-see-every-row.spec.ts); a moved table was not.
  *
+ * A restore request also said only "No data written since would be affected",
+ * never how many rows it brings back.
+ *
  * The local test role is a superuser, which RLS exempts, so this file hands the
  * workspace to a NOSUPERUSER NOBYPASSRLS login and points the change ledger and
  * the executor at it, as production's application role is.
@@ -39,7 +42,7 @@ import { prisma } from '@/lib/db/prisma'
 import { createProvisionedProject } from '@/lib/projects/provision'
 import { withChangeAttribution } from '@/lib/changes/ledger'
 import { closeChangeLockPool } from '@/lib/changes/lock'
-import { previewRecovery, recoverChange } from '@/lib/changes/recovery'
+import { describeRestoreRequest, previewRecovery, recoverChange } from '@/lib/changes/recovery'
 import { disconnectRegionalClients } from '@/lib/data-plane/regional'
 import { jwtClaimFunctionSql } from '@/lib/postgrest/rls-translation'
 import { executeAction } from '@/lib/ai/minimal-executor'
@@ -179,6 +182,14 @@ describe('dropping a table only the service role may read', () => {
     expect(await everyRow(`"${entry.vault}"."${entry.vaultTable}"`)).toEqual(contents)
   }, 120_000)
 
+  it('a restore request says which table it brings back, and with how many rows', async () => {
+    const request = await describeRestoreRequest(projectId, changeId)
+    expect(request.ok).toBe(true)
+    const target = (request as Extract<typeof request, { ok: true }>).target
+    expect(target).toContain(`It brings back order_items with its ${ROWS} rows.`)
+    expect(target).toContain('No data written since would be affected.')
+  }, 120_000)
+
   it('a vault altered after the drop no longer passes its integrity check', async () => {
     const entry = await tableEntry(changeId, 'order_items')
     await ddl(`UPDATE "${entry.vault}"."${entry.vaultTable}" SET quantity = quantity + 1 WHERE product_name = 'item 3'`)
@@ -191,9 +202,10 @@ describe('dropping a table only the service role may read', () => {
     }
   }, 120_000)
 
-  it('restoring brings every row back', async () => {
+  it('restoring brings every row back, and says how many', async () => {
     const out = await recoverChange(projectId, changeId, { mode: 'manual', actorUserId: ownerId })
     expect(out.ok).toBe(true)
+    expect((out as Extract<typeof out, { ok: true }>).broughtBack).toEqual([{ table: 'order_items', rows: ROWS }])
     expect((await everyRow(T('order_items'))).rows).toBe(ROWS)
   }, 120_000)
 })
@@ -211,6 +223,8 @@ describe('a drop recorded before 2026-12-10, its rows counted with no claims', (
     const p = (await previewRecovery(projectId, changeId))!
     expect(p.checks.find((c) => c.id === 'restore_point')).toMatchObject({ ok: true })
     expect(p.safety).toBe('lossless')
+    // Counted where the restore puts it back, not taken from the record.
+    expect(p.broughtBack).toEqual([{ table: 'order_notes', rows: ROWS }])
 
     const restored = await recoverChange(projectId, changeId, { mode: 'manual', actorUserId: ownerId })
     expect(restored.ok).toBe(true)

@@ -1151,8 +1151,10 @@ async function parkForApproval(
     return NextResponse.json({
       ok: true,
       status: 'awaiting_approval',
+      // A restore's text is whole sentences ("Restore the state before change
+      // #43: … affected."), a drop's a phrase ("Dropping the `orders` table").
       summary:
-        `${described} needs a human's approval and is waiting on the project's Autonomy page. ` +
+        `${described}${/[.!?]\s*$/.test(described) ? ' It needs' : ' needs'} a human's approval and is waiting on the project's Autonomy page. ` +
         `Nothing has changed yet.`,
       approval: {
         id: row.id,
