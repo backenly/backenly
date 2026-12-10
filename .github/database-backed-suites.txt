@@ -3004,6 +3004,11 @@ tests/integration/approval-cards-name-what-runs.spec.ts
 # generated types, the SDK include and the change snapshot, from pg_constraint.
 # Real provisioned project and catalog.
 tests/integration/foreign-keys-with-the-same-name.spec.ts
+# get_table_schema gives each column its declared type (numeric(12,2),
+# character varying(12), text[]) beside information_schema's data_type, and
+# its summary lists the unique indexes other than the primary key's. Real
+# provisioned project, through the MCP tool route.
+tests/integration/table-schema-declared-types.spec.ts
 # generate_types' schemaHash and the CLI's X-Backenly-Schema-Hash are a hash
 # of the schema: the same twice in a row and in every format, new once the
 # schema changes; the tool's description names only types it generates.
