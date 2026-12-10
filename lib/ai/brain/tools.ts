@@ -3841,15 +3841,22 @@ export async function dispatchTool(
       if (findings.length === 0) {
         return finalize({ ok: true, summary: 'No open issues — the backend is healthy.', data: { findings: [] } })
       }
+      // A finding Backenly holds for a person says so, why, and until when: the
+      // agent otherwise reads a held fix as one Backenly never makes.
+      const { holdsOf, holdLine } = await import('@/lib/autonomy/finding-holds')
+      const holds = await holdsOf(ctx.projectId, findings).catch(() => null)
       const rows = findings.map((f) => {
         const det = (f.details ?? {}) as Record<string, unknown>
         const target = [det.tableName, det.columnName].filter(Boolean).join('.')
-        return { id: f.id, type: f.type, severity: f.severity, target: target || undefined, reason: det.reason }
+        const hold = holds?.get(f.id)
+        return { id: f.id, type: f.type, severity: f.severity, status: f.status, target: target || undefined, reason: det.reason, ...(hold ? { hold } : {}) }
       })
       const listLines = rows.map(
-        (r) => `- id=${r.id} | ${r.type} | ${r.severity}${r.target ? ` | ${r.target}` : ''}${r.reason ? ` | ${r.reason}` : ''}`,
+        (r) => `- id=${r.id} | ${r.type} | ${r.severity}${r.hold ? ` | ${holdLine(r.hold)}` : ''}${r.target ? ` | ${r.target}` : ''}${r.reason ? ` | ${r.reason}` : ''}`,
       )
-      return finalize({ ok: true, summary: clip(['Open issues:', ...listLines].join('\n')), data: { findings: rows } })
+      const waiting = rows.filter((r) => r.hold).length
+      const head = waiting > 0 ? `Open issues (${waiting} waiting for a person; why is in each one's hold.why):` : 'Open issues:'
+      return finalize({ ok: true, summary: clip([head, ...listLines].join('\n')), data: { findings: rows } })
     }
 
     // ── Findings: resolve_finding ─────────────────────────────────────────
