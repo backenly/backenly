@@ -87,6 +87,11 @@ describe('read_backend_state conformance and sensors', () => {
     expect(clean.status).toBe(200)
     expect(clean.body.ok).toBe(true)
     expect(clean.body.summary).toMatch(/^No drift across \d+ recorded column intent\(s\)\./)
+    // A pass says what it did not check.
+    expect(clean.body.summary).toContain(
+      '\nCompared: each column\'s type, nullability and foreign key with what was asked for. ' +
+      'CHECK constraints and unique keys are not compared; get_table_schema shows them.',
+    )
     expect(clean.body.data.checked).toBeGreaterThanOrEqual(2)
     expect(clean.body.data.findings).toEqual([])
 
