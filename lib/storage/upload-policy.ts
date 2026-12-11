@@ -99,6 +99,11 @@ export function uploadExtension(name: string): string {
   return base.includes('.') ? base.substring(base.lastIndexOf('.')).toLowerCase() : ''
 }
 
+/** Canonical MIME type for a known extension, used when a signed upload declares application/octet-stream. */
+export function inferredMimeForExtension(name: string): string | undefined {
+  return EXTENSION_MIME[uploadExtension(name)]?.[0]
+}
+
 /** Type and extension checks for one file against its bucket's rules. */
 export function assertFileAllowed(bucket: BucketUploadRules, file: { name: string; mimeType?: string | null }): void {
   const ext = uploadExtension(file.name)
