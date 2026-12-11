@@ -77,6 +77,7 @@ import type { CloudRegionId } from '@/lib/regions'
 // Re-export from shared types so existing imports keep working
 export type { FindingType, FindingSeverity, FindingStatus, RawFinding } from '@/lib/core/types'
 import type { FindingType, FindingSeverity, FindingStatus, RawFinding } from '@/lib/core/types'
+import { isPersonDismissal } from '@/lib/core/finding-decisions'
 
 export interface ObserverResult {
   projectId: string
