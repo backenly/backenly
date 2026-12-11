@@ -122,11 +122,12 @@ describe('the signature', () => {
     expect(verifies(url.replace('a%20b.png', 'other.png'))).toBe(false)
   })
 
-  it('clamps the lifetime to between a minute and a day', () => {
+  it('clamps the lifetime to between ten seconds (the shortest link a route hands out) and a day', () => {
     const cfg = signedCdnConfig()!
     const now = new Date('2026-09-28T12:00:00Z')
     const exp = (ttl: number) => Number(new URL(signCdnUrl('k', ttl, cfg, now)).searchParams.get('Expires')) - now.getTime() / 1000
-    expect(exp(1)).toBe(60)
+    expect(exp(1)).toBe(10)
+    expect(exp(10)).toBe(10)
     expect(exp(10 * 86_400)).toBe(86_400)
   })
 

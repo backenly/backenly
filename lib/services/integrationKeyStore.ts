@@ -135,6 +135,12 @@ const INTEGRATION_KEY_FORMATS: Record<string, KeyFormatSpec> = {
     valid: (k) => k.startsWith('re_'),
     hint: 'Resend API keys must start with re_',
   },
+  // Explicit entry so resend_webhook_secret is not validated against the resend re_ rule:
+  // a Resend endpoint's signing secret is a Svix secret, whsec_ and base64.
+  resend_webhook_secret: {
+    valid: (k) => /^whsec_[A-Za-z0-9+/]+={0,2}$/.test(k),
+    hint: 'Resend webhook signing secrets start with whsec_. Find yours in the Resend dashboard → Webhooks → your endpoint → Signing secret.',
+  },
   email_from: {
     valid: (k) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(k.trim()),
     hint: 'Sender email must be a valid email address (e.g. noreply@yourdomain.com)',
@@ -148,6 +154,15 @@ const INTEGRATION_KEY_FORMATS: Record<string, KeyFormatSpec> = {
     valid: (k) => twilioCredentialProblem(k) === null,
     hint: 'Twilio is stored as accountSid:authToken:fromNumber.',
     problem: twilioCredentialProblem,
+  },
+  // Twilio signs its webhooks with the account's auth token, which the Twilio
+  // credential holds, so there is no separate secret to store
+  // (app/api/v1/[projectId]/webhooks/[integration]/route.ts).
+  twilio_webhook_secret: {
+    valid: () => false,
+    hint:
+      'Twilio signs its requests with your auth token, which the Twilio credential (accountSid:authToken:fromNumber) ' +
+      'already holds, so no webhook secret is stored for Twilio. Connect Twilio and point its webhook at the receiver.',
   },
 }
 

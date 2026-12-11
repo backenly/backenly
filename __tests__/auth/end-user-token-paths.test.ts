@@ -601,10 +601,11 @@ describe("E: the function runner resolves a token's user through the shared chec
     return mockIdentities[0]
   }
 
-  it('a revoked X-User-Token that the runtime door serves as no user runs the function as no user', async () => {
+  it('a revoked X-User-Token is refused at the runtime door, and the function runner gives it no identity either', async () => {
     const token = await revokedToken()
     // The /fn request as the runtime authenticates it (server/routes/dynamic.ts):
-    // the door does not refuse a revoked token, it serves the request with no user...
+    // a signed-out token is refused with 401, as the Next routes refuse it,
+    // rather than served with no user (production audit 2026-12-05, D8)...
     const req = {
       params: { projectId },
       query: {},
@@ -614,9 +615,9 @@ describe("E: the function runner resolves a token's user through the shared chec
       headers: { 'x-api-key': clientKey, 'x-user-token': token },
     } as any
     const auth = await getProjectIdFromAuth(req)
-    expect(auth).toMatchObject({ success: true, projectId })
-    expect(auth.endUserId).toBeUndefined()
-    // ...and hands the function the headers it forwards, token included.
+    expect(auth).toMatchObject({ success: false, code: 'SESSION_NOT_VALID' })
+    // ...and a function handed the token anyway, in the headers it forwards,
+    // still resolves it to no user.
     expect(await identityFor({ headers: pickFnHeaders((name) => req.headers[name]) })).toMatchObject(anonymous)
   }, 60_000)
 

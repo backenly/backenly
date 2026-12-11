@@ -224,6 +224,22 @@ function effectiveTransport(agent: Agent, chosen: Transport): Transport {
   return choices.includes(chosen) ? chosen : choices[0]
 }
 
+/** A key as the agents list shows it, and the install command until revealed. */
+function maskedKey(rawKey: string): string {
+  return `${rawKey.slice(0, 16)}…`
+}
+
+/**
+ * A copy of text that shows a key masked carries the real key: every masked
+ * copy in what was selected is replaced. Nothing changes otherwise.
+ */
+function copyWithRealKey(event: ClipboardEvent<HTMLElement>, masked: string, rawKey: string): void {
+  const selected = window.getSelection()?.toString() ?? ''
+  if (!selected.includes(masked)) return
+  event.preventDefault()
+  event.clipboardData.setData('text/plain', selected.split(masked).join(rawKey))
+}
+
 /**
  * The command (or config block) for one agent and transport, with the key in
  * it. Reveal and Copy appear once there is a real key to carry.
@@ -247,7 +263,7 @@ export function AgentCommand({
   // The browser sign-in carries no key: the command is complete as shown.
   const keyless = transport === 'browser' && !!agent.browser
   // The same prefix the agents list shows, so the command and its row match.
-  const masked = rawKey ? `${rawKey.slice(0, 16)}…` : KEY_PLACEHOLDER
+  const masked = rawKey ? maskedKey(rawKey) : KEY_PLACEHOLDER
   const command = variant.build(projectId, rawKey ?? KEY_PLACEHOLDER)
   const shown = revealed && rawKey ? command : variant.build(projectId, masked)
 
@@ -255,10 +271,7 @@ export function AgentCommand({
   const copySelection = (event: ClipboardEvent<HTMLPreElement>) => {
     onCopied?.()
     if (!rawKey || revealed) return
-    const selected = window.getSelection()?.toString() ?? ''
-    if (!selected.includes(masked)) return
-    event.preventDefault()
-    event.clipboardData.setData('text/plain', selected.split(masked).join(rawKey))
+    copyWithRealKey(event, masked, rawKey)
   }
 
   return (
@@ -308,8 +321,13 @@ function NextLine({ children }: { children: ReactNode }) {
  * common first report, and its answer was only in a doc that session could
  * not fetch.
  */
-function MidSessionLine({ projectId, signIn = false }: { projectId: string; signIn?: boolean }) {
-  const { link, call, doc } = midSessionCommands(projectId)
+function MidSessionLine({ projectId, signIn = false, rawKey = null }: { projectId: string; signIn?: boolean; rawKey?: string | null }) {
+  // The key just generated, as the install command above carries it: masked on
+  // screen as it is there, and whole in a copy of the line (the placeholder
+  // only until there is one). Shown whole, the key sat in plain sight under a
+  // command that hides it, on screens that are shared and projected.
+  const masked = rawKey ? maskedKey(rawKey) : null
+  const { link, call, doc } = midSessionCommands(projectId, masked ?? undefined)
   // The CLI takes a key and the sign-in makes none: say so, instead of a command that cannot run.
   if (signIn) {
     return (
@@ -323,7 +341,10 @@ function MidSessionLine({ projectId, signIn = false }: { projectId: string; sign
     )
   }
   return (
-    <div className={`border-t ${RULE} px-[16px] py-[10px]`}>
+    <div
+      className={`border-t ${RULE} px-[16px] py-[10px]`}
+      onCopy={rawKey && masked ? (event) => copyWithRealKey(event, masked, rawKey) : undefined}
+    >
       <NextLine>
         Already in a session? Its tools appear in the next one. Until then, call them from its terminal:{' '}
         <code className="[overflow-wrap:anywhere]">{link}</code>, then <code>{call}</code>. Agents can read how at{' '}
@@ -683,7 +704,7 @@ export function AgentSetup({
             </KitButton>
           )}
         </div>
-        <MidSessionLine projectId={projectId} signIn={signIn} />
+        <MidSessionLine projectId={projectId} signIn={signIn} rawKey={key?.rawKey ?? null} />
         {mintError && !signIn && (
           <div className={`border-t ${RULE} px-[16px] py-[10px]`}>
             <RefusedLine>{mintError}</RefusedLine>
@@ -852,7 +873,7 @@ export function AddAgentDialog({
           <div className={`border-t ${RULE} px-[16px] py-[10px]`}>
             <NextLine>{variantOf(agent, transport).next}</NextLine>
           </div>
-          <MidSessionLine projectId={projectId} />
+          <MidSessionLine projectId={projectId} rawKey={key.rawKey} />
           <KeyStatus projectId={projectId} rawKey={key.rawKey} test={test} onTest={runTest} followAgent={false} />
         </div>
       ) : (

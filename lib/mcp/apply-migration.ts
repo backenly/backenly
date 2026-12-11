@@ -34,6 +34,8 @@ export interface MigrationRefusal {
   error: string
   hint?: string
   statement?: string
+  /** The SQLSTATE PostgreSQL itself raises for the same statement, when it would refuse it too. */
+  sqlstate?: string
   applied: []
 }
 
@@ -167,6 +169,24 @@ export async function existingTables(projectId: string, schema: string, names: s
     SELECT table_name FROM information_schema.tables
     WHERE table_schema = ${schema} AND table_name = ANY(${names})`
   return new Set(found.map((r) => r.table_name))
+}
+
+/**
+ * The columns the named tables have now, by table, each with its type, read
+ * where existingTables reads. checkPlan holds a migration's ADD COLUMN to them.
+ */
+export async function existingColumns(projectId: string, schema: string, tables: string[]): Promise<Map<string, Map<string, string>>> {
+  const out = new Map<string, Map<string, string>>()
+  if (tables.length === 0) return out
+  const db = await workspaceRawClient(projectId)
+  const found = await db.$queryRaw<Array<{ table_name: string; column_name: string; data_type: string }>>`
+    SELECT table_name, column_name, data_type FROM information_schema.columns
+    WHERE table_schema = ${schema} AND table_name = ANY(${tables})`
+  for (const r of found) {
+    if (!out.has(r.table_name)) out.set(r.table_name, new Map())
+    out.get(r.table_name)!.set(r.column_name, r.data_type)
+  }
+  return out
 }
 
 /**
@@ -321,21 +341,34 @@ export async function createdTableReviewNotes(
  * CREATE TABLE IF NOT EXISTS leaves it as it is and says so; a statement on a
  * table that does not exist is refused.
  *
+ * ADD COLUMN is held to the columns a table has, as PostgreSQL holds it: a
+ * column that is there is refused with Postgres's own words (42701), and
+ * ADD COLUMN IF NOT EXISTS leaves it, its default and its constraints as they
+ * are and says so. The executor skipped the first and said "Added", leaving
+ * the column's old type, and refused the second with a raw 42701 (production
+ * audit, 2026-12-05). `columns` is what existingColumns read; a column added,
+ * dropped or renamed earlier in the same migration counts, and a table the
+ * migration creates is left to the executor, which checks again when it runs.
+ *
  * `where` names the target in messages: "in this project", "on branch \"x\"".
  */
 export function checkPlan(
   planned: PlannedAction[],
   existing: Set<string>,
   where = 'in this project',
+  columns: Map<string, Map<string, string>> = new Map(),
 ): { ok: true; planned: PlannedAction[]; notes: string[] } | MigrationRefusal {
   const willExist = new Set(existing)
   const skipped = new Set<string>()
   const notes: string[] = []
+  // Each table's columns as the migration goes, with the type a column had
+  // before it ran ('' for one this migration adds).
+  const has = new Map([...columns].map(([t, cols]) => [t, new Map(cols)]))
   for (const step of planned) {
     const table = tableOf(step)
     if (!table || skipped.has(step.source)) continue
     if (step.tool === 'create_table') {
-      if (!willExist.has(table)) { willExist.add(table); continue }
+      if (!willExist.has(table)) { willExist.add(table); has.delete(table); continue }
       if (!/^\s*create\s+table\s+if\s+not\s+exists\b/i.test(step.source)) {
         return {
           ok: false,
@@ -359,6 +392,42 @@ export function checkPlan(
         statement: step.source,
         hint: `Check the name with read_backend_state { section: "tables" }, or create it first with CREATE TABLE ${table} (…).`,
         applied: [],
+      }
+    }
+    const cols = has.get(table)
+    if (!cols) continue
+    if (step.tool === 'add_column') {
+      const column = step.args.column as { name?: unknown; type?: unknown; sqlType?: unknown } | undefined
+      const name = typeof column?.name === 'string' ? column.name : ''
+      if (!name) continue
+      if (!cols.has(name)) { cols.set(name, ''); continue }
+      if (step.args.ifNotExists === true) {
+        // Skip the statement and everything it expanded into (an inline CHECK).
+        skipped.add(step.source)
+        notes.push(`${table} already has a column ${name}; ADD COLUMN IF NOT EXISTS left it unchanged.`)
+        continue
+      }
+      const now = cols.get(name)
+      const declared = typeof column?.sqlType === 'string' ? column.sqlType : typeof column?.type === 'string' ? column.type : ''
+      return {
+        ok: false,
+        code: 'COLUMN_EXISTS',
+        sqlstate: '42701',
+        error: `column "${name}" of relation "${table}" already exists, so "${step.source}" cannot run. Nothing was applied.`,
+        statement: step.source,
+        hint:
+          `${now ? `${table}.${name} is ${now} now. ` : ''}` +
+          `${declared ? `To change its type, ALTER TABLE ${table} ALTER COLUMN ${name} TYPE ${declared}. ` : ''}` +
+          `To keep it as it is, leave the statement out or write ADD COLUMN IF NOT EXISTS. get_table_schema shows what ${table} has now.`,
+        applied: [],
+      }
+    }
+    if (step.tool === 'drop_column') cols.delete(String(step.args.columnName ?? ''))
+    if (step.tool === 'rename_column') {
+      const from = String(step.args.oldName ?? '')
+      if (cols.has(from)) {
+        cols.set(String(step.args.newName ?? ''), cols.get(from)!)
+        cols.delete(from)
       }
     }
   }
@@ -403,6 +472,11 @@ export async function runPlan(
     applied.push({ statement: step.source, tool: step.tool, summary: result.summary })
   }
   const statements = countStatements(applied.map((a) => a.statement))
+  // Every statement left as it was (IF NOT EXISTS on what is there): said as such,
+  // not as "Applied 0 statements".
+  if (applied.length === 0) {
+    return { ok: true, summary: notes.length ? `Nothing changed: ${notes.join(' ')}` : 'Nothing changed.', applied, notes }
+  }
   return {
     ok: true,
     summary:
@@ -605,8 +679,9 @@ export async function applyMigrationToMain(
       step.args = { ...step.args, approvedEndpoints: opts.approvedEndpoints[table] ?? [] }
     }
   }
-  const existing = await existingTables(projectId, opts.workspaceSchema, tablesNamed(planned))
-  const checked = checkPlan(planned, existing)
+  const named = tablesNamed(planned)
+  const existing = await existingTables(projectId, opts.workspaceSchema, named)
+  const checked = checkPlan(planned, existing, undefined, await existingColumns(projectId, opts.workspaceSchema, named))
   if (!checked.ok) return checked as MigrationRefusal
   const refused = (await refusedDrop(projectId, opts.workspaceSchema, planned)) ?? (await refusedExtension(projectId, planned))
   if (refused) return refused

@@ -38,7 +38,19 @@
  * beyond the action that takes it (2026-12-02). Then sign-in by emailed code:
  * emailCodesEnabled and emailCodeMinutes the same way, the email_code template
  * kind and its {{code}} in the template brief: 194 bytes on a read-write key
- * (2026-12-02).
+ * (2026-12-02). Then which files a bucket takes: storage's set_file_rules
+ * action and the allowedTypes and maxFileSizeMb arguments it shares with
+ * create_bucket (production audit S2), 311 bytes on a read-write key's list
+ * and 311 handed to the model, nothing on a read-only one (2026-12-05).
+ * Then auth enable_teams's branchId (teams built on a preview
+ * branch on a protected production, production audit 2026-12-05 M5), with no
+ * text beyond the action that takes it: 64 bytes on a read-write key's list and
+ * 64 handed to the model, nothing on a read-only one (2026-12-05).
+ * Then auth's delete_user action (an agent deletes the test
+ * accounts it made, once a person approves; the auth docs say the rest): its
+ * name in the action list and its line in the description, "delete_user
+ * (userId or email) [waits for approval]", 68 bytes on a read-write key's list
+ * and 68 handed to the model, nothing on a read-only one (2026-12-05).
  * Then read_backend_state's conformance and sensors sections (the route's own
  * conformance and sensor-health reads, which no listed tool reached; Hack Hour
  * rehearsal 2026-12-10), the two names in its section enum and no other text:
@@ -57,16 +69,16 @@ const wire = (readOnly: boolean) => bytes({ tools: tools(readOnly) })
 const model = (readOnly: boolean) =>
   bytes({ tools: tools(readOnly).map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) })
 
-it('fits a read-write key’s tools/list in 31.23 KB', () => {
-  expect(wire(false)).toBeLessThanOrEqual(31_234)
+it('fits a read-write key’s tools/list in 31.68 KB', () => {
+  expect(wire(false)).toBeLessThanOrEqual(31_677)
 })
 
 it('fits a read-only key’s tools/list in 12.62 KB', () => {
   expect(wire(true)).toBeLessThanOrEqual(12_619)
 })
 
-it('hands the model at most 27.63 KB of tool definitions on a read-write key, and 10.22 KB on a read-only one', () => {
-  expect(model(false)).toBeLessThanOrEqual(27_634)
+it('hands the model at most 28.08 KB of tool definitions on a read-write key, and 10.22 KB on a read-only one', () => {
+  expect(model(false)).toBeLessThanOrEqual(28_077)
   expect(model(true)).toBeLessThanOrEqual(10_219)
 })
 

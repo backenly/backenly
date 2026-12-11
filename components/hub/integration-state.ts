@@ -8,9 +8,12 @@
  * builds ctx.integrations from the vault alone
  * (lib/services/ai-functions/integration-context.ts), so a switch left on in
  * `activeIntegrations` with no key behind it is not connected. A provider that
- * needs a second credential (Stripe's signing secret, OneSignal's App ID)
- * counts as connected only with both stored: the page says which one is
- * missing instead of showing the row as connected.
+ * needs a second credential (Stripe's signing secret, OneSignal's App ID) and
+ * has only its key is connected and still needs setup: its row says which
+ * credential is missing, and the header counts it among the connected ones and
+ * says how many need setup (connectedSummary). The header and the Connected
+ * list read this one definition; the header once counted only complete setups,
+ * so it said "None connected" above a connected Stripe.
  *
  * Verification is never folded into "connected" (INT-13): what the provider
  * said about the key is its own state. A confirmed key is the glyph alone; the
@@ -47,10 +50,8 @@ export interface ProviderState {
   second: KeyStatus | null
   /** The key is stored: functions can call the provider. */
   connected: boolean
-  /** Connected, and a second credential it needs is not stored. */
+  /** Connected, and a second credential it needs is not stored: it needs setup. */
   needsSecond: boolean
-  /** Connected with everything it needs: what the header counts. */
-  complete: boolean
 }
 
 /** Every catalog provider with what the answer says about it, in the catalog's order. */
@@ -72,10 +73,22 @@ export function providerStates(
         second,
         connected,
         needsSecond,
-        complete: connected && !needsSecond,
       }
     }),
   )
+}
+
+/**
+ * The page header's count, from the same states as the Connected list: every
+ * connected provider, and how many of them still need a credential.
+ * "None connected", "2 connected", "2 connected, 1 needs setup".
+ */
+export function connectedSummary(states: readonly ProviderState[]): string {
+  const connected = states.filter((s) => s.connected).length
+  if (connected === 0) return 'None connected'
+  const needSetup = states.filter((s) => s.needsSecond).length
+  if (needSetup === 0) return `${connected} connected`
+  return `${connected} connected, ${needSetup} ${needSetup === 1 ? 'needs' : 'need'} setup`
 }
 
 export interface ProviderStatus {

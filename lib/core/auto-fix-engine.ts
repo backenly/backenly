@@ -1593,6 +1593,7 @@ export async function resolveFindingFromChat(
       details,
       resolution: buildResolutionText(type, details, false),
       automatic: false,
+      findingId,
     })
   } catch { /* non-fatal */ }
 

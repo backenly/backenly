@@ -166,7 +166,7 @@ const BUILD_TOOLS = new Set<string>([
   'create_table', 'add_column', 'create_index', 'rename_column', 'add_constraint',
   // (list_branches / diff_branch are read tools; all six are reachable through
   // the single advertised `branch` tool — see BRANCH_ACTIONS.)
-  'generate_api', 'enable_auth', 'create_bucket', 'set_bucket_public', 'set_bucket_policy', 'set_bucket_uploads', 'add_rls', 'set_rls',
+  'generate_api', 'enable_auth', 'create_bucket', 'set_bucket_public', 'set_bucket_policy', 'set_bucket_uploads', 'set_bucket_file_rules', 'add_rls', 'set_rls',
   'create_trigger', 'enable_realtime', 'generate_function', 'enable_vector_search',
   'create_cron_job', 'set_rate_limit', 'generate_aggregate_api', 'enable_teams',
   'send_push', 'rotate_webhook_secret', 'connect_frontend',
@@ -577,8 +577,8 @@ export function buildDispatchable(): McpToolDescriptor[] {
     name: 'generate_types',
     tier: 'read',
     description:
-      'TypeScript types for every table, from the live catalog: Database, Row<T>, Insert<T>, Update<T>, ' +
-      'TableName. Use them instead of hand-written row types. Side-effect free. ' +
+      'TypeScript types from the live catalog: Database, TableName, and Row, Insert and Update types per table ' +
+      '(PostsRow). Use them, not hand-written types. Side-effect free. ' +
       docsPointer('database'),
     inputSchema: {
       type: 'object',
@@ -780,7 +780,7 @@ export function buildDispatchable(): McpToolDescriptor[] {
       'deploy_code, each with its branchId. ' +
       `${docsPointer('branches')}\n` +
       'Required arguments in parentheses:\n' +
-      '- create (name): kebab-case; at most 5 active\n' +
+      '- create (name): at most 5 active\n' +
       '- connect (branchId): a preview key\n' +
       '- diff (branchId): what a merge would replay\n' +
       '- merge (branchId): replays its migrations, then its rules and functions, onto production; refused while ' +
@@ -794,7 +794,7 @@ export function buildDispatchable(): McpToolDescriptor[] {
           enum: Object.keys(BRANCH_ACTIONS),
           description: 'Start with "list" for ids.',
         },
-        name: { type: 'string', description: 'For create, e.g. "add-payments".' },
+        name: { type: 'string', description: 'For create, e.g. "feature/add-payments".' },
         branchId: { type: 'string', description: 'From list.' },
         includeData: { type: 'boolean', description: 'For create: also copy every production row.' },
         serviceRole: {

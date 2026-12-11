@@ -130,11 +130,19 @@ tests/integration/row-functions-watch-columns.spec.ts
 # trigger, outbox, queue, sandbox executor and run log.
 tests/integration/function-runs-queued.spec.ts
 
+# The Deploy page (GET /api/projects/[id]/state) and backenly status (GET /api/cli/overview)
+# count the same tables on the REST API and HTTP functions. Real session and MCP key.
+tests/integration/api-surface-counts.spec.ts
+
 # A function switched off stays off while its last runs finish, drops the runs
 # queued for it, and says how many (production QA re-test, 2026-11-16, N7).
 # Real capture, queue, sandbox executor and run log.
 tests/integration/switched-off-functions-stay-off.spec.ts
 tests/integration/project-route-response-shape.spec.ts
+
+# The dashboard assistant's rate limit counts in the rate-limit store and writes
+# nothing to the project's request log; backenly logs leaves /api/ rows out.
+tests/integration/assistant-questions-not-traffic.spec.ts
 tests/integration/realtime-sse-slot-release.spec.ts
 
 # Connect auto-wiring does what its receipt lists: Stripe adds the payment
@@ -330,6 +338,14 @@ __tests__/services/realtime-enable-honesty.test.ts
 # (environment-independent mechanism pin), and the real row effects.
 __tests__/database/dashboard-row-writes-rls.test.ts
 
+# The Database page binds each value by its column's type: a reference, a date,
+# a time and a number sent as text are inserted and saved. Real routes and schema.
+tests/integration/database-row-values.spec.ts
+
+# A row the table cannot take answers 400, or 409 for a duplicate or a reference,
+# with the reason in the routes' shape: insert, save and delete. Real routes and schema.
+tests/integration/database-row-errors.spec.ts
+
 # A realtime change reaches a subscriber only if that subscriber could select
 # the row: a real own-rows policy, two end users, anonymous and service-role
 # subscribers, deletes reduced to the key, and a table without a primary key.
@@ -512,6 +528,14 @@ __tests__/database/constraint-picker.test.ts
 # the ANSWERS were right, so this pins the answers AND the tenant scoping, with
 # a second project holding more rows of every severity.
 __tests__/database/logs-explorer-query.test.ts
+# GET /api/v1/{projectId}/logs on both servers: a limit, offset or time that
+# cannot be read answers 400 naming it (it answered 500), a limit above 1000 is
+# read as 1000. Needs a real Postgres for the project, its key and its logs.
+tests/integration/logs-query-parameters.spec.ts
+
+# What Monitoring → Logs answers, through the real route and a real session:
+# the count beside each level while one is chosen.
+tests/integration/logs-explorer-sources.spec.ts
 
 # The credential split. The application used to connect as POSTGRES_USER, which
 # initdb creates as a SUPERUSER - and superusers bypass RLS, including FORCE
@@ -584,6 +608,11 @@ __tests__/database/read-query-connection.test.ts
 # standard_conforming_strings off cannot turn a checked literal into SQL.
 __tests__/database/run-query-catalog-guard.test.ts
 
+# Every snippet the SQL tab offers runs on a table of the project, through the
+# console guard and the real bkn_ro_ role, including a table whose name needs
+# quotes. Two read the PostgreSQL catalogs, which the read-only path refuses.
+__tests__/database/sql-workspace-snippets.test.ts
+
 # Function SQL ran on the app's own connection, whose role owns every platform
 # table and workspace schema, so generated function code could read public.users
 # or another tenant's tables; claims filter rows, not schemas. It now logs in as
@@ -641,6 +670,10 @@ tests/integration/fixed-claims-from-verified-state.spec.ts
 # replied/unavailable/failed truthfully, and 404 CLOUD_ONLY_FEATURE off Cloud.
 # Case rows, thread rows and the in-app notification are the property.
 tests/integration/support-center.spec.ts
+
+# A support case takes the plan of the organization it is about: its project's,
+# or the one it is filed from when the person belongs to it. Real orgs and members.
+tests/integration/support-plan-of-the-case.spec.ts
 # Filing a case, replying and asking the AI first responder again each stop
 # at the person's hourly budget: the next call is 429 and files, saves or
 # dispatches nothing, and another person's budget is untouched.
@@ -940,6 +973,10 @@ tests/integration/project-activity-clock.spec.ts
 # because the single-tenant resolver rightly refuses a database of many projects.
 tests/integration/mcp-domain-operations.spec.ts
 tests/integration/dbtools-secret-redaction.spec.ts
+
+# An enum column takes a value through the MCP data tools and the Database page:
+# the shared cast table casts it to its own type. Real enum type and tables.
+tests/integration/enum-columns-bind-as-their-type.spec.ts
 tests/integration/overview-truthful-counts.spec.ts
 
 # Sandbox function runs lost every ctx.log line, after a success and after a
@@ -2107,6 +2144,30 @@ tests/integration/project-creation-order.spec.ts
 # runtime's. Each server's insert answer is pinned. Real tables behind both
 # servers are the property, so it needs a real Postgres.
 tests/integration/sdk-data-routes.spec.ts
+# /database/query pages the same through Next GET, Next POST and the runtime:
+# 100 rows by default and up to 1,000, page counted from 1, a cursor that walks
+# every row once (a timestamp to the microsecond), and the SDK's page() and
+# listAll(). Needs a real Postgres for the tables, indexes and rows.
+tests/integration/database-query-paging.spec.ts
+# A write the table's row-level security refuses answers 401 (no signed-in user,
+# with how to sign in) or 403 (signed in) on /database/insert and /update, through
+# both servers, as /db does. Needs a real Postgres and a NOSUPERUSER login, which
+# row-level security does not exempt.
+tests/integration/database-refusals-by-row-rules.spec.ts
+# The retired built-in cart and checkout: every route answers 410 GONE with what
+# to build instead to a valid key, and 401 without one. Needs a real Postgres
+# for the project and its key.
+tests/integration/retired-cart-checkout.spec.ts
+# GET /stats/summary counts as the caller (a service-role key every order, the
+# publishable key alone only what the rules give anyone), sorts recent orders by
+# "createdAt", and answers null for a figure whose column is missing. Needs a real
+# Postgres and a NOSUPERUSER login, which row-level security does not exempt.
+tests/integration/stats-summary-counts.spec.ts
+# /database/query attaches the related rows include names, on both servers: a
+# foreign key's row as an object, the rows pointing back as a list, a relation
+# the table lacks refused 400 naming the ones it has. Needs a real Postgres for
+# the tables, their foreign keys and their uuid keys.
+tests/integration/database-query-include.spec.ts
 
 # presence.join() rejects with the server's code when a presence route refuses
 # it: PRESENCE_TOKEN_REQUIRED before sign-in, PRESENCE_IDENTITY_MISMATCH for a
@@ -2364,6 +2425,11 @@ tests/integration/project-limit-before-the-form.spec.ts
 # session, else { user: null, canRefresh }), so a signed-out page logs no
 # failed request. Real session rows, checked by the function requireUser uses.
 tests/integration/signed-out-session-answers.spec.ts
+
+# Settings → Profile's "Projects" counts the projects the person can open, by
+# the access rule the Projects page lists with, without deleted ones. Real
+# project rows; the rule is given a team membership for the team case.
+tests/integration/profile-project-count.spec.ts
 
 # POST /api/projects/[id]/credentials/verify runs the checks storing a key
 # runs and stores nothing: a key the provider refuses (and a malformed webhook
@@ -2799,6 +2865,10 @@ tests/integration/customer-managed-security-app.spec.ts
 # rows and the checks every data door makes are the property, so it needs a
 # real Postgres.
 tests/integration/end-user-sessions.spec.ts
+
+# The Auth user drawer's read of one end user's live sessions: how and when each
+# started, its end, the browser, never the address. Real route, real sessions.
+tests/integration/auth-user-sessions-route.spec.ts
 # The caller's session, in SQL: backenly_jwt(), backenly_auth_time() and
 # backenly_session_is_live() read the claims as the authenticated role sees
 # them; the live check turns false on revocation and past the session's limit,
@@ -2841,6 +2911,12 @@ tests/integration/rpc-endpoint.spec.ts
 # project's storage_objects following upload, delete, restore and removal,
 # reconciled, lockable by a function. Needs a real Postgres.
 tests/integration/storage-objects.spec.ts
+
+# A failing webhook endpoint tells its owner once per outage: the first delivery
+# that gives up makes the notice, the email and the scan; later ones add
+# nothing; the next successful delivery resolves the notice without an email.
+# Real retry ladder, real receiver and real rows; mail and the scan are counted.
+tests/integration/webhook-failing-notice-once-per-outage.spec.ts
 # Emailed auth links open in the project's own region: verification, magic,
 # hosted reset and sign-in code links are built on the address the project's
 # API is served at, and a GET of one of those four pages on the home service
@@ -2876,17 +2952,202 @@ tests/integration/legacy-data-routes-customer-managed.spec.ts
 # Backenly's own tables and customer-managed projects alone. Needs a real
 # Postgres for the catalog and the premise role.
 __tests__/database/template-rules-force-row-security.test.ts
+# Inbound webhooks are checked the way each provider signs them: Twilio's
+# X-Twilio-Signature over the public URL and its form fields (or bodySHA256 for
+# JSON), answered with empty TwiML; Resend's Svix signature with its whsec_
+# secret and a five-minute window; Stripe and other providers as before. The
+# connect step stores Resend's secret, refuses one for Twilio before storing
+# anything, and names each receiver. Real route and vault rows; the provider's
+# key check is stood in for.
+tests/integration/inbound-webhook-signatures.spec.ts
+# A file's name may be in any script: the S3 driver stores `café.png`,
+# `✓.png` and `日本.png` (its metadata header carries the name
+# percent-encoded, measured on the wire at a stand-in for S3 on 127.0.0.1),
+# and a download is saved under its own name (RFC 6266 filename*). Needs a
+# real Postgres for the file rows.
+tests/integration/storage-non-ascii-names.spec.ts
+# A file listing lists stored files: GET /storage/files, the console's
+# listing and the agent's list_files leave out uploads that never finished,
+# read prefix as the start of the name (case-sensitive, wildcards literal),
+# answer 400 to a bad limit or offset, cap limit at 1000, and fill a page and
+# count with the bucket's read rule applied in the query. Needs a real
+# Postgres for the file rows and their JSON status.
+tests/integration/storage-file-listing.spec.ts
+# A link's expiresAt says when the link stops working: null from
+# /storage/sign for a public file, the link's own end for a file flagged
+# public in a bucket made private, 10 seconds for a CDN link asked for 10,
+# and a presigned S3 link's end no later than the credentials that signed it.
+# Needs a real Postgres for the file rows.
+tests/integration/storage-link-expiry.spec.ts
+# Completing a multipart upload that S3 refuses says why: parts under 5 MiB
+# answer 400 and the upload is aborted, a wrong parts list answers 400 and the
+# upload stays open, an upload S3 no longer has answers 409, S3 trouble 503;
+# a part under 5 MiB before the last is refused when it is sent. S3's answers
+# stubbed; needs a real Postgres for the tracking rows.
+tests/integration/storage-multipart-complete-errors.spec.ts
+# The buckets a video or asset table brings do what they are for: thumbnails
+# public_read, videos and source-assets private, all three taking uploads
+# only from the app's server, the video buckets taking video files; a bucket
+# of the same name that already exists is left as it was. Real provisioned
+# project, real executor; needs a real Postgres.
+tests/integration/media-buckets-follow-their-purpose.spec.ts
+# One rule for a file's name on every upload path: the form, signed and
+# multipart uploads keep the name as sent (path + "/" + filename on a signed
+# upload, any script, folders kept), refuse one with an empty, "." or ".."
+# part, a backslash or a control character, keep folders when a name is
+# renamed, and the S3 key carries only the extension of the name's last part.
+# Needs a real Postgres for the file rows.
+tests/integration/storage-upload-names.spec.ts
+# An upload says the name the file got: the form upload (a taken name gets a
+# number, and the answer says which), confirm-upload and a multipart
+# completion answer `name` beside the storage key in `path`, and
+# /storage/sign takes that name. Needs a real Postgres for the file rows.
+tests/integration/storage-upload-answer-names.spec.ts
+# Agents and the console set which files a bucket takes: create_bucket takes
+# allowedTypes (MIME types, image/* for a family, [] for any) and
+# maxFileSizeMb, set_file_rules changes them in one History entry,
+# list_buckets and the console's bucket list show them, a family takes any of
+# its types; a file over the bucket's size answers 413 FILE_TOO_LARGE and a
+# full quota 413 PLAN_LIMIT_EXCEEDED; the console's route checks what it is
+# sent. Real provisioned project, real executor; needs a real Postgres.
+tests/integration/storage-bucket-file-rules.spec.ts
+# The card of every call that waits for a person names what runs: the file and
+# its bucket, the env var's key, the provider, the end-user (looked up by id),
+# the table whose rules go, the frontend's origin, and why a function's delete
+# waits. Real rows for every lookup.
+tests/integration/approval-cards-name-what-runs.spec.ts
+# Two tables whose foreign keys share a name are read as one key each, and a
+# composite key as its column pairs: get_table_schema, the schema map, the
+# generated types, the SDK include and the change snapshot, from pg_constraint.
+# Real provisioned project and catalog.
+tests/integration/foreign-keys-with-the-same-name.spec.ts
+# get_table_schema gives each column its declared type (numeric(12,2),
+# character varying(12), text[]) beside information_schema's data_type, and
+# its summary lists the unique indexes other than the primary key's. Real
+# provisioned project, through the MCP tool route.
+tests/integration/table-schema-declared-types.spec.ts
+# generate_types' schemaHash and the CLI's X-Backenly-Schema-Hash are a hash
+# of the schema: the same twice in a row and in every format, new once the
+# schema changes; the tool's description names only types it generates.
+# Real provisioned project, through both routes.
+tests/integration/generate-types-schema-hash.spec.ts
+# read_backend_state's rules section reads the live rules from pg_policies:
+# the count, whole rules only with how many more there are, and each rule in
+# words from its expression, never a guessed owner column. Real provisioned
+# project, through the MCP route.
+tests/integration/rules-section-reads-live-policies.spec.ts
+# The agent's keys list says the preview keys that ended with their branches
+# on one line after the keys in use; data.keys keeps every key. Real rows,
+# through the MCP route.
+tests/integration/ended-preview-keys-one-line.spec.ts
+# A deleted project stops counting toward its account's quotas the moment it is
+# deleted (users, database, files), a usage read does not measure it again, and
+# a restored one counts again: real projects, readings and active users.
+tests/integration/usage-deleted-projects-not-counted.spec.ts
+# Deleting an account is refused while one of its plans is live or it holds
+# money paid in advance, before the confirmation is asked for, and the account
+# and its projects stay: real sessions and accounts.
+tests/integration/account-deletion-refuses-live-plan.spec.ts
+# A new server key gets its plan's rate per minute (1,000 a minute with no
+# plan), a browser key keeps the default that gives it the burst brake, a named
+# rate is kept, and the release step moves only server keys still on 1,000 an
+# hour: real sessions, projects and keys.
+tests/integration/server-key-default-rate.spec.ts
+# "AI credits running low" goes out once a month and "your agent is waiting for
+# your approval" once per burst of parked calls, whether or not the owner keeps
+# in-app notices on for them, and deleting the in-app notice re-arms nothing.
+# Needs a real Postgres for the preferences, approvals, ledger and notices.
+tests/integration/notices-without-the-inbox.spec.ts
+# A chained backfill (one background job per 1,000-row batch) tells its owner
+# once, from the batch that finishes it, with its totals and without a batch's
+# cursor; a batch that stopped sends nothing; other jobs notify as before.
+# Needs a real Postgres for the owner, the job rows and the notices.
+tests/integration/backfill-sends-one-notice.spec.ts
+# A project's restore window is the plan it bills to (its organization's, not
+# its creator's own), its vaults are kept for that window plus the grace week,
+# and a plan that cannot be read purges nothing and refuses no restore for its
+# age. Needs a real Postgres for the project, its change records and vaults.
+tests/integration/change-window-reads-project-plan.spec.ts
+# Database size leaves out the space PostgreSQL has marked free: a 99% delete
+# on an account over its limit lowers the measured size once VACUUM runs and
+# lifts the read-only data API on the usage sweep's next pass; without the
+# pg_freespacemap extension size is the size on disk and the capability says
+# so. Needs a real Postgres for the rows, VACUUM and the free space map.
+tests/integration/db-size-leaves-out-reusable-space.spec.ts
+# Access rules on a protected production are planned against the table by
+# PostgreSQL before a person is asked: a missing column, the one-word string
+# shorthand and a non-boolean predicate are refused in PostgreSQL's words and
+# nothing is parked; a rule it accepts is parked as before. Needs a real
+# Postgres for the table and the planner.
+tests/integration/rules-checked-against-the-table.spec.ts
+# A rule approved on a protected production after the column it names was
+# dropped: the result carries PostgreSQL's reason and says the previous state
+# was restored, without "not known", and History records the change as an
+# attempt. Needs a real Postgres for the policies, the change and its recovery.
+tests/integration/approved-change-failure-says-why.spec.ts
+# Teams on a protected production, built on a preview branch: enable_teams
+# needs sign-in first and says how to turn it on; without a branch its refusal
+# names the call with a branchId; with one, the three tables and their teams
+# rules are built on the branch only; the merge brings tables, rules and the
+# invitations' unique indexes to production. Needs a real Postgres.
+tests/integration/enable-teams-on-a-branch.spec.ts
+# An end-user token that is sent but is not a session of the project (expired,
+# badly signed, another project's, signed out) answers 401 with a
+# WWW-Authenticate challenge on /db, /api/v2, /database/* and the Next v1
+# routes; no token, an empty one, "null", "undefined" and the key as a Bearer
+# value are still a signed-out visitor; a function call leaves a token
+# Backenly cannot read to the function. Needs a real Postgres.
+tests/integration/user-token-refusals.spec.ts
+# The email_verified column added only by the governed switch (and the admin
+# users API), never by resend, a link or a sign-up while verification is off.
+# Needs a real Postgres.
+tests/integration/email-verified-column-follows-the-setting.spec.ts
+# A sign-up while the project requires a verified email gets no session, and
+# refresh refuses an unverified account's session. Needs a real Postgres.
+tests/integration/verified-email-required-before-a-session.spec.ts
+# An email address is one account whatever its capitals, on both runtimes and
+# every email flow, and new users tables hold each address once. Needs a real Postgres.
+tests/integration/emails-are-one-account-whatever-the-capitals.spec.ts
+# The operator report and governed index for users tables that predate it. Needs a real Postgres.
+tests/integration/end-user-email-uniqueness.spec.ts
+# Auth's changes to the users table (creation, missing columns, last_login,
+# metadata, is_blocked) are governed changes the drift check does not flag. Needs a real Postgres.
+tests/integration/users-table-changes-are-recorded.spec.ts
+# Logout signs out a token sent as X-User-Token, on both runtimes, and answers
+# 401 when no token was sent. Needs a real Postgres.
+tests/integration/logout-reads-x-user-token.spec.ts
+# A new password reset link replaces the older ones, also for requests at the same
+# moment. Needs a real Postgres.
+tests/integration/newest-reset-link-replaces-older-ones.spec.ts
+# End-user auth limits answer RATE_LIMITED with the same budgets on both runtimes,
+# and using a reset link has its own budget. Needs a real Postgres.
+tests/integration/auth-throttles-answer-rate-limited.spec.ts
+# A first magic-link sign-in is held to the plan's monthly active users cap. Needs a real Postgres.
+tests/integration/magic-link-sign-up-checks-the-user-cap.spec.ts
+# Without an App URL the sign-in code email carries the code alone, and an older
+# link uses nothing up. Needs a real Postgres.
+tests/integration/code-email-link-needs-an-app-url.spec.ts
+# Opening a magic link uses nothing up; its page's button signs in and sends the person
+# to an allowed redirectTo or the App URL. Needs a real Postgres.
+tests/integration/magic-link-asks-before-signing-in.spec.ts
+# An agent's auth delete_user waits for a person, names the account by email on its card,
+# and deletes as the admin users API does. Needs a real Postgres.
+tests/integration/agents-can-delete-end-users.spec.ts
 # A billing account's own limit in place of its plan's (account_limit_overrides,
 # lib/entitlements/overrides.ts): an account with a 24 GB database override has
 # 24 GB as its limit, gets its notices at 12, 19.2 and 24 GB and is over its
 # limit only at 24 GB, while an account without one stops at 8 GB. Needs a real
 # Postgres for the usage reading, notices and over-limit state.
 tests/integration/account-limit-overrides.spec.ts
-# get_table_schema gives each column its declared type (numeric(12,2),
-# character varying(12), text[]) beside information_schema's data_type, and
-# its summary lists the unique indexes other than the primary key's. Real
-# provisioned project, through the MCP tool route.
-tests/integration/table-schema-declared-types.spec.ts
+# create_index over rows that already repeat, built as the application role under
+# FORCE ROW LEVEL SECURITY, answers DUPLICATE_ROWS in PostgreSQL's words, never
+# Prisma's wrapper. Needs a real Postgres and NOSUPERUSER roles.
+tests/integration/failed-migration-answer.spec.ts
+# db_insert, db_update and db_delete refused under FORCE ROW LEVEL SECURITY, as the
+# application role: a duplicate, a missing value and a foreign key each name the
+# rule, the column and the value instead of "N/A". Needs a real Postgres and
+# NOSUPERUSER roles.
+tests/integration/row-tool-refusals-name-the-rule.spec.ts
 # A branch created with data holds every row of every table, under the same
 # NOSUPERUSER NOBYPASSRLS owner production connects as: the copy runs as
 # Backenly's service role, so owner-scoped and service-role-only tables are
@@ -2894,18 +3155,9 @@ tests/integration/table-schema-declared-types.spec.ts
 # write no longer refuses the branch; a table whose own policies hide rows from
 # Backenly refuses the branch by name, and nothing is created.
 tests/integration/branch-copies-every-row.spec.ts
-# create_index over rows that already repeat, built as the application role under
-# FORCE ROW LEVEL SECURITY, answers DUPLICATE_ROWS in PostgreSQL's words, never
-# Prisma's wrapper. Needs a real Postgres and NOSUPERUSER roles.
-tests/integration/failed-migration-answer.spec.ts
 # A branch created with data copies a table with Backenly's full-text search
 # column and tables whose ids are identity columns: the copy writes only the
 # columns an insert may set (the search column refused the whole branch), keeps
 # main's ids, and the branch's identity counters start level with main's, so
 # the first insert on the branch does not take a copied row's id.
 tests/integration/branch-copies-generated-columns.spec.ts
-# db_insert, db_update and db_delete refused under FORCE ROW LEVEL SECURITY, as the
-# application role: a duplicate, a missing value and a foreign key each name the
-# rule, the column and the value instead of "N/A". Needs a real Postgres and
-# NOSUPERUSER roles.
-tests/integration/row-tool-refusals-name-the-rule.spec.ts

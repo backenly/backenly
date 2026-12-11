@@ -523,7 +523,8 @@ describe('STO-15: local multipart uploads over 100 MB and error handling (#594)'
       // Complete - should fail because 8 MB exceeds 5 MB bucket limit
       const compRes = await multipartRoute('POST', `?action=complete&uploadId=${uploadId}&totalParts=2`)
       expect(compRes.status).toBe(413)
-      expect(compRes.body.error?.code).toBe('PLAN_LIMIT_EXCEEDED')
+      // The bucket's own size: FILE_TOO_LARGE, not a plan's limit (production audit, 2026-12-05, S2).
+      expect(compRes.body.error?.code).toBe('FILE_TOO_LARGE')
 
       // Verify chunk directory is removed
       const dirExists = await fs.stat(chunkDir).then(() => true).catch(() => false)

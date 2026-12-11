@@ -45,6 +45,13 @@ import {
   mcpKeyRefusalMessage,
 } from '@/lib/security/key-placement'
 import { endUserBearerToken } from '@/lib/security/end-user-bearer'
+import {
+  invalidTokenChallenge,
+  isUserTokenRefusal,
+  presentedUserToken,
+  USER_TOKEN_EXPIRED,
+  type UserTokenRejection,
+} from '@/lib/security/user-token-rejection'
 import { asyncRoute } from '../lib/async-route'
 import { markAsWritten } from '../lib/v1-error-shape'
 import { refuseUnlessServing } from '../lib/serving-gate'
@@ -152,7 +159,16 @@ export function endUserBearer(req: Request): string | undefined {
   return endUserBearerToken(req.headers['authorization'] as string | undefined)
 }
 
-export async function getProjectIdFromAuth(req: Request): Promise<AuthResolution> {
+export async function getProjectIdFromAuth(
+  req: Request,
+  /**
+   * `functionCall`: the request calls a function (/fn/{name}). A function may
+   * check a token of its own making, so there a token Backenly cannot read is
+   * left to the function, as before; only this project's own token that has
+   * expired, or whose session ended, is refused.
+   */
+  { functionCall = false }: { functionCall?: boolean } = {},
+): Promise<AuthResolution> {
   const xApiKey = req.headers['x-api-key'] as string | undefined
   if (xApiKey) {
     const keyHash = hashApiKey(xApiKey)
@@ -247,14 +263,17 @@ export async function getProjectIdFromAuth(req: Request): Promise<AuthResolution
     let endUserVerified: { email: string | null; role: string; session: EndUserIdentity['session'] } | null = null
     let userRole: string | undefined
     if (!key.serviceRole) {
-      const userToken = (req.headers['x-user-token'] as string | undefined) ?? endUserBearer(req)
+      // An empty X-User-Token, or "null" or "undefined", is no token at all.
+      const userToken = presentedUserToken(req.headers['x-user-token'] as string | undefined) ?? endUserBearer(req)
       const branch = key.branch
         ? { id: key.branch.id, name: key.branch.name, schemaName: key.branch.schemaName }
         : null
       const sessionRefusal: { message: string | null } = { message: null }
+      const tokenRefusal: { rejection: UserTokenRejection | null } = { rejection: null }
       const endUser = await resolveEndUserFromToken(key.projectId, userToken, branch, {
         carriesProbeToken: carriesInternalToken({ headers: { get: (name: string) => headerValue(req.headers[name.toLowerCase()]) } }),
         onSessionRefused: (message) => { sessionRefusal.message = message },
+        onTokenRejected: (rejection) => { tokenRefusal.rejection = rejection },
       })
       // The project's own token for a session that was signed out, ended or
       // replaced by a newer token: 401, so the app signs in or refreshes,
@@ -284,6 +303,15 @@ export async function getProjectIdFromAuth(req: Request): Promise<AuthResolution
             code: other.code,
             hint: 'Sign the user in with the same key you use for data requests.',
           }
+        }
+        // A token was sent and is not a session of this project (expired,
+        // badly signed, another project's): 401, so the app refreshes or signs
+        // in again, rather than reading as a signed-out visitor with no signal
+        // (production audit 2026-12-05, D8). Without a token the request is
+        // still a signed-out visitor's.
+        const rejection = tokenRefusal.rejection
+        if (rejection && (!functionCall || rejection.code === USER_TOKEN_EXPIRED)) {
+          return { success: false, error: rejection.error, code: rejection.code, hint: rejection.hint }
         }
       }
     }
@@ -453,8 +481,12 @@ async function handleDynamicRequest(req: Request, res: Response) {
     return
   }
 
-  const authResult = await getProjectIdFromAuth(req)
+  const authResult = await getProjectIdFromAuth(req, { functionCall: isFunctionAnswerPath(req.baseUrl + req.path) })
   if (!authResult.success) {
+    // A refused end-user token says so in RFC 6750's challenge, as PostgREST does.
+    if (isUserTokenRefusal(authResult.code)) {
+      res.setHeader('WWW-Authenticate', invalidTokenChallenge(authResult.error ?? 'The end-user token is not valid.'))
+    }
     // A valid key used in the wrong place is refused, not unauthenticated: 401
     // would send the developer to re-issue a key that is fine. Matches /api/v2.
     res.status(authRefusalStatus(authResult.code)).json({

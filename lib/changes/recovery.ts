@@ -358,7 +358,8 @@ export function availabilityOf(
     resourceOps?: ResourceOp[]
     groupId?: string | null
   },
-  windowDays: number,
+  /** Null when the plan could not be read: then no restore is refused for its age. */
+  windowDays: number | null,
   opts: { now?: Date; mode?: RecoveryMode; targetStatus?: string | null; targetVerified?: boolean } = {},
 ): Availability {
   const mode = opts.mode ?? 'manual'
@@ -415,10 +416,10 @@ export function availabilityOf(
         : 'Its restore point did not pass its integrity check.',
     }
   }
-  if (!byBackenly(mode) && ends.getTime() < (opts.now ?? new Date()).getTime()) {
+  if (ends && !byBackenly(mode) && ends.getTime() < (opts.now ?? new Date()).getTime()) {
     return { available: false, code: 'EXPIRED', reason: `Restore points are kept for ${windowDays} days on this plan, and this one has expired.`, expiresAt: ends.toISOString() }
   }
-  return { available: true, expiresAt: ends.toISOString() }
+  return ends ? { available: true, expiresAt: ends.toISOString() } : { available: true }
 }
 
 // ── Running a plan ───────────────────────────────────────────────────────────

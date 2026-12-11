@@ -236,7 +236,7 @@ describe('the tables Backenly designs from a description or the build', () => {
       .toEqual(accepted(statuses))
   })
 
-  it('orders: takes a guest who orders twice, as POST /checkout writes the email on each order', async () => {
+  it('orders: takes a guest who orders twice, as a checkout writes the email on each order', async () => {
     expect(await refusal(`INSERT INTO "${ws}".orders (customer_email, total) VALUES ('guest@example.test', 10)`)).toBeNull()
     expect(await refusal(`INSERT INTO "${ws}".orders (customer_email, total) VALUES ('guest@example.test', 12)`)).toBeNull()
   })

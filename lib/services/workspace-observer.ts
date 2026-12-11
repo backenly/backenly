@@ -55,13 +55,18 @@ import {
   probePlatformIngress,
   attributeAcrossRegions,
   settleTenantContract,
+  reprobeSurface,
+  failureKey,
+  FLEET_FAULT_MIN_SHARE,
+  type ProbeResult,
   type ProjectProbeOutcome,
 } from '@/lib/services/contract-verifier'
 import { isDataPlaneOutage } from '@/lib/core/fix-actions'
 import { reportPlatformFault, type PlatformFaultReport } from '@/lib/autonomy/platform-faults'
 import { reapUnattributableFindings, withdrawFindings } from '@/lib/core/finding-reaper'
 import { readContractLiveness, recordContractSweepResult } from '@/lib/autonomy/data-plane-liveness'
-import { writeFixHistory, checkEscalation, buildResolutionText } from '@/lib/memory/fix-history'
+import { writeFixHistory, findPreviousFix, buildResolutionText } from '@/lib/memory/fix-history'
+import { isPersonDismissal, worseThanDismissed } from '@/lib/core/finding-decisions'
 import { generateFixPlansFromRawFindings, type FixPlan } from '@/lib/core/fix-plan-generator'
 import { runBuiltInVerification, type VerificationExecutionResult } from '@/lib/verification/verification-executor'
 import { FLAGS } from '@/lib/config/flags'
@@ -191,6 +196,12 @@ export async function runContractSweep(options: {
    * then compares within this set only.
    */
   projectIds?: string[]
+  /**
+   * Spread the projects' starts over this long (lib/scheduler/paced.ts).
+   * Default: CONTRACT_SWEEP_WINDOW_MS for the fleet pass; none for a pass over
+   * named projects, which an operator or a test is waiting on.
+   */
+  windowMs?: number
 } = {}): Promise<{
   processed: number
   broken: number
@@ -233,17 +244,37 @@ export async function runContractSweep(options: {
     return { processed: 0, broken, errors, platformFaults }
   }
 
-  const CONCURRENCY = 5
+  // Each project's probes start at their own moment across the window, two
+  // projects at most at once. The probes enter the web process that answers
+  // every request, and five projects at a time, back to back from second 40,
+  // slowed every request it answered for as many seconds as the fleet took
+  // (production QA, 2026-12-03: seconds 40-49, /api/health/live at 195 ms
+  // against 70). Attribution still compares the projects of one pass, and a
+  // failure that would be filed against a tenant is re-checked at one moment
+  // against projects that answered (recheckTenantFailures), so spreading the
+  // probes never turns a short platform fault into tenant faults. Projects a
+  // pass could not start go first the next minute.
+  const { allSettledPaced } = await import('@/lib/scheduler/paced')
+  const windowMs = options.windowMs ?? (options.projectIds ? 0 : CONTRACT_SWEEP_WINDOW_MS)
   const outcomes: ProjectProbeOutcome[] = []
-  for (let i = 0; i < projects.length; i += CONCURRENCY) {
-    const batch = projects.slice(i, i + CONCURRENCY)
-    const settled = await Promise.allSettled(
-      batch.map(async (p) => ({ projectId: p.id, results: await runContractVerification(p.id) })),
-    )
-    for (const outcome of settled) {
-      if (outcome.status === 'fulfilled') outcomes.push(outcome.value)
-      else errors.push(String(outcome.reason?.message ?? outcome.reason))
-    }
+  const probed = await allSettledPaced(
+    projects,
+    async (p) => ({ projectId: p.id, results: await runContractVerification(p.id) }),
+    {
+      pass: options.projectIds ? 'contract-sweep-named' : 'contract-sweep',
+      key: (p) => p.id,
+      windowMs,
+      concurrency: CONTRACT_SWEEP_CONCURRENCY,
+    },
+  )
+  let notStarted = 0
+  for (const outcome of probed) {
+    if (outcome.status === 'fulfilled') outcomes.push(outcome.value)
+    else if (outcome.status === 'rejected') errors.push(String(outcome.reason?.message ?? outcome.reason))
+    else notStarted++
+  }
+  if (notStarted > 0) {
+    console.warn(`[ContractSweep] ${notStarted} of ${projects.length} projects not probed this minute; they go first in the next`)
   }
 
   // Faults are attributed fleet-wide and within each region, because each
@@ -260,6 +291,9 @@ export async function runContractSweep(options: {
   }
   const placed = outcomes.filter(o => regionOf.has(o.projectId))
   const attribution = attributeAcrossRegions(placed, id => regionOf.get(id) as CloudRegionId)
+  await recheckTenantFailures(attribution, placed, regionOf).catch((err: any) => {
+    errors.push(`[recheck] ${err?.message ?? String(err)}`)
+  })
 
   for (const f of attribution.platformFaults) {
     const fault: PlatformFaultReport = {
@@ -296,8 +330,10 @@ export async function runContractSweep(options: {
     }
   }
 
-  for (let i = 0; i < placed.length; i += CONCURRENCY) {
-    const batch = placed.slice(i, i + CONCURRENCY)
+  // Settling writes this pass's records: database work, a few projects at a time.
+  const SETTLE_CONCURRENCY = 5
+  for (let i = 0; i < placed.length; i += SETTLE_CONCURRENCY) {
+    const batch = placed.slice(i, i + SETTLE_CONCURRENCY)
     const settled = await Promise.allSettled(
       batch.map(async ({ projectId, results }) => {
         const findings = await settleTenantContract(
@@ -375,6 +411,87 @@ export async function runContractSweep(options: {
   }
 
   return { processed: placed.length, broken, errors, platformFaults }
+}
+
+/** How long the fleet pass spreads its projects' starts over: well inside the minute. */
+export const CONTRACT_SWEEP_WINDOW_MS = 45_000
+
+/** Projects probed at once by the contract sweep. Each sends four or five requests to this process. */
+export const CONTRACT_SWEEP_CONCURRENCY = 2
+
+/** Projects that answered a surface, probed again beside a failure on it (recheckTenantFailures). */
+const RECHECK_CONTROLS = 3
+
+/**
+ * Re-check, at one moment, every failure this pass would file against a tenant.
+ *
+ * The pass probes its projects across the minute, so a platform fault shorter
+ * than the pass shows on the projects probed while it lasted, which can be
+ * fewer than the fleet share and would then read as theirs. Each such failure
+ * is probed again on its project together with up to RECHECK_CONTROLS projects
+ * of the same region that answered that surface in this pass:
+ *   - the project answers now: it was a moment, not a fault, and is dropped;
+ *   - the controls fail the same way too, or nothing could connect: the
+ *     platform's, reported as such and settled for no one;
+ *   - only the project still fails: the tenant's, as before.
+ * With no project to compare against (one project in its region) the failure
+ * stays the tenant's, as attribution has always had it.
+ */
+async function recheckTenantFailures(
+  attribution: ReturnType<typeof attributeAcrossRegions>,
+  placed: ProjectProbeOutcome[],
+  regionOf: Map<string, CloudRegionId>,
+): Promise<void> {
+  if (attribution.tenantBroken.size === 0) return
+  const answered = new Map<string, string[]>()
+  for (const { projectId, results } of placed) {
+    for (const r of results) {
+      if (!r.ok) continue
+      const k = `${regionOf.get(projectId)}|${r.surface}`
+      answered.set(k, [...(answered.get(k) ?? []), projectId])
+    }
+  }
+  const markUnknown = (projectId: string, surface: ProbeResult['surface']) => {
+    const set = attribution.unknown.get(projectId) ?? new Set()
+    set.add(surface)
+    attribution.unknown.set(projectId, set)
+  }
+
+  for (const [projectId, failures] of [...attribution.tenantBroken]) {
+    const kept: ProbeResult[] = []
+    for (const failure of failures) {
+      const controls = (answered.get(`${regionOf.get(projectId)}|${failure.surface}`) ?? [])
+        .filter((id) => id !== projectId)
+        .slice(0, RECHECK_CONTROLS)
+      const [again, ...others] = await Promise.all([
+        reprobeSurface(projectId, failure.surface),
+        ...controls.map((id) => reprobeSurface(id, failure.surface)),
+      ])
+      if (!again || again.ok) continue
+      const sameFailure = others.filter((o) => o && !o.ok && failureKey(o) === failureKey(again)).length
+      const platform =
+        again.transport === 'unreachable' ||
+        (controls.length > 0 && sameFailure >= Math.max(1, Math.ceil(controls.length * FLEET_FAULT_MIN_SHARE)))
+      if (platform) {
+        markUnknown(projectId, failure.surface)
+        attribution.platformFaults.push({
+          kind: 'surface_failing_fleetwide',
+          surface: failure.surface,
+          status: again.status ?? (again.transport === 'timeout' ? 'timeout' : undefined),
+          projectIds: [projectId, ...controls],
+          probed: controls.length + 1,
+          detail:
+            `${failure.surface} failed with ${again.status ?? again.transport ?? 'no status'} on ${sameFailure + 1} of ` +
+            `${controls.length + 1} projects re-checked at one moment`,
+          ...(regionOf.get(projectId) ? { region: regionOf.get(projectId) } : {}),
+        })
+        continue
+      }
+      kept.push(failure)
+    }
+    if (kept.length > 0) attribution.tenantBroken.set(projectId, kept)
+    else attribution.tenantBroken.delete(projectId)
+  }
 }
 
 /**
@@ -578,17 +695,25 @@ async function observeProject(projectId: string, result: ObserverResult): Promis
 
   // Record each finding: the repair loop repairs the safe ones, a person the rest
   for (const finding of allFindings) {
+    // A person dismissed this finding: it stays dismissed, and nothing about
+    // it is counted, filed or emailed, unless it is now worse than when they
+    // dismissed it (lib/core/finding-decisions.ts).
+    if (await heldDismissed(projectId, finding).catch(() => false)) continue
+
     // Pillar 5.3: If this finding type was previously fixed and has re-appeared,
-    // escalate severity rather than repeating the same auto-fix loop.
-    const shouldEscalate = await checkEscalation(projectId, finding.type, finding.details).catch(() => false)
-    if (shouldEscalate && finding.severity !== 'critical') {
+    // escalate severity rather than repeating the same auto-fix loop. A fix a
+    // person undid does not count: the problem is back because they chose so.
+    const previousFix = await findPreviousFix(projectId, finding.type, finding.details).catch(() => null)
+    if (previousFix && finding.severity !== 'critical') {
       finding.severity = 'critical'
       finding.autoFixable = false
       finding.details = {
         ...finding.details,
         escalated: true,
         // Said to the owner in the critical-issue email (lib/autonomy/critical-alert.ts).
-        escalationReason: 'Backenly fixed this before and it came back, so it is waiting for you rather than being fixed again.',
+        escalationReason: previousFix.automatic
+          ? 'Backenly fixed this before and it came back, so it is waiting for you rather than being fixed again.'
+          : 'This was fixed before, with your approval, and it came back, so it is waiting for you rather than being fixed again.',
       }
     }
 
@@ -626,7 +751,7 @@ async function observeProject(projectId: string, result: ObserverResult): Promis
     }
 
     const written = await writeFinding(projectId, finding, status, false)
-    if (finding.severity === 'critical') {
+    if (finding.severity === 'critical' && !written.held) {
       outstandingCritical.push({ finding, firstDetectedAt: written.firstDetectedAt })
     }
   }
@@ -686,7 +811,7 @@ async function observeProject(projectId: string, result: ObserverResult): Promis
           `SELECT tc.table_name, kcu.column_name
              FROM information_schema.table_constraints tc
              JOIN information_schema.key_column_usage kcu
-               ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+               ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema AND tc.table_name = kcu.table_name
             WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = $1`,
           wsSchema).catch(() => ({ rows: [] })),
       ])
@@ -730,19 +855,16 @@ async function observeProject(projectId: string, result: ObserverResult): Promis
       },
       select: { id: true, details: true },
     })
-    const staleIds = staleApiFindings
-      .filter((f) => {
+    // Withdrawn as retired detections, so they are never read as a person's
+    // dismissal (lib/core/finding-decisions.ts).
+    await withdrawFindings(
+      staleApiFindings.filter((f) => {
         const name = (f.details as { tableName?: unknown } | null)?.tableName
         return typeof name === 'string'
           && (name.toLowerCase() === 'users' || isReservedWorkspaceTable(name))
-      })
-      .map((f) => f.id)
-    if (staleIds.length > 0) {
-      await prisma.healthFinding.updateMany({
-        where: { id: { in: staleIds } },
-        data: { status: 'dismissed' },
-      })
-    }
+      }),
+      'detector_retired',
+    )
   } catch { /* best-effort — a failed cleanup must never fail the scan */ }
 
   // Self-heal AI functions stuck in status='error'. lastError only clears on
@@ -978,14 +1100,114 @@ async function observeProject(projectId: string, result: ObserverResult): Promis
 
 // ─── Finding Writer ───────────────────────────────────────────────────────────
 
+/**
+ * Some finding types carry several INDEPENDENT instances at once, and keying a
+ * finding on `type` alone silently collapses them into one row (see
+ * writeFinding): this names, per type, the details that tell its instances
+ * apart. Every other type is identified as the repair loop identifies its gaps
+ * (gapIdentity, lib/autonomy/desired-state.ts).
+ */
+const FINDING_DISCRIMINATOR: Record<string, string | string[]> = {
+  verification_failed: 'scenarioId',
+  contract_surface_broken: 'surface',
+  // One row per SUBSYSTEM, keyed on the membership snapshot rather than the
+  // fingerprint. Two things follow from that choice, and both are wanted:
+  // a backend with two failing areas keeps two independent rows, and a
+  // component whose membership changes gets a NEW row while the old one is
+  // reaped — which is exactly the continuity reset the fingerprint cannot
+  // provide, since a table joining the component can move it.
+  subsystem_repeat_failure: 'membershipHash',
+  // One row per drifted column (`table.column`): two missing columns are two
+  // repairs, and each one's proposal is bound to its own finding.
+  intent_drift: 'location',
+  // One row per function: two failing functions are two fixes.
+  function_failing: 'functionId',
+  function_integration_missing: 'functionId',
+  // The gaps the repair loop repairs: one row per gap, keyed as the loop keys
+  // its own (gapIdentity, lib/autonomy/desired-state.ts), so the row the
+  // observer records is the one the loop acts on. Keyed by type alone, one
+  // gap's details were written over another gap's row.
+  missing_fk_index: ['tableName', 'columnName'],
+  missing_rls: 'tableName',
+  // One row per rule: two rules refusing writes are two decisions.
+  unrequested_unique_refusing_writes: ['tableName', 'columnName'],
+  // One row per rule: keeping one and removing another are two decisions.
+  guessed_constraint: ['tableName', 'constraintName'],
+  rls_denies_everything: 'tableName',
+  // One row per table: a policy open to everyone on two tables is two
+  // decisions, and so is a table of sensitive columns anyone can read.
+  rls_expression_invalid: 'tableName',
+  sensitive_columns_exposed: 'tableName',
+}
+
+/**
+ * The most recent finding with this one's identity in one of `statuses`, as
+ * writeFinding matches the live row: by the type's discriminator, or by
+ * gapIdentity. Newest first.
+ */
+async function sameFindings(
+  projectId: string,
+  finding: RawFinding,
+  statuses: string[],
+): Promise<Array<{ id: string; status: string; severity: string; details: unknown }>> {
+  const details = (finding.details ?? {}) as Record<string, unknown>
+  const discriminator = ([] as string[])
+    .concat(FINDING_DISCRIMINATOR[finding.type] ?? [])
+    .map((key) => ({ key, value: details[key] as string | undefined }))
+  const keyed = discriminator.length > 0 && discriminator.every((d) => d.value !== undefined)
+  const select = { id: true, status: true, severity: true, details: true } as const
+  const where = { projectId, type: finding.type, status: { in: statuses } }
+  if (keyed || FINDING_DISCRIMINATOR[finding.type]) {
+    return prisma.healthFinding.findMany({
+      where: {
+        ...where,
+        ...(keyed ? { AND: discriminator.map((d) => ({ details: { path: [d.key], equals: d.value as string } })) } : {}),
+      },
+      select,
+      orderBy: { detectedAt: 'desc' },
+      take: 20,
+    })
+  }
+  const { gapIdentity } = await import('@/lib/autonomy/desired-state')
+  const gap = gapIdentity(finding.type, details)
+  const rows = await prisma.healthFinding.findMany({ where, select, orderBy: { detectedAt: 'desc' }, take: 100 })
+  return rows.filter((r) => gapIdentity(finding.type, (r.details ?? {}) as Record<string, unknown>) === gap)
+}
+
+/**
+ * Whether a person's dismissal holds this finding back: they dismissed the
+ * same finding, it has no live row, and it is no worse than when they did.
+ * Something worse is filed again, carrying when it was dismissed.
+ */
+async function heldDismissed(projectId: string, finding: RawFinding): Promise<boolean> {
+  const rows = await sameFindings(projectId, finding, ['open', 'pending_approval', 'dismissed'])
+  if (rows.some((r) => r.status !== 'dismissed')) return false
+  const dismissed = rows.find((r) => isPersonDismissal(r.details))
+  if (!dismissed) return false
+  if (!worseThanDismissed(finding.severity, dismissed.severity)) return true
+  finding.details = {
+    ...finding.details,
+    previouslyDismissedAt: (dismissed.details as Record<string, unknown>).dismissedAt,
+  }
+  return false
+}
+
 async function writeFinding(
   projectId: string,
   finding: RawFinding,
   status: FindingStatus,
   autoFixed: boolean,
   fixAppliedAt?: Date
-): Promise<{ firstDetectedAt: Date }> {
+): Promise<{ firstDetectedAt: Date; held?: boolean }> {
   finding.details = await findingDetailsKeptHere(projectId, finding.type, finding.details as Record<string, unknown>)
+
+  // A finding a person dismissed is not filed again unless it got worse; the
+  // observer's own loop holds it back before counting it, and this holds it
+  // back for every other writer (the contract sweep, verification). A repair
+  // that ran is still recorded.
+  if (status !== 'auto_fixed' && (await heldDismissed(projectId, finding).catch(() => false))) {
+    return { firstDetectedAt: new Date(), held: true }
+  }
 
   // Upsert: if an open finding of the same type already exists, update it.
   //
@@ -997,43 +1219,11 @@ async function writeFinding(
   // contract-verifier already auto-resolves per-surface (details.surface), so
   // without the matching discriminator here a healthz failure and a storage
   // failure would fight over a single row and recovery would clear the wrong
-  // one. Add a type to this map whenever a detector can emit concurrent,
-  // separately-resolvable instances.
-  const DISCRIMINATOR: Record<string, string | string[]> = {
-    verification_failed: 'scenarioId',
-    contract_surface_broken: 'surface',
-    // One row per SUBSYSTEM, keyed on the membership snapshot rather than the
-    // fingerprint. Two things follow from that choice, and both are wanted:
-    // a backend with two failing areas keeps two independent rows, and a
-    // component whose membership changes gets a NEW row while the old one is
-    // reaped — which is exactly the continuity reset the fingerprint cannot
-    // provide, since a table joining the component can move it.
-    subsystem_repeat_failure: 'membershipHash',
-    // One row per drifted column (`table.column`): two missing columns are two
-    // repairs, and each one's proposal is bound to its own finding.
-    intent_drift: 'location',
-    // One row per function: two failing functions are two fixes.
-    function_failing: 'functionId',
-    function_integration_missing: 'functionId',
-    // The gaps the repair loop repairs: one row per gap, keyed as the loop keys
-    // its own (gapIdentity, lib/autonomy/desired-state.ts), so the row the
-    // observer records is the one the loop acts on. Keyed by type alone, one
-    // gap's details were written over another gap's row.
-    missing_fk_index: ['tableName', 'columnName'],
-    missing_rls: 'tableName',
-    // One row per rule: two rules refusing writes are two decisions.
-    unrequested_unique_refusing_writes: ['tableName', 'columnName'],
-    // One row per rule: keeping one and removing another are two decisions.
-    guessed_constraint: ['tableName', 'constraintName'],
-    rls_denies_everything: 'tableName',
-    // One row per table: a policy open to everyone on two tables is two
-    // decisions, and so is a table of sensitive columns anyone can read.
-    rls_expression_invalid: 'tableName',
-    sensitive_columns_exposed: 'tableName',
-  }
+  // one. Add a type to FINDING_DISCRIMINATOR whenever a detector can emit
+  // concurrent, separately-resolvable instances.
 
   const discriminator = ([] as string[])
-    .concat(DISCRIMINATOR[finding.type] ?? [])
+    .concat(FINDING_DISCRIMINATOR[finding.type] ?? [])
     .map((key) => ({ key, value: (finding.details as Record<string, unknown>)[key] as string | undefined }))
   const keyed = discriminator.length > 0 && discriminator.every((d) => d.value !== undefined)
 
@@ -1047,7 +1237,7 @@ async function writeFinding(
   // has a relation with no foreign key constraint" kept the explanation written
   // about reviews.user_id (production QA, 2026-11-16). Imported lazily:
   // desired-state imports this module.
-  const existing = keyed || DISCRIMINATOR[finding.type]
+  const existing = keyed || FINDING_DISCRIMINATOR[finding.type]
     ? await prisma.healthFinding.findFirst({
         where: {
           ...live,
@@ -1090,19 +1280,21 @@ async function writeFinding(
         detectedAt: new Date(),
       },
     })
-  } else {
-    await prisma.healthFinding.create({
-      data: {
-        projectId,
-        type: finding.type,
-        severity: finding.severity,
-        details: finding.details as any,
-        status,
-        autoFixed,
-        fixAppliedAt: fixAppliedAt ?? null,
-      },
-    })
   }
+  const findingId = existing
+    ? existing.id
+    : (await prisma.healthFinding.create({
+        data: {
+          projectId,
+          type: finding.type,
+          severity: finding.severity,
+          details: finding.details as any,
+          status,
+          autoFixed,
+          fixAppliedAt: fixAppliedAt ?? null,
+        },
+        select: { id: true },
+      })).id
 
   // Pillar 5.3: Write fix history — ONLY for findings that were actually
   // auto-fixed. A pending_approval finding is merely queued: writing history
@@ -1127,6 +1319,7 @@ async function writeFinding(
       details: finding.details as Record<string, unknown>,
       resolution,
       automatic: true,
+      findingId,
     })
   }
 
@@ -1145,43 +1338,23 @@ export const CRITICAL_ALERT_CONFIRM_MS = 10 * 60 * 1000
 /** At most one health email per project in this window. */
 export const CRITICAL_ALERT_WINDOW_MS = 24 * 60 * 60 * 1000
 
-const ALERT_PREF_TYPE = 'alerting'
-const ALERT_PREF_KEY = 'last_critical_email'
-
 /**
- * Claim this project's alert slot, atomically.
+ * The project's alert slots, one per channel (lib/notifications/slots.ts).
  *
  * The old guard looked for a recent in-app notification and then inserted
  * one. That was a race (two scans in flight both passed the check), it
  * depended on the in-app row existing (an owner with in-app alerts off got an
  * email on every scan), and any unrelated `system` notice for the project
- * silenced a real outage. This is a compare-and-set on one row: the UPDATE only
- * matches while the last alert is older than the window, and Postgres lets
- * exactly one concurrent writer match.
+ * silenced a real outage. Each slot is a compare-and-set on one row, which
+ * exactly one concurrent writer wins.
+ *
+ * One slot per channel, because a claim is given back when its channel fails:
+ * the email slot used to be claimed before sending and kept whatever happened,
+ * so one mail failure silenced a project's critical alerts for a day. The
+ * email slot keeps the key the single slot had; the in-app one starts from it.
  */
-async function claimCriticalAlertSlot(projectId: string, now: Date): Promise<boolean> {
-  const where = { projectId_type_key: { projectId, type: ALERT_PREF_TYPE, key: ALERT_PREF_KEY } }
-  await prisma.projectPreference
-    .upsert({
-      where,
-      create: {
-        projectId, type: ALERT_PREF_TYPE, key: ALERT_PREF_KEY, value: '', confidence: 1,
-        lastSeen: new Date(0),
-      },
-      update: {},
-    })
-    .catch(() => {
-      /* a concurrent creator won; the conditional update below still decides */
-    })
-  const claimed = await prisma.projectPreference.updateMany({
-    where: {
-      projectId, type: ALERT_PREF_TYPE, key: ALERT_PREF_KEY,
-      lastSeen: { lt: new Date(now.getTime() - CRITICAL_ALERT_WINDOW_MS) },
-    },
-    data: { lastSeen: now, value: now.toISOString() },
-  })
-  return claimed.count === 1
-}
+const CRITICAL_EMAIL_SLOT = 'last_critical_email'
+const CRITICAL_NOTICE_SLOT = 'last_critical_notice'
 
 /**
  * Email the owner about criticals that are still theirs to deal with.
@@ -1215,7 +1388,13 @@ export async function notifyCritical(
     })
     if (!project?.userId) return
 
-    if (!(await claimCriticalAlertSlot(projectId, now))) return
+    const { claimProjectSlot, releaseProjectSlot, slotLastClaimed } = await import('@/lib/notifications/slots')
+    // Read before the email slot is claimed: an in-app slot created now starts
+    // from the last alert, which the single slot recorded for both channels.
+    const lastAlert = (await slotLastClaimed(projectId, CRITICAL_EMAIL_SLOT)) ?? new Date(0)
+    const email = await claimProjectSlot(projectId, CRITICAL_EMAIL_SLOT, CRITICAL_ALERT_WINDOW_MS, now)
+    const inApp = await claimProjectSlot(projectId, CRITICAL_NOTICE_SLOT, CRITICAL_ALERT_WINDOW_MS, now, lastAlert)
+    if (!email && !inApp) return
 
     const appUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://backenly.com'
     const count = confirmed.length
@@ -1225,8 +1404,9 @@ export async function notifyCritical(
     const issues = criticalAlertIssues(confirmed.map(o => o.finding))
     const firstDetectedAt = new Date(Math.min(...confirmed.map(o => o.firstDetectedAt.getTime())))
 
-    await createPlatformNotification({
+    const outcome = await createPlatformNotification({
       userId: project.userId,
+      channels: { inApp, email },
       type: 'health_alert',
       title: `${count} critical issue${count > 1 ? 's' : ''} in "${project.name}"`,
       body:
@@ -1244,8 +1424,20 @@ export async function notifyCritical(
         actionUrl: `${appUrl}/app/projects/${projectId}/autonomy`,
       },
     })
-  } catch {
+
+    // A channel that failed gives its claim back, so the next pass tries it
+    // again; the other channel keeps its claim and is not repeated.
+    if (email && outcome?.email === 'failed') {
+      await releaseProjectSlot(projectId, CRITICAL_EMAIL_SLOT, now)
+      console.warn(`[WorkspaceObserver] project=${projectId}: the critical-issue email was not sent; the next pass tries again`)
+    }
+    if (inApp && outcome?.inApp === 'failed') {
+      await releaseProjectSlot(projectId, CRITICAL_NOTICE_SLOT, now)
+      console.warn(`[WorkspaceObserver] project=${projectId}: the critical-issue notice was not saved; the next pass tries again`)
+    }
+  } catch (err: any) {
     // Non-fatal — notification failure must never break the observer loop
+    console.warn(`[WorkspaceObserver] project=${projectId}: critical alert not sent:`, err?.message ?? String(err))
   }
 }
 

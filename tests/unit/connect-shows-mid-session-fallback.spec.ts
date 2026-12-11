@@ -44,6 +44,7 @@ describe('the mid-session fallback the Connect page shows', () => {
 
   it('is shown in both places the install command is', () => {
     // The setup panel tells it the browser sign-in is chosen: then the line says the CLI takes a key.
-    expect(setup.match(/<MidSessionLine projectId=\{projectId\}(?: signIn=\{signIn\})? \/>/g)?.length).toBe(2)
+    // Each carries the key the panel generated, once there is one (session-line-shows-generated-key.spec.tsx).
+    expect(setup.match(/<MidSessionLine projectId=\{projectId\}(?: signIn=\{signIn\})? rawKey=\{key(?:\?\.rawKey \?\? null|\.rawKey)\} \/>/g)?.length).toBe(2)
   })
 })

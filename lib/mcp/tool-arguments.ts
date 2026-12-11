@@ -33,6 +33,16 @@ import { BRANCH_ACTIONS, STATE_SECTIONS, catalogByName } from '@/lib/mcp/catalog
 import { isDbTool } from '@/lib/mcp/db-tool-requests'
 import { getDomainTool } from '@/lib/mcp/domains'
 
+/**
+ * Arguments that make the tool behind a read_backend_state section write.
+ * read_backend_state is advertised as side-effect free and annotated read-only,
+ * but `{ section: "readiness", autoFix: true }` installed rules, generated the
+ * JWT secret and switched functions off, and was recorded as a read
+ * (production audit, 2026-12-05). It is refused there; deploy's readiness
+ * action, a write door, still takes it.
+ */
+export const ASKS_A_READ_TO_WRITE: ReadonlySet<string> = new Set(['autoFix'])
+
 /** What a call may carry: its label for messages, and the keys it takes. */
 export interface ToolArguments {
   label: string
@@ -92,7 +102,10 @@ export function toolArguments(tool: string, args: Record<string, unknown>): Tool
     if (!target) return null
     return {
       label: `read_backend_state section "${section}"`,
-      supported: ['section', 'branchId', ...sectionArguments(target).filter((k) => k !== 'section' && k !== 'branchId')],
+      supported: [
+        'section', 'branchId',
+        ...sectionArguments(target).filter((k) => k !== 'section' && k !== 'branchId' && !ASKS_A_READ_TO_WRITE.has(k)),
+      ],
     }
   }
 
@@ -141,7 +154,9 @@ export function refuseUnknownArguments(
     // it, the call acts on production.
     hint: unsupported.includes('branchId')
       ? 'This call has no preview-branch form: without branchId it acts on production. Send it without branchId only if production is what you mean.'
-      : 'Send it again with only the arguments in `supported`.',
+      : tool === 'read_backend_state' && unsupported.some((k) => ASKS_A_READ_TO_WRITE.has(k))
+        ? 'read_backend_state only reads. To apply the readiness fixes, call deploy { action: "readiness", autoFix: true }.'
+        : 'Send it again with only the arguments in `supported`.',
   }
 }
 

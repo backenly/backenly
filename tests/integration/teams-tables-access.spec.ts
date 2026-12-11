@@ -78,6 +78,7 @@ import jwt from 'jsonwebtoken'
 import { NextRequest } from 'next/server'
 import { prisma } from '@/lib/db/prisma'
 import { createProvisionedProject } from '@/lib/projects/provision'
+import { EMAIL_LOWER_INDEX } from '@/lib/services/end-user-auth-table'
 import { executeAction } from '@/lib/ai/minimal-executor'
 import { forgetProtection } from '@/lib/branches/protection'
 import { withChangeAttribution } from '@/lib/changes/attribution'
@@ -690,6 +691,11 @@ describe('what a reader of the tables, or another organization, cannot do with t
   const pat = { id: crypto.randomUUID(), email: `pat-${tag}@example.test` }
 
   beforeAll(async () => {
+    // Two accounts whose addresses differ only in letter case exist only in a
+    // users table made before its unique lower(email) index
+    // (EMAIL_LOWER_INDEX, lib/services/end-user-auth-table.ts), so this table is
+    // made like one: invitations still have to match such a project's accounts.
+    await ddl(`DROP INDEX IF EXISTS "${schema}"."${EMAIL_LOWER_INDEX}"`)
     for (const user of [kate, kateCapitals, kateKelvin, zoe, owen, adamsFriend, pat]) {
       await ddl(`INSERT INTO ${T('users')} (id, email, password) VALUES ($1::uuid, $2, 'x')`, user.id, user.email)
     }

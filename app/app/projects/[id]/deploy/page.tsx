@@ -68,8 +68,10 @@ interface BackendState {
   /** The tables a publish puts live, as the publish counts them. */
   liveTableCount?: number | null
   apis: Array<{ method: string; path: string }>
-  /** Every method and path the API answers (5 per table, the auth routes, 1 per function). */
-  endpointCount?: number
+  /** Tables served at /api/v2/{projectId}/<table> (lib/api/api-surface.ts), as the CLI and the agent count them. */
+  restTableCount?: number
+  /** Functions that answer HTTP. */
+  httpFunctionCount?: number
   capabilities: Array<{ name: string; enabled: boolean; icon: string }>
   hasContent: boolean
   isLive?: boolean
@@ -392,7 +394,8 @@ export default function DeployPage() {
               <>
                 <Facts className="mt-[10px]">
                   {tableCount > 0 && <Fact>{plural(tableCount, 'table')}</Fact>}
-                  {typeof backend?.endpointCount === 'number' && backend.endpointCount > 0 && <Fact>{plural(backend.endpointCount, 'endpoint')}</Fact>}
+                  {typeof backend?.restTableCount === 'number' && backend.restTableCount > 0 && <Fact>{plural(backend.restTableCount, 'table')} on the REST API</Fact>}
+                  {typeof backend?.httpFunctionCount === 'number' && backend.httpFunctionCount > 0 && <Fact>{plural(backend.httpFunctionCount, 'HTTP function')}</Fact>}
                   {hasAuth && <Fact>Auth on</Fact>}
                   {hasStorage && <Fact>Storage on</Fact>}
                   {frontendFact && <Fact>{frontendFact}</Fact>}

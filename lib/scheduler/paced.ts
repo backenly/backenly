@@ -20,6 +20,15 @@
  * allSettledBounded does (lib/scheduler/bounded.ts): `concurrency` at a time,
  * back to back.
  *
+ * The projects a minute could not reach go first the next minute: each pass
+ * starts its projects least recently started first, the hash breaking ties. In
+ * a fixed order, a pass that could not start every project before its deadline
+ * skipped the same ones every minute (about 275 projects at five at a time and
+ * a second each), so the tail of the fleet was never repaired or scanned, and
+ * only a log line said so. A pass that keeps up starts them in the same order
+ * every minute, since the order they last started in is the hash order. A
+ * project left unstarted for BEHIND_AFTER_MS is reported through `onBehind`.
+ *
  * Per pass, across ticks:
  *   - at most `concurrency` runs at once, counting a slow run left from the
  *     tick before;
@@ -34,8 +43,9 @@
  *     never ends gives its slot back after SLOT_TIMEOUT_MS, so hung runs cost
  *     their own projects, never the whole pass.
  *
- * Not for the contract sweep: it compares projects probed at the same moment
- * to tell a platform fault from a tenant's, which spreading would break.
+ * The contract sweep paces its probes too, and re-checks at one moment any
+ * failure it would file against a tenant, since its projects are no longer
+ * probed together (runContractSweep, lib/services/workspace-observer.ts).
  *
  * The passes still run in the web process. Moving them to a process of their
  * own is the larger fix; this removes the spike until then.
@@ -80,7 +90,31 @@ export interface PaceOptions<T> {
   slotTimeoutMs?: number
   now?: () => number
   sleep?: (ms: number) => Promise<void>
+  /**
+   * Called, at most once per BEHIND_REPORT_EVERY_MS for each pass, with the
+   * projects this pass has not started for BEHIND_AFTER_MS, while this process
+   * leads its scheduler: a pass that cannot keep up is said where an operator
+   * looks, not only in a log line.
+   */
+  onBehind?: (report: PassBehind) => void
 }
+
+/** A pass that has not started some of its projects for BEHIND_AFTER_MS. */
+export interface PassBehind {
+  pass: string
+  /** The projects not started for BEHIND_AFTER_MS. */
+  keys: string[]
+  /** How many projects the pass was given. */
+  total: number
+  /** The longest any of them has waited, in ms. */
+  longestWaitMs: number
+}
+
+/** A project a pass has not started for this long is reported (onBehind). */
+export const BEHIND_AFTER_MS = 5 * 60_000
+
+/** How often a pass that stays behind is reported again. */
+export const BEHIND_REPORT_EVERY_MS = 10 * 60_000
 
 /** A minute stops starting projects before the next one is due. */
 export const START_DEADLINE_MS = 55_000
@@ -98,6 +132,12 @@ interface PassState {
   waiting: Array<() => void>
   /** Whether a tick is still starting its projects. */
   starting: boolean
+  /** When each project last started in this pass. */
+  lastStarted: Map<string, number>
+  /** When this process first saw each project in this pass. */
+  firstSeen: Map<string, number>
+  /** When the pass was last reported behind. */
+  lastBehindReport: number
 }
 
 const passes = new Map<string, PassState>()
@@ -105,7 +145,7 @@ const passes = new Map<string, PassState>()
 function stateOf(pass: string): PassState {
   let s = passes.get(pass)
   if (!s) {
-    s = { busy: new Set(), active: 0, waiting: [], starting: false }
+    s = { busy: new Set(), active: 0, waiting: [], starting: false, lastStarted: new Map(), firstSeen: new Map(), lastBehindReport: -Infinity }
     passes.set(pass, s)
   }
   return s
@@ -151,6 +191,18 @@ export function pacedOrder<T>(items: readonly T[], pass: string, key: (item: T) 
 }
 
 /**
+ * `order` (indexes into `keys`) re-ordered least recently started first:
+ * never started, then the oldest start. Stable, so equal starts keep `order`.
+ */
+export function leastRecentlyStarted(order: readonly number[], keys: readonly string[], lastStarted: ReadonlyMap<string, number>): number[] {
+  const at = (i: number) => lastStarted.get(keys[i]) ?? -Infinity
+  return order
+    .map((index, rank) => ({ index, rank }))
+    .sort((a, b) => at(a.index) - at(b.index) || a.rank - b.rank)
+    .map((x) => x.index)
+}
+
+/**
  * Promise.allSettled over `items`, each started at its own moment in the
  * window, under the pass's limits above. Results are in the order of `items`;
  * a skipped item answers { status: 'skipped' }. One failure never stops the
@@ -177,9 +229,15 @@ export async function allSettledPaced<T, R>(
     return results
   }
 
-  const order = pacedOrder(items, options.pass, options.key)
-  const spacing = items.length > 0 ? windowMs / items.length : 0
+  const keys = items.map(options.key)
   const start = now()
+  // Forget projects the pass no longer has, and note when each new one arrived.
+  const present = new Set(keys)
+  for (const k of [...state.lastStarted.keys()]) if (!present.has(k)) state.lastStarted.delete(k)
+  for (const k of [...state.firstSeen.keys()]) if (!present.has(k)) state.firstSeen.delete(k)
+  for (const k of keys) if (!state.firstSeen.has(k)) state.firstSeen.set(k, start)
+  const order = leastRecentlyStarted(pacedOrder(items, options.pass, options.key), keys, state.lastStarted)
+  const spacing = items.length > 0 ? windowMs / items.length : 0
   const runs: Promise<void>[] = []
   // Set once this call has answered: a run that ends later leaves the answer alone.
   let answered = false
@@ -218,6 +276,7 @@ export async function allSettledPaced<T, R>(
       }
       state.busy.add(key)
       state.active++
+      state.lastStarted.set(key, now())
       // The slot is given back once: when the run ends, or when it has held
       // the slot for slotTimeoutMs, whichever is first. This call waits for
       // the same moment, so a run that never ends cannot hold it either.
@@ -252,6 +311,7 @@ export async function allSettledPaced<T, R>(
 
   await Promise.all(runs)
   answered = true
+  reportIfBehind(state, options, keys, now(), isLeader)
   // A run that outlived its slot is reported as still running; when it ends,
   // its project is free for a later minute.
   for (let i = 0; i < results.length; i++) {
@@ -260,6 +320,46 @@ export async function allSettledPaced<T, R>(
     }
   }
   return results
+}
+
+/** Tell `onBehind` about the projects this pass has left unstarted for BEHIND_AFTER_MS. */
+function reportIfBehind<T>(state: PassState, options: PaceOptions<T>, keys: string[], at: number, isLeader: () => boolean): void {
+  if (!options.onBehind || !isLeader()) return
+  if (at - state.lastBehindReport < BEHIND_REPORT_EVERY_MS) return
+  let longestWaitMs = 0
+  const behind = keys.filter((k) => {
+    const wait = at - (state.lastStarted.get(k) ?? state.firstSeen.get(k) ?? at)
+    if (wait > longestWaitMs) longestWaitMs = wait
+    return wait > BEHIND_AFTER_MS
+  })
+  if (behind.length === 0) return
+  state.lastBehindReport = at
+  try {
+    options.onBehind({ pass: options.pass, keys: behind, total: keys.length, longestWaitMs })
+  } catch {
+    /* a report must never break the pass */
+  }
+}
+
+/**
+ * The operator's report of a pass that has fallen behind: the platform-fault
+ * channel (an error line and one Sentry issue per pass), since a project the
+ * pass cannot reach is the platform's problem, never its owner's.
+ */
+export function reportPassBehind(report: PassBehind): void {
+  void import('@/lib/autonomy/platform-faults')
+    .then(({ reportPlatformFault }) =>
+      reportPlatformFault({
+        kind: 'fleet_pass_behind',
+        surface: report.pass,
+        projectIds: report.keys,
+        detail:
+          `${report.pass} has not started ${report.keys.length} of ${report.total} projects for more than ` +
+          `${Math.round(BEHIND_AFTER_MS / 60_000)} minutes (the longest ${Math.round(report.longestWaitMs / 60_000)} minutes): ` +
+          'the fleet is larger than one minute of this pass can cover',
+      }),
+    )
+    .catch(() => {})
 }
 
 /** The keys of the items a paced pass skipped, for its log line. */

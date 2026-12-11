@@ -13,6 +13,7 @@
 import { INTEGRATION_PROVIDERS, resolveProviderId } from '@/lib/services/ai-functions/integration-registry'
 import { canonicalVaultId, listKeyVaultStatuses, recheckIntegrationKey } from '@/lib/services/integrationKeyStore'
 import { verificationLabel } from '@/lib/integrations/key-verification'
+import { receiverOrigin, receiverUrl } from '@/lib/integrations/inbound-receiver'
 
 export interface IntegrationActionResult {
   ok: boolean
@@ -23,10 +24,6 @@ export interface IntegrationActionResult {
 
 /** Vault ids that are not providers, but facts about one. */
 const SUB_RECORD = /_webhook_secret$/
-
-function origin(): string {
-  return (process.env.NEXT_PUBLIC_APP_URL || 'https://backenly.com').replace(/\/+$/, '')
-}
 
 export async function integrationCapabilities(
   projectId: string,
@@ -47,6 +44,8 @@ export async function integrationCapabilities(
   const statuses = await listKeyVaultStatuses(projectId)
   const byId = new Map(statuses.map((s) => [s.integrationId.toLowerCase(), s]))
   const stored = (vaultId: string) => byId.get(vaultId)
+  // The project's API address: home's, or its region's, where only that region answers for it.
+  const apiOrigin = await receiverOrigin(projectId)
 
   const providers = Object.values(INTEGRATION_PROVIDERS)
     .filter((spec) => !wanted || spec.id === wanted)
@@ -64,8 +63,18 @@ export async function integrationCapabilities(
         ...(spec.keyFormat ? { keyFormat: spec.keyFormat } : {}),
         ...(spec.docsUrl ? { docsUrl: spec.docsUrl } : {}),
       }
+      if (spec.id === 'resend') {
+        entry.receiverUrl = receiverUrl(apiOrigin, projectId, 'resend')
+        entry.signingSecretStored = Boolean(byId.get('resend_webhook_secret'))
+        entry.verifiedWith = 'the Svix signature (svix-id, svix-timestamp, svix-signature) and the endpoint\'s whsec_ signing secret'
+      }
+      if (spec.id === 'twilio') {
+        entry.receiverUrl = receiverUrl(apiOrigin, projectId, 'twilio')
+        entry.verifiedWith = 'X-Twilio-Signature and the auth token in the Twilio credential'
+        entry.requestIdentity = 'MessageSid (CallSid for calls): Twilio\'s signature carries no time, so skip one already handled'
+      }
       if (spec.id === 'stripe') {
-        entry.receiverUrl = `${origin()}/api/v1/${projectId}/webhooks/stripe`
+        entry.receiverUrl = receiverUrl(apiOrigin, projectId, 'stripe')
         entry.signingSecretStored = Boolean(byId.get('stripe_webhook_secret'))
         entry.eventLog =
           'Verified events are recorded in the workspace table payment_events when it exists (read it with run_query), ' +
@@ -86,12 +95,19 @@ export async function integrationCapabilities(
       'as an endpoint in the Stripe dashboard (Developers → Webhooks) and gives you the whsec_… value for ' +
       'integrations { action: "connect", integrationId: "stripe", webhookSecret }. No API can do that step for them.'
     : ''
+  const resend = providers.find((p) => p.id === 'resend')
+  const resendNote = resend?.connected && !resend.signingSecretStored
+    ? `\n\nResend has no webhook signing secret, so its receiver refuses Resend's events. To receive them, a human adds ${String(resend.receiverUrl)} ` +
+      'as an endpoint in the Resend dashboard (Webhooks) and gives you its signing secret (whsec_…) for ' +
+      'integrations { action: "connect", integrationId: "resend", apiKey, webhookSecret }.'
+    : ''
 
   return {
     ok: true,
     summary:
       `Integrations and what a function can call on each (full signatures in data.providers):\n${lines.join('\n')}` +
-      stripeNote,
+      stripeNote +
+      resendNote,
     data: { providers },
   }
 }

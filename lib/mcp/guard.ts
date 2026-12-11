@@ -28,6 +28,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db/prisma'
 import { quotesKeptHere } from '@/lib/data-plane/residency'
 import { withholdSecrets } from '@/lib/mcp/withhold-secrets'
+import { READ_WRITE_BY_SIGNING_IN_AGAIN } from '@/lib/mcp/protocol/shared'
 import {
   authenticateMcp,
   mcpAuthFailureResponse,
@@ -48,6 +49,8 @@ export interface McpGuardAuth {
   scope: string
   /** Key was issued read-only. Every mutating route MUST call `refuseIfReadOnly`. */
   readOnly: boolean
+  /** An OAuth connection approved on the consent screen, or an MCP key (lib/mcp/auth.ts). */
+  via?: 'oauth' | 'key'
 }
 
 /**
@@ -133,6 +136,7 @@ export async function mcpGuard(request: NextRequest): Promise<McpGuardResult> {
       userId: auth.userId!,
       scope: auth.scope ?? 'mcp',
       readOnly: auth.readOnly === true,
+      ...(auth.via ? { via: auth.via } : {}),
     },
   }
 }
@@ -154,17 +158,23 @@ export function refuseIfReadOnly(
   toolName: string,
 ): NextResponse | null {
   if (!auth.readOnly) return null
+  // An OAuth connection is read-only because the person kept Read only, the
+  // consent screen's default. It is widened by signing in again and choosing
+  // Read and write (READ_WRITE_BY_SIGNING_IN_AGAIN), not by issuing a key.
+  const oauth = auth.via === 'oauth'
   return NextResponse.json(
     {
       ok: false,
       code: 'READ_ONLY_KEY',
       error:
-        `This MCP key is read-only, so "${toolName}" was refused before it ran. ` +
-        'Nothing was changed.',
-      hint:
-        'Reads still work — use run_query for SQL and read_backend_state for structure. ' +
-        'To make changes, a human must issue a read-write MCP key from ' +
-        'the Backenly dashboard under the project → Connect → Agents. An agent cannot upgrade its own key.',
+        `${oauth ? 'This connection was approved with read-only access' : 'This MCP key is read-only'}, ` +
+        `so "${toolName}" was refused before it ran. Nothing was changed.`,
+      hint: oauth
+        ? 'Reads still work — use run_query for SQL and read_backend_state for structure. To make changes, ' +
+          `${READ_WRITE_BY_SIGNING_IN_AGAIN}. An agent cannot widen its own access.`
+        : 'Reads still work — use run_query for SQL and read_backend_state for structure. ' +
+          'To make changes, a human must issue a read-write MCP key from ' +
+          'the Backenly dashboard under the project → Connect → Agents. An agent cannot upgrade its own key.',
     },
     { status: 403 },
   )

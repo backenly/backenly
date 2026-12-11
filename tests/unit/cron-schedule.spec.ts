@@ -73,6 +73,41 @@ describe('matchesCronExpression: ranges, steps and lists are real cron', () => {
   })
 })
 
+describe('matchesCronExpression: day of month and day of week, as cron reads them', () => {
+  // cronie, src/cron.c find_jobs: when either field starts with "*" (a step such
+  // as "*/2" included), both must match; when both are restricted, a day that
+  // matches either one fires. December 2026: Tue 1, Sun 6, Mon 7, Wed 9, Thu 10,
+  // Fri 11, Mon 14, Tue 15.
+  it('both restricted: the 1st of the month and every Monday', () => {
+    expect(matchesCronExpression('0 9 1 * 1', at('2026-12-01T09:00:00Z'))).toBe(true) // Tue 1st
+    expect(matchesCronExpression('0 9 1 * 1', at('2026-12-07T09:00:00Z'))).toBe(true) // Mon 7th
+    expect(matchesCronExpression('0 9 1 * 1', at('2026-12-09T09:00:00Z'))).toBe(false) // Wed 9th
+    expect(matchesCronExpression('0 9 1 * 1', at('2026-12-07T10:00:00Z'))).toBe(false) // Monday, another hour
+  })
+
+  it('lists in both fields: each listed day of the month and each listed weekday', () => {
+    expect(matchesCronExpression('0 9 1,15 * 5', at('2026-12-15T09:00:00Z'))).toBe(true) // Tue 15th
+    expect(matchesCronExpression('0 9 1,15 * 5', at('2026-12-11T09:00:00Z'))).toBe(true) // Fri 11th
+    expect(matchesCronExpression('0 9 1,15 * 5', at('2026-12-10T09:00:00Z'))).toBe(false) // Thu 10th
+  })
+
+  it('Sunday written as 7 counts as a weekday of its own', () => {
+    expect(matchesCronExpression('0 9 1 * 7', at('2026-12-06T09:00:00Z'))).toBe(true) // Sun 6th
+  })
+
+  it('a field that starts with * leaves the other to decide, and a step there still requires both', () => {
+    expect(matchesCronExpression('0 9 * * 1', at('2026-12-01T09:00:00Z'))).toBe(false) // Tue 1st
+    expect(matchesCronExpression('0 9 1 * *', at('2026-12-07T09:00:00Z'))).toBe(false) // Mon 7th
+    expect(matchesCronExpression('0 9 */2 * 1', at('2026-12-07T09:00:00Z'))).toBe(true) // Mon 7th, an odd day
+    expect(matchesCronExpression('0 9 */2 * 1', at('2026-12-14T09:00:00Z'))).toBe(false) // Mon 14th, even
+    expect(matchesCronExpression('0 9 */2 * 1', at('2026-12-09T09:00:00Z'))).toBe(false) // Wed 9th, odd
+  })
+
+  it('the month applies to both', () => {
+    expect(matchesCronExpression('0 9 1 6 1', at('2026-12-07T09:00:00Z'))).toBe(false) // a Monday, in December
+  })
+})
+
 describe('isValidCronExpression: creation refuses what the runner cannot fire', () => {
   it.each(['0 2 * * *', '*/10 * * * *', '0 9 * * 1-5', '30 21 1,15 * *', '0 0 */5 * *'])('accepts %s', (expr) => {
     expect(isValidCronExpression(expr)).toBe(true)

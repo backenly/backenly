@@ -26,8 +26,8 @@ import { prisma } from '@/lib/db'
 import { isRegionError, workspaceRawClient, type WorkspaceRawClient } from '@/lib/data-plane/regional'
 import { hashPassword } from '@/lib/auth/password'
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
-import { ensureAuthUsersTable, introspectAuthUsersTable, stampLastLogin, isReservedTestEmail, userIdCast } from '@/lib/services/end-user-auth-table'
-import { trackEndUserActive } from '@/lib/quota/kernel'
+import { ensureAuthUsersTable, introspectAuthUsersTable, stampLastLogin, isReservedTestEmail, userIdCast, resolveEndUserByEmail } from '@/lib/services/end-user-auth-table'
+import { canAcceptNewEndUser, trackEndUserActive } from '@/lib/quota/kernel'
 import { emitEndUserCreated } from '@/lib/services/end-user-auth-events'
 import { resolveJwtSecret } from '@/lib/services/jwtSecretManager'
 import { workspaceSchemaName } from '@/lib/security/workspace-schema'
@@ -71,6 +71,22 @@ function ok(data: any): AuthFlowResult {
 
 function err(code: string, message: string, status: number, details?: Record<string, any>): AuthFlowResult {
   return { status, body: { error: { code, message, ...(details && { details }) } } }
+}
+
+/** Sign-in's answer to an account whose address is not verified yet, while the project requires it. */
+export const EMAIL_NOT_VERIFIED_MESSAGE =
+  'Please verify your email before signing in. Check your inbox for the verification link.'
+
+/** Sign-up's answer while sign-in requires a verified email: the account exists, with no session yet. */
+export const VERIFY_BEFORE_SIGN_IN_MESSAGE = 'Account created. Check your inbox for a link to verify your email, then sign in.'
+
+/**
+ * Whether the project requires a verified email at sign-in. Read where a
+ * session would be issued or renewed for an unverified account.
+ */
+async function requiresVerifiedEmail(projectId: string): Promise<boolean> {
+  const { getAuthEmailContext } = await import('@/lib/services/end-user-auth-email')
+  return (await getAuthEmailContext(projectId)).requireEmailVerification
 }
 
 /** How long past its expiry /auth/refresh-token still renews a session. */
@@ -217,6 +233,7 @@ export async function refreshEndUserToken(
     if (schema.hasName) selectCols.push('name')
     if (schema.hasRole) selectCols.push('role')
     if (schema.hasIsBlocked) selectCols.push('is_blocked')
+    if (schema.columns.has('email_verified')) selectCols.push('email_verified')
 
     // Service-role read: the users table is FORCE RLS (service-role-only
     // policy), so a plain query would see zero rows and 401 every refresh. The
@@ -233,6 +250,13 @@ export async function refreshEndUserToken(
     const user = users[0]
     if (!user) return err('UNAUTHORIZED', 'User not found. Please sign in again.', 401)
     if (user.is_blocked) return err('FORBIDDEN', 'This account has been suspended.', 403)
+    // While sign-in requires a verified email, an unverified account's session
+    // is not renewed either, with sign-in's answer: a token issued before the
+    // address had to be verified would otherwise keep it signed in for good.
+    // Not on a preview branch, which cannot send the email that lifts it.
+    if (user.email_verified === false && !env.branch && (await requiresVerifiedEmail(projectId))) {
+      return err('FORBIDDEN', EMAIL_NOT_VERIFIED_MESSAGE, 403, { reason: 'EMAIL_NOT_VERIFIED' })
+    }
 
     let newToken: string
     if (payload.session_id !== undefined) {
@@ -290,6 +314,10 @@ export async function refreshEndUserToken(
 const SIGN_OUT_FAILED_MESSAGE =
   'The session could not be signed out: its revocation was not recorded, so it still works. Try again.'
 
+const NO_SESSION_TOKEN_MESSAGE =
+  'No session token was sent, so nothing was signed out. Send the token sign-in returned as X-User-Token, ' +
+  'as Authorization: Bearer <token>, or as { "token": "<token>" } in the body.'
+
 /**
  * POST /auth/logout
  * Server-side token invalidation: stores the session's JWT ID (jti) in a
@@ -339,8 +367,11 @@ export async function logoutEndUser(
   try {
     const project = await authorizingProject(projectId)
     if (!project) return err('NOT_FOUND', 'Project not found', 404)
-    // No token, or a project that signs none: nothing to sign out.
-    if (!rawToken || !project.jwtSecret) return signedOut()
+    // No token at all: nothing was signed out, and saying it was hid a client
+    // that sent its token where this route did not look.
+    if (!rawToken) return err('UNAUTHORIZED', NO_SESSION_TOKEN_MESSAGE, 401)
+    // A project that signs no tokens has no session to sign out.
+    if (!project.jwtSecret) return signedOut()
 
     // Read outside the verify below: a secret this server cannot read is its
     // own failure, not a token that is not this project's.
@@ -464,7 +495,7 @@ export async function logoutEndUser(
     }
     // Nor was one whose project, secret or database could not be read. With
     // no token there was nothing to sign out.
-    return rawToken ? err('SIGN_OUT_FAILED', SIGN_OUT_FAILED_MESSAGE, 503) : signedOut()
+    return rawToken ? err('SIGN_OUT_FAILED', SIGN_OUT_FAILED_MESSAGE, 503) : err('UNAUTHORIZED', NO_SESSION_TOKEN_MESSAGE, 401)
   }
 }
 
@@ -646,7 +677,7 @@ export async function endUserExists(projectId: string, schemaName: string, email
       projectId,
       '',
       true,
-      `SELECT 1 AS found FROM "${schemaName}"."users" WHERE email = $1 LIMIT 1`,
+      `SELECT 1 AS found FROM "${schemaName}"."users" WHERE lower(email) = lower($1) LIMIT 1`,
       [email],
     )
     return rows.length > 0
@@ -655,6 +686,9 @@ export async function endUserExists(projectId: string, schemaName: string, email
     return false
   }
 }
+
+/** Forgot-password's answer, the same for every address. */
+export const PASSWORD_RESET_SENT_MESSAGE = 'If an account with that email exists, a password reset link has been sent.'
 
 export async function forgotEndUserPassword(projectId: string, emailRaw: unknown): Promise<AuthFlowResult> {
   try {
@@ -670,7 +704,7 @@ export async function forgotEndUserPassword(projectId: string, emailRaw: unknown
     afterAnswering('ForgotPassword', () => issueEndUserPasswordReset(projectId, email))
 
     // Generic success — never reveal whether the email was found
-    return ok({ message: 'If an account with that email exists, a password reset link has been sent.' })
+    return ok({ message: PASSWORD_RESET_SENT_MESSAGE })
   } catch (error: any) {
     console.error('Forgot password error:', error?.message ?? error)
     return err('INTERNAL_ERROR', 'Failed to process password reset request', 500)
@@ -692,7 +726,7 @@ export async function issueEndUserPasswordReset(
   projectId: string,
   emailRaw: string,
 ): Promise<{ found: boolean; emailSent: boolean }> {
-  const email = emailRaw.toLowerCase().trim()
+  const typed = emailRaw.toLowerCase().trim()
   const schemaName = `workspace_${projectId}`
   // The project's database, in its region. Resolved before the user lookup's
   // fail-soft catch, so an unreachable region is never read as "no user".
@@ -721,32 +755,38 @@ export async function issueEndUserPasswordReset(
 
   // Look up user — do NOT leak existence via the response.
   // Service-role: caller has no session user id yet, RLS would hide the row.
-  const users = await executeWithUserContext<{ id: string; email: string }>(
-    projectId,
-    '',
-    true,
-    `SELECT id, email FROM "${schemaName}"."users" WHERE email = $1 LIMIT 1`,
-    [email],
-  ).catch(() => [] as { id: string; email: string }[])
+  // Whatever its capitals (resolveEndUserByEmail): an account made as `Ana@…`
+  // before addresses were stored lowercased is the one `ana@…` names.
+  const account = (
+    await resolveEndUserByEmail<{ id: string; email: string }>(projectId, schemaName, typed, '"id", "email"').catch(() => null)
+  )?.user ?? null
 
   let emailSent = false
-  if (users.length > 0) {
+  if (account) {
+    // The reset is stored and sent for the address as the account holds it.
+    const email = account.email
     const token = crypto.randomBytes(32).toString('hex')
     const expiresAt = new Date(Date.now() + 60 * 60 * 1000) // 1 hour
 
-    // Invalidate any existing unused reset for this email
-    await db.$executeRawUnsafe(
-      `DELETE FROM "${schemaName}"."_password_resets" WHERE email = $1 AND used_at IS NULL`,
-      email,
-    )
-
-    await db.$executeRawUnsafe(
-      `INSERT INTO "${schemaName}"."_password_resets" (email, token, expires_at)
-       VALUES ($1, $2, $3)`,
-      email,
-      token,
-      expiresAt,
-    )
+    // The new link replaces every unused one for this address, in one
+    // transaction that holds a lock on the address: as two statements, two
+    // requests a moment apart (the work runs after each answer, so they
+    // overlap) both deleted before either inserted, and left two working
+    // links. Supabase keeps one recovery token per user the same way.
+    await db.$transaction([
+      db.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, `${schemaName}:password-reset:${email}`),
+      db.$executeRawUnsafe(
+        `DELETE FROM "${schemaName}"."_password_resets" WHERE email = $1 AND used_at IS NULL`,
+        email,
+      ),
+      db.$executeRawUnsafe(
+        `INSERT INTO "${schemaName}"."_password_resets" (email, token, expires_at)
+         VALUES ($1, $2, $3)`,
+        email,
+        token,
+        expiresAt,
+      ),
+    ])
 
     // Branded delivery: the email carries the app's name and links back to
     // the app's URL (ProjectAuthConfig), never to backenly.com.
@@ -774,7 +814,7 @@ export async function issueEndUserPasswordReset(
     }
   }
 
-  return { found: users.length > 0, emailSent }
+  return { found: account !== null, emailSent }
 }
 
 /** The shortest password a reset accepts: the API and the hosted reset page check the same number. */
@@ -875,19 +915,17 @@ export async function resetEndUserPassword(
     }
 
     // Fetch the user — service-role since the caller is not yet authenticated.
-    const users = await executeWithUserContext<any>(
-      projectId,
-      '',
-      true,
-      `SELECT id, email, name${usersSchema.hasIsBlocked ? ', is_blocked' : ''} FROM "${schemaName}"."users" WHERE email = $1 LIMIT 1`,
-      [reset.email],
-    ).catch(() => [] as any[])
+    // The address the reset was stored for, whatever its capitals.
+    const user = (
+      await resolveEndUserByEmail<any>(projectId, schemaName, reset.email, `"id", "email", "name"${usersSchema.hasIsBlocked ? ', "is_blocked"' : ''}`).catch(
+        () => null,
+      )
+    )?.user
 
-    if (users.length === 0) {
+    if (!user) {
       return err('NOT_FOUND', 'User account not found.', 404)
     }
 
-    const user = users[0]
     // A suspended account is refused before its password changes or a session
     // is issued, with the answer sign-in and refresh give it. The link stays
     // unused.
@@ -1005,6 +1043,59 @@ export async function ensureEmailVerifiedColumn(projectId: string, schemaName: s
   ]).catch(() => {})
 }
 
+/**
+ * Whether the users table records verification at all. A table without the
+ * column has never been asked to, so every account in it counts as verified.
+ */
+export async function hasEmailVerifiedColumn(projectId: string, schemaName: string): Promise<boolean> {
+  const db = await workspaceRawClient(projectId)
+  const rows = await db.$queryRawUnsafe<unknown[]>(
+    `SELECT 1 FROM information_schema.columns
+      WHERE table_schema = $1 AND table_name = 'users' AND column_name = 'email_verified'`,
+    schemaName,
+  )
+  return rows.length > 0
+}
+
+/**
+ * Add the column for a request that needs it: a sign-up while verification is
+ * required on a project that turned it on before the switch added the column,
+ * or the admin users API setting `emailVerified`. As one governed change
+ * (lib/changes/ledger.ts), so it is in the project's history and the schema
+ * baseline moves with it. Added any other way, Backenly's own drift check
+ * reported it as a change made outside the governed pipeline.
+ *
+ * A preview branch's schema is not in production's history: it gets the
+ * column directly, as everything else on a branch does.
+ */
+export async function addEmailVerifiedColumn(projectId: string, schemaName: string): Promise<void> {
+  if (await hasEmailVerifiedColumn(projectId, schemaName)) return
+  if (schemaName !== workspaceSchemaName(projectId)) return ensureEmailVerifiedColumn(projectId, schemaName)
+  const { governedChange } = await import('@/lib/changes/ledger')
+  await governedChange(projectId, 'Record whether each user’s email is verified', () =>
+    ensureEmailVerifiedColumn(projectId, schemaName),
+  )
+}
+
+/**
+ * Turning "Require a verified email" on: every account that exists at that
+ * moment counts as verified, as the Auth page says ("People who signed up
+ * earlier count as verified"). The column is added with them recorded as
+ * verified or, where it is already there, set for them: a row written false
+ * before this (by a sign-up while verification was off) would otherwise be
+ * locked out by the switch. Runs inside the governed change that saves the
+ * setting (lib/services/auth-email-policy.ts).
+ */
+export async function verifyExistingUsers(projectId: string, schemaName: string): Promise<void> {
+  if (!(await hasEmailVerifiedColumn(projectId, schemaName))) return ensureEmailVerifiedColumn(projectId, schemaName)
+  await executeWithUserContext(
+    projectId,
+    '',
+    true,
+    `UPDATE "${schemaName}"."users" SET "email_verified" = TRUE WHERE "email_verified" IS DISTINCT FROM TRUE`,
+  )
+}
+
 /** Look up a single-use token row and validate expiry/reuse. */
 async function consumeToken(
   db: WorkspaceRawClient,
@@ -1029,12 +1120,26 @@ async function consumeToken(
   return { email: row.email }
 }
 
+/** The resend answer while sign-in requires a verified email, the same for every address. */
+export const VERIFICATION_LINK_SENT_MESSAGE = 'If an account with that email exists, a verification link has been sent.'
+/** The resend answer while it does not: nothing is sent to anyone, so it says so. */
+export const VERIFICATION_OFF_MESSAGE = 'Email verification is off for this project, so no link was sent.'
+
 /**
  * POST /auth/resend-verification (also fired non-blocking on signup)
- * Generates a 24h verification token and emails it. Always 200 — never leaks
- * whether the email exists or is already verified.
+ * Generates a 24h verification token and emails it. Always 200, and the same
+ * answer for every address: it never says whether the email exists or is
+ * already verified. While the project does not require verification nothing
+ * is sent, and the answer says that instead of claiming a link went out.
+ *
+ * `throttled`: the route's per-address budget ran out. The answer is the one
+ * any address gets, and nothing is sent.
  */
-export async function requestEmailVerification(projectId: string, emailRaw: unknown): Promise<AuthFlowResult> {
+export async function requestEmailVerification(
+  projectId: string,
+  emailRaw: unknown,
+  opts: { throttled?: boolean } = {},
+): Promise<AuthFlowResult> {
   try {
     const project = await authorizingProject(projectId)
     if (!project) return err('NOT_FOUND', 'Project not found', 404)
@@ -1042,31 +1147,40 @@ export async function requestEmailVerification(projectId: string, emailRaw: unkn
     const email = typeof emailRaw === 'string' ? emailRaw.toLowerCase().trim() : undefined
     if (!email) return err('BAD_REQUEST', 'email is required', 400)
 
+    const { getAuthEmailContext } = await import('@/lib/services/end-user-auth-email')
+    if (!(await getAuthEmailContext(projectId)).requireEmailVerification) return ok({ message: VERIFICATION_OFF_MESSAGE })
+
     // After the answer, as for a reset: whether a link goes out depends on the
     // account existing and being unverified, and the time must not say which.
-    afterAnswering('EmailVerification', () => issueEmailVerification(projectId, email))
-    return ok({ message: 'If an account with that email exists, a verification link has been sent.' })
+    if (!opts.throttled) afterAnswering('EmailVerification', () => issueEmailVerification(projectId, email))
+    return ok({ message: VERIFICATION_LINK_SENT_MESSAGE })
   } catch (error: any) {
     console.error('Request email verification error:', error?.message ?? error)
     return err('INTERNAL_ERROR', 'Failed to send verification email', 500)
   }
 }
 
-/** Store a verification token for an unverified account and email it. Nothing for any other address. */
-async function issueEmailVerification(projectId: string, email: string): Promise<void> {
+/**
+ * Store a verification token for an unverified account and email it. Nothing
+ * for any other address, and nothing where the users table does not record
+ * verification: nobody there is waiting for a link. It never adds the column
+ * itself; only the governed switch does (verifyExistingUsers).
+ */
+async function issueEmailVerification(projectId: string, typed: string): Promise<void> {
   const schemaName = `workspace_${projectId}`
+  if (!(await hasEmailVerifiedColumn(projectId, schemaName))) return
   const db = await workspaceRawClient(projectId)
-  await ensureEmailVerifiedColumn(projectId, schemaName)
   await ensureTokenTable(db, schemaName, '_email_verifications')
 
-  const users = await executeWithUserContext<{ id: string; email_verified: boolean }>(
-    projectId,
-    '', true,
-    `SELECT id, "email_verified" FROM "${schemaName}"."users" WHERE email = $1 LIMIT 1`,
-    [email],
-  ).catch(() => [] as any[])
+  // Whatever its capitals; the link is stored and sent for the address as the account holds it.
+  const account = (
+    await resolveEndUserByEmail<{ id: string; email: string; email_verified: boolean }>(
+      projectId, schemaName, typed, '"id", "email", "email_verified"',
+    ).catch(() => null)
+  )?.user
+  const email = account?.email ?? typed
 
-  if (users.length > 0 && !users[0].email_verified) {
+  if (account && !account.email_verified) {
     const token = crypto.randomBytes(32).toString('hex')
     await db.$executeRawUnsafe(
       `DELETE FROM "${schemaName}"."_email_verifications" WHERE email = $1 AND used_at IS NULL`,
@@ -1101,9 +1215,8 @@ export async function verifyEndUserEmail(projectId: string, tokenRaw: unknown): 
 
     const schemaName = `workspace_${projectId}`
     const db = await workspaceRawClient(projectId)
-    await ensureEmailVerifiedColumn(projectId, schemaName)
-    await ensureTokenTable(db, schemaName, '_email_verifications')
-
+    // No table, no column added: a link exists only where a sign-up was asked
+    // to verify, which needed both, and a made-up token finds no row either way.
     const consumed = await consumeToken(db, schemaName, '_email_verifications', token)
     if ('error' in consumed) return err('BAD_REQUEST', consumed.error, 400)
 
@@ -1127,7 +1240,7 @@ export async function verifyEndUserEmail(projectId: string, tokenRaw: unknown): 
  * account on first use (standard magic-link semantics) with a random password
  * hash, so the flow works for both new and returning users. Always 200.
  */
-export async function requestMagicLink(projectId: string, emailRaw: unknown): Promise<AuthFlowResult> {
+export async function requestMagicLink(projectId: string, emailRaw: unknown, redirectToRaw?: unknown): Promise<AuthFlowResult> {
   try {
     const project = await authorizingProject(projectId)
     if (!project) return err('NOT_FOUND', 'Project not found', 404)
@@ -1149,6 +1262,21 @@ export async function requestMagicLink(projectId: string, emailRaw: unknown): Pr
       return err('FORBIDDEN', 'Magic-link sign-in is disabled for this project.', 403)
     }
 
+    // Where the link sends the person once they sign in: `redirectTo`, when
+    // it is the App URL's origin or a connected frontend of the project
+    // (allowedSignInRedirect, the OAuth start's rule), and the App URL
+    // otherwise. Refused here, not after the link is opened, so the app's
+    // developer sees it. It depends only on the address asked for, so it says
+    // nothing about which emails have accounts.
+    let redirectTo: string | null = null
+    if (redirectToRaw !== undefined && redirectToRaw !== null && redirectToRaw !== '') {
+      if (typeof redirectToRaw !== 'string') return err('VALIDATION_ERROR', 'redirectTo must be a URL.', 400)
+      const { allowedSignInRedirect } = await import('@/lib/services/end-user-redirect')
+      const allowed = await allowedSignInRedirect(projectId, redirectToRaw, emailCtx.appUrl)
+      if ('refused' in allowed) return err('REDIRECT_NOT_ALLOWED', `The link was not sent: redirectTo ${allowed.refused}`, 400)
+      redirectTo = allowed.url
+    }
+
     const schemaName = `workspace_${projectId}`
     const db = await workspaceRawClient(projectId)
     const issue = async () => {
@@ -1163,7 +1291,7 @@ export async function requestMagicLink(projectId: string, emailRaw: unknown): Pr
         email, token, new Date(Date.now() + 15 * 60 * 1000),
       )
       try {
-        await sendEndUserMagicLinkEmail(projectId, email, token, emailCtx)
+        await sendEndUserMagicLinkEmail(projectId, email, token, emailCtx, redirectTo)
       } catch (mailErr: any) {
         console.warn('[MagicLink] send failed (non-fatal):', mailErr?.message)
       }
@@ -1213,14 +1341,25 @@ export async function verifyMagicLink(projectId: string, tokenRaw: unknown): Pro
     const email = consumed.email
 
     const usersSchema = await ensureAuthUsersTable(projectId, { email })
-    await ensureEmailVerifiedColumn(projectId, schemaName)
+    // Recorded only where the table records verification; without the column
+    // every account already counts as verified, and none is added here.
+    const tracksVerification = usersSchema.columns.has('email_verified')
 
-    let users = await executeWithUserContext<any>(
-      projectId,
-      '', true,
-      `SELECT id, email${usersSchema.hasName ? ', name' : ''}${usersSchema.hasRole ? ', role' : ''}${usersSchema.hasIsBlocked ? ', is_blocked' : ''} FROM "${schemaName}"."users" WHERE email = $1 LIMIT 1`,
-      [email],
-    ).catch(() => [] as any[])
+    // The account the link's address names, whatever its capitals: a first
+    // link to `ana@…` for an account made as `Ana@…` signs that account in,
+    // instead of creating a second one.
+    const found = (
+      await resolveEndUserByEmail<any>(
+        projectId,
+        schemaName,
+        email,
+        `"id", "email"${usersSchema.hasName ? ', "name"' : ''}${usersSchema.hasRole ? ', "role"' : ''}${usersSchema.hasIsBlocked ? ', "is_blocked"' : ''}`,
+      ).catch(() => null)
+    )
+    let users: any[] = found?.user ? [found.user] : []
+    // Two accounts that differ only in capitals: the link names neither, and
+    // no third one is made. The answer an expired link gets.
+    if (found?.ambiguous) return err('BAD_REQUEST', 'Invalid or expired link.', 400)
 
     // A suspended account is refused before it is verified or signed in, with
     // the answer sign-in and refresh give it.
@@ -1233,6 +1372,12 @@ export async function verifyMagicLink(projectId: string, tokenRaw: unknown): Pro
       if (!(await signUpsAllowed(projectId))) {
         return err('BAD_REQUEST', 'Invalid or expired link.', 400)
       }
+      // A first link is a sign-up, so a new account is held to the plan's
+      // monthly active users cap like every other way in (sign-up, email codes,
+      // OAuth and the admin users API); people who have an account keep
+      // signing in. This path alone skipped it.
+      const mau = await canAcceptNewEndUser(projectId)
+      if (!mau.allowed) return err('FORBIDDEN', mau.message ?? 'Sign-ups are temporarily unavailable for this app.', 403)
       // First sign-in: create the account with an unguessable password hash.
       const { buildUserInsert } = await import('@/lib/services/end-user-auth-table')
       const randomPassword = await hashPassword(crypto.randomBytes(32).toString('hex'))
@@ -1254,13 +1399,13 @@ export async function verifyMagicLink(projectId: string, tokenRaw: unknown): Pro
         name: users[0]?.name ?? null,
         created_at: users[0]?.created_at,
       })
-    } else {
+    } else if (tracksVerification) {
       // Clicking the emailed link proves inbox ownership.
       await executeWithUserContext(
         projectId,
         '', true,
         `UPDATE "${schemaName}"."users" SET "email_verified" = TRUE WHERE email = $1`,
-        [email],
+        [users[0].email],
       ).catch(() => {})
     }
 

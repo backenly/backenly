@@ -11,8 +11,10 @@
  * as on AWS. The runtime (server/routes/database.ts) serves them where traffic
  * reaches it first. The client is driven through each against a real table,
  * and each one's insert answer is pinned, because that shape is what
- * packages/sdk/src/database.ts reads. Several rows are inserted only through
- * the runtime: the Next route's schema takes one row.
+ * packages/sdk/src/database.ts reads. Both take several rows in one insert,
+ * all of them or none (lib/api/v1/insert-rows.ts): the Next route refused an
+ * array until 2026-12-05, and the runtime wrote each row in a transaction of
+ * its own.
  */
 
 import '@/tests/helpers/real-web-standard'
@@ -114,6 +116,11 @@ beforeAll(async () => {
      )`,
   )
   await prisma.table.create({ data: { name: TABLE, projectId } })
+  // A unique column, so a batch can fail in the database after its rows pass validation.
+  await prisma.$executeRawUnsafe(
+    `CREATE TABLE "${schema()}".tags (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), code text NOT NULL UNIQUE)`,
+  )
+  await prisma.table.create({ data: { name: 'tags', projectId } })
 
   // A server-side key, as a server-rendered app would hold.
   const minted = mintKey({ keyType: 'public', serviceRole: true })
@@ -288,5 +295,103 @@ describe('the runtime refuses a body too large to validate (server/routes/databa
     const where = await post('query', { table: TABLE, where: keys(MAX_OBJECT_KEYS + 1) })
     expect(where.status).toBe(413)
     expect((await where.json()).error.code).toBe('PAYLOAD_TOO_LARGE')
+  })
+})
+
+/**
+ * An insert of several rows, through either server, writes all of them or none
+ * (production audit 2026-12-05, D3). The Next route refused an array, which
+ * the SDK's insert([...]) sends, and the runtime wrote each row in its own
+ * transaction, so a batch that failed part-way left the rows before it.
+ */
+describe.each([
+  ['Next', NEXT],
+  ['the runtime', ''],
+])('an insert of several rows through %s', (_door, nextBase) => {
+  const base = () => nextBase || runtime
+  beforeEach(() => {
+    if (nextBase) globalThis.fetch = nextFetch
+  })
+  afterEach(() => {
+    globalThis.fetch = realFetch
+  })
+
+  it('writes every row and answers them in order, each column a row leaves out taking its default', async () => {
+    const tag = `several ${randomUUID().slice(0, 8)}`
+    const res = await insert(base(), [{ title: `${tag} a`, done: true }, { title: `${tag} b` }])
+    expect(res.status).toBe(200)
+    expect((await res.json()).data.data).toEqual([
+      { id: expect.stringMatching(UUID), title: `${tag} a`, done: true },
+      { id: expect.stringMatching(UUID), title: `${tag} b`, done: false },
+    ])
+  })
+
+  it('writes none of them when one fails in the database', async () => {
+    const code = `atomic-${randomUUID().slice(0, 8)}`
+    const res = await (nextBase ? nextFetch : realFetch)(`${base()}/api/v1/${projectId}/database/insert`, {
+      method: 'POST',
+      headers: { 'x-api-key': key, 'content-type': 'application/json' },
+      body: JSON.stringify({ table: 'tags', data: [{ code }, { code: `${code}-other` }, { code }] }),
+    })
+    expect(res.status).toBe(409)
+    expect((await res.json()).error.code).toBe('CONFLICT')
+    const written = await prisma.$queryRawUnsafe<Array<{ n: number }>>(
+      `SELECT count(*)::int AS n FROM "${schema()}".tags WHERE code LIKE $1`, `${code}%`,
+    )
+    expect(written[0].n).toBe(0)
+  })
+
+  it('answers an empty list with no rows', async () => {
+    const res = await insert(base(), [])
+    expect(res.status).toBe(200)
+    expect((await res.json()).data).toEqual({ data: [] })
+  })
+
+  it('the query builder inserts several rows', async () => {
+    const tag = `builder ${randomUUID().slice(0, 8)}`
+    const result = await sdk(base()).from<Note>(TABLE).insert([{ title: `${tag} 1` }, { title: `${tag} 2` }] as Note[]).execute()
+    expect(result).toEqual({
+      data: [
+        { id: expect.stringMatching(UUID), title: `${tag} 1`, done: false },
+        { id: expect.stringMatching(UUID), title: `${tag} 2`, done: false },
+      ],
+    })
+  })
+})
+
+describe('the Next route checks a list of rows before writing any', () => {
+  beforeEach(() => {
+    globalThis.fetch = nextFetch
+  })
+  afterEach(() => {
+    globalThis.fetch = realFetch
+  })
+
+  it('names the row that is not valid, and writes none', async () => {
+    const tag = `checked ${randomUUID().slice(0, 8)}`
+    const res = await insert(NEXT, [{ title: `${tag} ok` }, { done: true }])
+    expect(res.status).toBe(422)
+    const body = await res.json()
+    expect(body.error.message).toBe('Row 2 of 2: Validation failed')
+    expect(body.error.details.row).toBe(1)
+    const written = await prisma.$queryRawUnsafe<Array<{ n: number }>>(
+      `SELECT count(*)::int AS n FROM "${schema()}".${TABLE} WHERE title LIKE $1`, `${tag}%`,
+    )
+    expect(written[0].n).toBe(0)
+  })
+
+  it('refuses more rows than one insert may carry, as the runtime does', async () => {
+    const res = await insert(NEXT, Array.from({ length: MAX_INSERT_ROWS + 1 }, (_, i) => ({ title: `too many next ${i}` })))
+    expect(res.status).toBe(413)
+    expect((await res.json()).error).toEqual({
+      code: 'PAYLOAD_TOO_LARGE',
+      message: `An insert can carry at most ${MAX_INSERT_ROWS} rows; send larger loads in batches.`,
+    })
+  })
+
+  it('refuses data that is neither an object nor a list of objects', async () => {
+    const res = await insert(NEXT, ['not a row'])
+    expect(res.status).toBe(400)
+    expect((await res.json()).error.message).toBe('data must be an object, or a list of objects.')
   })
 })

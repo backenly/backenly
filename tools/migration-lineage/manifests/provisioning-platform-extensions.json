@@ -55,6 +55,21 @@
       "validation": "extension exists",
       "observed": { "version": "0.8.1", "environment": "production 2026-09-16" },
       "note": "Backs a shipped product capability (enable_vector_search: pgvector embedding column, cosine-similarity index, /vector-search endpoint), not incidental database decoration."
+    },
+    {
+      "key": "extension pg_freespacemap",
+      "expect": { "schema": "public" },
+      "subtype": "platform_extension",
+      "ownership": "managed_database_provisioning",
+      "required": true,
+      "evidence": [
+        "lib/usage/db-storage.ts",
+        "lib/autonomy/platform-capabilities.ts",
+        "tools/managed-db/regional/sql/extensions.sql",
+        "docker/postgres-init/10-pg-stat-statements.sql"
+      ],
+      "validation": "extension exists AND is operational: pg_freespace('pg_class') answers",
+      "note": "Database size leaves out the space PostgreSQL has marked free for reuse, read from the free space map. Without it size is the size on disk, which deleting rows does not lower, and the pg_freespacemap capability reports that. Not yet observed in an environment: the release that ships the measurement installs it."
     }
   ]
 }

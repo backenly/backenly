@@ -17,7 +17,7 @@ Every table lives in the project's own PostgreSQL schema. Structure changes only
 
 **Building an app.** Design its whole data model before writing any of it: every table its features need, with foreign keys, CHECKs and indexes. Send it as one `apply_migration`, parents first: it lands as one governed, verified, reversible change, with REST and row-level security on every table. Then create a storage bucket for each kind of upload, turn on auth, and enable realtime on the tables that update live. A table at a time, or the app described to `backend_chat`, takes many more calls to reach the same backend. On a project whose production is protected, a migration without a `branchId` is refused with `BRANCH_REQUIRED`: apply it on a branch and merge it.
 
-**Columns you did not declare.** Every table created through Backenly gets `id` (uuid primary key), `"createdAt"` and `"updatedAt"` (camelCase, timestamptz) and `"deleted_at"` (snake_case, soft delete). Order by `createdAt`, filter soft deletes on `deleted_at`, and quote camelCase identifiers in SQL: unquoted they fold to lowercase and do not resolve. A declared `id`, `created_at` or `updated_at` in a `CREATE TABLE` is skipped in favour of these, and the receipt says so. Any other column exists exactly as written. `get_table_schema` is the authority.
+**Columns you did not declare.** Every table created through Backenly gets `id` (uuid primary key), `"createdAt"` and `"updatedAt"` (camelCase, timestamptz) and `"deleted_at"` (snake_case, soft delete). Order by `createdAt`, filter soft deletes on `deleted_at` (app users never see a row with a `deleted_at` time; with a server key, `/db` leaves those rows out unless asked with `include_deleted=true`, the SDK unless its `where` names `deleted_at`, and `/api/v2` returns them unless the request adds `deleted_at=is.null`), and quote camelCase identifiers in SQL: unquoted they fold to lowercase and do not resolve. A declared `id`, `created_at` or `updated_at` in a `CREATE TABLE` is skipped in favour of these, and the receipt says so. Any other column exists exactly as written. `get_table_schema` is the authority.
 
 ## Write rows
 
@@ -35,7 +35,7 @@ With `branchId`, `set_rls` installs the rules on that preview branch only, where
 
 ## Types
 
-`generate_types { format }`: `dts`, `client` or `openapi`, from the live catalog. The result carries `schemaHash`, so you can tell whether a regeneration changed anything. From the shell, `backenly types --client`; `backenly diff` fails in CI when committed types drift.
+`generate_types { format }`: `dts`, `client` or `openapi`, from the live catalog. The result carries `schemaHash`, a hash of the schema itself, so you can tell whether the schema changed since you last generated. From the shell, `backenly types --client`; `backenly diff` fails in CI when committed types drift.
 
 ## REST
 

@@ -351,6 +351,44 @@ describe('checkAuthIntegrity', () => {
     expect(hit).toBeUndefined()
   }, 120_000)
 
+  // Protection is read from PostgreSQL's catalog, not from Backenly's own rule
+  // records: a project with customer-managed security writes its policies in
+  // SQL, and those have no record at all.
+  const unprotected = async (table: string) =>
+    (await checkAuthIntegrity(projectId)).find(
+      (f) => f.type === 'unprotected_user_data' && (f.details as any)?.tableName === table,
+    )
+
+  it('FIRES unprotected_user_data for a table of user rows with row-level security off', async () => {
+    await q(`CREATE TABLE "${schema}"."diary" (id uuid PRIMARY KEY, user_id uuid, body text)`)
+    const hit = await unprotected('diary')
+    expect(hit).toBeDefined()
+    expect(hit!.severity).toBe('critical')
+  }, 120_000)
+
+  it('goes QUIET once a policy written in SQL protects it, with no Backenly rule record', async () => {
+    await q(`ALTER TABLE "${schema}"."diary" ENABLE ROW LEVEL SECURITY`)
+    await q(`CREATE POLICY diary_owner ON "${schema}"."diary"
+             USING (user_id::text = current_setting('request.jwt.claims', true)::json->>'sub')`)
+    expect(await prisma.permissionPolicy.count({ where: { projectId, tableName: 'diary' } })).toBe(0)
+    expect(await unprotected('diary')).toBeUndefined()
+  }, 120_000)
+
+  it('FIRES again when a rule record is left but the policy it describes is gone', async () => {
+    await prisma.permissionPolicy.create({
+      data: {
+        projectId,
+        tableName: 'diary',
+        policyName: 'backenly_own_rows',
+        operation: 'ALL',
+        using: `user_id::text = current_setting('request.jwt.claims', true)::json->>'sub'`,
+        enabled: true,
+      },
+    })
+    await q(`DROP POLICY diary_owner ON "${schema}"."diary"`)
+    expect(await unprotected('diary')).toBeDefined()
+  }, 120_000)
+
   it('FIRES oauth_redirect_uri_missing for a provider with no redirect URI', async () => {
     await prisma.workspaceOAuthConfig.create({
       data: {

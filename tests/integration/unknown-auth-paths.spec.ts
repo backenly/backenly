@@ -22,8 +22,10 @@ import { GET as nextUnmatched } from '@/app/api/v1/[projectId]/[...unmatched]/ro
 let server: http.Server
 let base = ''
 const projectId = randomUUID()
-const ME = 'GET    /auth/me               Authorization: Bearer <token> → { data: { user } }'
-const ME_HINT = 'Auth has no user or session route: GET /auth/me returns the signed-in user, with their session token in Authorization: Bearer.'
+const ME = 'GET    /auth/me                        the signed-in user → { data: { user } }'
+const ME_HINT =
+  'The signed-in user is GET /auth/me, and their sessions GET /auth/sessions, with the session token in ' +
+  'Authorization: Bearer or X-User-Token.'
 const originalRuntimeUrl = process.env.RUNTIME_API_URL
 
 beforeAll(async () => {
@@ -62,7 +64,7 @@ describe('the runtime', () => {
       const { status, body } = await get(path)
       expect(status).toBe(404)
       expect(body.code).toBe('ROUTE_NOT_FOUND')
-      expect(body.availableRoutes).toContain('GET    /auth/{provider}       google, github, discord or facebook: starts that sign-in')
+      expect(body.availableRoutes).toContain('GET    /auth/{provider}                google, github, discord or facebook: starts that sign-in')
     }
   }, 60_000)
 

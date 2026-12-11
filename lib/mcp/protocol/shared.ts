@@ -35,7 +35,7 @@ export const MCP_RESOURCES: McpResourceDescriptor[] = [
   { uri: 'backenly://rls', name: 'RLS policies', description: 'Row-level security policies on every table.', mimeType: 'application/json', tool: 'list_permissions' },
   { uri: 'backenly://functions', name: 'Functions', description: 'Server-side functions: triggers, schedules, on/off state.', mimeType: 'application/json', tool: 'list_ai_functions' },
   { uri: 'backenly://deploy', name: 'Deploy status', description: 'The live version, when it shipped and its state.', mimeType: 'application/json', tool: 'get_deploy_status' },
-  { uri: 'backenly://metrics', name: 'Performance metrics', description: 'Request rate, p50/p95 latency and error rate over the last hour.', mimeType: 'application/json', tool: 'get_metrics' },
+  { uri: 'backenly://metrics', name: 'Performance metrics', description: 'Request rate, p50/p95 latency and error rate over the last 24 hours.', mimeType: 'application/json', tool: 'get_metrics' },
   { uri: 'backenly://errors', name: 'Recent errors', description: 'Recent 5xx errors grouped by endpoint, with status, message and count.', mimeType: 'application/json', tool: 'get_errors' },
   { uri: 'backenly://usage', name: 'Plan usage', description: 'Account usage this month across all projects, against plan limits, with the month-end projection, estimated overage and spend limit. Read-only.', mimeType: 'application/json', tool: 'get_usage' },
 ]
@@ -54,9 +54,14 @@ export function publicResources(): Array<Omit<McpResourceDescriptor, 'tool'>> {
  * its MCP key when it starts writing an app, and an agent that was never told
  * otherwise put that key in the frontend (lib/security/key-placement.ts).
  */
-export function buildMcpInstructions(projectLabel: string, toolCount: number | null): string {
+export function buildMcpInstructions(
+  projectLabel: string,
+  toolCount: number | null,
+  caller: { readOnly?: boolean; via?: 'oauth' | 'key' } = {},
+): string {
   const project = projectLabel ? `"${projectLabel}"` : 'this project'
   const via = toolCount ? `${toolCount} Backenly tools` : 'Backenly’s governed tools'
+  if (caller.readOnly) return readOnlyInstructions(project, via, caller.via)
   return [
     `Backenly is connected. You now have live, governed access to ${project}'s backend`,
     `through ${via} and the backenly:// resources, with no backend code required.`,
@@ -85,6 +90,50 @@ export function buildMcpInstructions(projectLabel: string, toolCount: number | n
     `  put it in app code or an app's env. An app's key comes from connect { action: "create_api_key" }:`,
     `  publishable and safe in a browser. A server's service-role key is created by your human in`,
     `  Settings, never by an agent.`,
+    `- Never fabricate results. If a tool returns nothing or errors, say so plainly.`,
+  ].join('\n')
+}
+
+/**
+ * How a person gives a read-only OAuth connection write access, step by step,
+ * in the words the consent screen (app/mcp/authorize/ConsentForm.tsx) and the
+ * agents list use. Read only is that screen's default, so a person who just
+ * clicks Approve gets a read-only agent; this is what the agent tells them, in
+ * its read-only brief and when a write is refused (lib/mcp/guard.ts).
+ */
+export const READ_WRITE_BY_SIGNING_IN_AGAIN =
+  'a project admin signs in from the agent again and chooses "Read and write" on the Backenly approval screen ' +
+  '(in Claude Code: run /mcp, pick backenly, choose Re-authenticate), then disconnects the read-only connection ' +
+  'under the project → Connect → Agents (⋯ → Disconnect)'
+
+/**
+ * The brief for a read-only connection: what it can read, and how a person
+ * gives it write access. It used to get the read-write brief, which told the
+ * agent to build with apply_migration, set_rls and db_*, tools a read-only
+ * connection does not have; and read-only is the consent screen's default
+ * (production audit, 2026-12-05).
+ */
+function readOnlyInstructions(project: string, via: string, credential: 'oauth' | 'key' | undefined): string {
+  const widen = credential === 'oauth'
+    ? READ_WRITE_BY_SIGNING_IN_AGAIN
+    : 'a person issues a read-write MCP key under the project → Connect → Agents'
+  return [
+    `Backenly is connected, read-only. You can read ${project}'s backend through ${via} and the`,
+    `backenly:// resources; nothing you call changes it.`,
+    ``,
+    `WHAT YOU CAN READ: the state of every section (read_backend_state, and the read actions of each`,
+    `section tool), a table's columns, keys, constraints and row-level security (get_table_schema),`,
+    `read-only SQL (run_query), TypeScript types (generate_types) and the docs (fetch_docs).`,
+    ``,
+    `ON YOUR FIRST REPLY of this session, briefly tell the user Backenly is connected to ${project}`,
+    `with read-only access and ask what they'd like to look into. Keep it to a sentence or two.`,
+    ``,
+    `OPERATING RULES:`,
+    `- Ground answers in real state: read backenly://state or call read_backend_state. Never guess at`,
+    `  tables or config.`,
+    `- To change anything (tables, rules, functions, keys), this connection needs write access, which`,
+    `  only a person grants: ${widen}. Say so rather than attempting a change.`,
+    `- Never put this connection's key in app code; the runtime API refuses it.`,
     `- Never fabricate results. If a tool returns nothing or errors, say so plainly.`,
   ].join('\n')
 }

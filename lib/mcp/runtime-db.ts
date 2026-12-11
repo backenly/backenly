@@ -193,16 +193,41 @@ async function assertTable(projectId: string, tableName: string, target: Target)
  * live catalog so casts always match reality: the catalog of the project's
  * database, in its region. Any other catalog answers no columns, and every
  * cast would silently be dropped.
+ *
+ * An enum column is the one exception: information_schema says only
+ * USER-DEFINED for it, which names no type to cast to, so its value went out
+ * as bare text and PostgreSQL refused it ("column is of type order_status but
+ * expression is of type text", 42804; "operator does not exist: order_status =
+ * text", 42883, in a filter). It is reported as its own type instead, quoted
+ * and qualified (enumTypeName), which castTarget casts to. Any other
+ * user-defined type (an extension's citext or vector) stays USER-DEFINED and is
+ * bound as before.
  */
 export async function columnTypes(projectId: string, schema: string, table: string): Promise<Map<string, string>> {
   const db = await workspaceRawClient(projectId)
-  const rows = await db.$queryRawUnsafe<Array<{ column_name: string; data_type: string }>>(
-    `SELECT column_name, data_type FROM information_schema.columns
-      WHERE table_schema = $1 AND table_name = $2`,
+  const rows = await db.$queryRawUnsafe<Array<{ column_name: string; data_type: string; enum_schema: string | null; enum_name: string | null }>>(
+    `SELECT c.column_name, c.data_type,
+            CASE WHEN t.typtype = 'e' THEN c.udt_schema END AS enum_schema,
+            CASE WHEN t.typtype = 'e' THEN c.udt_name END AS enum_name
+       FROM information_schema.columns c
+       LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = c.udt_schema
+       LEFT JOIN pg_catalog.pg_type t ON t.typnamespace = n.oid AND t.typname = c.udt_name
+      WHERE c.table_schema = $1 AND c.table_name = $2`,
     schema, table,
   )
-  return new Map(rows.map((r) => [r.column_name, r.data_type]))
+  return new Map(
+    rows.map((r) => [r.column_name, r.enum_schema && r.enum_name ? enumTypeName(r.enum_schema, r.enum_name) : r.data_type]),
+  )
 }
+
+/** An enum type as the cast table names it: schema and name, each quoted, so it is one SQL identifier however it is spelled. */
+export function enumTypeName(schema: string, name: string): string {
+  const quote = (s: string) => `"${s.replace(/"/g, '""')}"`
+  return `${quote(schema)}.${quote(name)}`
+}
+
+/** A quoted, qualified type name from enumTypeName, and nothing else: each part a quoted identifier, quotes doubled. */
+const QUALIFIED_TYPE_NAME = /^"(?:[^"]|"")+"\."(?:[^"]|"")+"$/
 
 /**
  * Prisma's $queryRawUnsafe binds each parameter with a PostgreSQL type derived
@@ -225,6 +250,8 @@ export async function columnTypes(projectId: string, schema: string, table: stri
  * JSON into column values. Text-family columns need no cast and bind natively.
  */
 export function castTarget(dataType: string | undefined): string {
+  // An enum column, as columnTypes reports it: cast to the enum itself.
+  if (dataType && QUALIFIED_TYPE_NAME.test(dataType)) return dataType
   switch (dataType) {
     case 'uuid':                        return 'uuid'
     case 'json':                        return 'json'

@@ -32,18 +32,6 @@ export const RESERVED_QUERY_PARAMS = new Set([
 
 const IDENT = /^[a-zA-Z_][a-zA-Z0-9_]*$/
 
-/**
- * PostgREST reads `,` as a value separator and `.` as the operator delimiter, so
- * a raw value containing either would be reparsed as syntax. Double-quoting is
- * PostgREST's own escape hatch; inner quotes and backslashes are escaped so a
- * crafted value cannot terminate the quoted region early and inject an operator.
- */
-export function encodeFilterValue(value: string): string {
-  const raw = String(value ?? '')
-  if (/^[a-zA-Z0-9_\-+:@ ]*$/.test(raw)) return raw
-  return `"${raw.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
-}
-
 export interface TranslateReadOptions {
   /** Column filters + controls exactly as the caller sent them. */
   query: Record<string, string | string[] | undefined>
@@ -58,6 +46,11 @@ export interface TranslateReadOptions {
    * without counting them (toListEnvelope's `extraRow`).
    */
   extraRow?: boolean
+  /**
+   * The table has an `id` column: a list with no sort is read in id order,
+   * which is the order a cursor continues.
+   */
+  defaultOrder?: boolean
 }
 
 export interface TranslatedQuery {
@@ -66,6 +59,11 @@ export interface TranslatedQuery {
   /** Whether the caller asked for a bounded page (drives Content-Range use). */
   limit: number
   offset: number
+  /**
+   * The list continues after a cursor: the page's place is the cursor, not an
+   * offset, so how many rows come before it is not known.
+   */
+  cursor: boolean
 }
 
 const DEFAULT_LIMIT = 50
@@ -106,6 +104,35 @@ function looksLikeV2Filter(value: string): boolean {
 }
 
 /**
+ * Bracket operator names other APIs use, as PostgREST spells them. A name not
+ * listed here still gets a refusal; it just cannot be turned into a request.
+ */
+const BRACKET_OPERATORS: Record<string, string> = {
+  eq: 'eq', ne: 'neq', neq: 'neq', gt: 'gt', gte: 'gte', lt: 'lt', lte: 'lte',
+  like: 'like', ilike: 'ilike',
+}
+
+/**
+ * A parameter Express's query parser read as an object: `price[gte]=1` arrives
+ * as `{ price: { gte: '1' } }`, `price[range][gte]=1` one level deeper. Returns
+ * the brackets and the value as the caller wrote them, or null for a plain
+ * value or a repeated one (an array of strings).
+ */
+function bracketParam(key: string, raw: unknown): { text: string; path: string[]; value: string } | null {
+  let node: unknown = Array.isArray(raw) ? raw[0] : raw
+  if (node === null || typeof node !== 'object') return null
+  const path: string[] = []
+  while (node !== null && typeof node === 'object') {
+    const first = Array.isArray(node) ? [String(path.length), node[0]] : Object.entries(node)[0]
+    if (!first) break
+    path.push(String(first[0]))
+    node = first[1]
+  }
+  const value = typeof node === 'string' ? node : ''
+  return { text: `${key}${path.map(p => `[${p}]`).join('')}=${value}`, path, value }
+}
+
+/**
  * Why a /db read written in /api/v2's grammar is refused, with the /api/v2
  * request that does what was asked, or null when the read is /db's own.
  *
@@ -120,6 +147,23 @@ export function v2GrammarIn(
   target: { projectId: string; table: string },
 ): string | null {
   const v2 = (q: string) => `/api/v2/${target.projectId}/${target.table}?${q}`
+  // Bracket parameters first, on every key: each check below reads a string,
+  // and an object made them throw, which answered 500 to a caller's mistake
+  // (production audit 2026-12-05, D10).
+  for (const [key, raw] of Object.entries(query)) {
+    const bracket = bracketParam(key, raw)
+    if (!bracket) continue
+    if (RESERVED_QUERY_PARAMS.has(key) || key === 'count') {
+      return `"${bracket.text}" is not /db syntax: ${key} takes one value (?${key}=${bracket.value || '…'}).`
+    }
+    const op = bracket.path.length === 1 ? BRACKET_OPERATORS[bracket.path[0].toLowerCase()] : undefined
+    return (
+      `"${bracket.text}" is not /db syntax. On /db a filter is an equality (?${key}=${bracket.value || '…'}); ` +
+      (op
+        ? `for operators, use ${v2(`${key}=${op}.${bracket.value}`)}.`
+        : `for operators, use /api/v2/${target.projectId}/${target.table} with PostgREST's grammar, such as ?${key}=gte.${bracket.value || '…'}.`)
+    )
+  }
   for (const [key, raw] of Object.entries(query)) {
     const value = firstValue(raw)
     if (value === undefined) continue
@@ -164,15 +208,25 @@ export function translateReadQuery(opts: TranslateReadOptions): TranslatedQuery 
     if (RESERVED_QUERY_PARAMS.has(key)) continue
     if (!IDENT.test(key)) continue
     const value = firstValue(rawValue)
-    if (value === undefined) continue
+    // A bracket parameter is refused before this runs (v2GrammarIn); an object
+    // is never a value to compare with.
+    if (typeof value !== 'string') continue
     // `count=exact` asks for a total (wantsExactCount); any other value of a
     // column named `count` is still a filter.
     if (key === 'count' && value === 'exact') continue
-    parts.push(`${encodeURIComponent(key)}=eq.${encodeURIComponent(encodeFilterValue(value))}`)
+    // The value goes out as written, percent-encoded and nothing more.
+    // PostgREST takes everything after `eq.` as the operand, quote marks
+    // included (v14.15 QueryParams.hs: pSingleVal = many anyChar); quoting is
+    // an escape only inside in.(…) and or=(…). Wrapped in quotes, a value with
+    // a dot, comma, slash or space was compared with its quote marks and
+    // matched nothing: every email address and URL (production audit
+    // 2026-12-05). Percent-encoding keeps it one query value, so it cannot add
+    // a filter or an operator.
+    parts.push(`${encodeURIComponent(key)}=eq.${encodeURIComponent(value)}`)
   }
 
   if (recordId !== undefined) {
-    parts.push(`${pk}=eq.${encodeURIComponent(encodeFilterValue(recordId))}`)
+    parts.push(`${pk}=eq.${encodeURIComponent(recordId)}`)
   }
 
   // Soft-delete predicate — re-added because PostgREST has no notion of it.
@@ -184,31 +238,80 @@ export function translateReadQuery(opts: TranslateReadOptions): TranslatedQuery 
 
   // Projection.
   const select = firstValue(query.select)
-  if (select) {
+  if (typeof select === 'string' && select) {
     const cols = select.split(',').map(c => c.trim()).filter(c => IDENT.test(c))
     if (cols.length > 0) parts.push(`select=${encodeURIComponent(cols.join(','))}`)
   }
 
-  // Ordering: two params collapse into one.
+  // Ordering: two params collapse into one. A list with no sort is read in id
+  // order when the table has an id column, as /database/query reads it:
+  // without an ORDER BY, PostgreSQL returns rows in the order they lie, which
+  // the next page need not agree with, and a cursor could not continue it.
   const sort = firstValue(query.sort)
-  if (sort && IDENT.test(sort)) {
-    const dir = firstValue(query.order)?.toLowerCase() === 'desc' ? 'desc' : 'asc'
-    parts.push(`order=${encodeURIComponent(`${sort}.${dir}`)}`)
+  const sortColumn = typeof sort === 'string' && IDENT.test(sort) ? sort : undefined
+  const dir = String(firstValue(query.order) ?? '').toLowerCase() === 'desc' ? 'desc' : 'asc'
+  // The cursor is the last row's id, which a page gives as nextCursor
+  // (toListEnvelope): the next page is the rows past it in id order. It cannot
+  // continue a list sorted by another column (dbPagingRefusal says so first).
+  // Production audit 2026-12-05, D7: it was read as a control and never
+  // applied, so the same first page came back and a paging loop never ended.
+  const rawCursor = firstValue(query.cursor)
+  const cursor =
+    recordId === undefined && typeof rawCursor === 'string' && rawCursor !== '' && (!sortColumn || sortColumn === pk)
+      ? rawCursor
+      : undefined
+  if (sortColumn) {
+    parts.push(`order=${encodeURIComponent(`${sortColumn}.${dir}`)}`)
+  } else if (recordId === undefined && (opts.defaultOrder || cursor !== undefined)) {
+    parts.push(`order=${encodeURIComponent(`${pk}.${dir}`)}`)
+  }
+  if (cursor !== undefined) {
+    parts.push(`${pk}=${dir === 'desc' ? 'lt' : 'gt'}.${encodeURIComponent(cursor)}`)
   }
 
   // Pagination. Clamped: an unbounded limit lets one request pull an entire
-  // table into memory, which the old executor also refused to do.
+  // table into memory, which the old executor also refused to do. `page`
+  // counts from 1 and goes ahead of `offset`; a cursor goes ahead of both.
   const rawLimit = Number.parseInt(firstValue(query.limit) ?? '', 10)
   const rawOffset = Number.parseInt(firstValue(query.offset) ?? '', 10)
+  const rawPage = firstValue(query.page)
   const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, MAX_LIMIT) : DEFAULT_LIMIT
-  const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? rawOffset : 0
+  const page = typeof rawPage === 'string' && /^[1-9]\d*$/.test(rawPage) ? Number(rawPage) : undefined
+  const offset =
+    cursor !== undefined ? 0
+    : page !== undefined ? (page - 1) * limit
+    : Number.isFinite(rawOffset) && rawOffset > 0 ? rawOffset : 0
 
   if (recordId === undefined) {
     parts.push(`limit=${opts.extraRow ? limit + 1 : limit}`)
     if (offset > 0) parts.push(`offset=${offset}`)
   }
 
-  return { search: parts.join('&'), limit, offset }
+  return { search: parts.join('&'), limit, offset, cursor: cursor !== undefined }
+}
+
+/**
+ * Why a /db list's paging cannot be done as asked, or null.
+ *
+ * `page` counts from 1. A cursor is the last row's id, so it continues only a
+ * list in id order: sorted by another column, the rows past the cursor's id are
+ * not the rows after it, and an answer that looks right but skips and repeats
+ * rows is worse than a refusal.
+ */
+export function dbPagingRefusal(query: Record<string, unknown>): string | null {
+  const page = firstValue(query.page as string | string[] | undefined)
+  if (page !== undefined && !(typeof page === 'string' && /^[1-9]\d*$/.test(page))) {
+    return 'page counts from 1: ?page=2&limit=20 is the second page of 20 rows.'
+  }
+  const cursor = firstValue(query.cursor as string | string[] | undefined)
+  const sort = firstValue(query.sort as string | string[] | undefined)
+  if (typeof cursor === 'string' && cursor !== '' && typeof sort === 'string' && IDENT.test(sort) && sort !== 'id') {
+    return (
+      `cursor continues a list in id order, and this one is sorted by "${sort}". Page a sorted list with offset ` +
+      `(?sort=${sort}&limit=…&offset=…), or leave sort out to page by cursor.`
+    )
+  }
+  return null
 }
 
 /**
@@ -279,11 +382,15 @@ export function toListEnvelope(
   contentRange: string | null | undefined,
   limit: number,
   offset: number,
-  /** `fetched` asked for one row past the page (translateReadQuery's `extraRow`). */
-  { extraRow = false }: { extraRow?: boolean } = {},
+  /**
+   * `extraRow`: `fetched` asked for one row past the page (translateReadQuery's
+   * `extraRow`). `cursor`: the page continues after a cursor, so the rows
+   * before it are not known and neither is a total.
+   */
+  { extraRow = false, cursor = false }: { extraRow?: boolean; cursor?: boolean } = {},
 ): ListEnvelope {
   const rows = extraRow ? fetched.slice(0, limit) : fetched
-  const counted = parseContentRange(contentRange)
+  const counted = cursor ? null : parseContentRange(contentRange)
   // A count is the authority when there is one. Otherwise the extra row says
   // whether more follow; without it a full page is assumed to have more, since
   // claiming the end without knowing would stop a paginating client early.
@@ -294,8 +401,9 @@ export function toListEnvelope(
         ? fetched.length > limit
         : rows.length >= limit
   // Uncounted, the total is still known on the page where the rows end, unless
-  // the offset is past the end (no rows here, nothing to place the end by).
-  const total = counted ?? (!hasMore && (rows.length > 0 || offset === 0) ? offset + rows.length : null)
+  // the offset is past the end (no rows here, nothing to place the end by), or
+  // the page follows a cursor (the rows before it were never counted).
+  const total = cursor ? null : counted ?? (!hasMore && (rows.length > 0 || offset === 0) ? offset + rows.length : null)
 
   // Mirrors the legacy executor: the last row's id when more pages remain,
   // otherwise null. Reading it off the row rather than computing it keeps the

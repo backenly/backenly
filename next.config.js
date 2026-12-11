@@ -381,6 +381,19 @@ const nextConfig = {
         ],
       },
       {
+        // The supabase-js shim, imported from another site as a module
+        // (`import { createClient } from 'https://backenly.com/backenly-supabase.esm.js'`).
+        // A module script is a CORS request, so it needs the same headers.
+        source: '/backenly-supabase.esm.js',
+        headers: [
+          { key: 'Access-Control-Allow-Origin', value: '*' },
+          { key: 'Access-Control-Allow-Methods', value: 'GET, OPTIONS' },
+          { key: 'Access-Control-Allow-Headers', value: 'Content-Type' },
+          { key: 'Cache-Control', value: 'public, max-age=3600, stale-while-revalidate=86400' },
+          { key: 'Cross-Origin-Resource-Policy', value: 'cross-origin' },
+        ],
+      },
+      {
         // The hero film and its poster (components/landing/HeroFilm). Every
         // file here carries its version in its name, so a re-render ships
         // under a new name and these can be cached for good. Never replace a
@@ -457,13 +470,13 @@ const nextConfig = {
       {
         // Same-site for everything but what other sites are meant to embed: a
         // stored file's download URL, whose route answers by who may read the
-        // file (public files and signed links load anywhere), and the two SDK
+        // file (public files and signed links load anywhere), and the SDK
         // bundles above. With same-site here, Chromium refused a store's own
         // product photos in an <img> on its own domain or on localhost
         // (ERR_BLOCKED_BY_RESPONSE.NotSameSite; production QA re-test,
         // 2026-11-16, N3). Excluded here, not overridden in the route: a header
         // this file sets wins over the one a route handler sets.
-        source: '/:path((?!api/storage/files/[^/]+/download$|backenly-sdk\\.js$|backenly-sdk\\.esm\\.js$).*)',
+        source: '/:path((?!api/storage/files/[^/]+/download$|backenly-sdk\\.js$|backenly-sdk\\.esm\\.js$|backenly-supabase\\.esm\\.js$).*)',
         headers: [{ key: 'Cross-Origin-Resource-Policy', value: 'same-site' }],
       },
       // A function's answer and the REST APIs' are data for the app that called

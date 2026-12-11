@@ -1,5 +1,5 @@
 import type { BackenlyClient } from './client.js'
-import type { AuthResponse, User } from './types.js'
+import type { AuthResponse, SignUpResponse, User } from './types.js'
 import { normalizeError, pathSegment } from './errors.js'
 import { AdminAuthModule, type EndUserSession } from './auth-admin.js'
 
@@ -32,17 +32,22 @@ export class AuthModule {
   }
 
   /**
-   * Register a new end-user.
+   * Register a new end-user, signed in at once.
+   *
+   * While the project requires a verified email, the account is created but
+   * not signed in: `token` is null and `emailVerificationRequired` is true.
+   * Tell the person to check their inbox; they sign in after verifying.
    *
    * @example
-   * const { user, token } = await backend.auth.signUp({ email, password })
+   * const { user, token, emailVerificationRequired } = await backend.auth.signUp({ email, password })
+   * if (emailVerificationRequired) showCheckYourInbox()
    */
-  async signUp(opts: { email: string; password: string; name?: string }): Promise<AuthResponse>
-  async signUp(email: string, password: string): Promise<AuthResponse>
+  async signUp(opts: { email: string; password: string; name?: string }): Promise<SignUpResponse>
+  async signUp(email: string, password: string): Promise<SignUpResponse>
   async signUp(
     emailOrOpts: string | { email: string; password: string; name?: string },
     password?: string
-  ): Promise<AuthResponse> {
+  ): Promise<SignUpResponse> {
     try {
       const body =
         typeof emailOrOpts === 'string'
@@ -210,14 +215,23 @@ export class AuthModule {
   }
 
   /**
-   * Initiate the forgot-password flow.  An email is sent if SMTP is
-   * configured on the server; otherwise the reset token is returned in the
-   * response so you can deliver it through your own email provider.
+   * Initiate the forgot-password flow: the person gets an email with a reset
+   * link, sent with the project's email settings. The answer is the same
+   * whether or not the address has an account, and never carries the reset
+   * token: the link reaches only the inbox. The link opens your app with
+   * `?backenly_reset_token=…` when the project has an App URL (pass it to
+   * resetPassword()), and otherwise a reset page Backenly hosts.
    *
    * @example
    * await backend.auth.forgotPassword({ email: 'user@example.com' })
    */
-  async forgotPassword(opts: { email: string }): Promise<{ message: string; resetToken?: string; resetUrl?: string }> {
+  async forgotPassword(opts: { email: string }): Promise<{
+    message: string
+    /** @deprecated Never returned: the reset token is only emailed. */
+    resetToken?: string
+    /** @deprecated Never returned: the reset link is only emailed. */
+    resetUrl?: string
+  }> {
     try {
       const response = await this.client.request(`${this.baseUrl}/forgot-password`, {
         method: 'POST',
@@ -230,9 +244,9 @@ export class AuthModule {
   }
 
   /**
-   * Complete the password-reset flow.  Pass the token from the reset email
-   * (or from the forgotPassword response if SMTP is not configured) plus the
-   * new password.  Returns a fresh JWT so the user is automatically signed in.
+   * Complete the password-reset flow: pass the token from the reset link
+   * (`backenly_reset_token` in your app's address) and the new password.
+   * Returns a fresh JWT so the user is signed in at once.
    *
    * @example
    * const { token, user } = await backend.auth.resetPassword({ token, password: newPassword })
@@ -287,17 +301,23 @@ export class AuthModule {
 
   /**
    * Passwordless sign-in: emails the user a single-use, 15-minute sign-in
-   * link. New users are created automatically on their first link. When the
-   * user clicks it they land back on your app already signed in — call
-   * `handleMagicLinkCallback()` on page load to pick up the session.
+   * link. New users are created automatically on their first link. The link
+   * opens a page with a Sign in button (opening it uses nothing up, so a mail
+   * scanner cannot spend it); pressing it brings the user back to your app
+   * signed in. Call `handleMagicLinkCallback()` on page load to pick up the
+   * session.
+   *
+   * `redirectTo` is where they land: an address on your App URL's origin or
+   * on a connected frontend of the project. Any other is refused with
+   * REDIRECT_NOT_ALLOWED. Without it, the App URL.
    *
    * @example
    * await backend.auth.signInWithMagicLink({ email })
-   * // …user clicks the emailed link…
+   * // …user presses Sign in on the emailed link's page…
    * // on page load:
    * const user = await backend.auth.handleMagicLinkCallback()
    */
-  async signInWithMagicLink(opts: { email: string }): Promise<{ message: string }> {
+  async signInWithMagicLink(opts: { email: string; redirectTo?: string }): Promise<{ message: string }> {
     try {
       const response = await this.client.request(`${this.baseUrl}/magic-link`, {
         method: 'POST',

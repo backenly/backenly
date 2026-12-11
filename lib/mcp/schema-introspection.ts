@@ -21,6 +21,7 @@
  */
 
 import { prisma } from '@/lib/db/prisma'
+import { foreignKeysSql, type ForeignKeyRow } from '@/lib/db/foreign-keys'
 import { isRegionError, workspaceRawClient, type WorkspaceRawClient } from '@/lib/data-plane/regional'
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
 import { profileForBranchSchema } from '@/lib/postgrest/gateway'
@@ -400,21 +401,9 @@ export async function getTableSchema(
           WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = $1 AND tc.table_name = $2`,
         schema, table,
       ),
-      db.$queryRawUnsafe<Array<any>>(
-        `SELECT kcu.column_name AS from_col,
-                ccu.table_name  AS to_table,
-                ccu.column_name AS to_col,
-                rc.delete_rule  AS on_delete
-           FROM information_schema.table_constraints tc
-           JOIN information_schema.key_column_usage kcu
-             ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
-           JOIN information_schema.constraint_column_usage ccu
-             ON tc.constraint_name = ccu.constraint_name AND tc.table_schema = ccu.table_schema
-           JOIN information_schema.referential_constraints rc
-             ON tc.constraint_name = rc.constraint_name AND tc.table_schema = rc.constraint_schema
-          WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = $1 AND tc.table_name = $2`,
-        schema, table,
-      ),
+      // From pg_constraint, one row per column pair (lib/db/foreign-keys.ts):
+      // a name another table's foreign key also has listed both tables' keys.
+      db.$queryRawUnsafe<ForeignKeyRow[]>(foreignKeysSql('table'), schema, table),
       db.$queryRawUnsafe<Array<{ indexname: string; indexdef: string; indisprimary: boolean | null }>>(
         `SELECT i.indexname, i.indexdef, x.indisprimary
            FROM pg_indexes i
@@ -490,9 +479,9 @@ export async function getTableSchema(
     },
     primaryKey: Array.from(pkCols),
     foreignKeys: fksRaw.map((f) => ({
-      column: f.from_col,
-      references: `${f.to_table}.${f.to_col}`,
-      onDelete: f.on_delete,
+      column: f.column_name,
+      references: `${f.foreign_table_name}.${f.foreign_column_name}`,
+      onDelete: f.delete_rule,
     })),
     indexes: idxRaw.map((i) => ({
       name: i.indexname,
@@ -520,6 +509,72 @@ export async function getTableSchema(
       editableUsing: toAuthorForm(p.qual, schema),
       editableCheck: toAuthorForm(p.with_check, schema),
     })),
+  })
+}
+
+/** A row-level security rule as PostgreSQL holds it now (pg_policies). */
+export interface LivePolicy {
+  table: string
+  name: string
+  /** ALL, SELECT, INSERT, UPDATE or DELETE. */
+  command: string
+  roles: string[]
+  permissive: boolean
+  using: string | null
+  withCheck: string | null
+  /** The predicate as its author would send it to set_rls (toAuthorForm); null when Backenly did not install it. */
+  editableUsing: string | null
+  editableCheck: string | null
+}
+
+/**
+ * Every live row-level security rule on the project's exposed tables, and
+ * whether each exposed table has row security on, read from the catalog.
+ *
+ * read_backend_state's rules section listed Backenly's own registry of the
+ * rules it installed, with a description written from the template's name: a
+ * public_read table with no owner column read "only the owner (via "user_id")
+ * can write" though only server keys may write, and a rule replaced since by
+ * set_rls stayed listed (production audit, 2026-12-05). This is what
+ * get_table_schema reads, for every table at once.
+ */
+export async function listLivePolicies(projectId: string): Promise<{
+  tables: Array<{ table: string; rlsEnabled: boolean; forceRls: boolean }>
+  policies: LivePolicy[]
+}> {
+  const schema = schemaFor(projectId)
+  const db = await workspaceRawClient(projectId)
+  const [polRows, relRows] = await Promise.all([
+    db.$queryRawUnsafe<Array<any>>(
+      `SELECT tablename, policyname, cmd, roles, permissive, qual, with_check
+         FROM pg_policies WHERE schemaname = $1
+        ORDER BY tablename, cmd, policyname`,
+      schema,
+    ),
+    db.$queryRawUnsafe<Array<{ relname: string; relrowsecurity: boolean; relforcerowsecurity: boolean }>>(
+      `SELECT relname, relrowsecurity, relforcerowsecurity FROM pg_class
+        WHERE relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = $1) AND relkind IN ('r', 'p')
+        ORDER BY relname`,
+      schema,
+    ),
+  ])
+  return jsonSafe({
+    tables: relRows
+      .filter((r) => isExposedTable(r.relname))
+      .map((r) => ({ table: r.relname, rlsEnabled: r.relrowsecurity, forceRls: r.relforcerowsecurity })),
+    policies: polRows
+      .filter((p) => isExposedTable(p.tablename))
+      .map((p) => ({
+        table: p.tablename,
+        name: p.policyname,
+        command: String(p.cmd ?? 'ALL'),
+        roles: normalizeRoles(p.roles),
+        permissive: String(p.permissive ?? 'PERMISSIVE') !== 'RESTRICTIVE',
+        using: p.qual ?? null,
+        withCheck: p.with_check ?? null,
+        editableUsing: toAuthorForm(p.qual, schema),
+        editableCheck: toAuthorForm(p.with_check, schema),
+      })),
   })
 }
 
@@ -618,17 +673,8 @@ export async function getBackendMetadata(projectId: string, scope: Introspection
         WHERE relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = $1) AND relkind = 'r'`,
       schema,
     ),
-    db.$queryRawUnsafe<Array<any>>(
-      `SELECT tc.table_name AS from_table, kcu.column_name AS from_col,
-              ccu.table_name AS to_table, ccu.column_name AS to_col
-         FROM information_schema.table_constraints tc
-         JOIN information_schema.key_column_usage kcu
-           ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
-         JOIN information_schema.constraint_column_usage ccu
-           ON tc.constraint_name = ccu.constraint_name AND tc.table_schema = ccu.table_schema
-        WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = $1`,
-      schema,
-    ),
+    // One row per column pair, from pg_constraint (lib/db/foreign-keys.ts).
+    db.$queryRawUnsafe<ForeignKeyRow[]>(foreignKeysSql(), schema),
   ])
 
   const colMap = new Map(colCounts.map((r) => [r.table_name, Number(r.c)]))
@@ -660,10 +706,10 @@ export async function getBackendMetadata(projectId: string, scope: Introspection
     projectId,
     tables,
     relationships: fkRows.map((f) => ({
-      from: f.from_table,
-      column: f.from_col,
-      to: f.to_table,
-      toColumn: f.to_col,
+      from: f.table_name,
+      column: f.column_name,
+      to: f.foreign_table_name,
+      toColumn: f.foreign_column_name,
     })),
     auth: {
       enabled: proof?.authEnabled ?? false,

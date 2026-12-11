@@ -5,8 +5,9 @@ import { prisma } from '@/lib/db'
 import { v1AuthMiddleware, checkPermission, checkCapability } from '../lib/auth'
 import { sendError, sendSuccess, ErrorCodes } from '../lib/response'
 import { z } from 'zod'
-import { refusedDataRequest } from '@/lib/api/v1/data-errors'
+import { refusedDataRequest, type DataCaller } from '@/lib/api/v1/data-errors'
 import { unknownQueryFields, unknownQueryFieldsMessage } from '@/lib/api/v1/schemas'
+import { finishPage, planPage, QUERY_DEFAULT_LIMIT, QUERY_MAX_LIMIT, type Direction } from '@/lib/api/v1/query-paging'
 import { typedParams, type TypedParams } from '@/lib/api/v1/typed-params'
 import { whereConditions } from '@/lib/api/v1/where'
 import type { QueryContext } from '@/lib/db/query-errors'
@@ -14,9 +15,11 @@ import { columnTypes } from '@/lib/mcp/runtime-db'
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
 import { LegacyDataRefusedError, legacyDataRefusal, unforcedTableRefusal } from '@/lib/api/v1/customer-managed-data'
 import { resolveEndUserFromToken } from '../lib/end-user-identity'
+import { invalidTokenChallenge, presentedUserToken, type UserTokenRejection } from '@/lib/security/user-token-rejection'
 import { applyIncludes, UnknownRelationError } from '@/lib/services/relational-include'
 import { workspaceTableExists } from '@/lib/mcp/schema-introspection'
 import { asyncRoute } from '../lib/async-route'
+import { executeInsertPlan, insertPlan, oversizedRequest, MAX_INSERT_ROWS, MAX_OBJECT_KEYS } from '@/lib/api/v1/insert-rows'
 
 const router = Router()
 
@@ -30,6 +33,8 @@ interface RlsIdentity {
   blocked?: boolean
   /** The token's session was signed out, ended or replaced — the request must 401, saying this. */
   sessionRefused?: string
+  /** A token was sent and is not a session of this project (expired, badly signed, another project's) — 401. */
+  tokenRejected?: UserTokenRejection
 }
 
 /**
@@ -42,13 +47,16 @@ interface RlsIdentity {
 async function resolveRlsIdentity(req: Request, projectId: string, serviceRole: boolean): Promise<RlsIdentity> {
   if (serviceRole) return { userId: '', isServiceRole: true, role: 'user' }
   const sessionRefusal: { message: string | null } = { message: null }
+  const tokenRefusal: { rejection: UserTokenRejection | null } = { rejection: null }
   const endUser = await resolveEndUserFromToken(
     projectId,
-    req.headers['x-user-token'] as string | undefined,
+    // An empty X-User-Token, or "null" or "undefined", is no token at all.
+    presentedUserToken(req.headers['x-user-token'] as string | undefined),
     null,
     {
       carriesProbeToken: carriesInternalToken({ headers: { get: (name: string) => headerValue(req.headers[name.toLowerCase()]) } }),
       onSessionRefused: (message) => { sessionRefusal.message = message },
+      onTokenRejected: (rejection) => { tokenRefusal.rejection = rejection },
     },
   )
   // The project's own token for a session that was signed out, ended or
@@ -59,11 +67,19 @@ async function resolveRlsIdentity(req: Request, projectId: string, serviceRole: 
   // anonymous identity — public-readable tables would still serve them.
   if (endUser === 'blocked') return { userId: '', isServiceRole: false, role: 'user', blocked: true }
   if (endUser) return { userId: endUser.userId, isServiceRole: false, role: endUser.role }
+  // A token was sent and is not a session of this project: 401, as on every
+  // data door (lib/security/user-token-rejection.ts), never the anonymous identity.
+  if (tokenRefusal.rejection) return { userId: '', isServiceRole: false, role: 'user', tokenRejected: tokenRefusal.rejection }
   return { userId: '', isServiceRole: false, role: 'user' }
 }
 
-/** Answer the promised 403 for a blocked end-user; true when the request is done. */
+/** Answer a refused end-user token (401) or a blocked end-user (403); true when the request is done. */
 function refuseIfBlocked(res: Response, rls: RlsIdentity): boolean {
+  if (rls.tokenRejected) {
+    res.setHeader('WWW-Authenticate', invalidTokenChallenge(rls.tokenRejected.error))
+    sendError(res, rls.tokenRejected.code, rls.tokenRejected.error, 401, { hint: rls.tokenRejected.hint })
+    return true
+  }
   if (rls.sessionRefused) {
     sendError(res, ErrorCodes.UNAUTHORIZED, rls.sessionRefused, 401)
     return true
@@ -79,8 +95,13 @@ const querySchema = z.object({
   table: z.string(),
   where: z.record(z.any()).optional(),
   orderBy: z.record(z.enum(['asc', 'desc', 'ASC', 'DESC'])).optional(),
-  limit: z.number().int().min(1).max(1000).default(100),
+  // Paged as the Next route pages (lib/api/v1/query-paging.ts): it took no
+  // page or cursor, and dropped both.
+  limit: z.number().int().min(1).max(QUERY_MAX_LIMIT).default(QUERY_DEFAULT_LIMIT),
   offset: z.number().int().min(0).default(0),
+  page: z.number().int().min(1).optional(),
+  cursor: z.string().optional(),
+  cursorColumn: z.string().optional(),
   // Relational includes: { comments: true, author: { include: { … } } }
   include: z.record(z.any()).optional(),
 })
@@ -103,42 +124,13 @@ const deleteSchema = z.object({
 
 // ── Request size, before validation ────────────────────────────────────────────
 
-/** The most rows one insert may carry; larger loads go in batches. */
-export const MAX_INSERT_ROWS = 1000
-/** The most keys one object in a request may carry: PostgreSQL's limit on a table's columns. */
-export const MAX_OBJECT_KEYS = 1600
-
-/** True when the object has more than `max` keys, counted without building a list of them. */
-function keysOver(value: object, max: number): boolean {
-  let n = 0
-  for (const _key in value) if (++n > max) return true
-  return false
-}
-
-/**
- * Why a body is too large to validate, or null. Checked before zod sees it:
- * zod 3 walks every element of an array and every key of a record before it
- * reports any limit, so a body of very many small rows or keys costs memory out
- * of all proportion to its size (GHSA-mrhx-c7xc-m3w5 describes the same in
- * zod 4). Within these limits the body is at most the JSON parser's 10 MB.
- */
-function oversized(body: unknown): string | null {
-  if (!body || typeof body !== 'object') return null
-  const { data, where, orderBy, include } = body as Record<string, unknown>
-  if (Array.isArray(data) && data.length > MAX_INSERT_ROWS) {
-    return `An insert can carry at most ${MAX_INSERT_ROWS} rows; send larger loads in batches.`
-  }
-  for (const value of [...(Array.isArray(data) ? data : [data]), where, orderBy, include]) {
-    if (value && typeof value === 'object' && !Array.isArray(value) && keysOver(value, MAX_OBJECT_KEYS)) {
-      return `An object in the request can carry at most ${MAX_OBJECT_KEYS} keys.`
-    }
-  }
-  return null
-}
+// The size limits and the size check are shared with the Next route
+// (lib/api/v1/insert-rows.ts). Re-exported for the suites that read them here.
+export { MAX_INSERT_ROWS, MAX_OBJECT_KEYS }
 
 /** Answers 413 for a body over the limits above; true when it did. */
 function refusedAsOversized(req: Request, res: Response): boolean {
-  const reason = oversized(req.body)
+  const reason = oversizedRequest(req.body)
   if (!reason) return false
   sendError(res, 'PAYLOAD_TOO_LARGE', reason, 413)
   return true
@@ -159,11 +151,12 @@ function whereSql(where: Record<string, unknown> | undefined, bound: TypedParams
 }
 
 /**
- * Answer a request refused for what it asked, 400 or 409 naming the column
- * (lib/api/v1/data-errors.ts); true when the request is done.
+ * Answer a request refused for what it asked, 400 or 409 naming the column,
+ * 401 or 403 for a write the table's rules refuse (lib/api/v1/data-errors.ts);
+ * true when the request is done.
  */
-function sendRefusal(res: Response, error: unknown, context: QueryContext | undefined): boolean {
-  const refused = refusedDataRequest(error, context)
+function sendRefusal(res: Response, error: unknown, context: QueryContext | undefined, caller?: DataCaller): boolean {
+  const refused = refusedDataRequest(error, context, caller)
   if (!refused) return false
   sendError(res, refused.code, refused.message, refused.status, refused.details)
   return true
@@ -199,11 +192,15 @@ router.post('/:projectId/database/query', asyncRoute(v1AuthMiddleware), asyncRou
     return
   }
 
-  const { table, where, orderBy, limit, offset, include } = parsed.data
+  const { table, where, orderBy, limit, page, cursor, cursorColumn, include } = parsed.data
+  // page is 1-based and takes precedence over offset.
+  const offset = page !== undefined ? (page - 1) * limit : parsed.data.offset
   const tableName = table.toLowerCase()
   const schemaName = `workspace_${ctx.projectId}`
   // What was bound, so a refusal can name its column.
   let refusal: QueryContext | undefined
+  // Who asked, so a write the table's rules refuse answers 401 or 403.
+  let caller: DataCaller | undefined
 
   try {
     // Catalog-truth existence gate (single source of truth). Servable iff the
@@ -223,37 +220,48 @@ router.post('/:projectId/database/query', asyncRoute(v1AuthMiddleware), asyncRou
 
     // A blocked end-user is answered 403 before anything in the request is read.
     const rls = await resolveRlsIdentity(req, ctx.projectId, ctx.apiKey.serviceRole)
+    caller = { anonymous: !rls.isServiceRole && !rls.userId }
     if (refuseIfBlocked(res, rls)) return
 
     const types = await columnTypes(ctx.projectId, schemaName, tableName)
     const bound = typedParams(types)
     refusal = bound.context(tableName)
-    const whereClause = whereSql(where, bound, types)
+    const conditions = whereConditions(where, bound, types)
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : ''
 
-    let orderByClause = ''
-    if (orderBy && typeof orderBy === 'object') {
-      const parts = Object.entries(orderBy)
-        .filter(([col]) => /^[a-z_][a-z0-9_]*$/i.test(col))
-        .map(([col, dir]) => `"${col}" ${String(dir).toUpperCase() === 'DESC' ? 'DESC' : 'ASC'}`)
-      if (parts.length > 0) orderByClause = `ORDER BY ${parts.join(', ')}`
+    const requestedOrder: Array<[string, Direction]> = Object.entries(orderBy ?? {})
+      .filter(([col]) => /^[a-z_][a-z0-9_]*$/i.test(col))
+      .map(([col, dir]) => [col, String(dir).toUpperCase() === 'DESC' ? 'DESC' : 'ASC'])
+    const paging = await planPage({
+      projectId: ctx.projectId, schemaName, tableName, types, bound, limit, offset,
+      positioned: page !== undefined || offset > 0,
+      cursor, cursorColumn,
+      orderBy: requestedOrder,
+    })
+    if (paging.refusal) {
+      sendError(res, ErrorCodes.VALIDATION_ERROR, paging.refusal, 400)
+      return
     }
+    const plan = paging.plan
+    const pageConditions = plan.cursorCondition ? [...conditions, plan.cursorCondition] : conditions
+    const pageWhere = pageConditions.length > 0 ? `WHERE ${pageConditions.join(' AND ')}` : ''
 
+    // The count leaves the cursor out, so total counts every matching row.
     const countSql = `SELECT COUNT(*)::int AS count FROM "${schemaName}"."${tableName}" ${whereClause}`
-    const dataSql  = `SELECT * FROM "${schemaName}"."${tableName}" ${whereClause} ${orderByClause} LIMIT ${Number(limit)} OFFSET ${Number(offset)}`
+    const dataSql  = `SELECT *${plan.cursorSelect ? `, ${plan.cursorSelect}` : ''} FROM "${schemaName}"."${tableName}" ${pageWhere} ${plan.orderByClause} LIMIT ${plan.fetch} OFFSET ${plan.offset}`
 
-    const [countResult, rows] = await Promise.all([
-      executeWithUserContext<{ count: number }>(ctx.projectId, rls.userId, rls.isServiceRole, countSql, bound.values, rls.role),
+    const [countResult, read] = await Promise.all([
+      executeWithUserContext<{ count: number }>(ctx.projectId, rls.userId, rls.isServiceRole, countSql, bound.values.slice(0, plan.countValues), rls.role),
       executeWithUserContext<any>(ctx.projectId, rls.userId, rls.isServiceRole, dataSql, bound.values, rls.role),
     ])
+    const { rows, hasMore, nextCursor } = finishPage(read, plan, limit)
 
     if (include) {
       await applyIncludes({ projectId: ctx.projectId, tableName, rows, include, rls })
     }
 
     const total = countResult[0]?.count ?? 0
-    sendSuccess(res, { data: rows, count: total }, {
-      limit, page: Math.floor(offset / limit), total, hasMore: offset + rows.length < total,
-    })
+    sendSuccess(res, { data: rows, count: total }, { limit, page: plan.page, total, hasMore, nextCursor })
   } catch (error: any) {
     // A related table an include named that does not force row-level security (relational-include.ts).
     if (error instanceof LegacyDataRefusedError) {
@@ -266,7 +274,7 @@ router.post('/:projectId/database/query', asyncRoute(v1AuthMiddleware), asyncRou
       })
       return
     }
-    if (sendRefusal(res, error, refusal)) return
+    if (sendRefusal(res, error, refusal, caller)) return
     console.error('Database query error:', error)
     sendError(res, ErrorCodes.INTERNAL_ERROR, 'Failed to execute database query', 500)
   }
@@ -300,6 +308,8 @@ router.post('/:projectId/database/insert', asyncRoute(v1AuthMiddleware), asyncRo
   const schemaName = `workspace_${ctx.projectId}`
   // What was bound, so a refusal can name its column.
   let refusal: QueryContext | undefined
+  // Who asked, so a write the table's rules refuse answers 401 or 403.
+  let caller: DataCaller | undefined
 
   try {
     // Catalog-truth existence gate (single source of truth). Servable iff the
@@ -321,20 +331,14 @@ router.post('/:projectId/database/insert', asyncRoute(v1AuthMiddleware), asyncRo
     const inserted: any[] = []
 
     const rls = await resolveRlsIdentity(req, ctx.projectId, ctx.apiKey.serviceRole)
+    caller = { anonymous: !rls.isServiceRole && !rls.userId }
     if (refuseIfBlocked(res, rls)) return
     // Each value is cast to its column's type (lib/api/v1/typed-params.ts).
     const types = await columnTypes(ctx.projectId, schemaName, tableName)
-    for (const row of rows) {
-      const cols = Object.keys(row).filter(c => /^[a-z_][a-z0-9_]*$/i.test(c))
-      if (cols.length === 0) continue
-      const colList = cols.map(c => `"${c}"`).join(', ')
-      const bound = typedParams(types)
-      refusal = bound.context(tableName)
-      const placeholders = cols.map(c => bound.bind(c, row[c])).join(', ')
-      const sql = `INSERT INTO "${schemaName}"."${tableName}" (${colList}) VALUES (${placeholders}) RETURNING *`
-      const result = await executeWithUserContext<any>(ctx.projectId, rls.userId, rls.isServiceRole, sql, bound.values, rls.role)
-      if (result[0]) inserted.push(result[0])
-    }
+    // Every row in one transaction: all of them, or none (lib/api/v1/insert-rows.ts).
+    const plan = insertPlan(schemaName, tableName, rows, types)
+    refusal = plan.context
+    inserted.push(...(await executeInsertPlan(ctx.projectId, { userId: rls.userId, isServiceRole: rls.isServiceRole, userRole: rls.role }, plan)))
 
     // Non-blocking triggers + AI functions
     if (inserted.length > 0) {
@@ -348,7 +352,7 @@ router.post('/:projectId/database/insert', asyncRoute(v1AuthMiddleware), asyncRo
 
     sendSuccess(res, { data: inserted.length === 1 ? inserted[0] : inserted })
   } catch (error: any) {
-    if (sendRefusal(res, error, refusal)) return
+    if (sendRefusal(res, error, refusal, caller)) return
     console.error('Database insert error:', error)
     sendError(res, ErrorCodes.INTERNAL_ERROR, 'Failed to insert data', 500)
   }
@@ -382,6 +386,8 @@ router.post('/:projectId/database/update', asyncRoute(v1AuthMiddleware), asyncRo
   const schemaName = `workspace_${ctx.projectId}`
   // What was bound, so a refusal can name its column.
   let refusal: QueryContext | undefined
+  // Who asked, so a write the table's rules refuse answers 401 or 403.
+  let caller: DataCaller | undefined
 
   try {
     // Catalog-truth existence gate (single source of truth). Servable iff the
@@ -401,6 +407,7 @@ router.post('/:projectId/database/update', asyncRoute(v1AuthMiddleware), asyncRo
 
     // A blocked end-user is answered 403 before anything in the request is read.
     const rls = await resolveRlsIdentity(req, ctx.projectId, ctx.apiKey.serviceRole)
+    caller = { anonymous: !rls.isServiceRole && !rls.userId }
     if (refuseIfBlocked(res, rls)) return
 
     const setCols = Object.keys(data).filter(c => /^[a-z_][a-z0-9_]*$/i.test(c))
@@ -437,7 +444,7 @@ router.post('/:projectId/database/update', asyncRoute(v1AuthMiddleware), asyncRo
 
     sendSuccess(res, { data: result.length === 1 ? result[0] : result, updated: result.length })
   } catch (error: any) {
-    if (sendRefusal(res, error, refusal)) return
+    if (sendRefusal(res, error, refusal, caller)) return
     console.error('Database update error:', error)
     sendError(res, ErrorCodes.INTERNAL_ERROR, 'Failed to update data', 500)
   }
@@ -471,6 +478,8 @@ router.post('/:projectId/database/delete', asyncRoute(v1AuthMiddleware), asyncRo
   const schemaName = `workspace_${ctx.projectId}`
   // What was bound, so a refusal can name its column.
   let refusal: QueryContext | undefined
+  // Who asked, so a write the table's rules refuse answers 401 or 403.
+  let caller: DataCaller | undefined
 
   try {
     // Catalog-truth existence gate (single source of truth). Servable iff the
@@ -490,6 +499,7 @@ router.post('/:projectId/database/delete', asyncRoute(v1AuthMiddleware), asyncRo
 
     // A blocked end-user is answered 403 before anything in the request is read.
     const rls = await resolveRlsIdentity(req, ctx.projectId, ctx.apiKey.serviceRole)
+    caller = { anonymous: !rls.isServiceRole && !rls.userId }
     if (refuseIfBlocked(res, rls)) return
 
     const types = await columnTypes(ctx.projectId, schemaName, tableName)
@@ -516,7 +526,7 @@ router.post('/:projectId/database/delete', asyncRoute(v1AuthMiddleware), asyncRo
 
     sendSuccess(res, { success: true, deleted: result.length })
   } catch (error: any) {
-    if (sendRefusal(res, error, refusal)) return
+    if (sendRefusal(res, error, refusal, caller)) return
     console.error('Database delete error:', error)
     sendError(res, ErrorCodes.INTERNAL_ERROR, 'Failed to delete data', 500)
   }

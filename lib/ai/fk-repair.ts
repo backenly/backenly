@@ -423,7 +423,7 @@ export async function repairForeignKeyColumn(
     `SELECT 1 AS one
        FROM information_schema.table_constraints tc
        JOIN information_schema.key_column_usage kcu
-         ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+         ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema AND tc.table_name = kcu.table_name
       WHERE tc.constraint_type = 'FOREIGN KEY'
         AND tc.table_schema = $1 AND tc.table_name = $2 AND kcu.column_name = $3
       LIMIT 1`,
@@ -530,7 +530,7 @@ export async function repairForeignKeysWithDetails(projectId: string): Promise<F
       `SELECT kcu.table_name, kcu.column_name
        FROM information_schema.table_constraints tc
        JOIN information_schema.key_column_usage kcu
-         ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
+         ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema AND tc.table_name = kcu.table_name
        WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = $1`,
       postgresSchema
     )

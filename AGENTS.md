@@ -276,11 +276,11 @@ A JavaScript SDK (`BackenlyClient`) for end-user apps. Built in `packages/sdk/sr
 const backend = new BackenlyClient({ projectId, apiKey })
 await backend.auth.signUp({ email, password })
 await backend.posts.create({ title: "Hello" })
-await backend.posts.list({ filter: { published: true } })
+await backend.posts.list({ where: { published: true } })
 await backend.storage.upload(file)
 ```
 
-SDK features: CRUD (list/create/get/update/delete), auth, storage, realtime subscriptions, presence, broadcast, QueryBuilder operators (`isNull`, `ilike`, `search`, `count`).
+SDK features: CRUD (list/create/get/update/delete), auth, storage, realtime subscriptions, presence, broadcast, QueryBuilder filters (`eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `like`, `ilike`, `in`, `isNull`, `isNotNull`, `search`), and `count(where)`.
 
 ---
 

@@ -38,22 +38,40 @@ export const V1_ROUTES: Record<string, string[]> = {
     'DELETE /db/{table}/{id}       delete one row',
   ],
   auth: [
-    // Only routes the runtime actually serves: this hint once listed a
-    // profile route and a signout route that both 404 — an agent that trusted
-    // its own 404's hint retried the same shape forever.
-    'POST   /auth/signup           { email, password } → { data: { user, token } }',
-    'POST   /auth/signin           { email, password } → { data: { user, token } }',
-    'GET    /auth/me               Authorization: Bearer <token> → { data: { user } }',
-    'POST   /auth/logout           Authorization: Bearer <token>',
-    'POST   /auth/refresh          Authorization: Bearer <token> → { data: { token, user } }',
-    'POST   /auth/forgot-password  { email } → a password reset email',
-    'POST   /auth/magic-link       { email } → a sign-in link by email',
-    'GET    /auth/{provider}       google, github, discord or facebook: starts that sign-in',
+    // Every route the runtime serves for an app (server/routes/auth.ts and
+    // server/routes/oauth.ts), and only those: tests/unit/auth-404-lists-the-auth-routes.spec.ts
+    // reads the router and fails when one is missing here or listed but not
+    // served. The pages emailed links open, the aliases and the provider's
+    // callback are left out. This hint once listed a profile route and a
+    // signout route that both 404, and later left out half the real ones.
+    'POST   /auth/signup                    { email, password, name? } → { data: { user, token } }',
+    'POST   /auth/signin                    { email, password } → { data: { user, token } }',
+    'GET    /auth/me                        the signed-in user → { data: { user } }',
+    'GET    /auth/sessions                  the signed-in user\'s live sessions → { data: { sessions } }',
+    'DELETE /auth/sessions/{sessionId}      signs out one of them',
+    'POST   /auth/logout                    { scope? } signs out this session, the others, or all of them',
+    'POST   /auth/refresh-token             the current token → { data: { token, user } }',
+    'POST   /auth/forgot-password           { email } → a password reset email',
+    'POST   /auth/reset-password            { token, password } → { data: { token, user } }',
+    'POST   /auth/resend-verification       { email } → the verification email again',
+    'POST   /auth/verify-email              { token } from the verification email',
+    'POST   /auth/magic-link                { email } → a sign-in link by email',
+    'POST   /auth/magic-link/verify         { token } from that link → { data: { token, user } }',
+    'POST   /auth/otp                       { email } → a six-digit sign-in code by email',
+    'POST   /auth/otp/verify                { email, code } → { data: { token, user } }',
+    'GET    /auth/{provider}                google, github, discord or facebook: starts that sign-in',
+    'POST   /auth/admin/users               service-role key: create an account',
+    'GET    /auth/admin/users               service-role key: list accounts (?email=, ?page=, ?perPage=)',
+    'GET    /auth/admin/users/{userId}      service-role key: one account',
+    'PATCH  /auth/admin/users/{userId}      service-role key: change an account (PUT too)',
+    'DELETE /auth/admin/users/{userId}      service-role key: delete an account',
+    'GET    /auth/admin/users/{userId}/sessions     service-role key: its live sessions',
+    'DELETE /auth/admin/users/{userId}/sessions     service-role key: sign it out everywhere',
   ],
   storage: [
     'POST   /storage/upload            multipart: file, bucket, path, isPublic',
-    'POST   /storage/signed-upload     { bucket, path, contentType } → direct-to-S3 URL',
-    'POST   /storage/confirm-upload    { bucket, path } after a signed upload',
+    'POST   /storage/signed-upload     { filename, contentType, contentLength, bucket?, path? } → direct-to-S3 URL (bucket defaults to videos)',
+    'POST   /storage/confirm-upload    { fileId } after a signed upload',
     'POST   /storage/upload-multipart  large files, chunked',
     'GET    /storage/files             ?bucket=&prefix=&limit=',
     'GET    /storage/files/{fileId}    metadata or download',
@@ -78,8 +96,8 @@ export const V1_ROUTES: Record<string, string[]> = {
  */
 export const V1_SECTION_NOTES: Record<string, string> = {
   auth:
-    'Auth has no user or session route: GET /auth/me returns the signed-in user, ' +
-    'with their session token in Authorization: Bearer.',
+    'The signed-in user is GET /auth/me, and their sessions GET /auth/sessions, with the session token in ' +
+    'Authorization: Bearer or X-User-Token.',
   storage:
     'Buckets are a parameter, not a path segment: POST /storage/upload with `bucket` in the form body, ' +
     'and GET /storage/files?bucket=<name> to list. There is no /storage/{bucket}/… route.',

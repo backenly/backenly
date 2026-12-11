@@ -6,7 +6,7 @@ import { workspaceRawClient } from '@/lib/data-plane/regional'
 import { hashPassword } from '@/lib/auth/password'
 import { checkEndUserPassword, endUserPasswordWriter, replaceImportedPasswordHash, startPasswordCheckTimer } from '@/lib/auth/end-user-password'
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
-import { ensureAuthUsersTable, buildUserInsert, AuthNotProvisionedError } from '@/lib/services/end-user-auth-table'
+import { ensureAuthUsersTable, buildUserInsert, AuthNotProvisionedError, resolveEndUserByEmail } from '@/lib/services/end-user-auth-table'
 import { isCheckAccountAddress } from '@/lib/services/check-accounts'
 import { sanitizeDiagnostic } from '@/lib/errors/diagnostic-sanitize'
 import { sendError, sendSuccess, ErrorCodes } from '../lib/response'
@@ -20,10 +20,12 @@ import {
   forgotEndUserPassword,
   resetEndUserPassword,
   requestEmailVerification,
-  ensureEmailVerifiedColumn,
+  addEmailVerifiedColumn,
   verifyEndUserEmail,
   requestMagicLink,
   verifyMagicLink,
+  VERIFY_BEFORE_SIGN_IN_MESSAGE,
+  PASSWORD_RESET_SENT_MESSAGE,
   type AuthFlowResult,
 } from '@/lib/services/end-user-auth-flows'
 import {
@@ -41,6 +43,7 @@ import {
 import { checkCapability, v1AuthMiddleware } from '../lib/auth'
 import { requestEmailCode, throttleEmailSignIn, verifyEmailCode } from '@/lib/services/end-user-email-codes'
 import { codeLinkPage, submitCodeLink } from '@/lib/services/end-user-code-link-page'
+import { magicLinkPage, submitMagicLink } from '@/lib/services/end-user-magic-link-page'
 import { getAuthEmailContext } from '@/lib/services/end-user-auth-email'
 import { startSessionFor } from '@/lib/auth/end-user-session'
 import { SIGNUP_CLOSED_CODE, SIGNUP_CLOSED_MESSAGE, signUpsAllowed } from '@/lib/services/end-user-signup-policy'
@@ -49,6 +52,7 @@ import { signInSchema, signUpSchema } from '@/lib/api/v1/schemas'
 import { describeIssues, plainErrorMap } from '@/lib/validation/plain-issues'
 import { JWTSecretManager, resolveJwtSecret } from '@/lib/services/jwtSecretManager'
 import { asyncRoute } from '../lib/async-route'
+import { sentEndUserToken } from '@/lib/security/end-user-bearer'
 import { touchProjectActivity } from '@/lib/projects/activity'
 import { emitEndUserCreated } from '@/lib/services/end-user-auth-events'
 import { canAcceptNewEndUser, trackEndUserActive } from '@/lib/quota/kernel'
@@ -62,7 +66,7 @@ import { admitSigninAttempt, admitSigninRequest } from '@/lib/security/end-user-
 import { admitExistenceCheck, admitSignupRequest } from '@/lib/security/end-user-signup-limit'
 import { carriesInternalToken, isPlatformProbe } from '@/lib/security/platform-probe'
 import { throttleDecision } from '@/lib/security/rate-limit-decision'
-import { AUTH_LIMITS, consume, type RateLimitResult } from '@/lib/security/auth-rate-limit'
+import { AUTH_LIMITS, consume, endUserResetKey, type RateLimitResult } from '@/lib/security/auth-rate-limit'
 import { platformLimiterStore } from '@/lib/security/shared-key-rate'
 import {
   RESET_PAGE_HEADERS,
@@ -78,11 +82,12 @@ const router = Router()
 const RESERVED_ADDRESS = 'This email address is reserved. Sign up with another one.'
 
 /**
- * A throttled sign-in, answered exactly as the Next route answers it: 429 for
- * a budget that ran out, 503 when the limiter's store cannot be reached.
+ * A throttled end-user auth request, answered exactly as the Next routes answer
+ * it: 429 RATE_LIMITED, the documented code, for a budget that ran out, 503
+ * when the limiter's store cannot be reached.
  */
 function sendThrottled(res: Response, result: RateLimitResult) {
-  const d = throttleDecision(result)
+  const d = throttleDecision(result, 'RATE_LIMITED')
   res.set(d.headers)
   sendError(res, d.code, d.message, d.status)
 }
@@ -111,40 +116,23 @@ async function authEnvironment(req: Request, res: Response): Promise<AuthEnviron
 // enforces regardless of project config. The schemas and their words are the
 // web tier's own (lib/api/v1/schemas.ts), so a body is refused the same way here.
 
-// In-memory IP throttle for the emailed end-user flows below (recovery,
-// verification, magic links). The address is the one lib/security/client-ip.ts
-// resolves. Each project also has API-key rate limiting on /api/v1/* but these
-// run BEFORE the project's API-key gate, so they need their own brake.
-//
-// Sign-up and sign-in are not throttled here: they use the same policies and
-// store as the Next routes (lib/security/end-user-signup-limit.ts and
-// end-user-signin-limit.ts), so the two implementations of one endpoint cannot
-// hold two different limits again.
-const ipBuckets = new Map<string, { count: number; resetAt: number }>()
+// Every throttle here uses the same policies, keys and store as the Next
+// routes of the same paths (lib/security/auth-rate-limit.ts and the end-user
+// sign-up and sign-in limits), so the two implementations of one endpoint
+// cannot hold two different limits. The emailed flows (recovery, verification,
+// magic links) used to count in this process's memory, ten an hour, against
+// Next's five per fifteen minutes in the shared store. The address is the one
+// lib/security/client-ip.ts resolves.
 function ipFrom(req: Request): string {
   return clientIpFromNodeRequest(req) ?? 'unknown'
 }
-function throttle(key: string, policy: { limit: number; windowMs: number }): { allowed: boolean; retryAfter: number } {
-  const now = Date.now()
-  const b = ipBuckets.get(key)
-  if (!b || b.resetAt <= now) {
-    ipBuckets.set(key, { count: 1, resetAt: now + policy.windowMs })
-    return { allowed: true, retryAfter: 0 }
-  }
-  if (b.count >= policy.limit) {
-    return { allowed: false, retryAfter: Math.ceil((b.resetAt - now) / 1000) }
-  }
-  b.count++
-  return { allowed: true, retryAfter: 0 }
-}
-// GC the map periodically.
-if (typeof setInterval !== 'undefined') {
-  setInterval(() => {
-    const now = Date.now()
-    for (const [k, b] of Array.from(ipBuckets.entries())) {
-      if (b.resetAt < now) ipBuckets.delete(k)
-    }
-  }, 60_000).unref?.()
+
+/** One of the shared budgets: false once the refusal is sent. */
+async function admitted(res: Response, key: string, policy: { limit: number; windowMs: number }): Promise<boolean> {
+  const result = await consume(key, policy.limit, policy.windowMs)
+  if (result.allowed) return true
+  sendThrottled(res, result)
+  return false
 }
 
 /**
@@ -249,7 +237,9 @@ async function handleSignUp(req: Request, res: Response) {
       projectId,
       '',
       true,
-      `SELECT id FROM "${schemaName}"."users" WHERE email = $1 LIMIT 1`,
+      // Whatever its capitals: an account made before addresses were stored
+      // lowercased may hold `Ana@…`, and this sign-up's `ana@…` is the same address.
+      `SELECT id FROM "${schemaName}"."users" WHERE lower(email) = lower($1) LIMIT 1`,
       [email],
     )
     if (existing.length > 0) {
@@ -272,13 +262,14 @@ async function handleSignUp(req: Request, res: Response) {
     }
 
     // Email verification is the project's choice, exactly as on the Next
-    // signup route: off by default, and the column goes in BEFORE the insert
-    // when it is on (see ensureEmailVerifiedColumn on grandfathering). Never on
-    // a preview branch: the emailed link carries no key, so it could not say
-    // which branch it belongs to (SKIPPED_ON_BRANCH_SIGNUP).
+    // signup route: off by default, and where it is on and the column is still
+    // missing, the column goes in BEFORE the insert as a governed change (see
+    // addEmailVerifiedColumn). Never on a preview branch: the emailed link
+    // carries no key, so it could not say which branch it belongs to
+    // (SKIPPED_ON_BRANCH_SIGNUP).
     const requireVerification =
       !isInternalTest && !env.branch && (await getAuthEmailContext(projectId)).requireEmailVerification
-    if (requireVerification) await ensureEmailVerifiedColumn(projectId, schemaName)
+    if (requireVerification) await addEmailVerifiedColumn(projectId, schemaName)
 
     const hashedPassword = await hashPassword(password)
     const displayName = name || email.split('@')[0]
@@ -292,24 +283,30 @@ async function handleSignUp(req: Request, res: Response) {
       username: email.split('@')[0],
       password: hashedPassword,
       password_hash: hashedPassword,
+      // Verified unless the project requires it, as on the Next route.
+      email_verified: !requireVerification,
     })
 
     // Service-role INSERT — see comment on `existing` SELECT above.
     const created = await executeWithUserContext<any>(projectId, '', true, plan.sql, plan.values)
     const user = created[0]
 
-    // A session of its own, as every sign-in starts one (lib/auth/end-user-sessions.ts).
-    // A branch session is signed with the branch's own secret, so it cannot be
+    // A session of its own, as every sign-in starts one (lib/auth/end-user-sessions.ts),
+    // except while sign-in requires a verified email: then the person verifies
+    // from the emailed link and signs in, as on the Next route. A branch
+    // session is signed with the branch's own secret, so it cannot be
     // presented to production (lib/branches/auth-environment.ts).
-    const { token } = await startSessionFor({
-      projectId,
-      env,
-      projectSecret: signingSecret,
-      user: { id: user.id, email: user.email, role: user.role },
-      method: 'password',
-      userAgent: req.get('user-agent') ?? null,
-      ip: ipFrom(req),
-    })
+    const session = requireVerification
+      ? null
+      : await startSessionFor({
+          projectId,
+          env,
+          projectSecret: signingSecret,
+          user: { id: user.id, email: user.email, role: user.role },
+          method: 'password',
+          userAgent: req.get('user-agent') ?? null,
+          ip: ipFrom(req),
+        })
 
     // Production side effects. None of them runs for a preview branch, whose
     // response lists what it skipped: functions and webhooks are production
@@ -338,8 +335,14 @@ async function handleSignUp(req: Request, res: Response) {
 
     // An end user signing up is the backend being used.
     void touchProjectActivity(projectId)
+    // The account exists either way; without a session, the person is told to
+    // verify the address and then sign in, as on the Next route.
+    if (!session) {
+      res.status(201).json({ data: { user, token: null, emailVerificationRequired: true, message: VERIFY_BEFORE_SIGN_IN_MESSAGE } })
+      return
+    }
     res.status(201).json({
-      data: { user, token, ...(env.branch ? { skippedOnBranch: SKIPPED_ON_BRANCH_SIGNUP } : {}) },
+      data: { user, token: session.token, ...(env.branch ? { skippedOnBranch: SKIPPED_ON_BRANCH_SIGNUP } : {}) },
     })
   } catch (error: any) {
     if (error instanceof AuthNotProvisionedError) {
@@ -431,15 +434,10 @@ async function handleSignIn(req: Request, res: Response) {
     // moment a column doesn't exist (PG 42703 → 500 → "Failed to
     // authenticate user", but the real cause is schema mismatch, not bad
     // credentials).
-    const users = await executeWithUserContext<any>(
-      projectId,
-      '',
-      true,
-      `SELECT * FROM "${schemaName}"."users" WHERE email = $1 LIMIT 1`,
-      [email],
-    )
-
-    const user = users[0]
+    //
+    // The account stored with exactly the spelling typed wins; otherwise the
+    // one whose address differs from it only in capitals, as on the Next route.
+    const { user } = await resolveEndUserByEmail<any>(projectId, schemaName, email, '*')
     const storedHash: string | undefined = user ? (user.password ?? user.password_hash) : undefined
 
     // Both paths cost the same, as on the Next route. An unknown address used
@@ -544,8 +542,6 @@ function tokenFrom(req: Request, bodyKeys: string[] = ['token']): string | null 
   return null
 }
 
-const FORGOT_LIMITS = { limit: 10, windowMs: 60 * 60 * 1000 }
-
 async function handleRefreshToken(req: Request, res: Response) {
   const env = await authEnvironment(req, res)
   if (!env) return
@@ -568,7 +564,8 @@ async function handleLogout(req: Request, res: Response) {
   }
   const result = await logoutEndUser(
     req.params.projectId,
-    tokenFrom(req),
+    // Wherever the client put it, as on the Next route (sentEndUserToken).
+    sentEndUserToken({ authorization: req.get('authorization'), bodyToken: req.body?.token, userTokenHeader: req.get('x-user-token') }),
     env,
     { carriesProbeToken: carriesInternalToken({ headers: { get: (name: string) => req.get(name) ?? null } }) },
     scope,
@@ -650,10 +647,16 @@ async function handleForgotPassword(req: Request, res: Response) {
   // IP rate limit — this endpoint can trigger emails, so it needs its own
   // brake against abuse (same pattern as signup/signin above).
   const ip = ipFrom(req)
-  const rl = throttle(`v1-forgot:${projectId}:${ip}`, FORGOT_LIMITS)
-  if (!rl.allowed) {
-    res.setHeader('Retry-After', String(rl.retryAfter))
-    sendError(res, ErrorCodes.RATE_LIMIT_EXCEEDED, 'Too many password reset requests. Try again later.', 429)
+  if (!(await admitted(res, `v1:endUserRecover:${projectId}:${ip}`, AUTH_LIMITS.endUserRecover.ip))) return
+  // And per TARGET address, as on the Next route: past it, the answer every
+  // address gets, and nothing is sent.
+  const target = await consume(
+    `v1:endUserRecover:target:${projectId}:${String(req.body?.email ?? '').trim().toLowerCase()}`,
+    AUTH_LIMITS.endUserRecover.ip.limit,
+    AUTH_LIMITS.endUserRecover.ip.windowMs,
+  )
+  if (!target.allowed) {
+    res.status(200).json({ data: { message: PASSWORD_RESET_SENT_MESSAGE } })
     return
   }
   const result = await forgotEndUserPassword(projectId, req.body?.email)
@@ -661,6 +664,8 @@ async function handleForgotPassword(req: Request, res: Response) {
 }
 
 async function handleResetPassword(req: Request, res: Response) {
+  // Its own budget, as on the Next route (endUserResetKey); this route had none.
+  if (!(await admitted(res, endUserResetKey(req.params.projectId, ipFrom(req)), AUTH_LIMITS.endUserRecover.ip))) return
   const result = await resetEndUserPassword(
     req.params.projectId,
     req.body?.token,
@@ -684,13 +689,13 @@ async function handleResetPage(req: Request, res: Response) {
 
 /**
  * POST /auth/reset — the hosted form's submission. Limited per address from
- * the same budget as Next's POST /auth/reset-password, so the form is not a
- * way around it.
+ * the same budget as POST /auth/reset-password, so the form is not a way
+ * around it.
  */
 async function handleResetForm(req: Request, res: Response) {
   const { projectId } = req.params
   const limit = await consume(
-    `v1:endUserRecover:${projectId}:${ipFrom(req)}`,
+    endUserResetKey(projectId, ipFrom(req)),
     AUTH_LIMITS.endUserRecover.ip.limit,
     AUTH_LIMITS.endUserRecover.ip.windowMs,
   )
@@ -713,25 +718,22 @@ async function handleVerifyEmail(req: Request, res: Response) {
 async function handleResendVerification(req: Request, res: Response) {
   const { projectId } = req.params
   const ip = ipFrom(req)
-  const rl = throttle(`v1-resend-verify:${projectId}:${ip}`, FORGOT_LIMITS)
-  if (!rl.allowed) {
-    res.setHeader('Retry-After', String(rl.retryAfter))
-    sendError(res, ErrorCodes.RATE_LIMIT_EXCEEDED, 'Too many verification emails requested. Try again later.', 429)
-    return
-  }
-  const result = await requestEmailVerification(projectId, req.body?.email)
+  if (!(await admitted(res, `v1:endUserResendVerify:${projectId}:${ip}`, AUTH_LIMITS.endUserRecover.ip))) return
+  // And per TARGET address, as on the Next route: past it the flow answers as
+  // it answers any address (verification off included) and sends nothing.
+  const target = await consume(
+    `v1:endUserResendVerify:target:${projectId}:${String(req.body?.email ?? '').trim().toLowerCase().slice(0, 320)}`,
+    AUTH_LIMITS.endUserRecover.ip.limit,
+    AUTH_LIMITS.endUserRecover.ip.windowMs,
+  )
+  const result = await requestEmailVerification(projectId, req.body?.email, { throttled: !target.allowed })
   res.status(result.status).json(result.body)
 }
 
 async function handleMagicLinkRequest(req: Request, res: Response) {
   const { projectId } = req.params
   const ip = ipFrom(req)
-  const rl = throttle(`v1-magic:${projectId}:${ip}`, FORGOT_LIMITS)
-  if (!rl.allowed) {
-    res.setHeader('Retry-After', String(rl.retryAfter))
-    sendError(res, ErrorCodes.RATE_LIMIT_EXCEEDED, 'Too many sign-in links requested. Try again later.', 429)
-    return
-  }
+  if (!(await admitted(res, `v1:endUserMagicLink:${projectId}:${ip}`, AUTH_LIMITS.endUserRecover.ip))) return
   // And per TARGET address, with the code request's numbers
   // (lib/services/end-user-email-codes.ts). Answered as a sent link, so the
   // limit says nothing about whether the address has an account.
@@ -740,7 +742,7 @@ async function handleMagicLinkRequest(req: Request, res: Response) {
     res.status(200).json({ data: { message: 'If that email is valid, a sign-in link has been sent.' } })
     return
   }
-  const result = await requestMagicLink(projectId, req.body?.email)
+  const result = await requestMagicLink(projectId, req.body?.email, req.body?.redirectTo)
   res.status(result.status).json(result.body)
 }
 
@@ -839,38 +841,30 @@ async function handleVerifyEmailPage(req: Request, res: Response) {
 }
 
 /**
- * GET /auth/magic?token=… — the target of the emailed magic link. On success:
- * redirects to the app with the session token in the URL fragment
- * ({appUrl}#backenly_token=…), which the SDK picks up automatically. Without a
- * configured App URL it shows a hosted confirmation instead.
+ * GET /auth/magic?token=… — the target of the emailed magic link: a page with
+ * a Sign in button, which uses nothing up (lib/services/end-user-magic-link-page.ts).
+ * Mail scanners open every link in an email; when opening it signed in, the
+ * scanner used the link up and the person found it already used.
  */
 async function handleMagicPage(req: Request, res: Response) {
-  const { projectId } = req.params
-  const token = typeof req.query.token === 'string' ? req.query.token : undefined
-  const emailCtx = await getAuthEmailContext(projectId).catch(
-    () => ({ appName: 'your app', appUrl: null as string | null, requireEmailVerification: false, magicLinksEnabled: true }),
-  )
-  const result = await verifyMagicLink(projectId, token)
-  if (result.status !== 200) {
-    res.status(400).type('html').send(
-      hostedPage('Link not valid', result.body?.error?.message || 'This sign-in link is invalid or has expired.', emailCtx.appUrl, emailCtx.appName),
-    )
+  const page = await magicLinkPage(req.params.projectId, req.query.token, req.query.redirect_to)
+  res.set(page.headers)
+  res.status(page.status).type('html').send(page.html)
+}
+
+/**
+ * POST /auth/magic — the page's button: uses the link, then back to the app
+ * with the session in the fragment ({appUrl}#backenly_token=…), which the SDK
+ * picks up (handleMagicLinkCallback).
+ */
+async function handleMagicSubmit(req: Request, res: Response) {
+  const page = await submitMagicLink(req.params.projectId, (req.body ?? {}) as Record<string, unknown>)
+  res.set(page.headers)
+  if (page.redirect) {
+    res.redirect(303, page.redirect)
     return
   }
-  const sessionToken: string = result.body?.data?.token
-  if (emailCtx.appUrl) {
-    // Fragment (not query): never sent to the app's server or logged there.
-    res.redirect(302, `${emailCtx.appUrl}#backenly_token=${encodeURIComponent(sessionToken)}`)
-    return
-  }
-  res.status(200).type('html').send(
-    hostedPage(
-      "You're signed in",
-      'Sign-in succeeded, but this app has not configured its App URL yet — add it in Backenly → Auth settings so this link can return users to the app automatically.',
-      null,
-      emailCtx.appName,
-    ),
-  )
+  res.status(page.status).type('html').send(page.html)
 }
 
 // ─── Admin users API (lib/services/end-user-admin.ts) ─────────────────────────
@@ -936,6 +930,7 @@ router.post('/:projectId/auth/resend-verification', asyncRoute(handleResendVerif
 router.post('/:projectId/auth/magic-link', asyncRoute(handleMagicLinkRequest))
 router.post('/:projectId/auth/magic-link/verify', asyncRoute(handleMagicLinkVerify))
 router.get('/:projectId/auth/magic', asyncRoute(handleMagicPage))
+router.post('/:projectId/auth/magic', asyncRoute(handleMagicSubmit))
 router.post('/:projectId/auth/otp', asyncRoute(handleEmailCodeRequest))
 router.post('/:projectId/auth/otp/verify', asyncRoute(handleEmailCodeVerify))
 router.get('/:projectId/auth/otp/link', asyncRoute(handleCodeLinkPage))

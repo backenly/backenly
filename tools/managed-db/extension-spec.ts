@@ -63,6 +63,19 @@ export const REQUIRED_EXTENSIONS: ExtensionSpec[] = [
     why: 'Backs the shipped enable_vector_search capability (embedding column, cosine index, /vector-search).',
     evidence: ['lib/ai/minimal-executor.ts', 'lib/ai/brain/capabilities.ts', 'lib/ai/embeddings.ts'],
   },
+  {
+    name: 'pg_freespacemap',
+    required: true,
+    layer: 'extensions',
+    requiresPreload: false,
+    // pg_class is small, so this stays cheap.
+    operationalProbe: "SELECT 1 FROM pg_freespace('pg_class') LIMIT 1",
+    expectedSchema: 'public',
+    why:
+      'Database size leaves out the space PostgreSQL has marked free for reuse, so deleting rows lowers it. ' +
+      'Without it size is the size on disk, which deletes do not lower, and the pg_freespacemap capability says so.',
+    evidence: ['lib/usage/db-storage.ts', 'lib/autonomy/platform-capabilities.ts'],
+  },
 ]
 
 export const REQUIRED_EXTENSION_NAMES = REQUIRED_EXTENSIONS.map(e => e.name)

@@ -211,7 +211,12 @@ describe('before a project turns them on', () => {
 
 describe('with codes on', () => {
   beforeAll(async () => {
-    expect(await saveAuthEmailPolicy(projectId, { emailCodesEnabled: true })).toMatchObject({ ok: true, policy: { emailCodesEnabled: true, emailCodeMinutes: 10 } })
+    // With an App URL: a code's email carries its link only when the link can
+    // take the person back to the app (code-email-link-needs-an-app-url.spec.ts).
+    expect(await saveAuthEmailPolicy(projectId, { emailCodesEnabled: true, appUrl: 'https://app.example.test' })).toMatchObject({
+      ok: true,
+      policy: { emailCodesEnabled: true, emailCodeMinutes: 10 },
+    })
   })
 
   it('answers the same for every address, and mails only one that may sign in: the code and its link in one email', async () => {

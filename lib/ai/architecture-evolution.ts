@@ -887,23 +887,18 @@ export async function recordArchitectureEvolution(
   if (toCreate.length > 0) {
     await prisma.healthFinding.createMany({ data: toCreate, skipDuplicates: true }).catch(() => {})
 
-    await prisma.platformNotification.create({
-      data: {
-        userId,
-        projectId,
-        type: 'architecture_evolution',
-        title: `Architecture evolution: ${report.stageLabel}`,
-        body: immediateSteps[0]?.title ?? `Your backend is at ${report.stageLabel} stage`,
-        metadata: {
-          currentStage: report.currentStage,
-          nextStage: report.nextStage,
-          immediateActions: immediateSteps.length,
-          techDebtItems: highDebt.length,
-          source: 'architecture_evolution',
-        },
-        read: false,
-      } as any,
-    }).catch(() => {})
+    // In the app only, at most once a day (lib/notifications/advisory.ts).
+    const { notifyAdvisory } = await import('@/lib/notifications/advisory')
+    await notifyAdvisory(projectId, userId, 'architecture_evolution', {
+      title: `Architecture evolution: ${report.stageLabel}`,
+      body: immediateSteps[0]?.title ?? `Your backend is at the ${report.stageLabel} stage. Details are on the Autonomy page.`,
+      metadata: {
+        currentStage: report.currentStage,
+        nextStage: report.nextStage,
+        immediateActions: immediateSteps.length,
+        techDebtItems: highDebt.length,
+      },
+    })
   }
 
   console.log(`[ArchEvolution] project=${projectId} stage=${report.currentStage} immediate=${immediateSteps.length} debt=${highDebt.length}`)

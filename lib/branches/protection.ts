@@ -34,7 +34,14 @@
  *   - destructive schema tools (drop_table, drop_column) already wait for a
  *     human, which is what protection asks for;
  *   - a merge replay, and any call a human approved, runs without the agent
- *     flag and so is not gated either.
+ *     flag and so is not gated either;
+ *   - sign-in's `users` table is Backenly's own, not part of the agent's
+ *     schema: create_table refuses the name, and the REST API never serves it
+ *     (lib/services/end-user-auth-table.ts). auth { action: "enable" } creates
+ *     it on production whether or not production is protected, as the first
+ *     sign-up does, each as a governed change in History; holding `enable` for
+ *     a person would only delay the first step of every new project, since a
+ *     sign-up makes the same table.
  *
  * Backenly Cloud only. A self-hosted install has no branches, so protection
  * there would leave an agent no way to change the schema at all; it is never

@@ -23,6 +23,7 @@ import { DOWNLOAD_URL_TTL_SECONDS, signCdnUrl, signedCdnConfig, windowedPublicCd
 import { servedHere } from '@/lib/data-plane/serving'
 import { refusalForState } from '@/lib/projects/serving-response'
 import { withV1ErrorShape } from '@/lib/traffic/recorded-v1'
+import { attachmentDisposition } from '@/lib/storage/name-headers'
 
 /**
  * GET /api/storage/files/{fileId}/download — stream the file bytes.
@@ -236,7 +237,8 @@ async function serve(request: NextRequest, props: { params: Promise<{ fileId: st
     return new NextResponse(Buffer.from(file.buffer), {
       headers: {
         'Content-Type': file.mimeType || 'application/octet-stream',
-        'Content-Disposition': `attachment; filename="${encodeURIComponent(file.name)}"`,
+        // The file's own name in any script, as RFC 6266 gives it (lib/storage/name-headers.ts).
+        'Content-Disposition': attachmentDisposition(file.name),
         'Content-Length': file.buffer.length.toString(),
         // Derived from the same policy the decision used, so a response can
         // never be cached publicly under a policy that did not permit public

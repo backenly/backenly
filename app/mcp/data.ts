@@ -134,7 +134,7 @@ export type GatedSection = { tool: string; actions: string[] }
 
 /** The section actions that wait for a person, as lib/mcp/domains.ts decides it. */
 export const GATED_ACTIONS: GatedSection[] = [
-  { tool: 'auth', actions: ['remove_oauth_provider', 'block_user', 'remove_smtp'] },
+  { tool: 'auth', actions: ['remove_oauth_provider', 'block_user', 'delete_user', 'remove_smtp'] },
   { tool: 'storage', actions: ['delete_file', 'delete_bucket'] },
   { tool: 'functions', actions: ['delete', 'delete_schedule'] },
   { tool: 'realtime', actions: ['disable'] },

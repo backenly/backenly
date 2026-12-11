@@ -423,6 +423,23 @@ describe('usage alerts', () => {
     expect((await state())?.overSince).toBeNull()
   })
 
+  it('ends an over-limit stretch when the plan has no quota to be over', async () => {
+    // Moving to Enterprise: nothing to compare usage against, so the stretch
+    // recorded on the old plan must end rather than restrict the account a
+    // week after it began.
+    const { userId, a } = await account()
+    await dbSize(a, 11 * 1024)
+    await evaluateAccountAlerts(userId, new Date('2026-09-10T00:00:00Z'))
+    const state = () =>
+      prisma.usageLimitState.findUnique({ where: { billingAccountId_axis: { billingAccountId: userId, axis: 'db_bytes' } } })
+    expect((await state())?.overSince).not.toBeNull()
+
+    ent = pro({ planName: 'ENTERPRISE', maxPostgresStorageMb: null })
+    invalidateAccountLimits()
+    await evaluateAccountAlerts(userId, new Date('2026-09-12T00:00:00Z'))
+    expect((await state())?.overSince).toBeNull()
+  })
+
   it('alerts on the spend limit when overage is being used', async () => {
     const { userId } = await account()
     await prisma.accountAiUsage.create({ data: { billingAccountId: userId, date: utcPeriod(), aiFunctionInvocations: 10 + 450_000 } })

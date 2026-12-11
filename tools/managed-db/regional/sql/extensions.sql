@@ -43,7 +43,8 @@ BEGIN
     SELECT * FROM (VALUES
       ('pg_stat_statements', true),
       ('pgstattuple',        false),
-      ('vector',             false)
+      ('vector',             false),
+      ('pg_freespacemap',    false)
     ) AS x(name, requires_preload)
   LOOP
     SELECT n.nspname INTO installed_in

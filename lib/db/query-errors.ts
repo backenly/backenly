@@ -237,7 +237,25 @@ export function explainDbError(err: unknown, ctx?: QueryContext): QueryError {
     // Bad literal for the column's type. PostgreSQL gives type + value, not column.
     case '22007':
     case '22P02': {
+      // A value an enum does not list: `invalid input value for enum
+      // "workspace_…".order_status: "lost"`. The value names the column.
+      // Anchored: PostgreSQL's message starts so, and unanchored the lazy group
+      // rescans the rest from every copy of the phrase a caller's value carries.
+      const notListed = /^(?:ERROR:\s*)?invalid input value for enum (.+?):\s*"([^"]*)"/i.exec(inner)
+      if (notListed) {
+        const value = notListed[2]
+        const column = inferColumn(ctx, { value })
+        return base({
+          column,
+          received: JSON.stringify(value),
+          message: column
+            ? `Column "${column}" takes one of the values its enum lists; ${JSON.stringify(value)} is not one of them.`
+            : `${JSON.stringify(value)} is not one of the values enum ${notListed[1]} lists.`,
+        })
+      }
       const m = /invalid input syntax for (?:type )?([a-z ]+):\s*"([^"]*)"/i.exec(inner)
+      // Any other unreadable value (a malformed array literal, …): PostgreSQL's own words.
+      if (!m) return base({})
       const pgType = m?.[1]?.trim()
       const value = m?.[2]
       const column = inferColumn(ctx, { value, type: pgType })

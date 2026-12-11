@@ -131,7 +131,7 @@ describe('reads from one address', () => {
     const refused = await express('/auth/me', { headers: { 'x-forwarded-for': ip } })
     expect(refused.status).toBe(429)
     expect(Number(refused.headers.get('retry-after'))).toBeGreaterThan(0)
-    expect((await refused.json()).error).toMatchObject({ code: 'RATE_LIMIT_EXCEEDED' })
+    expect((await refused.json()).error).toMatchObject({ code: 'RATE_LIMITED' })
     // Another address is not held back by it.
     expect((await express('/auth/me', { headers: { 'x-forwarded-for': '198.18.13.1' } })).status).toBe(401)
   }, 120_000)

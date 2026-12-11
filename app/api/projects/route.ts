@@ -59,16 +59,13 @@ function serializeProject(project: ProjectListEntry, user: { id: string; email: 
     maxFileSize: project.maxFileSize.toString(),
     maxFilesPerBucket: project.maxFilesPerBucket, // Already Int, not BigInt
     user,
+    // No request counts or latency: nothing measures them per project here, and
+    // the zeros this used to carry read as "no traffic". Monitoring has them.
     metrics: {
-      totalFunctions: 0, // Functions feature removed
+      totalFunctions: _count.aiFunctions,
       totalTables: _count.tables,
       totalWorkspaces: _count.workspaces,
-      apiRequests: project.apiRequests,
-      avgLatency: project.avgLatency,
-      errorCount: project.errorCount,
       storageUsed: project.storageUsed.toString(),
-      activeUsers: project.activeUsers,
-      lastMetricsUpdate: project.lastMetricsUpdate,
     },
   }
 }

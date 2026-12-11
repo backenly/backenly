@@ -20,6 +20,7 @@ import { ensurePresenceTable } from '@/lib/realtime/presence-store'
 import { clientIpFromHeaders } from '@/lib/security/client-ip'
 import { countPresenceAddress, countPresenceWrite, presenceRefusal } from '@/lib/security/shared-key-rate'
 import { regionErrorResponse } from '@/lib/api/v1/errors'
+import { readJsonObject } from '@/lib/api/v1/json-body'
 import { v1ApiMiddleware } from '@/lib/api/v1/middleware'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
 import { presenceMetadataTooLarge } from '@/lib/realtime/presence-metadata'
@@ -27,6 +28,16 @@ import { presenceMetadataTooLarge } from '@/lib/realtime/presence-metadata'
 export const dynamic = 'force-dynamic'
 
 const PRESENCE_TTL_SECONDS = 60
+
+/**
+ * A presence call that failed on Backenly's side: logged, and answered with the
+ * runtime's words (server/routes/presence.ts), never the error's own text,
+ * which named the database's or the JSON parser's internals.
+ */
+function presenceFailure(step: string, message: string, projectId: string, err: unknown): NextResponse {
+  console.error('[Presence] call failed', { step, projectId, error: (err as Error)?.message })
+  return NextResponse.json({ error: message }, { status: 500 })
+}
 
 function schemaName(projectId: string) {
   return `workspace_${projectId}`
@@ -121,7 +132,7 @@ async function handleGET(request: NextRequest, props: { params: Promise<{ projec
 
     return NextResponse.json({ users })
   } catch (err: any) {
-    return regionErrorResponse(err) ?? NextResponse.json({ error: err.message }, { status: 500 })
+    return regionErrorResponse(err) ?? presenceFailure('lookup', 'Presence lookup failed', projectId, err)
   }
 }
 
@@ -136,10 +147,12 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
   const { projectId } = params
   const schema = schemaName(projectId)
 
-  try {
-    const body = await request.json()
-    const { userId, metadata = {} } = body
+  // A body that is not a JSON object is the caller's to fix (lib/api/v1/json-body.ts).
+  const read = await readJsonObject(request)
+  if ('response' in read) return read.response
+  const { userId, metadata = {} } = read.body
 
+  try {
     if (!userId || typeof userId !== 'string') {
       return NextResponse.json({ error: 'userId is required' }, { status: 400 })
     }
@@ -179,7 +192,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
 
     return NextResponse.json({ success: true })
   } catch (err: any) {
-    return regionErrorResponse(err) ?? NextResponse.json({ error: err.message }, { status: 500 })
+    return regionErrorResponse(err) ?? presenceFailure('update', 'Presence update failed', projectId, err)
   }
 }
 
@@ -198,8 +211,10 @@ async function handleDELETE(request: NextRequest, props: { params: Promise<{ pro
     // Support both JSON body and query param (fetch keepalive can't always send body)
     let userId: string | null = request.nextUrl.searchParams.get('userId')
     if (!userId) {
-      const body = await request.json().catch(() => ({}))
-      userId = body.userId ?? null
+      // Optional here, so a body that is not a JSON object reads as no body.
+      const body: unknown = await request.json().catch(() => null)
+      const named = body && typeof body === 'object' ? (body as { userId?: unknown }).userId : undefined
+      userId = typeof named === 'string' && named ? named : null
     }
 
     if (!userId) {
@@ -223,7 +238,7 @@ async function handleDELETE(request: NextRequest, props: { params: Promise<{ pro
 
     return NextResponse.json({ success: true })
   } catch (err: any) {
-    return regionErrorResponse(err) ?? NextResponse.json({ error: err.message }, { status: 500 })
+    return regionErrorResponse(err) ?? presenceFailure('delete', 'Presence delete failed', projectId, err)
   }
 }
 

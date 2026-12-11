@@ -29,6 +29,18 @@ export function accountProjectsWhere(billingAccountId: string) {
   }
 }
 
+/**
+ * The projects that count toward an account's quotas: its projects, less any
+ * that were deleted. A deleted project is kept seven days so it can be restored
+ * (lib/projects/deletion.ts), but from the moment it is deleted its users, its
+ * database and its files stop counting, as its place in the plan's project
+ * count already does (lib/projects/creation-verdict.ts). Restored, it counts
+ * again. SQL over projects says the same with `p."deletedAt" IS NULL`.
+ */
+export function liveAccountProjectsWhere(billingAccountId: string) {
+  return { AND: [accountProjectsWhere(billingAccountId), { deletedAt: null }] }
+}
+
 /** The billing account of a project, or null when it does not exist. */
 export async function billingAccountOf(projectId: string): Promise<string | null> {
   const project = await prisma.project.findUnique({

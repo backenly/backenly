@@ -140,7 +140,9 @@ const FORWARD_MIGRATIONS = [
   '20261204140000_auth_sign_up_mode',
   '20261204150000_auth_email_codes',
   '20261204160000_project_rpc_enabled',
+  '20261204201000_webhook_failure_notice',
   '20261205120000_account_limit_overrides',
+  '20261205120000_support_ticket_billing_account',
 ]
 
 describe('the assembled migration workspace', () => {

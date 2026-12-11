@@ -69,7 +69,7 @@ export function capabilityTargetOf(placement: { region: CloudRegionId; tenancy: 
   return placement.tenancy === 'dedicated' && placement.database ? { region: placement.region, database: placement.database } : placement.region
 }
 
-export type PlatformCapability = 'pg_stat_statements' | 'pgstattuple' | 'statement_text'
+export type PlatformCapability = 'pg_stat_statements' | 'pgstattuple' | 'statement_text' | 'pg_freespacemap'
 
 export interface CapabilityState {
   available: boolean
@@ -109,6 +109,15 @@ const REMEDIATION: Record<PlatformCapability, string> = {
     '(the regional database procedure and the home privilege job do this). No restart needed.',
   // Unlike pg_stat_statements this needs no preload and no restart, which is
   // worth stating: the remedy is one statement.
+  // Database size leaves out the space PostgreSQL has marked free for reuse
+  // (lib/usage/db-storage.ts). Without the extension, or without the right to
+  // read it, size is the size on disk, which deleting rows does not lower.
+  pg_freespacemap:
+    'Database size includes space PostgreSQL has already freed for reuse, so deleting rows does not ' +
+    'lower it, because the pg_freespacemap extension is not installed or Backenly\'s database role ' +
+    'cannot read it. Run `CREATE EXTENSION IF NOT EXISTS pg_freespacemap;` as a superuser (on RDS, ' +
+    'a member of rds_superuser) and `GRANT pg_stat_scan_tables TO <the application role>;` (the ' +
+    'regional database procedure does both). No restart needed.',
   pgstattuple:
     'Index bloat cannot be measured because the pgstattuple extension is not installed. Run ' +
     '`CREATE EXTENSION IF NOT EXISTS pgstattuple;` — no restart needed. Leaf density is not in ' +
@@ -158,6 +167,16 @@ export async function hasCapability(
           `SELECT 1 FROM pg_roles
             WHERE rolname = current_user
               AND (rolsuper OR pg_has_role(current_user, 'pg_read_all_stats', 'USAGE'))`,
+        )
+      : cap === 'pg_freespacemap'
+      // Installed, and readable by this role: pg_freespace() is executable by
+      // superusers and roles with the privileges of pg_stat_scan_tables.
+      ? await pool.query(
+          `SELECT 1 FROM pg_extension e
+            WHERE e.extname = 'pg_freespacemap'
+              AND EXISTS (SELECT 1 FROM pg_roles
+                           WHERE rolname = current_user
+                             AND (rolsuper OR pg_has_role(current_user, 'pg_stat_scan_tables', 'USAGE')))`,
         )
       : await pool.query(
           `SELECT 1 FROM pg_extension WHERE extname = $1 LIMIT 1`,

@@ -7,7 +7,6 @@
  */
 
 import {
-  encodeFilterValue,
   parseContentRange,
   toApiError,
   toListEnvelope,
@@ -112,26 +111,46 @@ describe('translateReadQuery — grammar', () => {
   })
 })
 
-describe('encodeFilterValue', () => {
-  it('leaves ordinary values untouched', () => {
-    expect(encodeFilterValue('paid')).toBe('paid')
-    expect(encodeFilterValue('a-b_c')).toBe('a-b_c')
+describe('equality values reach PostgREST as written', () => {
+  // PostgREST reads everything after `eq.` as the value, quote marks included:
+  // a query-string filter is parsed with `pOpExpr pSingleVal`, and
+  // `pSingleVal = toS <$> many anyChar` (PostgREST v14.15,
+  // src/PostgREST/ApiRequest/QueryParams.hs). Double quotes are an escape only
+  // inside in.(…) and or=(…). /db used to wrap any value with a dot, comma,
+  // slash or space in quotes, so ?email=… and ?image_url=… compared against
+  // the value with its quote marks and matched nothing (production audit
+  // 2026-12-05, D6).
+  const sent = (query: Record<string, string>) =>
+    new URLSearchParams(translateReadQuery({ query, hasSoftDelete: false }).search)
+
+  it.each([
+    ['email', 'ana@example.com'],
+    ['image_url', 'https://picsum.photos/seed/earbuds/600/600'],
+    ['description', 'Bluetooth 5.3 earbuds with 24 hours of battery life.'],
+    ['price', '1.5'],
+    ['tags', 'a,b'],
+    ['title', '(draft) "launch" \\ notes'],
+  ])('?%s=%s is sent as eq.<the value>', (column, value) => {
+    expect(sent({ [column]: value }).get(column)).toBe(`eq.${value}`)
   })
 
-  it('quotes values containing PostgREST syntax characters', () => {
-    // Unquoted, a comma would be read as a value separator and a dot as the
-    // operator delimiter — both change the meaning of the filter.
-    expect(encodeFilterValue('a,b')).toBe('"a,b"')
-    expect(encodeFilterValue('1.5')).toBe('"1.5"')
-    expect(encodeFilterValue('(x)')).toBe('"(x)"')
+  it('leaves ordinary values as they were', () => {
+    expect(sent({ status: 'paid' }).get('status')).toBe('eq.paid')
+    expect(sent({ slug: 'a-b_c' }).get('slug')).toBe('eq.a-b_c')
   })
 
-  it('escapes quotes and backslashes so a value cannot break out', () => {
-    expect(encodeFilterValue('a"b')).toBe('"a\\"b"')
-    expect(encodeFilterValue('a\\b')).toBe('"a\\\\b"')
-    // The payload that would otherwise close the quoted region and append an
-    // operator of the attacker's choosing.
-    expect(encodeFilterValue('x",role.eq.admin')).toBe('"x\\",role.eq.admin"')
+  it('a value cannot add a filter or an operator of its own', () => {
+    // The whole value is one percent-encoded query value, and PostgREST takes
+    // all of it as the operand, so neither an ampersand nor a quote ends it.
+    const params = sent({ name: 'x&role=eq.admin', note: 'x",role.eq.admin' })
+    expect(params.get('name')).toBe('eq.x&role=eq.admin')
+    expect(params.get('note')).toBe('eq.x",role.eq.admin')
+    expect(params.get('role')).toBeNull()
+  })
+
+  it('a record id is sent as written', () => {
+    const { search } = translateReadQuery({ query: {}, hasSoftDelete: false, recordId: '42' })
+    expect(new URLSearchParams(search).get('id')).toBe('eq.42')
   })
 })
 
