@@ -6,6 +6,13 @@ import { KitButton, KitInput, KitSwitch } from '@/components/inspector/kit'
 import { Panel, Section } from '@/components/autonomy/rows'
 import { RefusedLine } from '@/components/console/states'
 
+interface TestChannelAction {
+  channel: 'slack' | 'discord'
+  decision: 'approve' | 'reject'
+  actor: string
+  at: string
+}
+
 interface ChannelConfig {
   slackEnabled: boolean
   slackChannelId: string
@@ -15,6 +22,7 @@ interface ChannelConfig {
   discordChannelId: string
   discordPublicKey: string
   hasDiscordBotToken: boolean
+  lastTestAction?: TestChannelAction | null
 }
 
 export function ApprovalChannelsSection({
@@ -35,6 +43,24 @@ export function ApprovalChannelsSection({
   const [copied, setCopied] = useState<'slack' | 'discord' | null>(null)
   const [slackHelpOpen, setSlackHelpOpen] = useState(false)
   const [discordHelpOpen, setDiscordHelpOpen] = useState(false)
+  const [pollingUntil, setPollingUntil] = useState<number>(0)
+
+  useEffect(() => {
+    if (!pollingUntil || Date.now() > pollingUntil) return
+    const timer = setInterval(() => {
+      if (Date.now() > pollingUntil) {
+        setPollingUntil(0)
+        return
+      }
+      fetch(`/api/projects/${projectId}/approval-channels`, { credentials: 'include' })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (d) setCfg(d)
+        })
+        .catch(() => {})
+    }, 2000)
+    return () => clearInterval(timer)
+  }, [pollingUntil, projectId])
 
   useEffect(() => {
     let live = true
@@ -113,7 +139,10 @@ export function ApprovalChannelsSection({
       if (!res.ok || !j.ok) {
         setError(j.error || `Test ${channel} card failed.`)
       } else {
-        setStatus(`Test card sent to ${channel === 'slack' ? 'Slack' : 'Discord'}.`)
+        setStatus(
+          `Test card sent to ${channel === 'slack' ? 'Slack' : 'Discord'}. Click Approve & Run or Dismiss there to test the callback.`,
+        )
+        setPollingUntil(Date.now() + 60_000)
       }
     } catch {
       setError('Could not send test card.')
@@ -375,6 +404,17 @@ export function ApprovalChannelsSection({
           </div>
 
           {/* Footer / Save */}
+          {cfg.lastTestAction && (
+            <div className="border-t border-white/[0.06] bg-white/[0.02] px-4 py-2.5 text-[12.5px] sm:px-5">
+              <span className={cfg.lastTestAction.decision === 'approve' ? 'text-emerald-400' : 'text-zinc-300'}>
+                {cfg.lastTestAction.decision === 'approve' ? '✓' : '✕'} Callback received from{' '}
+                <strong className="capitalize">{cfg.lastTestAction.channel}</strong>:{' '}
+                <strong>{cfg.lastTestAction.decision === 'approve' ? 'Approve & Run' : 'Dismiss'}</strong> by{' '}
+                <span className="font-mono">{cfg.lastTestAction.actor}</span> at{' '}
+                {new Date(cfg.lastTestAction.at).toLocaleTimeString()}
+              </span>
+            </div>
+          )}
           {canAdminister && (
             <div className="flex items-center justify-between gap-3 px-4 py-3 sm:px-5">
               <div className="text-[12.5px]">

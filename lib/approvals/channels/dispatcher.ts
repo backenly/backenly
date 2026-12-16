@@ -61,6 +61,16 @@ export async function executeChannelDecision(input: {
     }
   }
 
+  if (input.approvalId === 'test-card') {
+    return {
+      ok: true,
+      message:
+        input.decision === 'approve'
+          ? 'Test card "Approve & Run" callback verified.'
+          : 'Test card "Dismiss" callback verified.',
+    }
+  }
+
   if (input.kind === 'mcp') {
     const { decideApproval } = await import('@/lib/mcp/approvals')
     const res = await decideApproval({

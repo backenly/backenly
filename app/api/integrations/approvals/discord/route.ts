@@ -3,6 +3,7 @@ export const dynamic = 'force-dynamic'
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db/prisma'
 import { executeChannelDecision } from '@/lib/approvals/channels/dispatcher'
+import { recordTestChannelAction } from '@/lib/approvals/channels/test-events'
 import { decodeDiscordCustomId, verifyDiscordSignature } from '@/lib/approvals/channels/discord'
 
 /**
@@ -111,6 +112,14 @@ export async function POST(req: NextRequest) {
   }
 
   const actor = discordUser?.username ? `@${discordUser.username}` : backenlyUser.email
+  if (button.approvalId === 'test-card') {
+    recordTestChannelAction(button.projectId, {
+      channel: 'discord',
+      decision: button.decision,
+      actor,
+      at: new Date().toISOString(),
+    })
+  }
   const verb = button.decision === 'approve' ? 'Approved & Executed' : 'Dismissed'
   return NextResponse.json({
     type: 7, // UPDATE_MESSAGE

@@ -7,6 +7,7 @@ import { prisma } from '@/lib/db/prisma'
 import { encrypt, decrypt } from '@/lib/services/encryption'
 import { postSlackApprovalCard } from '@/lib/approvals/channels/slack'
 import { postDiscordApprovalCard } from '@/lib/approvals/channels/discord'
+import { getLastTestChannelAction } from '@/lib/approvals/channels/test-events'
 import { consoleApprovalUrl } from '@/lib/approvals/channels/types'
 
 /**
@@ -36,6 +37,7 @@ export const GET = withProjectAccess(async (_req: NextRequest, { projectId }) =>
     discordChannelId: row?.discordChannelId ?? '',
     discordPublicKey: row?.discordPublicKey ?? '',
     hasDiscordBotToken: !!row?.discordBotTokenEnc,
+    lastTestAction: getLastTestChannelAction(projectId),
   })
 })
 
