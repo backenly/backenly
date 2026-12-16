@@ -143,6 +143,7 @@ const FORWARD_MIGRATIONS = [
   '20261204201000_webhook_failure_notice',
   '20261205120000_account_limit_overrides',
   '20261205120000_support_ticket_billing_account',
+  '20261216180000_project_approval_channels',
 ]
 
 describe('the assembled migration workspace', () => {
