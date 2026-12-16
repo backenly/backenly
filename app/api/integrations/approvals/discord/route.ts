@@ -3,6 +3,7 @@ export const dynamic = 'force-dynamic'
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db/prisma'
 import { executeChannelDecision } from '@/lib/approvals/channels/dispatcher'
+import { buildAgentHandoverPrompt } from '@/lib/approvals/channels/types'
 import { recordTestChannelAction } from '@/lib/approvals/channels/test-events'
 import { decodeDiscordCustomId, verifyDiscordSignature } from '@/lib/approvals/channels/discord'
 
@@ -63,6 +64,21 @@ export async function POST(req: NextRequest) {
 
   if (!verifyDiscordSignature(channel.discordPublicKey, timestamp, rawBody, signature)) {
     return NextResponse.json({ error: 'Invalid Discord signature' }, { status: 401 })
+  }
+
+  if (button.decision === 'handover') {
+    const prompt = buildAgentHandoverPrompt({
+      projectId: button.projectId,
+      kind: button.kind,
+      approvalId: button.approvalId,
+    })
+    return NextResponse.json({
+      type: 4,
+      data: {
+        content: `Copy this prompt into your coding agent (Claude Code / Cursor / Codex):\n\`\`\`\n${prompt}\n\`\`\``,
+        flags: 64,
+      },
+    })
   }
 
   const discordUser = interaction.member?.user ?? interaction.user

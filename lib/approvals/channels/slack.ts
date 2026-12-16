@@ -50,6 +50,13 @@ export function buildSlackApprovalBlocks(payload: ApprovalNotificationPayload) {
     decision: 'reject',
     digestOrVersion: payload.digestOrVersion,
   }
+  const handoverValue: ChannelButtonPayload = {
+    projectId: payload.projectId,
+    kind: payload.kind,
+    approvalId: payload.approvalId,
+    decision: 'handover',
+    digestOrVersion: payload.digestOrVersion,
+  }
 
   const riskBadge =
     payload.riskLevel === 'high' ? 'High risk' : payload.riskLevel === 'medium' ? 'Medium risk' : 'Review needed'
@@ -75,7 +82,7 @@ export function buildSlackApprovalBlocks(payload: ApprovalNotificationPayload) {
       type: 'section',
       text: {
         type: 'mrkdwn',
-        text: truncateBlockText(payload.summary, 2800),
+        text: `${truncateBlockText(payload.summary, 2700)}\n<${payload.consoleUrl}|Open in Backenly Console>`,
       },
     },
   ]
@@ -109,8 +116,9 @@ export function buildSlackApprovalBlocks(payload: ApprovalNotificationPayload) {
       },
       {
         type: 'button',
-        text: { type: 'plain_text', text: 'Open Console' },
-        url: payload.consoleUrl,
+        text: { type: 'plain_text', text: 'Handover to Agent' },
+        action_id: 'backenly_handover',
+        value: JSON.stringify(handoverValue),
       },
     ],
   })
@@ -132,6 +140,8 @@ export async function postSlackApprovalCard(
     body: JSON.stringify({
       channel: channelId,
       text: `Backenly approval required: ${payload.title} (${payload.projectName})`,
+      unfurl_links: false,
+      unfurl_media: false,
       blocks: buildSlackApprovalBlocks(payload),
     }),
   })

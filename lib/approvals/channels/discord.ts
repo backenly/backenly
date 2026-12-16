@@ -49,7 +49,7 @@ const CODE_TO_KIND: Record<string, ApprovalKind> = {
 
 export function encodeDiscordCustomId(payload: ChannelButtonPayload): string {
   const k = KIND_TO_CODE[payload.kind]
-  const d = payload.decision === 'approve' ? '1' : '0'
+  const d = payload.decision === 'approve' ? '1' : payload.decision === 'handover' ? '2' : '0'
   const base = `bkn:${payload.projectId}:${k}:${payload.approvalId}:${d}`
   if (!payload.digestOrVersion) return base.slice(0, 100)
   return `${base}:${payload.digestOrVersion}`.slice(0, 100)
@@ -61,7 +61,8 @@ export function decodeDiscordCustomId(customId: string): ChannelButtonPayload | 
   const [, projectId, kindCode, approvalId, decisionCode, ...rest] = parts
   const kind = CODE_TO_KIND[kindCode]
   if (!kind || !projectId || !approvalId) return null
-  const decision: ApprovalDecision = decisionCode === '1' ? 'approve' : 'reject'
+  const decision: ApprovalDecision =
+    decisionCode === '1' ? 'approve' : decisionCode === '2' ? 'handover' : 'reject'
   const digestOrVersion = rest.length > 0 ? rest.join(':') : undefined
   return { projectId, kind, approvalId, decision, digestOrVersion }
 }
@@ -113,6 +114,18 @@ export function buildDiscordApprovalMessage(payload: ApprovalNotificationPayload
               kind: payload.kind,
               approvalId: payload.approvalId,
               decision: 'reject',
+              digestOrVersion: payload.digestOrVersion,
+            }),
+          },
+          {
+            type: 2, // Button
+            style: 2, // Secondary (grey)
+            label: 'Handover to Agent',
+            custom_id: encodeDiscordCustomId({
+              projectId: payload.projectId,
+              kind: payload.kind,
+              approvalId: payload.approvalId,
+              decision: 'handover',
               digestOrVersion: payload.digestOrVersion,
             }),
           },

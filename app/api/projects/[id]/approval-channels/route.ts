@@ -9,6 +9,7 @@ import { postSlackApprovalCard } from '@/lib/approvals/channels/slack'
 import { postDiscordApprovalCard } from '@/lib/approvals/channels/discord'
 import { getLastTestChannelAction } from '@/lib/approvals/channels/test-events'
 import { consoleApprovalUrl } from '@/lib/approvals/channels/types'
+import { resolvePublicBaseUrl } from '@/lib/services/public-url'
 
 /**
  * GET  /api/projects/[id]/approval-channels — Read masked Slack/Discord approval channel config
@@ -128,6 +129,16 @@ export const POST = withProjectAccess(async (req: NextRequest, { user, project, 
     return NextResponse.json({ error: 'Approval channels not configured yet.' }, { status: 400 })
   }
 
+  const forwardedHost = req.headers.get('x-forwarded-host')
+  const forwardedProto = req.headers.get('x-forwarded-proto') || 'https'
+  const originHeader = req.headers.get('origin')
+  const baseUrl =
+    originHeader?.startsWith('https://')
+      ? originHeader
+      : forwardedHost
+        ? `${forwardedProto}://${forwardedHost}`
+        : resolvePublicBaseUrl(req)
+
   const testPayload = {
     kind: 'mcp' as const,
     projectId,
@@ -138,7 +149,7 @@ export const POST = withProjectAccess(async (req: NextRequest, { user, project, 
     sqlOrDetails: '-- SELECT 1; (test card only)',
     requestedBy: user.email,
     riskLevel: 'normal' as const,
-    consoleUrl: consoleApprovalUrl(projectId, 'mcp'),
+    consoleUrl: consoleApprovalUrl(projectId, 'mcp', baseUrl),
   }
 
   if (body.channel === 'slack') {

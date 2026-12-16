@@ -10,7 +10,7 @@ import {
   updateSlackApprovalMessage,
   verifySlackSignature,
 } from '@/lib/approvals/channels/slack'
-import type { ChannelButtonPayload } from '@/lib/approvals/channels/types'
+import { buildAgentHandoverPrompt, type ChannelButtonPayload } from '@/lib/approvals/channels/types'
 
 /**
  * POST /api/integrations/approvals/slack
@@ -36,8 +36,8 @@ export async function POST(req: NextRequest) {
   }
 
   const action = slackPayload.actions?.[0]
-  if (!action?.value) {
-    return NextResponse.json({ text: 'No action value present.' })
+  if (!action || action.action_id === 'backenly_open_console' || !action.value) {
+    return NextResponse.json({ ok: true })
   }
 
   let button: ChannelButtonPayload
@@ -62,23 +62,35 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Invalid Slack signature' }, { status: 401 })
   }
 
+  const ephemeral = (text: string) => {
+    if (slackPayload.response_url?.startsWith('https://hooks.slack.com/')) {
+      void fetch(slackPayload.response_url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ response_type: 'ephemeral', replace_original: false, text }),
+      }).catch(() => {})
+    }
+    return NextResponse.json({ ok: true })
+  }
+
+  if (button.decision === 'handover') {
+    const prompt = buildAgentHandoverPrompt({
+      projectId: button.projectId,
+      kind: button.kind,
+      approvalId: button.approvalId,
+    })
+    return ephemeral(`Copy this prompt into your coding agent (Claude Code / Cursor / Codex):\n\`\`\`\n${prompt}\n\`\`\``)
+  }
+
   const slackUserId = slackPayload.user?.id
   if (!slackUserId) {
-    return NextResponse.json({
-      response_type: 'ephemeral',
-      replace_original: false,
-      text: 'Could not identify the Slack user.',
-    })
+    return ephemeral('Could not identify the Slack user.')
   }
 
   const botToken = decrypt(channel.slackBotTokenEnc)
   const email = await resolveSlackUserEmail(botToken, slackUserId)
   if (!email) {
-    return NextResponse.json({
-      response_type: 'ephemeral',
-      replace_original: false,
-      text: 'Could not read your Slack email (ensure the bot has the users:read.email scope).',
-    })
+    return ephemeral('Could not read your Slack email (ensure the bot has the users:read.email scope).')
   }
 
   const user = await prisma.user.findUnique({
@@ -86,11 +98,7 @@ export async function POST(req: NextRequest) {
     select: { id: true, email: true, deletedAt: true, suspendedAt: true },
   })
   if (!user || user.deletedAt || user.suspendedAt) {
-    return NextResponse.json({
-      response_type: 'ephemeral',
-      replace_original: false,
-      text: `No active Backenly account found for ${email}.`,
-    })
+    return ephemeral(`No active Backenly account found for ${email}.`)
   }
 
   const result = await executeChannelDecision({
@@ -103,11 +111,7 @@ export async function POST(req: NextRequest) {
   })
 
   if (!result.ok) {
-    return NextResponse.json({
-      response_type: 'ephemeral',
-      replace_original: false,
-      text: `Refused: ${result.message}`,
-    })
+    return ephemeral(`Refused: ${result.message}`)
   }
 
   const actor = slackPayload.user?.username ? `@${slackPayload.user.username}` : email
@@ -123,7 +127,7 @@ export async function POST(req: NextRequest) {
   const statusLine = `${verb} by ${actor} — ${result.message}`
 
   if (slackPayload.response_url) {
-    await updateSlackApprovalMessage(slackPayload.response_url, 'Backenly Approval', statusLine)
+    void updateSlackApprovalMessage(slackPayload.response_url, 'Backenly Approval', statusLine)
   }
 
   return NextResponse.json({ ok: true })

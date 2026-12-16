@@ -55,7 +55,9 @@ export function ApprovalChannelsSection({
       fetch(`/api/projects/${projectId}/approval-channels`, { credentials: 'include' })
         .then((r) => (r.ok ? r.json() : null))
         .then((d) => {
-          if (d) setCfg(d)
+          if (d?.lastTestAction) {
+            setCfg((prev) => (prev ? { ...prev, lastTestAction: d.lastTestAction } : d))
+          }
         })
         .catch(() => {})
     }, 2000)

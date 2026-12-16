@@ -98,6 +98,6 @@ describe('Discord approval adapter', () => {
 
     const msg = buildDiscordApprovalMessage(SAMPLE_PAYLOAD)
     expect(msg.embeds[0].title).toContain('merge_branch: add-payments')
-    expect(msg.components[0].components).toHaveLength(3)
+    expect(msg.components[0].components).toHaveLength(4)
   })
 })

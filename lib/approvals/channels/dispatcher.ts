@@ -47,7 +47,7 @@ export async function executeChannelDecision(input: {
   projectId: string
   kind: ApprovalKind
   approvalId: string
-  decision: ApprovalDecision
+  decision: 'approve' | 'reject'
   approverUserId: string
   digestOrVersion?: string
 }): Promise<{ ok: boolean; message: string }> {
