@@ -2,10 +2,10 @@
  * The account's profile photo (the `user_avatars` table), shown as its avatar
  * in the console.
  *
- * Only a Google sign-in records one, and only when Google says the account has
- * a photo of its own (lib/auth/oauth/google-photo.ts). Every other account,
- * every email-and-password account included, has no row and shows its
- * initials.
+ * OAuth sign-ins (Google, GitHub, etc.) record the provider's profile photo
+ * when available (lib/auth/oauth/google-photo.ts, lib/auth/oauth/github-photo.ts).
+ * Every other account, every email-and-password account included, has no row
+ * and shows its initials.
  *
  * Both directions FAIL QUIET: the photo is decoration, so a missing table (a
  * release ahead of its migration) or a failed query leaves the console on

@@ -11,6 +11,8 @@ import { consume, AUTH_LIMITS, clientIp } from '@/lib/security/auth-rate-limit'
 import { githubVerifiedEmail } from '@/lib/auth/oauth/verified-email'
 import { providerSignInRefusal } from '@/lib/auth/oauth/second-factor'
 import { oauthMayCreateAccount } from '@/lib/auth/setup-token'
+import { githubProfilePhoto } from '@/lib/auth/oauth/github-photo'
+import { recordAvatar } from '@/lib/auth/avatar'
 
 function isSafeRedirect(target: unknown): target is string {
   if (typeof target !== 'string') return false
@@ -222,6 +224,9 @@ export async function GET(request: NextRequest) {
         include: { role: true },
       })
     }
+
+    const photo = githubProfilePhoto(githubUser)
+    if (photo) await recordAvatar(user.id, photo)
 
     // Create session using the same method as email login
     // This ensures JWT compatibility with middleware

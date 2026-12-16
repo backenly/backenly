@@ -6,7 +6,7 @@
  *
  * Both halves are asserted throughout: what is accepted, and what is refused.
  */
-import { fetchGoogleProfilePhoto, googleProfilePhoto } from '@/lib/auth/oauth/google-photo'
+import { fetchGoogleProfilePhoto, googleProfilePhoto, googleUserinfoPhoto } from '@/lib/auth/oauth/google-photo'
 
 const OWN = 'https://lh3.googleusercontent.com/a/ACg8ocOwnPhoto=s100'
 const LETTER = 'https://lh3.googleusercontent.com/a/ACg8ocGeneratedLetter=s100'
@@ -90,5 +90,18 @@ describe('fetchGoogleProfilePhoto', () => {
     expect(await fetchGoogleProfilePhoto('access-token')).toBeUndefined()
     global.fetch = jest.fn().mockRejectedValue(Object.assign(new Error('aborted'), { name: 'TimeoutError' }))
     expect(await fetchGoogleProfilePhoto('access-token')).toBeUndefined()
+  })
+})
+
+describe('googleUserinfoPhoto', () => {
+  it('accepts a valid https Google photo URL from userinfo', () => {
+    expect(googleUserinfoPhoto({ picture: OWN })).toBe(OWN)
+  })
+
+  it('refuses invalid or non-Google URLs', () => {
+    expect(googleUserinfoPhoto({ picture: 'https://example.com/pic.png' })).toBeNull()
+    expect(googleUserinfoPhoto({ picture: 'http://lh3.googleusercontent.com/a/x' })).toBeNull()
+    expect(googleUserinfoPhoto({})).toBeNull()
+    expect(googleUserinfoPhoto(null)).toBeNull()
   })
 })

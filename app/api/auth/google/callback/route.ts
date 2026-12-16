@@ -10,6 +10,8 @@ import { assertSignupAllowed } from '@/lib/platform-controls'
 import { googleVerifiedEmail } from '@/lib/auth/oauth/verified-email'
 import { providerSignInRefusal } from '@/lib/auth/oauth/second-factor'
 import { oauthMayCreateAccount } from '@/lib/auth/setup-token'
+import { fetchGoogleProfilePhoto, googleUserinfoPhoto } from '@/lib/auth/oauth/google-photo'
+import { recordAvatar } from '@/lib/auth/avatar'
 
 export async function GET(request: NextRequest) {
   try {
@@ -154,6 +156,14 @@ export async function GET(request: NextRequest) {
             : {}),
         },
       })
+    }
+
+    const peoplePhoto = await fetchGoogleProfilePhoto(tokens.access_token)
+    if (peoplePhoto !== undefined) {
+      await recordAvatar(user.id, peoplePhoto)
+    } else {
+      const fallbackPhoto = googleUserinfoPhoto(googleUser)
+      if (fallbackPhoto) await recordAvatar(user.id, fallbackPhoto)
     }
 
     // ✅ SECURITY: Create session with projectId for audit trail
