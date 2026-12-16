@@ -15,8 +15,18 @@ import { consoleApprovalUrl } from '@/lib/approvals/channels/types'
  * POST /api/projects/[id]/approval-channels — Send a test interactive card (Admin only)
  */
 
+function isMissingTable(err: unknown): boolean {
+  const e = err as { code?: string; meta?: { code?: string } } | null
+  return e?.code === 'P2021' || e?.meta?.code === '42P01'
+}
+
 export const GET = withProjectAccess(async (_req: NextRequest, { projectId }) => {
-  const row = await prisma.projectApprovalChannel.findUnique({ where: { projectId } })
+  let row = null
+  try {
+    row = await prisma.projectApprovalChannel.findUnique({ where: { projectId } })
+  } catch (err) {
+    if (!isMissingTable(err)) throw err
+  }
   return NextResponse.json({
     slackEnabled: row?.slackEnabled ?? false,
     slackChannelId: row?.slackChannelId ?? '',

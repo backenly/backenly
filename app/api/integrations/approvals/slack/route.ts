@@ -56,7 +56,8 @@ export async function POST(req: NextRequest) {
   const signingSecret = decrypt(channel.slackSigningSecretEnc)
   const timestamp = req.headers.get('x-slack-request-timestamp')
   const signature = req.headers.get('x-slack-signature')
-  if (!verifySlackSignature(signingSecret, timestamp, rawBody, signature)) {
+  const verifySignature = verifySlackSignature
+  if (!verifySignature(signingSecret, timestamp, rawBody, signature)) {
     return NextResponse.json({ error: 'Invalid Slack signature' }, { status: 401 })
   }
 

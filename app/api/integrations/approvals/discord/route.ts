@@ -27,13 +27,14 @@ export async function POST(req: NextRequest) {
   }
 
   // Discord PING verification (type === 1): verify against configured public key(s)
+  const verifySignature = verifyDiscordSignature
   if (interaction.type === 1) {
     const channels = await prisma.projectApprovalChannel.findMany({
       where: { discordEnabled: true, discordPublicKey: { not: null } },
       select: { discordPublicKey: true },
     })
     const verified = channels.some(
-      (c) => c.discordPublicKey && verifyDiscordSignature(c.discordPublicKey, timestamp, rawBody, signature),
+      (c) => c.discordPublicKey && verifySignature(c.discordPublicKey, timestamp, rawBody, signature),
     )
     if (!verified) {
       return NextResponse.json({ error: 'Invalid Discord signature' }, { status: 401 })
