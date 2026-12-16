@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useState } from 'react'
-import { Check, Copy, Send } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, Copy, HelpCircle, Send } from 'lucide-react'
 import { KitButton, KitInput, KitSwitch } from '@/components/inspector/kit'
 import { Panel, Section } from '@/components/autonomy/rows'
 import { RefusedLine } from '@/components/console/states'
@@ -33,6 +33,8 @@ export function ApprovalChannelsSection({
   const [status, setStatus] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [copied, setCopied] = useState<'slack' | 'discord' | null>(null)
+  const [slackHelpOpen, setSlackHelpOpen] = useState(false)
+  const [discordHelpOpen, setDiscordHelpOpen] = useState(false)
 
   useEffect(() => {
     let live = true
@@ -182,16 +184,27 @@ export function ApprovalChannelsSection({
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[12px] text-zinc-400">
-              <div className="flex items-center gap-2 font-mono">
-                <span className="text-zinc-500">Interactivity URL:</span>
-                <code className="rounded bg-white/[0.04] px-2 py-0.5 text-zinc-300">{slackCallbackUrl}</code>
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="flex items-center gap-2 font-mono">
+                  <span className="text-zinc-500">Interactivity URL:</span>
+                  <code className="rounded bg-white/[0.04] px-2 py-0.5 text-zinc-300">{slackCallbackUrl}</code>
+                  <button
+                    type="button"
+                    onClick={() => copyUrl('slack', slackCallbackUrl)}
+                    className="text-zinc-400 hover:text-zinc-200"
+                    aria-label="Copy Slack Interactivity URL"
+                  >
+                    {copied === 'slack' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
                 <button
                   type="button"
-                  onClick={() => copyUrl('slack', slackCallbackUrl)}
-                  className="text-zinc-400 hover:text-zinc-200"
-                  aria-label="Copy Slack Interactivity URL"
+                  onClick={() => setSlackHelpOpen((v) => !v)}
+                  className="inline-flex items-center gap-1 text-[12px] text-zinc-400 hover:text-zinc-200"
                 >
-                  {copied === 'slack' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  <HelpCircle className="h-3.5 w-3.5" />
+                  <span>Setup instructions</span>
+                  {slackHelpOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
                 </button>
               </div>
               {canAdminister && cfg.hasSlackBotToken && cfg.slackChannelId && (
@@ -205,6 +218,39 @@ export function ApprovalChannelsSection({
                 </KitButton>
               )}
             </div>
+
+            {slackHelpOpen && (
+              <div className="rounded-[7px] border border-white/[0.06] bg-[#08090a] p-3.5 text-[12.5px] leading-[19px] text-zinc-400">
+                <ol className="list-decimal space-y-1.5 pl-4">
+                  <li>
+                    Open{' '}
+                    <a
+                      href="https://api.slack.com/apps"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-zinc-200 underline decoration-white/20 underline-offset-2 hover:text-white"
+                    >
+                      Slack API Apps
+                    </a>{' '}
+                    and create an app from scratch.
+                  </li>
+                  <li>
+                    Under <strong className="text-zinc-200">OAuth &amp; Permissions → Bot Token Scopes</strong>, add{' '}
+                    <code className="rounded bg-white/[0.05] px-1 text-[11.5px] text-zinc-200">chat:write</code> and{' '}
+                    <code className="rounded bg-white/[0.05] px-1 text-[11.5px] text-zinc-200">users:read.email</code>, then install the app and copy the <strong className="text-zinc-200">Bot User OAuth Token</strong> (<code className="text-[11.5px] text-zinc-300">xoxb-...</code>).
+                  </li>
+                  <li>
+                    Copy the <strong className="text-zinc-200">Signing Secret</strong> from <strong className="text-zinc-200">Basic Information → App Credentials</strong>.
+                  </li>
+                  <li>
+                    Invite the bot to your channel (<code className="rounded bg-white/[0.05] px-1 text-[11.5px] text-zinc-200">/invite @YourBot</code>), copy the <strong className="text-zinc-200">Channel ID</strong>, paste all fields above, and click <strong className="text-zinc-200">Save channels</strong>.
+                  </li>
+                  <li>
+                    In Slack <strong className="text-zinc-200">Interactivity &amp; Shortcuts</strong>, turn Interactivity <strong className="text-zinc-200">ON</strong> and paste the <strong className="text-zinc-200">Interactivity URL</strong> above.
+                  </li>
+                </ol>
+              </div>
+            )}
           </div>
 
           {/* Discord */}
@@ -258,16 +304,27 @@ export function ApprovalChannelsSection({
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[12px] text-zinc-400">
-              <div className="flex items-center gap-2 font-mono">
-                <span className="text-zinc-500">Interactions URL:</span>
-                <code className="rounded bg-white/[0.04] px-2 py-0.5 text-zinc-300">{discordCallbackUrl}</code>
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="flex items-center gap-2 font-mono">
+                  <span className="text-zinc-500">Interactions URL:</span>
+                  <code className="rounded bg-white/[0.04] px-2 py-0.5 text-zinc-300">{discordCallbackUrl}</code>
+                  <button
+                    type="button"
+                    onClick={() => copyUrl('discord', discordCallbackUrl)}
+                    className="text-zinc-400 hover:text-zinc-200"
+                    aria-label="Copy Discord Interactions URL"
+                  >
+                    {copied === 'discord' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
                 <button
                   type="button"
-                  onClick={() => copyUrl('discord', discordCallbackUrl)}
-                  className="text-zinc-400 hover:text-zinc-200"
-                  aria-label="Copy Discord Interactions URL"
+                  onClick={() => setDiscordHelpOpen((v) => !v)}
+                  className="inline-flex items-center gap-1 text-[12px] text-zinc-400 hover:text-zinc-200"
                 >
-                  {copied === 'discord' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  <HelpCircle className="h-3.5 w-3.5" />
+                  <span>Setup instructions</span>
+                  {discordHelpOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
                 </button>
               </div>
               {canAdminister && cfg.hasDiscordBotToken && cfg.discordChannelId && (
@@ -281,6 +338,40 @@ export function ApprovalChannelsSection({
                 </KitButton>
               )}
             </div>
+
+            {discordHelpOpen && (
+              <div className="rounded-[7px] border border-white/[0.06] bg-[#08090a] p-3.5 text-[12.5px] leading-[19px] text-zinc-400">
+                <ol className="list-decimal space-y-1.5 pl-4">
+                  <li>
+                    Open the{' '}
+                    <a
+                      href="https://discord.com/developers/applications"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-zinc-200 underline decoration-white/20 underline-offset-2 hover:text-white"
+                    >
+                      Discord Developer Portal
+                    </a>
+                    , create an application, and copy its <strong className="text-zinc-200">Public Key</strong> from <strong className="text-zinc-200">General Information</strong>.
+                  </li>
+                  <li>
+                    Go to <strong className="text-zinc-200">Bot</strong> and copy the <strong className="text-zinc-200">Bot Token</strong>.
+                  </li>
+                  <li>
+                    Go to <strong className="text-zinc-200">OAuth2 → URL Generator</strong>, check <code className="rounded bg-white/[0.05] px-1 text-[11.5px] text-zinc-200">bot</code> with <code className="rounded bg-white/[0.05] px-1 text-[11.5px] text-zinc-200">View Channels</code>, <code className="rounded bg-white/[0.05] px-1 text-[11.5px] text-zinc-200">Send Messages</code>, and <code className="rounded bg-white/[0.05] px-1 text-[11.5px] text-zinc-200">Embed Links</code>, and invite the bot to your server.
+                  </li>
+                  <li>
+                    In Discord (<strong className="text-zinc-200">User Settings → Advanced → Developer Mode</strong>), right-click your target <strong className="text-zinc-200">text channel</strong> (not the server icon) → <strong className="text-zinc-200">Copy Channel ID</strong>.
+                  </li>
+                  <li>
+                    Paste the Channel ID, Bot Token, and Public Key above, toggle Discord <strong className="text-zinc-200">ON</strong>, and click <strong className="text-zinc-200">Save channels</strong> <em>first</em>.
+                  </li>
+                  <li>
+                    Paste the <strong className="text-zinc-200">Interactions URL</strong> above into <strong className="text-zinc-200">General Information → Interactions Endpoint URL</strong> in Discord and save, then click <strong className="text-zinc-200">Send test card</strong>.
+                  </li>
+                </ol>
+              </div>
+            )}
           </div>
 
           {/* Footer / Save */}
