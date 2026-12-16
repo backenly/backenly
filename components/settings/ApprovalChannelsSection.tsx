@@ -1,0 +1,302 @@
+'use client'
+
+import { useEffect, useState } from 'react'
+import { Check, Copy, Send } from 'lucide-react'
+import { KitButton, KitInput, KitSwitch } from '@/components/inspector/kit'
+import { Panel, Section } from '@/components/autonomy/rows'
+import { RefusedLine } from '@/components/console/states'
+
+interface ChannelConfig {
+  slackEnabled: boolean
+  slackChannelId: string
+  hasSlackBotToken: boolean
+  hasSlackSigningSecret: boolean
+  discordEnabled: boolean
+  discordChannelId: string
+  discordPublicKey: string
+  hasDiscordBotToken: boolean
+}
+
+export function ApprovalChannelsSection({
+  projectId,
+  canAdminister,
+}: {
+  projectId: string
+  canAdminister: boolean
+}) {
+  const [cfg, setCfg] = useState<ChannelConfig | null>(null)
+  const [slackBotToken, setSlackBotToken] = useState('')
+  const [slackSigningSecret, setSlackSigningSecret] = useState('')
+  const [discordBotToken, setDiscordBotToken] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [testing, setTesting] = useState<'slack' | 'discord' | null>(null)
+  const [status, setStatus] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [copied, setCopied] = useState<'slack' | 'discord' | null>(null)
+
+  useEffect(() => {
+    let live = true
+    fetch(`/api/projects/${projectId}/approval-channels`, { credentials: 'include' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (live && d) setCfg(d)
+      })
+      .catch(() => {})
+    return () => {
+      live = false
+    }
+  }, [projectId])
+
+  if (!cfg) return null
+
+  const origin = typeof window !== 'undefined' ? window.location.origin : ''
+  const slackCallbackUrl = `${origin}/api/integrations/approvals/slack`
+  const discordCallbackUrl = `${origin}/api/integrations/approvals/discord`
+
+  const copyUrl = (kind: 'slack' | 'discord', url: string) => {
+    void navigator.clipboard.writeText(url)
+    setCopied(kind)
+    setTimeout(() => setCopied(null), 1800)
+  }
+
+  const save = async () => {
+    setSaving(true)
+    setError(null)
+    setStatus(null)
+    try {
+      const res = await fetch(`/api/projects/${projectId}/approval-channels`, {
+        method: 'PUT',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          slackEnabled: cfg.slackEnabled,
+          slackChannelId: cfg.slackChannelId,
+          ...(slackBotToken.trim() ? { slackBotToken } : {}),
+          ...(slackSigningSecret.trim() ? { slackSigningSecret } : {}),
+          discordEnabled: cfg.discordEnabled,
+          discordChannelId: cfg.discordChannelId,
+          discordPublicKey: cfg.discordPublicKey,
+          ...(discordBotToken.trim() ? { discordBotToken } : {}),
+        }),
+      })
+      const j = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setError(j.error || 'Could not save approval channels.')
+      } else {
+        setCfg(j)
+        setSlackBotToken('')
+        setSlackSigningSecret('')
+        setDiscordBotToken('')
+        setStatus('Approval channels saved.')
+      }
+    } catch {
+      setError('Could not save approval channels.')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const sendTest = async (channel: 'slack' | 'discord') => {
+    setTesting(channel)
+    setError(null)
+    setStatus(null)
+    try {
+      const res = await fetch(`/api/projects/${projectId}/approval-channels`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ channel }),
+      })
+      const j = await res.json().catch(() => ({}))
+      if (!res.ok || !j.ok) {
+        setError(j.error || `Test ${channel} card failed.`)
+      } else {
+        setStatus(`Test card sent to ${channel === 'slack' ? 'Slack' : 'Discord'}.`)
+      }
+    } catch {
+      setError('Could not send test card.')
+    } finally {
+      setTesting(null)
+    }
+  }
+
+  return (
+    <Section
+      id="approval-channels"
+      title="Approval channels"
+      description="Approve or dismiss branch merges, destructive changes, and Autonomy fixes from Slack or Discord."
+    >
+      <Panel>
+        <div className="divide-y divide-white/[0.06]">
+          {/* Slack */}
+          <div className="space-y-3 px-4 py-4 sm:px-5">
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <h3 className="text-[13.5px] font-medium text-zinc-100">Slack interactive approvals</h3>
+                <p className="text-[12.5px] text-zinc-400">
+                  Posts Block Kit cards with Approve &amp; Run / Dismiss buttons.
+                </p>
+              </div>
+              <KitSwitch
+                checked={cfg.slackEnabled}
+                onChange={(v) => setCfg((c) => (c ? { ...c, slackEnabled: v } : c))}
+                disabled={!canAdminister || saving}
+                label="Slack interactive approvals"
+              />
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-3">
+              <div>
+                <label className="mb-1 block text-[12px] text-zinc-400">Channel ID</label>
+                <KitInput
+                  value={cfg.slackChannelId}
+                  onChange={(e) => setCfg((c) => (c ? { ...c, slackChannelId: e.target.value } : c))}
+                  placeholder="C0123456789"
+                  disabled={!canAdminister || saving}
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[12px] text-zinc-400">
+                  Bot Token {cfg.hasSlackBotToken && <span className="text-zinc-500">(saved)</span>}
+                </label>
+                <KitInput
+                  type="password"
+                  value={slackBotToken}
+                  onChange={(e) => setSlackBotToken(e.target.value)}
+                  placeholder={cfg.hasSlackBotToken ? '••••••••' : 'xoxb-...'}
+                  disabled={!canAdminister || saving}
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[12px] text-zinc-400">
+                  Signing Secret {cfg.hasSlackSigningSecret && <span className="text-zinc-500">(saved)</span>}
+                </label>
+                <KitInput
+                  type="password"
+                  value={slackSigningSecret}
+                  onChange={(e) => setSlackSigningSecret(e.target.value)}
+                  placeholder={cfg.hasSlackSigningSecret ? '••••••••' : 'Slack signing secret'}
+                  disabled={!canAdminister || saving}
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[12px] text-zinc-400">
+              <div className="flex items-center gap-2 font-mono">
+                <span className="text-zinc-500">Interactivity URL:</span>
+                <code className="rounded bg-white/[0.04] px-2 py-0.5 text-zinc-300">{slackCallbackUrl}</code>
+                <button
+                  type="button"
+                  onClick={() => copyUrl('slack', slackCallbackUrl)}
+                  className="text-zinc-400 hover:text-zinc-200"
+                  aria-label="Copy Slack Interactivity URL"
+                >
+                  {copied === 'slack' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                </button>
+              </div>
+              {canAdminister && cfg.hasSlackBotToken && cfg.slackChannelId && (
+                <KitButton
+                  size="sm"
+                  icon={Send}
+                  loading={testing === 'slack'}
+                  onClick={() => void sendTest('slack')}
+                >
+                  Send test card
+                </KitButton>
+              )}
+            </div>
+          </div>
+
+          {/* Discord */}
+          <div className="space-y-3 px-4 py-4 sm:px-5">
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <h3 className="text-[13.5px] font-medium text-zinc-100">Discord interactive approvals</h3>
+                <p className="text-[12.5px] text-zinc-400">
+                  Posts rich embeds with Ed25519-verified Approve &amp; Run / Dismiss buttons.
+                </p>
+              </div>
+              <KitSwitch
+                checked={cfg.discordEnabled}
+                onChange={(v) => setCfg((c) => (c ? { ...c, discordEnabled: v } : c))}
+                disabled={!canAdminister || saving}
+                label="Discord interactive approvals"
+              />
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-3">
+              <div>
+                <label className="mb-1 block text-[12px] text-zinc-400">Channel ID</label>
+                <KitInput
+                  value={cfg.discordChannelId}
+                  onChange={(e) => setCfg((c) => (c ? { ...c, discordChannelId: e.target.value } : c))}
+                  placeholder="123456789012345678"
+                  disabled={!canAdminister || saving}
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[12px] text-zinc-400">
+                  Bot Token {cfg.hasDiscordBotToken && <span className="text-zinc-500">(saved)</span>}
+                </label>
+                <KitInput
+                  type="password"
+                  value={discordBotToken}
+                  onChange={(e) => setDiscordBotToken(e.target.value)}
+                  placeholder={cfg.hasDiscordBotToken ? '••••••••' : 'Discord bot token'}
+                  disabled={!canAdminister || saving}
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[12px] text-zinc-400">Application Public Key (Ed25519)</label>
+                <KitInput
+                  value={cfg.discordPublicKey}
+                  onChange={(e) => setCfg((c) => (c ? { ...c, discordPublicKey: e.target.value } : c))}
+                  placeholder="64-char hex public key"
+                  disabled={!canAdminister || saving}
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[12px] text-zinc-400">
+              <div className="flex items-center gap-2 font-mono">
+                <span className="text-zinc-500">Interactions URL:</span>
+                <code className="rounded bg-white/[0.04] px-2 py-0.5 text-zinc-300">{discordCallbackUrl}</code>
+                <button
+                  type="button"
+                  onClick={() => copyUrl('discord', discordCallbackUrl)}
+                  className="text-zinc-400 hover:text-zinc-200"
+                  aria-label="Copy Discord Interactions URL"
+                >
+                  {copied === 'discord' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                </button>
+              </div>
+              {canAdminister && cfg.hasDiscordBotToken && cfg.discordChannelId && (
+                <KitButton
+                  size="sm"
+                  icon={Send}
+                  loading={testing === 'discord'}
+                  onClick={() => void sendTest('discord')}
+                >
+                  Send test card
+                </KitButton>
+              )}
+            </div>
+          </div>
+
+          {/* Footer / Save */}
+          {canAdminister && (
+            <div className="flex items-center justify-between gap-3 px-4 py-3 sm:px-5">
+              <div className="text-[12.5px]">
+                {error && <RefusedLine>{error}</RefusedLine>}
+                {status && <span className="text-emerald-400">{status}</span>}
+              </div>
+              <KitButton variant="primary" loading={saving} onClick={() => void save()}>
+                Save channels
+              </KitButton>
+            </div>
+          )}
+        </div>
+      </Panel>
+    </Section>
+  )
+}

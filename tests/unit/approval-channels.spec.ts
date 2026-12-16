@@ -1,0 +1,103 @@
+/**
+ * Unit tests for Slack & Discord interactive approval adapters:
+ * - Slack HMAC-SHA256 signature verification & Block Kit builder
+ * - Discord Ed25519 signature verification & compact custom_id encoding
+ */
+
+import { createHmac, generateKeyPairSync, sign } from 'crypto'
+import { buildSlackApprovalBlocks, verifySlackSignature } from '@/lib/approvals/channels/slack'
+import {
+  buildDiscordApprovalMessage,
+  decodeDiscordCustomId,
+  encodeDiscordCustomId,
+  verifyDiscordSignature,
+} from '@/lib/approvals/channels/discord'
+import type { ApprovalNotificationPayload } from '@/lib/approvals/channels/types'
+
+const SAMPLE_PAYLOAD: ApprovalNotificationPayload = {
+  kind: 'mcp',
+  projectId: 'proj-123',
+  projectName: 'shop-prod',
+  approvalId: 'app-456',
+  title: 'merge_branch: add-payments',
+  summary: 'Merge 2 DDL statements onto main.',
+  sqlOrDetails: 'CREATE TABLE payments (id UUID PRIMARY KEY);\nALTER TABLE orders ADD COLUMN payment_id UUID;',
+  requestedBy: 'MCP Agent',
+  riskLevel: 'medium',
+  digestOrVersion: 'digest-abc',
+  consoleUrl: 'https://backenly.com/app/projects/proj-123/review-queue',
+}
+
+describe('Slack approval adapter', () => {
+  const secret = 'slack-signing-secret-test'
+  const body = 'payload=%7B%22test%22%3Atrue%7D'
+
+  it('accepts a valid v0 HMAC-SHA256 signature within 5 minutes', () => {
+    const now = 1_700_000_000
+    const ts = String(now - 30)
+    const sig = `v0=${createHmac('sha256', secret).update(`v0:${ts}:${body}`).digest('hex')}`
+    expect(verifySlackSignature(secret, ts, body, sig, now)).toBe(true)
+  })
+
+  it('rejects expired timestamps and tampered bodies', () => {
+    const now = 1_700_000_000
+    const staleTs = String(now - 400)
+    const staleSig = `v0=${createHmac('sha256', secret).update(`v0:${staleTs}:${body}`).digest('hex')}`
+    expect(verifySlackSignature(secret, staleTs, body, staleSig, now)).toBe(false)
+
+    const freshTs = String(now)
+    const sig = `v0=${createHmac('sha256', secret).update(`v0:${freshTs}:${body}`).digest('hex')}`
+    expect(verifySlackSignature(secret, freshTs, `${body}tamper`, sig, now)).toBe(false)
+  })
+
+  it('builds Block Kit cards with SQL preview and Approve/Dismiss actions', () => {
+    const blocks = buildSlackApprovalBlocks(SAMPLE_PAYLOAD)
+    const actions = blocks.find((b) => b.type === 'actions') as { elements: Array<{ action_id?: string; value?: string }> }
+    expect(actions.elements).toHaveLength(3)
+    expect(actions.elements[0].action_id).toBe('backenly_approve')
+    expect(JSON.parse(actions.elements[0].value!)).toMatchObject({
+      projectId: 'proj-123',
+      approvalId: 'app-456',
+      decision: 'approve',
+      digestOrVersion: 'digest-abc',
+    })
+  })
+})
+
+describe('Discord approval adapter', () => {
+  it('verifies Ed25519 signatures and rejects tampered payloads', () => {
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519')
+    const spki = publicKey.export({ format: 'der', type: 'spki' }) as Buffer
+    const rawPubHex = spki.subarray(spki.length - 32).toString('hex')
+
+    const timestamp = '1700000000'
+    const body = JSON.stringify({ type: 1 })
+    const sig = sign(null, Buffer.from(`${timestamp}${body}`, 'utf8'), privateKey).toString('hex')
+
+    expect(verifyDiscordSignature(rawPubHex, timestamp, body, sig)).toBe(true)
+    expect(verifyDiscordSignature(rawPubHex, timestamp, '{"type":2}', sig)).toBe(false)
+    expect(verifyDiscordSignature('invalid', timestamp, body, sig)).toBe(false)
+  })
+
+  it('round-trips compact custom_id within 100 chars and builds embed + components', () => {
+    const customId = encodeDiscordCustomId({
+      projectId: 'proj-123',
+      kind: 'architecture',
+      approvalId: 'finding-789',
+      decision: 'approve',
+      digestOrVersion: 'v12',
+    })
+    expect(customId.length).toBeLessThanOrEqual(100)
+    expect(decodeDiscordCustomId(customId)).toEqual({
+      projectId: 'proj-123',
+      kind: 'architecture',
+      approvalId: 'finding-789',
+      decision: 'approve',
+      digestOrVersion: 'v12',
+    })
+
+    const msg = buildDiscordApprovalMessage(SAMPLE_PAYLOAD)
+    expect(msg.embeds[0].title).toContain('merge_branch: add-payments')
+    expect(msg.components[0].components).toHaveLength(3)
+  })
+})

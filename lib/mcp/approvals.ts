@@ -423,6 +423,27 @@ export async function createApprovalRequest(input: {
   // (AUT-08). Not awaited: a slow mail server must not hold the agent's answer.
   notifyOwnerOfRequest(row).catch(() => {})
 
+  // Also dispatch to configured Slack/Discord approval channels (non-blocking).
+  void (async () => {
+    const { notifyApprovalChannels } = await import('@/lib/approvals/channels/dispatcher')
+    const { consoleApprovalUrl } = await import('@/lib/approvals/channels/types')
+    const proj = await prisma.project.findUnique({ where: { id: input.projectId }, select: { name: true } })
+    const lines = card?.lines?.length ? card.lines.join('\n') : undefined
+    await notifyApprovalChannels({
+      kind: 'mcp',
+      projectId: input.projectId,
+      projectName: proj?.name || input.projectId,
+      approvalId: row.id,
+      title: `${danger.tool}: ${danger.target}`.slice(0, 120),
+      summary: card?.prose || message.slice(0, 1000),
+      sqlOrDetails: lines,
+      requestedBy: row.apiKeyId ? 'MCP Agent' : 'Backenly',
+      riskLevel: danger.reversible ? 'medium' : 'high',
+      digestOrVersion: shownDigest(row.id, danger.tool, request),
+      consoleUrl: consoleApprovalUrl(input.projectId, 'mcp'),
+    })
+  })().catch(() => {})
+
   return row
 }
 

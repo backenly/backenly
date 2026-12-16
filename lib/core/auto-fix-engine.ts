@@ -307,6 +307,27 @@ export async function runAutoFix(
       where: { id: findingId },
       data: { status: 'pending_approval' },
     })
+    void (async () => {
+      const { notifyApprovalChannels } = await import('@/lib/approvals/channels/dispatcher')
+      const { consoleApprovalUrl } = await import('@/lib/approvals/channels/types')
+      const proj = await prisma.project.findUnique({ where: { id: finding.projectId }, select: { name: true } })
+      const detailsObj = (finding.details as Record<string, unknown> | null) ?? {}
+      const title = typeof detailsObj.title === 'string' ? detailsObj.title : finding.type
+      const summary =
+        typeof detailsObj.description === 'string' ? detailsObj.description : classification.reason
+      await notifyApprovalChannels({
+        kind: 'health_finding',
+        projectId: finding.projectId,
+        projectName: proj?.name || finding.projectId,
+        approvalId: finding.id,
+        title,
+        summary,
+        sqlOrDetails: typeof detailsObj.sql === 'string' ? detailsObj.sql : undefined,
+        requestedBy: 'Backenly Autonomy',
+        riskLevel: finding.severity === 'critical' || finding.severity === 'high' ? 'high' : 'medium',
+        consoleUrl: consoleApprovalUrl(finding.projectId, 'health_finding'),
+      })
+    })().catch(() => {})
     await _writeAuditLog(projectId, 'HEALTH_FIX_AWAITING_APPROVAL', {
       findingId,
       findingType: type,

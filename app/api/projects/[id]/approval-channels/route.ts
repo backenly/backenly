@@ -1,0 +1,149 @@
+export const dynamic = 'force-dynamic'
+
+import { NextRequest, NextResponse } from 'next/server'
+import { withProjectAccess } from '@/lib/auth/route-protection'
+import { canAdministerProject } from '@/lib/edition/guard'
+import { prisma } from '@/lib/db/prisma'
+import { encrypt, decrypt } from '@/lib/services/encryption'
+import { postSlackApprovalCard } from '@/lib/approvals/channels/slack'
+import { postDiscordApprovalCard } from '@/lib/approvals/channels/discord'
+import { consoleApprovalUrl } from '@/lib/approvals/channels/types'
+
+/**
+ * GET  /api/projects/[id]/approval-channels — Read masked Slack/Discord approval channel config
+ * PUT  /api/projects/[id]/approval-channels — Save encrypted Slack/Discord config (Admin only)
+ * POST /api/projects/[id]/approval-channels — Send a test interactive card (Admin only)
+ */
+
+export const GET = withProjectAccess(async (_req: NextRequest, { projectId }) => {
+  const row = await prisma.projectApprovalChannel.findUnique({ where: { projectId } })
+  return NextResponse.json({
+    slackEnabled: row?.slackEnabled ?? false,
+    slackChannelId: row?.slackChannelId ?? '',
+    hasSlackBotToken: !!row?.slackBotTokenEnc,
+    hasSlackSigningSecret: !!row?.slackSigningSecretEnc,
+    discordEnabled: row?.discordEnabled ?? false,
+    discordChannelId: row?.discordChannelId ?? '',
+    discordPublicKey: row?.discordPublicKey ?? '',
+    hasDiscordBotToken: !!row?.discordBotTokenEnc,
+  })
+})
+
+export const PUT = withProjectAccess(async (req: NextRequest, { user, projectId }) => {
+  if (!(await canAdministerProject(user.userId, projectId))) {
+    return NextResponse.json({ error: 'Only project admins can update approval channels.' }, { status: 403 })
+  }
+
+  let body: {
+    slackEnabled?: boolean
+    slackChannelId?: string
+    slackBotToken?: string
+    slackSigningSecret?: string
+    discordEnabled?: boolean
+    discordChannelId?: string
+    discordBotToken?: string
+    discordPublicKey?: string
+  }
+  try {
+    body = await req.json()
+  } catch {
+    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 })
+  }
+
+  const existing = await prisma.projectApprovalChannel.findUnique({ where: { projectId } })
+
+  const data = {
+    slackEnabled: typeof body.slackEnabled === 'boolean' ? body.slackEnabled : (existing?.slackEnabled ?? false),
+    slackChannelId:
+      typeof body.slackChannelId === 'string' ? body.slackChannelId.trim() || null : existing?.slackChannelId ?? null,
+    slackBotTokenEnc:
+      typeof body.slackBotToken === 'string' && body.slackBotToken.trim()
+        ? encrypt(body.slackBotToken.trim())
+        : existing?.slackBotTokenEnc ?? null,
+    slackSigningSecretEnc:
+      typeof body.slackSigningSecret === 'string' && body.slackSigningSecret.trim()
+        ? encrypt(body.slackSigningSecret.trim())
+        : existing?.slackSigningSecretEnc ?? null,
+    discordEnabled:
+      typeof body.discordEnabled === 'boolean' ? body.discordEnabled : (existing?.discordEnabled ?? false),
+    discordChannelId:
+      typeof body.discordChannelId === 'string'
+        ? body.discordChannelId.trim() || null
+        : existing?.discordChannelId ?? null,
+    discordBotTokenEnc:
+      typeof body.discordBotToken === 'string' && body.discordBotToken.trim()
+        ? encrypt(body.discordBotToken.trim())
+        : existing?.discordBotTokenEnc ?? null,
+    discordPublicKey:
+      typeof body.discordPublicKey === 'string'
+        ? body.discordPublicKey.trim() || null
+        : existing?.discordPublicKey ?? null,
+  }
+
+  const saved = await prisma.projectApprovalChannel.upsert({
+    where: { projectId },
+    create: { projectId, ...data },
+    update: data,
+  })
+
+  return NextResponse.json({
+    success: true,
+    slackEnabled: saved.slackEnabled,
+    slackChannelId: saved.slackChannelId ?? '',
+    hasSlackBotToken: !!saved.slackBotTokenEnc,
+    hasSlackSigningSecret: !!saved.slackSigningSecretEnc,
+    discordEnabled: saved.discordEnabled,
+    discordChannelId: saved.discordChannelId ?? '',
+    discordPublicKey: saved.discordPublicKey ?? '',
+    hasDiscordBotToken: !!saved.discordBotTokenEnc,
+  })
+})
+
+export const POST = withProjectAccess(async (req: NextRequest, { user, project, projectId }) => {
+  if (!(await canAdministerProject(user.userId, projectId))) {
+    return NextResponse.json({ error: 'Only project admins can test approval channels.' }, { status: 403 })
+  }
+
+  let body: { channel?: 'slack' | 'discord' }
+  try {
+    body = await req.json()
+  } catch {
+    body = {}
+  }
+
+  const cfg = await prisma.projectApprovalChannel.findUnique({ where: { projectId } })
+  if (!cfg) {
+    return NextResponse.json({ error: 'Approval channels not configured yet.' }, { status: 400 })
+  }
+
+  const testPayload = {
+    kind: 'mcp' as const,
+    projectId,
+    projectName: project.name,
+    approvalId: 'test-card',
+    title: 'Test Approval Card',
+    summary: 'Connectivity check from Backenly Project Settings. No database changes are queued.',
+    sqlOrDetails: '-- SELECT 1; (test card only)',
+    requestedBy: user.email,
+    riskLevel: 'normal' as const,
+    consoleUrl: consoleApprovalUrl(projectId, 'mcp'),
+  }
+
+  if (body.channel === 'slack') {
+    if (!cfg.slackBotTokenEnc || !cfg.slackChannelId) {
+      return NextResponse.json({ error: 'Slack Bot Token and Channel ID are required.' }, { status: 400 })
+    }
+    const res = await postSlackApprovalCard(decrypt(cfg.slackBotTokenEnc), cfg.slackChannelId, testPayload)
+    return NextResponse.json(res, { status: res.ok ? 200 : 502 })
+  }
+
+  if (body.channel === 'discord') {
+    if (!cfg.discordBotTokenEnc || !cfg.discordChannelId) {
+      return NextResponse.json({ error: 'Discord Bot Token and Channel ID are required.' }, { status: 400 })
+    }
+    const res = await postDiscordApprovalCard(decrypt(cfg.discordBotTokenEnc), cfg.discordChannelId, testPayload)
+    return NextResponse.json(res, { status: res.ok ? 200 : 502 })
+  }
+
+  return NextResponse.json({ error: 'Specify channel: "slack" or "discord".' }, { status: 400 })
+})

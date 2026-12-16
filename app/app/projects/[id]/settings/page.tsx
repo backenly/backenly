@@ -27,6 +27,7 @@ import { useCallback, useEffect, useId, useState, type ReactNode } from 'react'
 import Link from 'next/link'
 import { useParams, useRouter } from 'next/navigation'
 import { setCurrentProjectId } from '@/lib/api/client'
+import { ApprovalChannelsSection } from '@/components/settings/ApprovalChannelsSection'
 import {
   DeleteRefusedError,
   deleteProject,
@@ -144,6 +145,7 @@ export default function ProjectSettingsPage() {
       <div className="space-y-[36px]">
         <General project={project} role={role} onSaved={setProject} />
         <Security projectId={projectId} role={role} />
+        <ApprovalChannelsSection projectId={projectId} canAdminister={role.canAdminister} />
         {CLOUD_CONTROL_PLANE && <Access projectId={projectId} organizationId={role.organizationId} canAdminister={role.canAdminister} />}
         <DeleteProject project={project} role={role} onDeleted={() => router.push('/app')} />
       </div>
