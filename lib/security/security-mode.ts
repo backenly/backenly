@@ -387,6 +387,7 @@ export async function setSecurityMode(
     } catch (err) {
       console.warn(`[SecurityMode] ${projectId} is customer-managed, but its session helpers were not made yet:`, (err as Error)?.message)
     }
+    await makePlatformTables(projectId)
   } else {
     await prisma.project.update({ where: { id: projectId }, data: { securityMode: 'managed' } })
     try {
@@ -418,6 +419,61 @@ export async function setSecurityMode(
   requestModeStates.delete(projectId)
   requestModeReads.delete(projectId)
   return { mode, changed: true }
+}
+
+/**
+ * The tables of Backenly's that a project's own SQL names, made when it takes
+ * over its security rather than when each is first needed: its people
+ * (`users`), which its foreign keys reference, and its files' records
+ * (`storage_objects`). They used to arrive with the first sign-up and the
+ * first upload, so migrations run before either failed with 42P01.
+ *
+ * Each is tried on its own, a failure is logged, and the first sign-up or
+ * upload makes what is missing, as before.
+ */
+async function makePlatformTables(projectId: string): Promise<void> {
+  await makeUsersTableForOwnSql(projectId)
+  try {
+    const { makeStorageObjectsTable } = await import('@/lib/storage/object-metadata')
+    await makeStorageObjectsTable(projectId)
+  } catch (err) {
+    console.warn(`[SecurityMode] ${projectId}: its storage_objects table was not made yet:`, (err as Error)?.message)
+  }
+  try {
+    const { syncDirectAccessGrants } = await import('@/lib/services/direct-access')
+    await syncDirectAccessGrants(projectId)
+  } catch (err) {
+    console.warn(`[SecurityMode] ${projectId}: its logins' access was not synced:`, (err as Error)?.message)
+  }
+}
+
+/**
+ * A customer-managed project's `users` table, once it is clear that Backenly
+ * signs its people in: auth was built for it, or one of its sign-in settings was
+ * changed from what every project starts with (closed sign-up, codes, verified
+ * addresses). Called when the
+ * project takes over its security and when those settings are saved
+ * (lib/services/auth-email-policy.ts), whichever comes last.
+ *
+ * Until then the name is left alone: it may be a table of the project's own
+ * that its migrations are about to make. Never throws: the first sign-up makes
+ * the table too.
+ */
+export async function makeUsersTableForOwnSql(projectId: string): Promise<void> {
+  try {
+    if ((await getSecurityMode(projectId)) !== 'customer') return
+    const { isEndUserAuthEnabled } = await import('@/lib/services/auth-status')
+    const settings = await prisma.projectAuthConfig.findUnique({
+      where: { projectId },
+      select: { signUpMode: true, emailCodesEnabled: true, requireEmailVerification: true },
+    })
+    const chosen = settings?.signUpMode === 'closed' || settings?.emailCodesEnabled === true || settings?.requireEmailVerification === true
+    if (!chosen && !(await isEndUserAuthEnabled(projectId))) return
+    const { ensureAuthUsersTable } = await import('@/lib/services/end-user-auth-table')
+    await ensureAuthUsersTable(projectId, { email: null })
+  } catch (err) {
+    console.warn(`[SecurityMode] ${projectId}: its users table was not made yet:`, (err as Error)?.message)
+  }
 }
 
 /** Forget the request-path answers, so the next request reads the row: for tests and tools that change the mode directly. */

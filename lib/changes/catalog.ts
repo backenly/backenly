@@ -447,10 +447,18 @@ export const DATA_PLANE_POLICY = 'bkn_pgrst_soft_delete'
  * Direct access's pass-through policies, exactly as backenly_direct_sync_schema
  * (scripts/setup-direct-access.sql) writes them on every table with row-level
  * security: the project's read-only login reads every row, its read-write
- * login writes them. Any other policy with one of these names is compared.
+ * login writes them. And the one the grants sync adds where the table forces
+ * row-level security on its owner, for the project's own functions running as
+ * its owner role (completeLoginAccess, lib/services/direct-access.ts). Any other
+ * policy with one of these names is compared.
  */
 export function isDirectAccessPolicy(p: PolicyState): boolean {
-  if (!p.permissive || p.using !== 'true' || p.roles.length !== 1) return false
+  if (!p.permissive || p.roles.length !== 1) return false
+  if (p.name === 'bkn_direct_owner') {
+    const own = /^bkn_own_[0-9a-f]{12}$/.test(p.roles[0]) ? `(CURRENT_USER = '${p.roles[0]}'::name)` : null
+    return own !== null && p.cmd === '*' && p.using === own && p.check === own
+  }
+  if (p.using !== 'true') return false
   if (p.name === 'bkn_direct_read') return p.cmd === 'r' && p.check === null && p.roles[0] === 'backenly_external'
   if (p.name === 'bkn_direct_write') return p.cmd === '*' && p.check === 'true' && /^bkn_rw_[0-9a-f]{12}$/.test(p.roles[0])
   return false

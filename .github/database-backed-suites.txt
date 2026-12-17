@@ -3161,3 +3161,13 @@ tests/integration/branch-copies-every-row.spec.ts
 # main's ids, and the branch's identity counters start level with main's, so
 # the first insert on the branch does not take a copied row's id.
 tests/integration/branch-copies-generated-columns.spec.ts
+# Supabase's SQL names in a project's own database: auth.uid(), auth.jwt(),
+# auth.users and auth.sessions run a migration written for Supabase over the
+# project's own read-write login, no API role reads the views, one person is
+# found through the table's index, and another users table can take its place.
+# A login reaches a table Backenly makes after it, with no sync in between, and
+# a function made over a login keeps reading everyone once the login is gone.
+# Roles, default privileges and row-level security are the property, so it
+# needs a real Postgres, in a database of its own, with an application role
+# that is not a superuser.
+tests/integration/auth-schema-names.spec.ts

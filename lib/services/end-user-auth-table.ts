@@ -556,6 +556,25 @@ export async function changeUsersTable(
   }
   const { governedChange } = await import('@/lib/changes/ledger')
   await governedChange(projectId, title, work)
+  await followUsersTable(projectId)
+}
+
+/**
+ * After the users table was made or changed: auth.users shows it as it is now
+ * (lib/postgrest/auth-schema.ts), and the project's database logins can read
+ * and reference it. A login used to have no access to a users table made after
+ * it, so a foreign key to it was refused until the login was issued again
+ * (production, 2026-12-14). The grants sync does both, and nothing on a
+ * database without the helpers. Awaited, because the developer's next step may
+ * be that foreign key; never a reason for the sign-up or the change to fail.
+ */
+export async function followUsersTable(projectId: string): Promise<void> {
+  try {
+    const { syncDirectAccessGrants } = await import('@/lib/services/direct-access')
+    await syncDirectAccessGrants(projectId)
+  } catch (err) {
+    console.warn(`[AuthUsersTable] ${projectId}: the users table changed, but its logins' access was not synced:`, (err as Error)?.message ?? err)
+  }
 }
 
 /** Whether the users table still needs the row-level security ensureUsersRlsPolicy installs. */

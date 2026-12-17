@@ -1041,6 +1041,8 @@ export async function ensureEmailVerifiedColumn(projectId: string, schemaName: s
       `ALTER TABLE "${schemaName}"."users" ALTER COLUMN "email_verified" SET DEFAULT FALSE`,
     ),
   ]).catch(() => {})
+  // auth.users shows whether an address is confirmed from this column (lib/postgrest/auth-schema.ts).
+  if (schemaName === `workspace_${projectId}`) await (await import('./end-user-auth-table')).followUsersTable(projectId)
 }
 
 /**

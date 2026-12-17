@@ -25,6 +25,7 @@ import { quoteIdent, workspaceSchemaName } from '@/lib/security/workspace-schema
 import { ensureSchemaRegistered } from '@/lib/postgrest/registration'
 import { JWTSecretManager } from '@/lib/services/jwtSecretManager'
 import { ensureSessionHelpersOrWarn } from '@/lib/auth/end-user-sessions'
+import { ensureAuthSchemaOrWarn } from '@/lib/postgrest/auth-schema'
 import { createEmptyGraph } from '@/lib/orchestration/backend-state-graph'
 import { currentEdition } from '@/lib/edition'
 import { generateUniqueSlug } from '@/lib/utils/slug'
@@ -265,6 +266,9 @@ export async function createProvisionedProject(input: ProvisionInput): Promise<P
   // it empty. Not fatal: the grants sync, the hourly pass and the first
   // sign-in install them too (lib/auth/end-user-sessions.ts).
   await ensureSessionHelpersOrWarn(db as WorkspaceRawClient, postgresSchema, `provision ${id}`)
+  // And Supabase's names for the caller, auth.uid() and the rest, in a database
+  // of the project's own (lib/postgrest/auth-schema.ts). For the same reason.
+  await ensureAuthSchemaOrWarn(db as WorkspaceRawClient, postgresSchema, `provision ${id}`)
 
   // Without this the project's entire /db/* plane answers PGRST106 on every
   // table, forever. An event trigger covers CREATE SCHEMA, but `IF NOT EXISTS`

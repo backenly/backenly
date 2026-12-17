@@ -180,6 +180,13 @@ export async function ensureStorageObjectsTable(db: WorkspaceRawClient, projectI
   ensured.add(schema)
 }
 
+/** The table, made before any file is stored, so a project's own migrations can name it (lib/security/security-mode.ts). */
+export async function makeStorageObjectsTable(projectId: string): Promise<void> {
+  modeCache.delete(projectId)
+  if (!(await keepsStorageObjects(projectId))) return
+  await ensureStorageObjectsTable(await workspaceRawClient(projectId), projectId, `workspace_${projectId}`)
+}
+
 async function run(projectId: string, what: string, work: (db: WorkspaceRawClient, schema: string) => Promise<unknown>): Promise<void> {
   try {
     if (!(await keepsStorageObjects(projectId))) return

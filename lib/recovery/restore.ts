@@ -56,6 +56,7 @@ import {
   unwrapDataKey,
 } from './crypto'
 import { isChangeVaultSchema, isMovedSchema } from '@/lib/security/workspace-schema'
+import { authSchemaStatements } from '@/lib/postgrest/auth-schema'
 import { ALL_FUNCTION_STATE_SQL, currentFunctionSql, type RealtimeFunctionName } from '@/lib/realtime/channel-sql'
 import { BUNDLE_FILES, MANIFEST_FILE } from './export'
 import { extractTar } from './tar'
@@ -466,7 +467,7 @@ async function runStep(
     case 'restore-platform-database':
       return replaySql(await readComponent(bundle, 'platform-database'), options, 'platform')
     case 'restore-workspace-schemas':
-      return replaySql(await readComponent(bundle, 'workspace-schemas'), options, 'workspaces')
+      return replaySql(withAuthSchema(await readComponent(bundle, 'workspace-schemas')), options, 'workspaces')
     case 'restore-storage-objects':
       return restoreStorageObjects(bundle, options)
     case 'restore-function-definitions':
@@ -480,6 +481,24 @@ async function runStep(
     default:
       throw new Error(`No implementation for restore step "${step}"`)
   }
+}
+
+/**
+ * The workspace dump, with the `auth` schema its policies and views may name
+ * (auth.uid(), auth.users; lib/postgrest/auth-schema.ts) made first. The dump
+ * holds the workspace's own schema only, so on a new machine a policy calling
+ * auth.uid() failed the replay at its first use. Only for a bundle of one
+ * workspace, which is the only kind whose database had an `auth` schema, and
+ * only when the dump names it: nothing is added to any other restore.
+ */
+export function withAuthSchema(dump: Buffer | null): Buffer | null {
+  if (!dump || dump.length === 0) return dump
+  const sql = dump.toString('utf8')
+  if (!/\bauth\.(?:uid|role|email|jwt|users|sessions)\b/.test(sql)) return dump
+  const schemas = [...new Set([...sql.matchAll(/^CREATE SCHEMA "(workspace_[0-9a-f-]{36})";/gim)].map((m) => m[1]))]
+  if (schemas.length !== 1) return dump
+  const statements = authSchemaStatements(schemas[0])
+  return Buffer.from(`BEGIN;\n${statements.join(';\n')};\nCOMMIT;\n${sql}`, 'utf8')
 }
 
 async function provisionRolesAndExtensions(
