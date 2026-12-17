@@ -581,6 +581,35 @@ suite('a project’s own schemas and roles', () => {
     expect(await reconcileOwnRoles()).toMatchObject({ synced: 0, dropped: 0 })
   })
 
+  it('is brought up to date by several syncs at the same moment, which write only what is missing', async () => {
+    const clients = await Promise.all(Array.from({ length: 8 }, async () => {
+      const client = new Client({ connectionString: cluster.url('backenly_app', A.database) })
+      await client.connect()
+      sessions.push(client)
+      return client
+    }))
+    const several = async () => {
+      for (let round = 0; round < 5; round++) await Promise.all(clients.map((c) => c.query('SELECT public.backenly_own_roles_sync($1)', [A.rw])))
+    }
+    const written = async () =>
+      (await asSuperuser<{ by: string }>(
+        `SELECT string_agg(w.x, ' ' ORDER BY w.x) AS by FROM (
+           SELECT oid || ':' || xmin AS x FROM pg_namespace WHERE nspname = 'backenly'
+           UNION ALL SELECT oid || ':' || xmin FROM pg_proc WHERE pronamespace = 'backenly'::regnamespace
+           UNION ALL SELECT oid || ':' || xmin FROM pg_class WHERE oid = 'backenly.roles'::regclass) w`,
+        [], A.database))[0].by
+    const before = await written()
+    await several()
+    expect(await written()).toBe(before)
+
+    // And from nothing.
+    await cluster.rows(cluster.url('regional_admin', A.database), `REVOKE ALL ON SCHEMA backenly FROM ${A.rw}; REVOKE ALL ON ALL FUNCTIONS IN SCHEMA backenly FROM ${A.rw}; REVOKE ALL ON backenly.roles FROM ${A.rw}; REVOKE CREATE ON DATABASE "${A.database}" FROM ${A.rw}`)
+    expect(await refusal(() => asRw(A, 'SELECT * FROM backenly.roles'))).toMatchObject({ code: '42501' })
+    await several()
+    await asRw(A, 'SELECT * FROM backenly.roles; CREATE SCHEMA several; DROP SCHEMA several')
+    expect(await createRole(A, 'plugin_slack', slackPassword)).toBe(slack)
+  })
+
   // ── Backed up ─────────────────────────────────────────────────────────────
 
   it('snapshots them beside the project’s schema, as a file the project’s login can run again, owners and grants included', async () => {

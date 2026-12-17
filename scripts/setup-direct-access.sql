@@ -740,11 +740,6 @@ BEGIN
     END IF;
     EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE, REFERENCES ON ALL TABLES IN SCHEMA %I TO %I', p_schema, p_rw);
     EXECUTE format('GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA %I TO %I', p_schema, p_rw);
-    -- Schemas and roles of the project's own (scripts/sql/own-roles.sql), where
-    -- that file is installed: a project's own database, and a self-hosted one.
-    IF to_regprocedure('public.backenly_own_roles_sync(text)') IS NOT NULL THEN
-      EXECUTE 'SELECT public.backenly_own_roles_sync($1)' USING p_rw;
-    END IF;
   END IF;
 
   -- ── The backup role: every workspace, with or without direct access ───────
@@ -825,6 +820,13 @@ BEGIN
       );
     END IF;
   END LOOP;
+
+  -- Schemas and roles of the project's own (scripts/sql/own-roles.sql), where
+  -- that file is installed: a project's own database, and a self-hosted one.
+  -- Last, because it holds up another sync of the project until this one commits.
+  IF p_rw IS NOT NULL AND to_regprocedure('public.backenly_own_roles_sync(text)') IS NOT NULL THEN
+    EXECUTE 'SELECT public.backenly_own_roles_sync($1)' USING p_rw;
+  END IF;
   RETURN true;
 END
 $fn$;

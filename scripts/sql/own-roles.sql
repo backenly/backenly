@@ -745,14 +745,27 @@ BEGIN
      OR NOT EXISTS (SELECT 1 FROM backenly_meta.own_roles_settings) THEN
     RETURN false;
   END IF;
+  -- Two syncs of a project at the same moment would write the same rows of the
+  -- catalog, and one of them would fail ("tuple concurrently updated"). So they
+  -- take turns from here until each commits, and write only what is missing. No
+  -- session of the project's can take this lock, or holds one it waits for.
+  LOCK TABLE backenly_meta.own_roles_settings IN SHARE ROW EXCLUSIVE MODE;
   v_allowed := NOT public.backenly_direct_shared_database() AND NOT EXISTS (
     SELECT 1 FROM pg_catalog.pg_auth_members m
      WHERE m.roleid = (SELECT x.oid FROM pg_catalog.pg_roles x WHERE x.rolname = 'backenly_no_schema_changes')
        AND m.member = (SELECT x.oid FROM pg_catalog.pg_roles x WHERE x.rolname = p_rw));
 
-  EXECUTE format('GRANT USAGE ON SCHEMA backenly TO %I', p_rw);
-  EXECUTE format('GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA backenly TO %I', p_rw);
-  EXECUTE format('GRANT SELECT ON backenly.roles TO %I', p_rw);
+  IF NOT has_schema_privilege(p_rw, 'backenly', 'USAGE') THEN
+    EXECUTE format('GRANT USAGE ON SCHEMA backenly TO %I', p_rw);
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_proc p
+              WHERE p.pronamespace = (SELECT n.oid FROM pg_catalog.pg_namespace n WHERE n.nspname = 'backenly')
+                AND NOT has_function_privilege(p_rw, p.oid, 'EXECUTE')) THEN
+    EXECUTE format('GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA backenly TO %I', p_rw);
+  END IF;
+  IF NOT has_table_privilege(p_rw, 'backenly.roles', 'SELECT') THEN
+    EXECUTE format('GRANT SELECT ON backenly.roles TO %I', p_rw);
+  END IF;
 
   IF v_allowed THEN
     IF NOT has_database_privilege(p_rw, current_database(), 'CREATE') THEN
