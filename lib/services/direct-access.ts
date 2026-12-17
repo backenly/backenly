@@ -1432,7 +1432,8 @@ export async function syncDirectAccessGrants(projectId: string): Promise<void> {
  *                          protect) it then read no rows, without an error. The
  *                          policy admits code running AS that role: the
  *                          application, which only inherits it, is never
- *                          `current_user` there.
+ *                          `current_user` there. Only in a database of the
+ *                          project's own, where a login can make a function.
  *   auth.users, auth.sessions   readable (lib/postgrest/auth-schema.ts).
  *
  * Each is asked for before it is written, so a sync that has nothing to add
@@ -1454,17 +1455,17 @@ DECLARE
   own   text := ${lit(logins.owner)};
   login record;
   t     record;
-  mayddl boolean := false;
+  owndb boolean := false;
 BEGIN
   -- Two steps, not one expression: PL/pgSQL plans an expression whole, so a
   -- helper that is not there fails even behind a test that says so.
-  IF rw IS NOT NULL AND to_regprocedure('public.backenly_direct_shared_database()') IS NOT NULL THEN
-    mayddl := NOT public.backenly_direct_shared_database() AND NOT EXISTS (
-      SELECT 1 FROM pg_auth_members m
-       WHERE m.roleid = (SELECT oid FROM pg_roles WHERE rolname = 'backenly_no_schema_changes')
-         AND m.member = (SELECT oid FROM pg_roles WHERE rolname = rw));
+  IF to_regprocedure('public.backenly_direct_shared_database()') IS NOT NULL THEN
+    owndb := NOT public.backenly_direct_shared_database();
   END IF;
-  IF NOT mayddl THEN
+  IF NOT owndb OR EXISTS (
+    SELECT 1 FROM pg_auth_members m
+     WHERE m.roleid = (SELECT oid FROM pg_roles WHERE rolname = 'backenly_no_schema_changes')
+       AND m.member = (SELECT oid FROM pg_roles WHERE rolname = rw)) THEN
     rw := NULL;
   END IF;
   FOR login IN
@@ -1480,7 +1481,7 @@ BEGIN
   LOOP
     EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA %I GRANT %s ON %s TO %I', s, login.privs, login.word, login.role);
   END LOOP;
-  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = own) THEN
+  IF owndb AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = own) THEN
     FOR t IN
       SELECT c.relname FROM pg_class c
        WHERE c.relnamespace = to_regnamespace(quote_ident(s)) AND c.relkind IN ('r', 'p')
