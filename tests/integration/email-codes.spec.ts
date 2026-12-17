@@ -47,7 +47,7 @@ import { prisma } from '@/lib/db/prisma'
 import { createProvisionedProject } from '@/lib/projects/provision'
 import { hashApiKey, resolveEndUserFromToken } from '@/server/lib/end-user-identity'
 import { saveAuthEmailPolicy } from '@/lib/services/auth-email-policy'
-import { clearSessionCache } from '@/lib/auth/end-user-sessions'
+import { forgetSessionsTables } from '@/lib/auth/end-user-sessions'
 import { reset as resetLimit } from '@/lib/security/auth-rate-limit'
 import { flushRecordedRequests } from '@/lib/traffic/request-recorder'
 import { POST as nextRequestCode } from '@/app/api/v1/[projectId]/auth/otp/route'
@@ -176,7 +176,7 @@ beforeAll(async () => {
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
 }, 180_000)
 
-afterEach(() => clearSessionCache())
+afterEach(() => forgetSessionsTables())
 
 afterAll(async () => {
   for (const k of SMTP_KEYS) {

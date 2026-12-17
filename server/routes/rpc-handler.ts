@@ -16,12 +16,14 @@ import { buildUpstreamHeaders, internalClaimsFor, mintInternalToken, profileForB
 import { REQUEST_ID_HEADER, resolveRequestId } from '@/lib/observability/request-trace'
 import { ensureSchemaRegistered } from '@/lib/postgrest/registration'
 import { isSchemaCacheRefusal, retrySchemaCacheRefusals, SCHEMA_CACHE_RETRY_AFTER_SECONDS } from '@/lib/postgrest/schema-cache-retry'
-import { projectPostgrest, workspaceRawClient } from '@/lib/data-plane/regional'
+import { isRegionError, projectPostgrest, workspaceRawClient } from '@/lib/data-plane/regional'
 import {
+  argumentsGiven,
   RPC_DISABLED_CODE,
   RPC_DISABLED_MESSAGE,
   rpcAllowed,
   rpcNameRefusal,
+  rpcPermission,
   rpcUpstreamUrl,
   sanitizeRpcError,
 } from '@/lib/postgrest/rpc'
@@ -90,20 +92,36 @@ export async function handleRpcViaPostgrest(
   query.delete('apiKey')
   query.delete('api_key')
 
+  const claims = internalClaimsFor({
+    projectId: ctx.projectId,
+    endUserId: ctx.endUserId,
+    endUser: ctx.endUser ?? null,
+    serviceRole: ctx.isServiceRole,
+    database,
+  })
+  // EXECUTE, for the role this call runs as, before it is sent (rpcPermission).
+  try {
+    const given = argumentsGiven(method, query, req.body)
+    const may = await rpcPermission(await workspaceRawClient(ctx.projectId), schema, fn, claims.role, given, method === 'POST')
+    if (may !== 'allowed') {
+      const answer =
+        may === 'refused'
+          ? sanitizeRpcError(claims.role === 'anon' ? 401 : 403, { code: '42501' }, fn)
+          : sanitizeRpcError(404, { code: 'PGRST202' }, fn)
+      return send(answer.status, answer.body)
+    }
+  } catch (err) {
+    // Not known is not allowed. Nothing was sent, so it is safe to ask again.
+    if (isRegionError(err)) throw err
+    console.error('[rpc] %s/%s: who may run it could not be read:', ctx.projectId, fn, err instanceof Error ? err.message : err)
+    return send(503, { error: 'The data plane could not check this call. Retry shortly.', code: 'DATA_PLANE_UNAVAILABLE' })
+  }
+
   let url: string
   let body: string | undefined
   let headers: Record<string, string>
   try {
-    const token = mintInternalToken(
-      internalClaimsFor({
-        projectId: ctx.projectId,
-        endUserId: ctx.endUserId,
-        endUser: ctx.endUser ?? null,
-        serviceRole: ctx.isServiceRole,
-        database,
-      }),
-      secret,
-    )
+    const token = mintInternalToken(claims, secret)
     url = rpcUpstreamUrl(baseUrl, fn, query.toString())
     headers = buildUpstreamHeaders(req.headers as Record<string, string>, {
       projectId: ctx.projectId,

@@ -60,6 +60,7 @@ for fn in \
   backenly_pgrst_unregister_schema \
   backenly_pgrst_revoke_internal \
   backenly_pgrst_prepare_schema \
+  backenly_pgrst_grant_tables \
   backenly_pgrst_reload \
   backenly_pgrst_is_customer_managed \
   backenly_pgrst_set_security_mode \

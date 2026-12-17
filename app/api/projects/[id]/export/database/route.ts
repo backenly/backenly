@@ -56,7 +56,8 @@ import { withProjectValidation } from '@/lib/middleware/projectValidation'
 import { resolveWorkspaceSchema } from '@/lib/services/workspace-pool'
 import { backupTargetOf, buildConnection, sanitizeError } from '@/lib/services/workspace-backup'
 import { prisma } from '@/lib/db/prisma'
-import { projectDatabase } from '@/lib/data-plane/regional'
+import { projectDatabase, workspaceRawClient } from '@/lib/data-plane/regional'
+import { nameSchemasIn } from '@/lib/postgrest/auth-schema'
 import { regionErrorResponse } from '@/lib/api/v1/errors'
 
 export const dynamic = 'force-dynamic'
@@ -113,6 +114,9 @@ export async function GET(request: NextRequest) {
     ]
     if (mode === 'schema') args.push('--schema-only')
     if (mode === 'data') args.push('--data-only')
+    // With auth.uid() and the rest, which the project's policies and functions
+    // may call (nameSchemasIn): without them the first such policy does not restore.
+    else args.push(...(await workspaceRawClient(validated.projectId).then(nameSchemasIn).catch(() => [])).map((name) => `--schema=${name}`))
 
     const header = [
       `-- Backenly database export`,

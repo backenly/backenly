@@ -145,13 +145,19 @@ export async function adoptExternalSchema(
   //    no privileges on it yet) cannot even SEE it in information_schema — the
   //    catalog views filter by privilege. The sync chowns it to the project's
   //    owner role (backenly_user is a member), making it visible and operable
-  //    for everything below.
+  //    for everything below. It gives up after a few seconds on a table
+  //    another session holds, rather than have every query on it wait behind,
+  //    and then nothing is adopted and the changes stay pending.
   const incompleteSteps: string[] = []
   let grantsSynced = true
+  let grantsProblem: string | null = null
   try {
-    const { syncDirectAccessGrants } = await import('@/lib/services/direct-access')
-    await syncDirectAccessGrants(projectId)
-  } catch {
+    const { syncDirectAccessGrantsOrThrow } = await import('@/lib/services/direct-access')
+    await syncDirectAccessGrantsOrThrow(projectId)
+  } catch (err) {
+    grantsProblem = /lock timeout|55P03/.test(err instanceof Error ? err.message : String(err))
+      ? 'another session (a pg_dump or a long query, say) was using one of the changed tables'
+      : 'the changed tables could not be handed over to the project'
     // NOT non-fatal, which is what the old comment claimed. This is the step
     // that makes an externally-created table visible at all: information_schema
     // filters by privilege, so without the chown `backenly_user` cannot see it.
@@ -266,7 +272,7 @@ export async function adoptExternalSchema(
   } catch { /* non-fatal — next governed mutation snapshots anyway */ }
   try {
     const { syncDirectAccessGrants } = await import('@/lib/services/direct-access')
-    await syncDirectAccessGrants(projectId)
+    await syncDirectAccessGrants(projectId, { brief: true })
   } catch { /* non-fatal */ }
 
   // 5. Mark the events adopted, but ONLY if adoption actually happened.
@@ -281,7 +287,7 @@ export async function adoptExternalSchema(
       ? 'partial'
       : 'adopted'
   const reason = !liveEstablished
-    ? 'could not establish which tables physically exist, so nothing was pruned and no drift was retired'
+    ? `could not establish which tables physically exist${grantsProblem ? `, because ${grantsProblem}` : ''}, so nothing was pruned and no drift was retired`
     : incompleteSteps.length > 0
       ? `some steps did not complete: ${incompleteSteps.join(', ')}`
       : null
