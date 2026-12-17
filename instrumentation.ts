@@ -921,17 +921,20 @@ export async function register() {
       // until the project's grants are synced (lib/services/direct-access.ts).
       // A pass of its own, not a step of the reconciler above: that visits only
       // projects Backenly built something in, and a project whose tables all
-      // come from its own migrations is the one that needs this. Whatever its
-      // autonomy is set to: it grants only to the logins Backenly issued, and
-      // only where one is behind, which is two short reads to find out.
+      // come from its own migrations is the one that needs this. Only projects
+      // with a read-write login, which are few; the hourly pass below sees to
+      // the rest. Whatever autonomy is set to: it grants only to the logins
+      // Backenly issued, only where one is behind, which is a few short reads to
+      // find out, and once the migration that left it behind has been quiet for
+      // a minute.
       cron.schedule('* * * * *', async () => {
-        const { projectsWithLogins, refreshLoginAccess } = await import('./lib/services/direct-access')
+        const { projectsWithReadWriteLogins, refreshLoginAccess } = await import('./lib/services/direct-access')
         const { allSettledPaced, reportPassBehind } = await import('./lib/scheduler/paced')
-        const projects = await projectsWithLogins(serviceRegion()).catch((err: any) => {
+        const projects = await projectsWithReadWriteLogins(serviceRegion()).catch((err: any) => {
           console.error('[DirectAccess] logins pass error:', err?.message)
           return []
         })
-        await allSettledPaced(projects, (p) => refreshLoginAccess(p.id, { everyMinute: true }), {
+        await allSettledPaced(projects, (p) => refreshLoginAccess(p.id, { background: true }), {
           pass: 'login-access',
           key: (p) => p.id,
           isLeader: isSchedulerLeader,

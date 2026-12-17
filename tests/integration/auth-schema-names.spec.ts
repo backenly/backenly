@@ -31,10 +31,11 @@ import { ensureAuthSchema, nameSchemasForSnapshot } from '@/lib/postgrest/auth-s
 import { productionRulesSha } from '@/lib/branches/staged-steps'
 import { isDirectAccessPolicy } from '@/lib/changes/catalog'
 import { refreshSchemaViews } from '@/lib/changes/freshness'
+import { withChangeLock } from '@/lib/changes/lock'
 import { withAuthSchema } from '@/lib/recovery/restore'
 import { HOME_REGION } from '@/lib/regions'
 import { revokeUserSessions, startEndUserSession } from '@/lib/auth/end-user-sessions'
-import { directAccessRoleNames, projectsWithLogins, refreshLoginAccess, revokeDirectAccess, syncDirectAccessGrants } from '@/lib/services/direct-access'
+import { directAccessRoleNames, projectsWithReadWriteLogins, refreshLoginAccess, revokeDirectAccess, syncDirectAccessGrants } from '@/lib/services/direct-access'
 import { ensureAuthUsersTable } from '@/lib/services/end-user-auth-table'
 import { backupWorkspace, restoreWorkspace } from '@/lib/services/workspace-backup'
 
@@ -43,6 +44,7 @@ const hex = randomBytes(4).toString('hex')
 const DATABASE = `p_${randomBytes(16).toString('hex')}`
 const APP = `bkn_test_app_${hex}`
 const AUTHENTICATOR = `bkn_test_auth_${hex}`
+const BACKUP = `bkn_test_backup_${hex}`
 const PASSWORD = `pw-${randomBytes(18).toString('hex')}`
 const projectId = randomUUID()
 const schema = `workspace_${projectId}`
@@ -94,6 +96,10 @@ async function asRequest<T = any>(role: 'authenticated' | 'anon' | 'service_role
   }
 }
 
+/** `work`, or a failure once it has taken too long: what waits for a lock this test holds would never end. */
+const soon = <T>(work: Promise<T>): Promise<T> =>
+  Promise.race([work, new Promise<never>((_, reject) => setTimeout(reject, 5_000, new Error('still waiting after 5 s')))])
+
 const code = (work: Promise<unknown>) => work.then(() => 'ok', (e: { code?: string }) => e.code ?? 'error')
 
 const ana = { id: randomUUID(), email: 'ana@example.test' }
@@ -107,10 +113,12 @@ beforeAll(async () => {
 
   await on(url('postgres'), [
     `CREATE ROLE ${APP} LOGIN PASSWORD '${PASSWORD}' NOSUPERUSER NOCREATEROLE NOBYPASSRLS`,
+    `CREATE ROLE ${BACKUP} NOLOGIN BYPASSRLS`,
     `CREATE DATABASE ${DATABASE}`,
   ])
   await on(url('postgres'), [
     `ALTER DATABASE ${DATABASE} SET backenly.app_role = '${APP}'`,
+    `ALTER DATABASE ${DATABASE} SET backenly.backup_role = '${BACKUP}'`,
     `ALTER DATABASE ${DATABASE} SET backenly.database_tenancy = 'dedicated'`,
     `REVOKE ALL ON DATABASE ${DATABASE} FROM PUBLIC`,
     `GRANT CONNECT, TEMPORARY, CREATE ON DATABASE ${DATABASE} TO ${APP}`,
@@ -118,7 +126,9 @@ beforeAll(async () => {
   for (const file of ['postgrest-schema-registry.sql', 'postgrest-ddl-sync.sql']) {
     await asSuper(fs.readFileSync(path.join('scripts', 'sql', file), 'utf8').replace(/backenly_authenticator/g, AUTHENTICATOR))
   }
-  execFileSync('psql', ['-v', 'ON_ERROR_STOP=1', '-q', '-f', 'scripts/setup-direct-access.sql', '-d', url(DATABASE)], { stdio: 'pipe' })
+  for (const file of ['scripts/setup-direct-access.sql', 'scripts/sql/schema-drift-events.sql']) {
+    execFileSync('psql', ['-v', 'ON_ERROR_STOP=1', '-q', '-f', file, '-d', url(DATABASE)], { stdio: 'pipe' })
+  }
 
   ownerId = (await prisma.user.create({ data: { email: `auth-names-${hex}@example.test`, name: 'auth names fixture' }, select: { id: true } })).id
   await prisma.project.create({
@@ -149,8 +159,11 @@ afterAll(async () => {
   await prisma.project.deleteMany({ where: { id: projectId } }).catch(() => {})
   await prisma.user.deleteMany({ where: { id: ownerId } }).catch(() => {})
   await on(url('postgres'), `DROP DATABASE IF EXISTS ${DATABASE} WITH (FORCE)`).catch(() => {})
-  for (const role of [ro, rw, owner, APP, AUTHENTICATOR]) await on(url('postgres'), `DROP ROLE IF EXISTS "${role}"`).catch(() => {})
+  for (const role of [ro, rw, owner, APP, AUTHENTICATOR, BACKUP]) await on(url('postgres'), `DROP ROLE IF EXISTS "${role}"`).catch(() => {})
 }, 120_000)
+
+/** As if the last schema change over the login were two minutes ago, which the every-minute pass waits for. */
+const quiet = () => asSuper(`UPDATE public.schema_drift_events SET "capturedAt" = "capturedAt" - interval '2 minutes'`)
 
 /** A login as provisioning makes one, without the pooler: the helper, its credential row, the sync. */
 async function issueLogin(mode: 'READ_ONLY' | 'READ_WRITE'): Promise<void> {
@@ -337,6 +350,17 @@ describe('what the logins can reach as tables appear', () => {
     expect(await code(asLogin(ro, `INSERT INTO "_made_later" (note) VALUES ('x')`))).not.toBe('ok')
   })
 
+  it('gives that to logins issued before there was such a grant, without waiting for a table to be missing', async () => {
+    await refreshLoginAccess(projectId)
+    const db = await workspaceRawClient(projectId)
+    await db.$executeRawUnsafe(`ALTER DEFAULT PRIVILEGES IN SCHEMA "${schema}" REVOKE ALL ON TABLES FROM "${ro}", "${rw}"`)
+    expect(await refreshLoginAccess(projectId)).toBe(true)
+    expect(await refreshLoginAccess(projectId)).toBe(false)
+    await db.$executeRawUnsafe(`CREATE TABLE "${schema}"."_made_after" (id int)`)
+    expect(await code(asLogin(ro, `SELECT * FROM "_made_after"`))).toBe('ok')
+    expect(await code(asLogin(rw, `INSERT INTO "_made_after" VALUES (1)`))).toBe('ok')
+  })
+
   it('hands it to the login that may change the schema, whose migrations put triggers and policies on it', async () => {
     // Nothing else is behind, so it is this table's owner that the next refresh notices.
     await refreshLoginAccess(projectId)
@@ -364,21 +388,193 @@ describe('what the logins can reach as tables appear', () => {
     expect(await refreshLoginAccess(projectId)).toBe(false)
   })
 
+  it('leaves a migration that is still running to finish, and waits for one that never does ten minutes at most', async () => {
+    const pass = () => refreshLoginAccess(projectId, { background: true })
+    const reads = (table: string) => code(asLogin(ro, `SELECT * FROM "${table}"`))
+    await asLogin(rw, `CREATE TABLE step_one (id int)`)
+    expect(await pass()).toBe(false)
+    expect(await reads('step_one')).toBe('42501')
+    await asLogin(rw, `ALTER TABLE step_one ENABLE ROW LEVEL SECURITY`)
+    await quiet()
+    // A policy, whose record names no project.
+    await asLogin(rw, `CREATE POLICY everyone ON step_one FOR SELECT TO authenticated USING (true)`)
+    expect(await pass()).toBe(false)
+    await quiet()
+    expect(await pass()).toBe(true)
+    expect(await reads('step_one')).toBe('ok')
+
+    // A schema that changes all the time.
+    await asLogin(rw, `CREATE TABLE step_two (id int)`)
+    expect(await pass()).toBe(false)
+    const later = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 11 * 60_000)
+    try {
+      expect(await pass()).toBe(true)
+    } finally {
+      later.mockRestore()
+    }
+    expect(await reads('step_two')).toBe('ok')
+  })
+
+  it('makes no statement of a migration fail that meets it: one on a table it is writing waits, the rest do not notice', async () => {
+    // One to be handed over, and one that only lacks a grant.
+    await asLogin(rw, [`CREATE TABLE met (id int PRIMARY KEY)`, `REVOKE SELECT ON plans FROM "${ro}"`])
+    // Every catalog row of the schema's with the transaction that wrote it last.
+    const rows = `SELECT 'table ' || relname AS what, xmin::text AS by FROM pg_class WHERE relnamespace = '"${schema}"'::regnamespace AND relkind = 'r' AND relname NOT IN ('met', 'plans')
+        UNION ALL SELECT 'schema', xmin::text FROM pg_namespace WHERE oid = '"${schema}"'::regnamespace
+        UNION ALL SELECT 'standing grants of ' || defaclrole::regrole, xmin::text FROM pg_default_acl WHERE defaclnamespace = '"${schema}"'::regnamespace ORDER BY 1, 2`
+    const sync = new Client({ connectionString: url(DATABASE) })
+    await sync.connect()
+    try {
+      await sync.query('BEGIN')
+      const before = (await sync.query(rows)).rows
+      expect(before.map((r) => r.what)).toEqual(expect.arrayContaining(['schema', `standing grants of ${rw}`, 'table profiles']))
+      await sync.query(`SELECT public.backenly_direct_sync_schema($1, $2, $3, $4)`, [schema, ro, rw, owner])
+      // It wrote nothing that had what it needs, so each of these, which would have failed with "tuple concurrently
+      // updated", does not even wait.
+      expect((await sync.query(rows)).rows).toEqual(before)
+      for (const statement of [
+        `GRANT SELECT ON profiles TO PUBLIC`,
+        `ALTER TABLE profiles ADD COLUMN met_by int`,
+        `CREATE TABLE met_too (id int REFERENCES notes(id))`,
+        `GRANT USAGE ON SCHEMA "${schema}" TO PUBLIC`,
+        `ALTER DEFAULT PRIVILEGES IN SCHEMA "${schema}" GRANT SELECT ON TABLES TO authenticated`,
+      ]) {
+        expect({ statement, code: await code(asLogin(rw, [`SET statement_timeout = '5s'`, statement])) }).toEqual({ statement, code: 'ok' })
+      }
+      const waits = ['met', 'plans'].map((table) => code(asLogin(rw, `ALTER TABLE ${table} ADD COLUMN later int`)))
+      expect(await Promise.race([...waits, new Promise((resolve) => setTimeout(resolve, 400, 'waiting'))])).toBe('waiting')
+      await sync.query('COMMIT')
+      expect(await Promise.all(waits)).toEqual(['ok', 'ok'])
+    } finally {
+      await sync.end()
+    }
+    await asLogin(rw, [
+      `REVOKE SELECT ON profiles FROM PUBLIC`,
+      `REVOKE USAGE ON SCHEMA "${schema}" FROM PUBLIC`,
+      `ALTER DEFAULT PRIVILEGES IN SCHEMA "${schema}" REVOKE SELECT ON TABLES FROM authenticated`,
+    ])
+    await refreshLoginAccess(projectId)
+  })
+
+  it('makes none fail on a project Backenly secures either, where the API roles get each new table as it is made', async () => {
+    const db = await workspaceRawClient(projectId)
+    const secured = async (mode: 'managed' | 'customer') => {
+      await db.$queryRawUnsafe(`SELECT public.backenly_pgrst_set_security_mode($1, $2)`, schema, mode)
+      await db.$queryRawUnsafe(`SELECT public.backenly_pgrst_register_schema($1)`, schema)
+    }
+    await secured('managed')
+    const sync = new Client({ connectionString: url(DATABASE) })
+    await sync.connect()
+    try {
+      await asLogin(rw, `CREATE TABLE managed_one (id int)`)
+      await db.$executeRawUnsafe(`CREATE TABLE "${schema}"."_managed_own" (id int)`)
+      await sync.query('BEGIN')
+      await sync.query(`SELECT public.backenly_direct_sync_schema($1, $2, $3, $4)`, [schema, ro, rw, owner])
+      // Each runs the data plane's own trigger, which granted every table of the schema again, and closed Backenly's
+      // own again: "tuple concurrently updated", for the two above are written and not committed.
+      expect(await code(asLogin(rw, [`SET statement_timeout = '5s'`, `CREATE TABLE managed_two (id serial)`]))).toBe('ok')
+      expect(await code(asLogin(APP, [`SET statement_timeout = '5s'`, `CREATE TABLE "${schema}".managed_three (id int)`]))).toBe('ok')
+      await sync.query('COMMIT')
+      const held = await asSuper<{ t: string; role: string; may: string }>(
+        `SELECT t, role, concat_ws(' ', ${['SELECT', 'INSERT', 'UPDATE', 'DELETE'].map((p) => `CASE WHEN has_table_privilege(role, format('%I.%I', '${schema}', t), '${p}') THEN '${p}' END`).join(', ')}) AS may
+           FROM unnest(ARRAY['managed_one', 'managed_two', 'managed_three', 'users', '_sessions', '_managed_own']) AS t CROSS JOIN unnest(ARRAY['anon', 'authenticated', 'service_role']) AS role ORDER BY 1, 2`,
+      )
+      const all = 'SELECT INSERT UPDATE DELETE'
+      for (const { t, role, may } of held) {
+        expect({ t, role, may }).toEqual({ t, role, may: t === 'users' || t.startsWith('_') ? '' : role === 'anon' ? 'SELECT' : all })
+      }
+      expect(await asSuper(`SELECT has_sequence_privilege('authenticated', '"${schema}".managed_two_id_seq', 'USAGE') AS ok`)).toEqual([{ ok: true }])
+    } finally {
+      await sync.end()
+      await secured('customer')
+    }
+    await refreshLoginAccess(projectId)
+  })
+
+  it('brings any number of tables up in short steps, each leaving fewer', async () => {
+    await asLogin(rw, Array.from({ length: 12 }, (_, i) => `CREATE TABLE many_${i} (id int)`))
+    const left = async () =>
+      (await asSuper<{ n: number }>(`SELECT count(*)::int AS n FROM pg_tables WHERE schemaname = '${schema}' AND left(tablename, 5) = 'many_' AND tableowner = '${rw}'`))[0].n
+    // No time at all: one table a step.
+    const step = () => asSuper<{ done: boolean }>([`SET backenly.sync_budget_ms = '0'`, `SELECT public.backenly_direct_sync_schema('${schema}', '${ro}', '${rw}', '${owner}') AS done`])
+    expect(await left()).toBe(12)
+    expect(await step()).toEqual([{ done: false }])
+    expect(await step()).toEqual([{ done: false }])
+    expect(await left()).toBe(10)
+    // The ones done are whole: the read-only login reads them already.
+    expect(await code(asLogin(ro, `SELECT * FROM many_0`))).toBe('ok')
+    expect(await code(asLogin(ro, `SELECT * FROM many_11`))).toBe('42501')
+
+    // The application takes step after step until none is left. Here each does one table, however fast it was.
+    const signature = 'public.backenly_direct_sync_schema(text, text, text, text)'
+    await asSuper([
+      `ALTER FUNCTION ${signature} RENAME TO one_whole_step`,
+      `CREATE FUNCTION public.backenly_direct_sync_schema(text, text, text, text) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER AS $$
+         BEGIN PERFORM set_config('backenly.sync_budget_ms', '0', true); RETURN public.one_whole_step($1, $2, $3, $4); END $$`,
+      `GRANT EXECUTE ON FUNCTION ${signature} TO ${APP}`,
+    ])
+    try {
+      expect(await refreshLoginAccess(projectId)).toBe(true)
+      expect(await left()).toBe(0)
+    } finally {
+      await asSuper([`DROP FUNCTION ${signature}`, `ALTER FUNCTION public.one_whole_step(text, text, text, text) RENAME TO backenly_direct_sync_schema`])
+    }
+    expect(await step()).toEqual([{ done: true }])
+  })
+
+  it('does not take what everybody may do for what a login or a snapshot may do', async () => {
+    const backupReads = async () => (await asSuper<{ ok: boolean }>(`SELECT has_table_privilege('${BACKUP}', '"${schema}".open_to_all', 'SELECT') AS ok`))[0].ok
+    await asSuper([`GRANT USAGE ON SCHEMA "${schema}" TO PUBLIC`, `REVOKE USAGE ON SCHEMA "${schema}" FROM "${ro}"`])
+    await asLogin(rw, [`CREATE TABLE open_to_all (id int)`, `GRANT SELECT ON open_to_all TO PUBLIC`])
+    await asSuper(`REVOKE SELECT ON "${schema}".open_to_all FROM "${BACKUP}"`)
+    expect(await refreshLoginAccess(projectId)).toBe(true)
+    await asLogin(rw, `REVOKE SELECT ON open_to_all FROM PUBLIC`)
+    await asSuper(`REVOKE USAGE ON SCHEMA "${schema}" FROM PUBLIC`)
+    expect(await code(asLogin(ro, `SELECT * FROM open_to_all`))).toBe('ok')
+    expect(await backupReads()).toBe(true)
+
+    // And each is noticed when it is what is missing: a snapshot fails at the first table it cannot read.
+    expect(await refreshLoginAccess(projectId)).toBe(false)
+    await asSuper([`GRANT SELECT ON "${schema}".open_to_all TO PUBLIC`, `REVOKE SELECT ON "${schema}".open_to_all FROM "${ro}"`])
+    expect(await refreshLoginAccess(projectId)).toBe(true)
+    await asSuper(`REVOKE SELECT ON "${schema}".open_to_all FROM PUBLIC`)
+    expect(await code(asLogin(ro, `SELECT * FROM open_to_all`))).toBe('ok')
+    await asSuper(`REVOKE SELECT ON "${schema}".open_to_all FROM "${BACKUP}"`)
+    expect(await refreshLoginAccess(projectId)).toBe(true)
+    expect(await backupReads()).toBe(true)
+    await asSuper(`REVOKE USAGE ON SCHEMA "${schema}" FROM "${ro}"`)
+    expect(await refreshLoginAccess(projectId)).toBe(true)
+    expect(await code(asLogin(ro, `SELECT * FROM open_to_all`))).toBe('ok')
+  })
+
+  it('leaves a change of Backenly’s own to finish too, a migration an agent applies say', async () => {
+    await asLogin(rw, `CREATE TABLE beside_a_change (id int)`)
+    await quiet()
+    // What every such change holds from its first step until it has settled.
+    await withChangeLock(projectId, async () => {
+      expect(await refreshLoginAccess(projectId, { background: true })).toBe(false)
+    })
+    expect(await refreshLoginAccess(projectId, { background: true })).toBe(true)
+  })
+
   it('never holds a table up: behind a session that has it, it gives up at once and comes back later', async () => {
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => {})
     await asLogin(rw, `CREATE TABLE busy (id int)`)
+    await quiet()
     const reader = new Client({ connectionString: url(DATABASE) })
     await reader.connect()
     try {
       // What pg_dump does to every table it dumps, for as long as it runs.
       await reader.query('BEGIN')
       await reader.query(`LOCK TABLE "${schema}".busy IN ACCESS SHARE MODE`)
+      // People opening the console meanwhile: none of them puts the pass off.
+      for (let i = 0; i < 3; i += 1) expect(await soon(refreshLoginAccess(projectId))).toBe(false)
       const started = Date.now()
-      const pass = refreshLoginAccess(projectId, { everyMinute: true })
+      const pass = refreshLoginAccess(projectId, { background: true })
       let longest = 0
       for (let i = 0; i < 12; i += 1) {
         const asked = Date.now()
-        await asSuper(`SELECT * FROM "${schema}".busy`)
+        await soon(asSuper(`SELECT * FROM "${schema}".busy`))
         longest = Math.max(longest, Date.now() - asked)
       }
       expect(await pass).toBe(false)
@@ -391,7 +587,7 @@ describe('what the logins can reach as tables appear', () => {
       warn.mockRestore()
     }
     // The pass leaves it for a minute; whoever needs it now does not wait for that.
-    expect(await refreshLoginAccess(projectId, { everyMinute: true })).toBe(false)
+    expect(await refreshLoginAccess(projectId, { background: true })).toBe(false)
     expect(await code(asLogin(ro, `SELECT * FROM busy`))).toBe('42501')
     expect(await refreshLoginAccess(projectId)).toBe(true)
     expect(await code(asLogin(ro, `SELECT * FROM busy`))).toBe('ok')
@@ -412,12 +608,12 @@ describe('what the logins can reach as tables appear', () => {
     }
   })
 
-  it('is kept up every minute for every project with a login, whatever Backenly built in it', async () => {
-    const visited = async () => (await projectsWithLogins(HOME_REGION)).some((p) => p.id === projectId)
+  it('is kept up every minute for every project with a read-write login, whatever Backenly built in it', async () => {
+    const visited = async () => (await projectsWithReadWriteLogins(HOME_REGION)).some((p) => p.id === projectId)
     // Nothing here was built by Backenly's records: no table, function or bucket of it is registered.
     expect(await prisma.table.count({ where: { projectId } })).toBe(0)
     expect(await visited()).toBe(true)
-    expect((await projectsWithLogins('us-east-1')).some((p) => p.id === projectId)).toBe(false)
+    expect((await projectsWithReadWriteLogins('us-east-1')).some((p) => p.id === projectId)).toBe(false)
     // A paused project's logins are stopped.
     await prisma.project.update({ where: { id: projectId }, data: { pausedAt: new Date() } })
     expect(await visited()).toBe(false)
@@ -463,14 +659,30 @@ describe('what the logins can reach as tables appear', () => {
       `CREATE FUNCTION entries() RETURNS bigint LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$ SELECT count(*) FROM "${schema}".ledger $$`,
       `GRANT EXECUTE ON FUNCTION entries() TO authenticated`,
     ])
+    // As the project's last login, so that no pass comes back to what it left.
+    const readOnly = (await prisma.databaseCredential.findFirst({ where: { projectId, mode: 'READ_ONLY' } }))!
+    await prisma.databaseCredential.delete({ where: { id: readOnly.id } })
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => {}) // no pooler here
     await revokeDirectAccess(projectId, 'READ_WRITE')
     warn.mockRestore()
+    await prisma.databaseCredential.create({ data: readOnly })
     const [fn] = await asSuper<{ o: string }>(`SELECT pg_get_userbyid(proowner) AS o FROM pg_proc WHERE proname = 'everyone'`)
     expect(fn.o).toBe(owner)
     // It read one row here before: the caller's own, with no error to say so.
     expect(await asRequest('authenticated', { sub: ben.id }, `SELECT everyone() AS n`)).toEqual([{ n: '2' }])
     expect(await asRequest('authenticated', { sub: ben.id }, `SELECT entries() AS n`)).toEqual([{ n: '3' }])
+  })
+
+  it('leaves the read-only login reading what a revoked one made, and no pass opening this database every minute', async () => {
+    await issueLogin('READ_WRITE')
+    await asLogin(rw, [`CREATE TABLE ledger_two (id int)`, `INSERT INTO ledger_two VALUES (1), (2)`])
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {}) // no pooler here
+    await revokeDirectAccess(projectId, 'READ_WRITE')
+    warn.mockRestore()
+    expect(await asLogin(ro, `SELECT count(*)::int AS n FROM ledger_two`)).toEqual([{ n: 2 }])
+    // An agent's first query gives every project its read-only login: with that one alone, Backenly is told of every
+    // table, and looks in once an hour.
+    expect((await projectsWithReadWriteLogins(HOME_REGION)).some((p) => p.id === projectId)).toBe(false)
   })
 
   it('never lets the application read people it was not asked as: the owner role’s policy is not its own', async () => {
