@@ -277,7 +277,7 @@ describe('the gateway', () => {
     describe('EXECUTE is asked for before a call is sent', () => {
       // PostgREST keeps one plan per connection for every caller, and a simple
       // SQL function's privilege is checked only as it is planned
-      // (lib/postgrest/rpc.ts executeRefused).
+      // (lib/postgrest/rpc.ts rpcPermission).
       const q = (statement: string) => prisma.$executeRawUnsafe(statement)
       const f = (signature: string) => `"${schema}".${signature}`
 
@@ -327,8 +327,26 @@ describe('the gateway', () => {
         await runs(rpc('lookup', { method: 'GET', query: 'slug=a&select=*' }))
         await refused(rpc('lookup', { method: 'GET', query: 'id=1&select=*' }), 401)
         await runs(rpc('lookup', { body: { id: 1, full_row: true }, userToken }))
-        // Arguments that mean neither: PostgREST says there is no such function.
-        await runs(rpc('lookup', { body: { nothing: 1 } }))
+      })
+
+      it('read as PostgREST reads them: `columns`, an array\'s first element, and never a filter', async () => {
+        // Which of the body's keys are arguments is `columns`' to say.
+        await refused(rpc('lookup', { query: 'columns=id', body: { slug: 'a', id: 1 } }), 401)
+        await refused(rpc('lookup', { body: [{ id: 1 }] }), 401)
+        replies = [1, 2, 3].map(() => ({ status: 200, body: 'row' }))
+        await runs(rpc('lookup', { query: 'columns=slug', body: { slug: 'a', id: 1 } }))
+        await runs(rpc('lookup', { body: [{ slug: 'a' }] }))
+        // id=eq.1 filters what comes back; the argument is slug.
+        await runs(rpc('lookup', { method: 'GET', query: 'slug=a&id=eq.1' }))
+      })
+
+      it('and a call that is none of them is answered here, as PostgREST would, with nothing sent', async () => {
+        for (const call of [{ body: { nothing: 1 } }, { method: 'GET', query: 'x.id=1' }]) {
+          const r = await rpc('lookup', call)
+          expect({ status: r.status, code: r.body?.code, sent: seen.length }).toEqual({ status: 404, code: 'PGRST202', sent: 0 })
+        }
+        // From someone who may run every function of the name, it is PostgREST's to answer.
+        await runs(rpc('lookup', { body: { nothing: 1 }, userToken }))
       })
     })
 

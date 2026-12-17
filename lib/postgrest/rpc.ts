@@ -20,7 +20,7 @@
  * underscore) is refused before anything is sent: they live in the same
  * schema. Beyond that, EXECUTE decides, as on Supabase: revoke it from PUBLIC
  * and grant it to `authenticated`, and anonymous callers are refused. Asked of
- * the catalog before every call (executeRefused), and by PostgreSQL after it.
+ * the catalog before every call (rpcPermission), and by PostgreSQL after it.
  *
  * ── Never sent twice ─────────────────────────────────────────────────────────
  *
@@ -104,9 +104,116 @@ export function clearRpcAllowedCache(projectId?: string): void {
   else allowedCache.clear()
 }
 
+/** A filter on what a GET call returns, not one of its arguments: PostgREST tells them apart by the value alone. */
+const OPERATOR =
+  /^(?:not\.|in\.|is\.|isdistinct\.|(?:neq|cs|cd|ov|sl|sr|nxr|nxl|adj)\.|(?:eq|gte|gt|lte|lt|like|ilike|match|imatch)(?:\((?:any|all)\))?\.|(?:fts|plfts|phfts|wfts)(?:\([A-Za-z0-9_ $]+\))?\.)/
+
+/** A text search in a language this does not recognise: an operator or not, by PostgREST's own rules for the name. */
+const SEARCH_IN = /^(?:fts|plfts|phfts|wfts)\(/
+
+/** A name PostgREST reads as itself wherever it stands. It also takes quoted, dotted and JSON-path ones. */
+const PLAIN_NAME = new RegExp('^[\\p{L}0-9_$]+(?:-[\\p{L}0-9_$]+)*$', 'u')
+
 /**
- * Whether the role may not run the function it is calling, asked of the
- * catalog before the call is sent.
+ * The names of the arguments a call gives, as PostgREST 14 takes them, or null
+ * where they are written in a way only PostgREST should interpret.
+ *
+ *   GET, HEAD   the query string's parameters, but not the words PostgREST keeps
+ *               for itself (select, order, limit …), nor a value that begins
+ *               with an operator: `author=eq.7` filters what comes back, and
+ *               `author=7` is an argument.
+ *   POST        `?columns=`, when it is there; otherwise the body's keys, or
+ *               its first element's when the body is an array.
+ */
+export function argumentsGiven(method: string, query: URLSearchParams, body: unknown): Set<string> | null {
+  if (method !== 'POST') {
+    const names = new Set<string>()
+    for (const [key, value] of query) {
+      if (['select', 'columns', 'on_conflict'].includes(key) || ['order', 'limit', 'offset', 'and', 'or'].includes(key.split('.').pop() ?? '')) continue
+      if (OPERATOR.test(value)) continue
+      if (SEARCH_IN.test(value) || !PLAIN_NAME.test(key)) return null
+      names.add(key)
+    }
+    return names
+  }
+  const columns = query.get('columns')
+  if (columns !== null) {
+    const names = columns.split(',').map((c) => c.replace(/^[ \t]+|[ \t]+$/g, ''))
+    return names.every((n) => PLAIN_NAME.test(n)) ? new Set(names) : null
+  }
+  if (Array.isArray(body)) {
+    if (body.length === 0) return new Set()
+    const first: unknown = body[0]
+    return first && typeof first === 'object' && !Array.isArray(first) ? new Set(Object.keys(first)) : null
+  }
+  return new Set(body && typeof body === 'object' ? Object.keys(body) : [])
+}
+
+/** A function of the name being called, with what PostgREST knows of it. */
+export interface RpcCandidate {
+  /** Its arguments' names in order, '' for one that has none; null when none of them has. */
+  names: string[] | null
+  nargs: number
+  /** How many of the last ones have a default. */
+  defaults: number
+  /** Its first argument's type, as PostgreSQL writes it. */
+  firstType: string | null
+  /** Whether the role may run it. */
+  allowed: boolean
+}
+
+/**
+ * The functions PostgREST 14 chooses from for these arguments (its Plan.hs
+ * findProc): those whose arguments they are, every one without a default among
+ * them; and only when there is none, for a POST, one taking a single unnamed
+ * json or jsonb argument, which is given the whole body. It runs the function
+ * when there is exactly one. tests/integration/rpc-overloads-match-postgrest.spec.ts
+ * holds this to a real PostgREST's own choices.
+ */
+export function rpcMatches(candidates: readonly RpcCandidate[], given: ReadonlySet<string>, post: boolean): RpcCandidate[] {
+  // The first `nargs` names, as PostgREST pairs names with input types.
+  const params = (c: RpcCandidate) => (c.names ? c.names.slice(0, c.nargs) : Array.from({ length: c.nargs }, () => ''))
+  const named = candidates.filter((c) => {
+    const all = params(c)
+    const needed = new Set(all.slice(0, c.nargs - c.defaults))
+    const known = new Set(all)
+    return [...given].every((g) => known.has(g)) && [...needed].every((n) => given.has(n))
+  })
+  if (named.length > 0 || !post) return named
+  return candidates.filter((c) => c.nargs === 1 && params(c)[0] === '' && (c.firstType === 'json' || c.firstType === 'jsonb'))
+}
+
+/**
+ * The functions of a name that PostgREST serves, and whether the role may run
+ * each: not a trigger's, nor a procedure, nor one with several unnamed
+ * arguments (its SchemaCache.hs allFunctions).
+ */
+export async function rpcCandidates(
+  db: Pick<WorkspaceRawClient, '$queryRawUnsafe'>,
+  schema: string,
+  fn: string,
+  role: string,
+): Promise<RpcCandidate[]> {
+  return db.$queryRawUnsafe<RpcCandidate[]>(
+    `SELECT p.proargnames AS names, p.pronargs::int AS nargs, p.pronargdefaults::int AS defaults,
+            p.proargtypes[0]::regtype::text AS "firstType",
+            has_function_privilege(r.oid, p.oid, 'EXECUTE') AS allowed
+       FROM pg_proc p
+       JOIN pg_namespace n ON n.oid = p.pronamespace
+       JOIN pg_roles r ON r.rolname = $3
+      WHERE n.nspname = $1 AND p.proname = $2 AND p.prokind = 'f' AND p.prorettype <> 'trigger'::regtype
+        AND (p.proargnames IS NOT NULL OR p.pronargs = 0
+             OR (p.pronargs = 1 AND p.proargtypes[0] IN ('bytea'::regtype, 'json'::regtype, 'jsonb'::regtype, 'text'::regtype, 'xml'::regtype)))`,
+    schema,
+    fn,
+    role,
+  )
+}
+
+/**
+ * Whether the role may run what it is calling, asked of the catalog before the
+ * call is sent: 'refused' when it may not, 'no_match' when the arguments are
+ * those of no function it is sure of, and so nothing is sent.
  *
  * PostgreSQL asks too, but for a simple SQL function only when it plans the
  * call: such a function is written into the plan in its own place (inlined),
@@ -114,41 +221,25 @@ export function clearRpcAllowedCache(projectId?: string): void {
  * function reads is still checked against whoever calls it. Asking here holds
  * for every function, whatever has been planned before.
  *
- * `given` is the arguments the call names. Where a name has several functions,
- * the ones those arguments could mean decide, as PostgREST chooses among them
- * by name; when they could mean none, all of them do. A name with no function
- * is not refused here: PostgREST says it is not there.
+ * Where a name has several functions and the role may run only some, the call
+ * goes on only when it is one of those that PostgREST would run (rpcMatches).
+ * Arguments this cannot read as surely as PostgREST does are not guessed at.
+ * A name with no function goes on: PostgREST says it is not there.
  */
-export async function executeRefused(
+export async function rpcPermission(
   db: Pick<WorkspaceRawClient, '$queryRawUnsafe'>,
   schema: string,
   fn: string,
   role: InternalRole,
-  given: readonly string[],
-): Promise<boolean> {
-  const rows = await db.$queryRawUnsafe<Array<{ names: string[] | null; modes: string[] | null; nargs: number; defaults: number; allowed: boolean }>>(
-    `SELECT p.proargnames AS names, p.proargmodes::text[] AS modes, p.pronargs::int AS nargs, p.pronargdefaults::int AS defaults,
-            has_function_privilege(r.oid, p.oid, 'EXECUTE') AS allowed
-       FROM pg_proc p
-       JOIN pg_namespace n ON n.oid = p.pronamespace
-       JOIN pg_roles r ON r.rolname = $3
-      WHERE n.nspname = $1 AND p.proname = $2`,
-    schema,
-    fn,
-    role,
-  )
-  if (rows.length === 0 || rows.every((r) => r.allowed)) return false
-  // The names of the arguments a call passes in: every one, or with OUT
-  // arguments and returned columns beside them, those marked i, b or v.
-  const inputs = rows.map((r) => (r.names ?? []).filter((_, i) => (r.modes ? 'ibv'.includes(r.modes[i]) : i < r.nargs)))
-  const known = new Set(inputs.flat())
-  const named = given.filter((g) => known.has(g))
-  const meant = rows.filter((r, i) => {
-    // One argument with no name takes the request's whole body.
-    if (r.nargs === 1 && !inputs[i][0]) return true
-    return named.every((g) => inputs[i].includes(g)) && inputs[i].slice(0, r.nargs - r.defaults).every((need) => named.includes(need))
-  })
-  return (meant.length > 0 ? meant : rows).every((r) => !r.allowed)
+  given: ReadonlySet<string> | null,
+  post: boolean,
+): Promise<'allowed' | 'refused' | 'no_match'> {
+  const candidates = await rpcCandidates(db, schema, fn, role)
+  if (candidates.every((c) => c.allowed)) return 'allowed'
+  if (candidates.every((c) => !c.allowed)) return 'refused'
+  const meant = given ? rpcMatches(candidates, given, post) : []
+  if (meant.length === 0) return 'no_match'
+  return meant.every((c) => c.allowed) ? 'allowed' : 'refused'
 }
 
 /** PostgREST's URL for the function, the caller's query string kept (a GET call's arguments). */
