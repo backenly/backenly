@@ -2,7 +2,7 @@ export const dynamic = 'force-dynamic'
 
 import { NextRequest } from 'next/server'
 import { v1ApiMiddleware, requirePermission, requireStorageWriter, requireUploadRule, requireBucketCreator } from '@/lib/api/v1/middleware'
-import { uploadsForCreatedBucket } from '@/lib/storage/upload-access'
+import { uploadRuleOf, uploadsForCreatedBucket } from '@/lib/storage/upload-access'
 import { createErrorResponse, createSuccessResponse, ErrorCodes } from '@/lib/api/v1/errors'
 import { prisma } from '@/lib/db'
 import { assertQuotaAvailable, incrementStorageUsed, QuotaExceededError } from '@/lib/services/storageQuota'
@@ -18,8 +18,10 @@ import { forgetFileNames, keepFileNames, storedFileName, withFileName } from '@/
 import { isUploadRejected } from '@/lib/storage/upload-policy'
 import { assertBucketAccepts, uploadRefusalCode } from '@/lib/storage/file-rules'
 import { confirmClaim, createClaimedRow, exactObjectName, fileExistsError, mustNotOverwrite, nameHeld } from '@/lib/storage/object-claims'
+import { linkAfterUpload } from '@/lib/storage/sql-policies'
 import { objectName, storageKeyName } from '@/lib/storage/object-name'
 import { recordStorageObject } from '@/lib/storage/object-metadata'
+import type { EndUserSqlClaims } from '@/lib/services/rls-session'
 
 const CHUNK_UPLOAD_DIR = process.env.CHUNK_TEMP_DIR || path.join(os.tmpdir(), 'backenly-chunks')
 // Maximum total assembled file size (2 GB)
@@ -136,6 +138,35 @@ interface Caller {
   projectId: string
   apiKey: { serviceRole?: boolean | null }
   endUserId: string | null
+  endUserRole?: string | null
+  endUserClaims?: EndUserSqlClaims | null
+}
+
+/** The file a started upload is storing, as the bucket's rule is asked about it at each later step. */
+async function uploadingOf(projectId: string, row: { id: string; name: string; size: bigint; mimeType: string | null; metadata: unknown }) {
+  return {
+    name: (await withFileName(projectId, { id: row.id, name: row.name })).name,
+    size: row.size,
+    mimeType: row.mimeType,
+    exact: (row.metadata as { exact?: unknown } | null)?.exact === true,
+  }
+}
+
+/**
+ * What the named parts of an S3 upload add up to, as S3 has them. The size given
+ * at initiate is only what the client said, and a policy that checks a file's
+ * size has to be asked about the file.
+ */
+async function sizeOfParts(upload: { Bucket: string; Key: string; UploadId: string }, named: ReadonlySet<number>): Promise<bigint> {
+  const { ListPartsCommand } = await import('@aws-sdk/client-s3')
+  let total = BigInt(0)
+  let after: string | undefined
+  do {
+    const page = await getS3Client().send(new ListPartsCommand({ ...upload, ...(after ? { PartNumberMarker: after } : {}) }))
+    for (const part of page.Parts ?? []) if (named.has(Number(part.PartNumber))) total += BigInt(part.Size ?? 0)
+    after = page.IsTruncated ? page.NextPartNumberMarker : undefined
+  } while (after)
+  return total
 }
 
 /**
@@ -169,7 +200,7 @@ function notTheUploader(fileRecord: { uploadedBy: string | null }, caller: Calle
  */
 
 // ── INITIATE ──────────────────────────────────────────────────────────────────
-async function handleInitiate(request: NextRequest, context: { projectId: string; apiKey: any; endUserId: string | null }) {
+async function handleInitiate(request: NextRequest, context: Caller & { apiKey: any }) {
   let body: any
   try { body = await request.json() } catch {
     return createErrorResponse(ErrorCodes.BAD_REQUEST, 'Request body must be JSON', 400)
@@ -245,7 +276,7 @@ async function handleInitiate(request: NextRequest, context: { projectId: string
     })
   }
   // The bucket says who may upload into it, before anything is started.
-  const uploadRuleCheck = await requireUploadRule(context, bucketRecord)
+  const uploadRuleCheck = await requireUploadRule(context, bucketRecord, { name: nameInBucket, size: contentLength, mimeType: contentType, exact })
   if (uploadRuleCheck) return uploadRuleCheck
   // The file follows its bucket unless the upload says otherwise, and never past
   // it (lib/storage/access-policy.ts).
@@ -415,7 +446,7 @@ async function handleUploadChunk(request: NextRequest, uploadId: string, partNum
   // valid API key can't write into another tenant's session.
   const fileRecord = await prisma.storageFile.findFirst({
     where: { projectId, metadata: { path: ['uploadId'], equals: uploadId } },
-    include: { bucket: { select: { name: true, uploadPolicy: true, overwriteStrategy: true } } },
+    include: { bucket: { select: { id: true, name: true, accessPolicy: true, uploadPolicy: true, overwriteStrategy: true } } },
   }).catch(() => null)
   if (!fileRecord) {
     return createErrorResponse(ErrorCodes.NOT_FOUND, 'Upload session not found', 404)
@@ -424,7 +455,7 @@ async function handleUploadChunk(request: NextRequest, uploadId: string, partNum
   if (notYours) return notYours
   // The bucket's rule as it is now: one changed to server_only since the
   // upload started takes no more parts from an end user.
-  const uploadRuleCheck = await requireUploadRule(caller, fileRecord.bucket)
+  const uploadRuleCheck = await requireUploadRule(caller, fileRecord.bucket, await uploadingOf(projectId, fileRecord))
   if (uploadRuleCheck) return uploadRuleCheck
 
   const chunkBuffer = Buffer.from(await request.arrayBuffer())
@@ -498,7 +529,7 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
 
   const fileRecord = await prisma.storageFile.findFirst({
     where: { projectId, metadata: { path: ['uploadId'], equals: uploadId } },
-    include: { bucket: { select: { name: true, uploadPolicy: true, overwriteStrategy: true } } },
+    include: { bucket: { select: { id: true, name: true, accessPolicy: true, uploadPolicy: true, overwriteStrategy: true } } },
   }).catch(() => null)
 
   if (!fileRecord) {
@@ -508,7 +539,8 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
   if (notYours) return notYours
   // Completing puts the file in its bucket, so the bucket's rule as it is now
   // decides, as it did for each part.
-  const uploadRuleCheck = await requireUploadRule(caller, fileRecord.bucket)
+  const uploading = await uploadingOf(projectId, fileRecord)
+  const uploadRuleCheck = await requireUploadRule(caller, fileRecord.bucket, uploading)
   if (uploadRuleCheck) return uploadRuleCheck
 
   const meta: any = fileRecord.metadata || {}
@@ -536,7 +568,15 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
       MultipartUpload: { Parts: etags.map(p => ({ PartNumber: p.partNumber, ETag: p.etag })) },
     })
     let completed: { ETag?: string }
+    let size = fileRecord.size
     try {
+      // The project's policies were asked about the size given at initiate:
+      // where the parts add up to another, they are asked about that one.
+      if (uploadRuleOf(fileRecord.bucket.uploadPolicy) === 'policies') {
+        size = await sizeOfParts({ Bucket: s3Bucket, Key: meta.s3Key, UploadId: meta.s3UploadId }, new Set(etags.map((p) => Number(p.partNumber))))
+        const refused = size === fileRecord.size ? null : await requireUploadRule(caller, fileRecord.bucket, { ...uploading, size })
+        if (refused) return refused
+      }
       completed = await s3.send(completeCmd)
     } catch (err: unknown) {
       const refusal = completeRefusal(err)
@@ -566,7 +606,7 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
     // marked under its lock in one transaction: still this upload's, or the
     // upload is refused and its object removed, since its claim ran out and
     // another upload took the name meanwhile (lib/storage/object-claims.ts).
-    const stored = { metadata: { ...meta, url, status: 'complete', ...(completed.ETag ? { etag: completed.ETag } : {}) } }
+    const stored = { size, metadata: { ...meta, url, status: 'complete', ...(completed.ETag ? { etag: completed.ETag } : {}) } }
     const kept = mustNotOverwrite(fileRecord.bucket, meta.exact === true)
       ? await confirmClaim(fileRecord.bucketId, fileRecord.name, fileRecord.id, stored)
       : (await prisma.storageFile.update({ where: { id: fileRecord.id }, data: stored }), true)
@@ -584,7 +624,7 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
       bucketId: fileRecord.bucketId,
       bucketName: fileRecord.bucket.name,
       path: name,
-      size: fileRecord.size,
+      size,
       mimeType: fileRecord.mimeType,
       etag: completed.ETag ?? null,
       version: fileRecord.version,
@@ -592,12 +632,17 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
       createdAt: fileRecord.createdAt,
     })
     // Track storage usage (non-blocking)
-    if (fileRecord.size) {
-      incrementStorageUsed(projectId, fileRecord.size).catch(
+    if (size) {
+      incrementStorageUsed(projectId, size).catch(
         (err: any) => console.warn('[Storage] Failed to increment storage usage:', err?.message)
       )
     }
-    return createSuccessResponse({ id: fileRecord.id, name, url, path: fileRecord.path })
+    return createSuccessResponse({
+      id: fileRecord.id,
+      name,
+      url: await linkAfterUpload(projectId, fileRecord.bucket, caller, fileRecord.id, url),
+      path: fileRecord.path,
+    })
   }
 
   // Local: assemble chunks into final file. We re-derive the chunk dir from
@@ -643,6 +688,16 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
     await fs.rm(chunkDir, { recursive: true, force: true }).catch(() => null)
     await prisma.storageFile.delete({ where: { id: fileRecord.id } }).catch(() => null)
     await forgetFileNames(projectId, [fileRecord.id]).catch(() => {})
+  }
+
+  // The project's policies were asked about the size given at initiate: where
+  // the parts add up to another, they are asked about that one.
+  if (realTotalBytes !== fileRecord.size) {
+    const refused = await requireUploadRule(caller, fileRecord.bucket, { ...uploading, size: realTotalBytes })
+    if (refused) {
+      await cleanupRefusal()
+      return refused
+    }
   }
 
   // Check real total size against the 2 GB max assembled limit
@@ -727,7 +782,13 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
   )
   await forgetFileNames(projectId, [fileRecord.id]).catch(() => {})
 
-  return createSuccessResponse({ id: storedFile.id, name: storedFile.name, url: storedFile.url, path: storedFile.path, size: Number(realTotalBytes) })
+  return createSuccessResponse({
+    id: storedFile.id,
+    name: storedFile.name,
+    url: await linkAfterUpload(projectId, bucket, caller, storedFile.id, storedFile.url),
+    path: storedFile.path,
+    size: Number(realTotalBytes),
+  })
 }
 
 // ── Route dispatcher ───────────────────────────────────────────────────────────

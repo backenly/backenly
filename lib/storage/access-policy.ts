@@ -33,13 +33,15 @@
  *
  * ── What this module is not ─────────────────────────────────────────────────
  *
- * It is not an ACL engine, and deliberately not RLS-for-files. Backenly's model
- * is governed actions over a small set of named policies, not arbitrary rules a
- * dashboard user composes. Four policies, each with a stated meaning, is the
- * whole vocabulary.
+ * It is not an ACL engine. Backenly's model is governed actions over a small set
+ * of named policies, not arbitrary rules a dashboard user composes. Four of
+ * them, each with a stated meaning, are decided here. The fifth, `policies`, is
+ * for a project that writes its own security: there the project's row-level
+ * security on storage_objects decides (lib/storage/sql-policies.ts), and this
+ * module only says who is not asked.
  */
 
-export const ACCESS_POLICIES = ['public_read', 'cdn_cacheable', 'private', 'owner_only'] as const
+export const ACCESS_POLICIES = ['public_read', 'cdn_cacheable', 'private', 'owner_only', 'policies'] as const
 export type AccessPolicy = (typeof ACCESS_POLICIES)[number]
 
 export function isAccessPolicy(value: unknown): value is AccessPolicy {
@@ -220,6 +222,17 @@ export function mayRead(object: StoredObject, reader: Reader): AccessDecision {
       }
       return UNAUTHENTICATED('owner_only bucket')
     }
+
+    case 'policies': {
+      // A signed link was the question, answered when it was made.
+      if (reader.kind === 'signed') return ALLOW('valid signed link to a file the project’s policies govern')
+      // A signed-in user and a visitor are the project's policies' to decide,
+      // in the database (decideRead, lib/storage/sql-policies.ts). A door that
+      // asks only here refuses them, rather than guessing.
+      return reader.kind === 'endUser'
+        ? FORBIDDEN('this bucket is decided by the project’s own policies')
+        : UNAUTHENTICATED('this bucket is decided by the project’s own policies')
+    }
   }
 }
 
@@ -273,6 +286,11 @@ export const POLICY_LABELS: Record<AccessPolicy, { title: string; means: string 
     title: 'Owner only',
     means:
       'Only the end user who uploaded the object, plus this project’s operators. Signed links do not work, because they do not identify the owner.',
+  },
+  policies: {
+    title: 'Your policies',
+    means:
+      'Your own row-level security policies on storage_objects decide, for each signed-in user and visitor. Signed links work, and your server reads everything.',
   },
 }
 

@@ -9,6 +9,7 @@ import { storageService } from '@/lib/services/storage'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
 import { getS3Client, getS3Config, isS3Configured } from '@/lib/services/s3-config'
 import { confirmClaim, fileExistsError, mustNotOverwrite } from '@/lib/storage/object-claims'
+import { linkAfterUpload } from '@/lib/storage/sql-policies'
 import { recordStorageObject } from '@/lib/storage/object-metadata'
 import { withFileName } from '@/lib/storage/file-names'
 
@@ -63,7 +64,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
 
     const fileRecord = await prisma.storageFile.findFirst({
       where: { id: fileId, projectId: context.projectId },
-      include: { bucket: { select: { name: true, uploadPolicy: true, overwriteStrategy: true } } },
+      include: { bucket: { select: { id: true, name: true, accessPolicy: true, uploadPolicy: true, overwriteStrategy: true } } },
     })
 
     if (!fileRecord) {
@@ -101,7 +102,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
         id: fileRecord.id,
         name,
         path: fileRecord.path,
-        url,
+        url: await linkAfterUpload(context.projectId, fileRecord.bucket, context, fileRecord.id, url),
         size: Number(fileRecord.size),
         status: 'complete',
       })
@@ -109,9 +110,17 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
 
     // Confirming puts the file in its bucket, so the bucket's rule as it is now
     // decides who may: a bucket changed to server_only since the upload began
-    // takes it only from a service-role key. One already confirmed is answered
-    // above, as it was.
-    const uploadRuleCheck = await requireUploadRule(context, fileRecord.bucket)
+    // takes it only from a service-role key, and policies are asked again, so a
+    // reservation that ran out or a session that ended meanwhile is refused. One
+    // already confirmed is answered above, as it was.
+    const uploading = {
+      name,
+      size: fileRecord.size,
+      mimeType: fileRecord.mimeType,
+      checksumSha256: typeof meta.checksumSha256 === 'string' ? meta.checksumSha256 : null,
+      exact: meta.exact === true,
+    }
+    const uploadRuleCheck = await requireUploadRule(context, fileRecord.bucket, uploading)
     if (uploadRuleCheck) return uploadRuleCheck
 
     // What S3 itself has at the key: the object must be there, and its size,
@@ -135,6 +144,12 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
         }
         console.warn('[ConfirmUpload] Could not read the object from S3:', err?.message)
       }
+    }
+
+    // Stored at another size than the one just asked about: asked about that one.
+    if (size !== fileRecord.size) {
+      const refused = await requireUploadRule(context, fileRecord.bucket, { ...uploading, size, checksumSha256 })
+      if (refused) return refused
     }
 
     // Marked complete. A name that must not be written over is checked and
@@ -189,7 +204,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       id: fileRecord.id,
       name,
       path: fileRecord.path,
-      url,
+      url: await linkAfterUpload(context.projectId, fileRecord.bucket, context, fileRecord.id, url),
       size: Number(size),
       status: 'complete',
       ...(checksumSha256 ? { checksumSha256 } : {}),

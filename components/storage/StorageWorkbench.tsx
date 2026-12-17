@@ -112,6 +112,8 @@ export function StorageWorkbench({ projectId: projectIdProp }: { projectId?: str
   // ── Buckets, their server counts, and the plan's storage pool ──────────────
   const [buckets, setBuckets] = useState<StorageBucket[] | null>(null)
   const [cdnServesPublicObjects, setCdnServesPublicObjects] = useState(false)
+  // Whether this project's own SQL policies can decide a bucket.
+  const [ownPolicies, setOwnPolicies] = useState(false)
   const [stats, setStats] = useState<StorageStats | null>(null)
   // The plan's storage, pooled across the account's projects, as uploads are
   // checked against it (lib/services/storageQuota.ts). Null until read.
@@ -126,6 +128,7 @@ export function StorageWorkbench({ projectId: projectIdProp }: { projectId?: str
     if (b.status === 'fulfilled') {
       setBuckets(b.value.buckets)
       setCdnServesPublicObjects(b.value.cdnServesPublicObjects)
+      setOwnPolicies(b.value.ownPolicies)
       setMetaFailed(false)
       setMetaAt(Date.now())
       return true
@@ -638,6 +641,7 @@ export function StorageWorkbench({ projectId: projectIdProp }: { projectId?: str
           // The server's own view of its storage: whether a CDN serves public
           // files decides whether this rule can be revoked at all.
           cdnCaveat={cdnServesPublicObjects}
+          ownPolicies={ownPolicies}
           onClose={() => setPolicyTarget(null)}
           onSave={async (policy) => {
             await updateBucketPolicy(policyTarget.id, policy)
@@ -651,6 +655,7 @@ export function StorageWorkbench({ projectId: projectIdProp }: { projectId?: str
         <BucketUploadsDialog
           bucketName={uploadsTarget.name}
           current={uploadsTarget.uploads}
+          ownPolicies={ownPolicies}
           onClose={() => setUploadsTarget(null)}
           onSave={async (uploads) => {
             await updateBucketUploads(uploadsTarget.id, uploads)

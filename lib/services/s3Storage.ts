@@ -335,6 +335,7 @@ export class S3StorageService implements StorageService {
         blockExecutables: true,
         maxFileSizeBytes: true,
         overwriteStrategy: true,
+        uploadPolicy: true,
       },
     })
 
@@ -1144,8 +1145,8 @@ export class S3StorageService implements StorageService {
 
     // A file that was never to be written over does not come back over one
     // that took its name meanwhile (lib/storage/object-claims.ts).
-    const bucketOf = await prisma.storageBucket.findUnique({ where: { id: file.bucketId }, select: { overwriteStrategy: true } })
-    const guarded = mustNotOverwrite(bucketOf ?? {}, (file.metadata as { exact?: unknown } | null)?.exact === true)
+    const bucketOf = await prisma.storageBucket.findUnique({ where: { id: file.bucketId }, select: { overwriteStrategy: true, uploadPolicy: true } })
+    const guarded = mustNotOverwrite(bucketOf ?? { uploadPolicy: null }, (file.metadata as { exact?: unknown } | null)?.exact === true)
 
     await prisma.$transaction(async (tx) => {
       if (guarded) {

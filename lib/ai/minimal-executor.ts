@@ -7202,7 +7202,7 @@ async function executeCreateBucket(params: any, projectId: string): Promise<Exec
     return unknownUploadsRule(uploadAccess.unknownRuleWords(requestedUploads))
   }
   const uploads = uploadAccess.isUploadRule(requestedUploads) ? requestedUploads : uploadAccess.NEW_BUCKET_UPLOADS
-  const listRefusal = await uploadListRefusal(uploads, projectId)
+  const listRefusal = (await uploadListRefusal(uploads, projectId)) ?? (await ownPoliciesRefusal(uploads, projectId))
   if (listRefusal) return listRefusal
   // Which files it takes (lib/storage/file-rules.ts): the defaults unless the
   // call says. A rule that is not one is refused before anything is made.
@@ -7424,10 +7424,10 @@ async function executeSetBucketPublic(params: any, projectId: string): Promise<E
 }
 
 /**
- * STORAGE: Set a bucket's access policy — the four-value contract the
- * serving path, upload clamping and the console enforce. set_bucket_public
- * covers only public_read ↔ private; without this, owner_only and
- * cdn_cacheable were unreachable from the agent lane.
+ * STORAGE: Set a bucket's access policy — the contract the serving path,
+ * upload clamping and the console enforce. set_bucket_public covers only
+ * public_read ↔ private; without this, owner_only, cdn_cacheable and policies
+ * were unreachable from the agent lane.
  */
 async function executeSetBucketPolicy(params: any, projectId: string): Promise<ExecutionResult> {
   const { bucketName, policy } = params
@@ -7446,6 +7446,8 @@ async function executeSetBucketPolicy(params: any, projectId: string): Promise<E
     const { prisma } = await import('@/lib/db')
     const bucket = await prisma.storageBucket.findFirst({ where: { name: bucketName, projectId } })
     if (!bucket) return { success: false, message: `Bucket "${bucketName}" not found` }
+    const notOffered = await ownPoliciesRefusal(policy, projectId)
+    if (notOffered) return notOffered
 
     // isPublic stays a derived label, exactly as executeSetBucketPublic
     // writes it, so the two doors can never leave the pair disagreeing.
@@ -7501,8 +7503,27 @@ async function uploadListRefusal(uploads: unknown, projectId: string): Promise<E
 }
 
 /**
+ * For a bucket about to be decided by the project's own policies: makes ready
+ * for it (lib/storage/sql-policies.ts), or says why it cannot be. Null for any
+ * other rule, and when all is in place.
+ */
+async function ownPoliciesRefusal(rule: unknown, projectId: string): Promise<ExecutionResult | null> {
+  if (rule !== 'policies') return null
+  const { enableStoragePolicies, storagePoliciesRefusal } = await import('@/lib/storage/sql-policies')
+  try {
+    await enableStoragePolicies(projectId)
+    return null
+  } catch (error: any) {
+    const refused = storagePoliciesRefusal(error)
+    if (refused) return { success: false, message: `${refused.message} Nothing changed.`, error: refused.code }
+    console.warn('[storage] The storage policies could not be made ready', { projectId, error: error?.message })
+    return { success: false, message: "This project's storage policies could not be made ready just now, so nothing changed. Try again.", error: 'STORAGE_POLICY_UNAVAILABLE' }
+  }
+}
+
+/**
  * STORAGE: Set who may upload into a bucket (lib/storage/upload-access.ts):
- * signed_in, listed:<table>.<column> or server_only. A change in History like
+ * signed_in, listed:<table>.<column>, server_only or policies. A change in History like
  * the bucket's other settings, restored with them (lib/changes/resources/storage.ts).
  */
 async function executeSetBucketUploads(params: any, projectId: string): Promise<ExecutionResult> {
@@ -7516,7 +7537,7 @@ async function executeSetBucketUploads(params: any, projectId: string): Promise<
     const { prisma } = await import('@/lib/db')
     const bucket = await prisma.storageBucket.findFirst({ where: { name: bucketName, projectId } })
     if (!bucket) return { success: false, message: `Bucket "${bucketName}" not found. read_backend_state { section: "buckets" } lists the buckets in this project.` }
-    const listRefusal = await uploadListRefusal(uploads, projectId)
+    const listRefusal = (await uploadListRefusal(uploads, projectId)) ?? (await ownPoliciesRefusal(uploads, projectId))
     if (listRefusal) return listRefusal
 
     // Read back, so the answer reports what uploads will meet, not the request.

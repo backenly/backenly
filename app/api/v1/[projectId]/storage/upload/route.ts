@@ -12,6 +12,7 @@ import { assertQuotaAvailable, QuotaExceededError } from '@/lib/services/storage
 import { isUploadRejected, MAX_BUFFERED_UPLOAD_BYTES } from '@/lib/storage/upload-policy'
 import { uploadRefusalCode } from '@/lib/storage/file-rules'
 import { exactObjectName } from '@/lib/storage/object-claims'
+import { linkAfterUpload } from '@/lib/storage/sql-policies'
 import { objectName } from '@/lib/storage/object-name'
 import path from 'path'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
@@ -190,7 +191,8 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     // The bucket says who may upload into it: a signed-in end user only where
     // its uploads are signed_in, a service-role key anywhere. Asked before the
     // file is read, so a refused upload reads and stores nothing.
-    const uploadRuleCheck = await requireUploadRule(context, bucketRecord)
+    const uploading = { name: filePath, size: file.size, mimeType, checksumSha256: declaredChecksum, exact }
+    const uploadRuleCheck = await requireUploadRule(context, bucketRecord, uploading)
     if (uploadRuleCheck) return uploadRuleCheck
 
     // ── Read file into buffer ─────────────────────────────────────────────
@@ -233,6 +235,12 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       }
     }
 
+    // Processing changed what will be stored: the bucket is asked about that.
+    if (finalPath !== filePath || finalMimeType !== mimeType) {
+      const changed = await requireUploadRule(context, bucketRecord, { name: finalPath, size: buffer.length, mimeType: finalMimeType, exact })
+      if (changed) return changed
+    }
+
     // ── Upload to storage service ─────────────────────────────────────────
     const fileRecord = await storageService.uploadFile(
       bucketRecord.id,
@@ -264,7 +272,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       // storage key, kept as it was.
       name: fileRecord.name,
       path: fileRecord.path,
-      url: fileRecord.url,
+      url: await linkAfterUpload(context.projectId, bucketRecord, context, fileRecord.id, fileRecord.url),
       size: Number(fileRecord.size),
       contentType: finalMimeType,
       // Clamped to the bucket, never OR'd with it. `isPublic || bucket.isPublic`

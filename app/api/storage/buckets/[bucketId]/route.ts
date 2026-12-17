@@ -10,6 +10,8 @@ import { runMutation, mutationHttpStatus } from '@/lib/ai/build-runtime/mutate'
 import { isUploadRule, unknownRuleWords, uploadListOf, uploadRuleOf } from '@/lib/storage/upload-access'
 import { checkUploadList, listCheckRefusal } from '@/lib/storage/upload-list'
 import { columnsProblem, fileRuleColumns, rulesOf } from '@/lib/storage/file-rules'
+import { ACCESS_POLICIES, policyAllowsPublic } from '@/lib/storage/access-policy'
+import { enableStoragePolicies, storagePoliciesRefusal } from '@/lib/storage/sql-policies'
 
 // GET /api/storage/buckets/[bucketId] — Get bucket info + stats
 export async function GET(request: NextRequest, props: { params: Promise<{ bucketId: string }> }) {
@@ -140,7 +142,7 @@ export async function PATCH(request: NextRequest, props: { params: Promise<{ buc
       const maxFileSizeBytes: bigint | undefined =
         friendly.columns.maxFileSizeBytes ?? (raw.maxFileSizeBytes !== undefined ? BigInt(raw.maxFileSizeBytes) : undefined)
 
-      const VALID_ACCESS_POLICIES = ['public_read', 'private', 'owner_only', 'cdn_cacheable']
+      const VALID_ACCESS_POLICIES: readonly string[] = ACCESS_POLICIES
 
       if (overwriteStrategy && !['auto_rename', 'version', 'deny', 'replace'].includes(overwriteStrategy)) {
         return NextResponse.json(
@@ -171,10 +173,20 @@ export async function PATCH(request: NextRequest, props: { params: Promise<{ buc
         }
       }
 
-      const derivedIsPublic =
-        accessPolicy === 'public_read' || accessPolicy === 'cdn_cacheable' ? true
-        : accessPolicy === 'private' || accessPolicy === 'owner_only'      ? false
-        : isPublic
+      // The project's own policies: only where it writes its own security, and
+      // only once its record of files and the question are in place
+      // (lib/storage/sql-policies.ts). Refused before anything is changed.
+      if (accessPolicy === 'policies' || uploads === 'policies') {
+        try {
+          await enableStoragePolicies(projectId)
+        } catch (err) {
+          const refused = storagePoliciesRefusal(err)
+          if (!refused) throw err
+          return NextResponse.json({ error: refused.message, code: refused.code }, { status: refused.status })
+        }
+      }
+
+      const derivedIsPublic = accessPolicy ? policyAllowsPublic(accessPolicy) : isPublic
 
       // Governed update
       const result = await runMutation(

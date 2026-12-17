@@ -107,8 +107,13 @@ export function clearStorageObjectsCache(): void {
 const ensured = new Set<string>()
 const quote = (name: string) => `"${name.replace(/"/g, '""')}"`
 
-/** The table, its index, row-level security on, and the owner role's read-and-lock grant, where missing. */
-export async function ensureStorageObjectsTable(db: WorkspaceRawClient, projectId: string, schema: string): Promise<void> {
+/**
+ * The table, its index, row-level security on, and the owner role's
+ * read-and-lock grant, where missing. Looked at once per schema in each process,
+ * and `again` when the caller has reason to think it has gone since.
+ */
+export async function ensureStorageObjectsTable(db: WorkspaceRawClient, projectId: string, schema: string, again = false): Promise<void> {
+  if (again) ensured.delete(schema)
   if (ensured.has(schema)) return
   const table = `${quote(schema)}.${quote(STORAGE_OBJECTS_TABLE)}`
   const tableText = table.replace(/'/g, "''")
@@ -150,6 +155,21 @@ export async function ensureStorageObjectsTable(db: WorkspaceRawClient, projectI
   )
   await db.$executeRawUnsafe(`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`)
   await db.$executeRawUnsafe(`REVOKE ALL ON ${table} FROM PUBLIC`)
+  // Backenly writes the record as a member of the role that owns the table,
+  // which row-level security does not hold to its policies until the table
+  // forces it. A migration that forces it on every table would stop the record:
+  // each upload stored, and no row for the project's own SQL to find. This
+  // admits Backenly's role, and only it, either way.
+  await db
+    .$executeRawUnsafe(
+      `DO $$ BEGIN
+         IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = '${schema.replace(/'/g, "''")}'
+                          AND tablename = '${STORAGE_OBJECTS_TABLE}' AND policyname = 'storage_objects_backenly_writes') THEN
+           EXECUTE 'CREATE POLICY storage_objects_backenly_writes ON ${tableText} FOR ALL TO CURRENT_USER USING (true) WITH CHECK (true)';
+         END IF;
+       END $$`,
+    )
+    .catch((e: any) => console.warn('[StorageObjects] Backenly\'s own policy was not made', { projectId, error: e?.message ?? String(e) }))
   // The project's own functions read it and lock its rows as the owner role.
   // Row-level security is on, so the grant alone is not enough: the owner role
   // passes it while it owns the table, which the direct-access sync arranges

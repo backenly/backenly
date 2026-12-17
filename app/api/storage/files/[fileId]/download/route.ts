@@ -7,7 +7,9 @@ import { prisma } from '@/lib/db'
 import crypto from 'crypto'
 import { canAccessProject } from '@/lib/edition/guard'
 import { resolveEndUserFromToken } from '@/server/lib/end-user-identity'
-import { cacheControlFor, mayRead, type Reader } from '@/lib/storage/access-policy'
+import { cacheControlFor, type Reader } from '@/lib/storage/access-policy'
+import { decideRead, storagePolicyProblem, type StorageCaller } from '@/lib/storage/sql-policies'
+import { endUserSqlClaims } from '@/lib/services/rls-session'
 import { isExportToken, verifyExportToken } from '@/lib/storage/export-token'
 import { isStorageUnavailable } from '@/lib/storage/errors'
 import {
@@ -100,7 +102,10 @@ async function serve(request: NextRequest, props: { params: Promise<{ fileId: st
       return NextResponse.json({ error: 'File not found' }, { status: 404 })
     }
 
-    const reader = await classifyReader(request, fileId, token, record.projectId)
+    // What a signed-in reader's token says about them, for a bucket the
+    // project's own policies decide.
+    const asking: StorageCaller = {}
+    const reader = await classifyReader(request, fileId, token, record.projectId, asking)
     if (reader === 'invalid-token') {
       // A token that was presented and did not verify is a distinct answer from
       // no token at all: the caller believes they hold a grant and do not.
@@ -166,13 +171,16 @@ async function serve(request: NextRequest, props: { params: Promise<{ fileId: st
       }
     }
 
-    const decision = mayRead(
+    const decision = await decideRead(
+      record.projectId,
       {
+        id: fileId,
         bucketPolicy: record.bucket?.accessPolicy,
         fileIsPublic: record.isPublic,
         uploadedBy: record.uploadedBy,
       },
       reader,
+      asking,
     )
 
     if (!decision.allowed) {
@@ -260,6 +268,13 @@ async function serve(request: NextRequest, props: { params: Promise<{ fileId: st
         { status: 503, headers: { 'Retry-After': '30' } },
       )
     }
+    const problem = storagePolicyProblem(error)
+    if (problem) {
+      return NextResponse.json(
+        { error: problem.message, code: problem.code },
+        { status: problem.status, headers: problem.status === 503 ? { 'Retry-After': '5' } : undefined },
+      )
+    }
     console.error('[storage/download] failed:', error)
     return NextResponse.json(
       { error: error?.message || 'Failed to download file' },
@@ -292,6 +307,7 @@ async function classifyReader(
   fileId: string,
   token: string | null,
   projectId: string,
+  asking: StorageCaller,
 ): Promise<Reader | 'invalid-token' | 'misconfigured' | 'blocked'> {
   if (token) {
     const secret = process.env.STORAGE_SECRET
@@ -318,7 +334,7 @@ async function classifyReader(
     return { kind: 'stranger', userId: auth.userId }
   }
 
-  const endUser = await classifyEndUser(request, projectId)
+  const endUser = await classifyEndUser(request, projectId, asking)
   return endUser ?? { kind: 'anonymous' }
 }
 
@@ -347,7 +363,7 @@ function verifySignedToken(fileId: string, token: string, secret: string): boole
  * signed for THIS project and not revoked by logout makes a reader, and a
  * blocked user's token is refused rather than read as anonymous.
  */
-async function classifyEndUser(request: NextRequest, projectId: string): Promise<Reader | 'blocked' | null> {
+async function classifyEndUser(request: NextRequest, projectId: string, asking: StorageCaller): Promise<Reader | 'blocked' | null> {
   const header = request.headers.get('authorization')
   if (!header?.startsWith('Bearer ')) return null
   const raw = header.slice(7).trim()
@@ -355,5 +371,9 @@ async function classifyEndUser(request: NextRequest, projectId: string): Promise
 
   const endUser = await resolveEndUserFromToken(projectId, raw)
   if (endUser === 'blocked') return 'blocked'
-  return endUser ? { kind: 'endUser', userId: endUser.userId } : null
+  if (!endUser) return null
+  asking.endUserId = endUser.userId
+  asking.endUserRole = endUser.role
+  asking.endUserClaims = endUserSqlClaims({ email: endUser.email, iat: endUser.iat, exp: endUser.exp }, endUser.session ?? null)
+  return { kind: 'endUser', userId: endUser.userId }
 }

@@ -20,6 +20,10 @@
  *   server_only              only a service-role key, which only the app's
  *                            server holds, and the project's team from the
  *                            console. For what the app publishes itself.
+ *   policies                 the project's own row-level security policies on
+ *                            storage_objects decide each upload, and each
+ *                            delete (lib/storage/sql-policies.ts). Only on a
+ *                            project that writes its own security.
  *
  * A service-role key may upload under every rule.
  *
@@ -69,11 +73,11 @@
  */
 
 /** The kinds of rule, in the order a person chooses between them. */
-export const UPLOAD_KINDS = ['signed_in', 'listed', 'server_only'] as const
+export const UPLOAD_KINDS = ['signed_in', 'listed', 'server_only', 'policies'] as const
 export type UploadKind = (typeof UPLOAD_KINDS)[number]
 
 /** A bucket's rule, as it is stored and as every caller names it. */
-export type UploadRule = 'signed_in' | 'server_only' | `listed:${string}`
+export type UploadRule = 'signed_in' | 'server_only' | 'policies' | `listed:${string}`
 
 /** Where a `listed` bucket looks its uploaders up: a table of the project, and its column holding the user's id. */
 export interface UploadList {
@@ -107,7 +111,7 @@ export function uploadListOf(value: unknown): UploadList | null {
 }
 
 export function isUploadRule(value: unknown): value is UploadRule {
-  return value === 'signed_in' || value === 'server_only' || uploadListOf(value) !== null
+  return value === 'signed_in' || value === 'server_only' || value === 'policies' || uploadListOf(value) !== null
 }
 
 /** What a bucket made on purpose takes, unless whoever makes it asks for another rule. */
@@ -143,7 +147,7 @@ export function uploadRuleOf(value: unknown): UploadRule {
 /** Which kind of rule a stored value is, read as safely. */
 export function uploadKindOf(value: unknown): UploadKind {
   const rule = uploadRuleOf(value)
-  return rule === 'signed_in' || rule === 'server_only' ? rule : 'listed'
+  return rule === 'signed_in' || rule === 'server_only' || rule === 'policies' ? rule : 'listed'
 }
 
 /**
@@ -151,16 +155,18 @@ export function uploadKindOf(value: unknown): UploadKind {
  * the public API. A service-role key always may. Anyone else reaching here is
  * a signed-in end user (requireStorageWriter turned away the rest): they may
  * where the bucket takes uploads from signed-in users, may not where it takes
- * them from the server alone, and where it names a list, the list decides
- * (lib/storage/upload-list.ts).
+ * them from the server alone, where it names a list, the list decides
+ * (lib/storage/upload-list.ts), and where the project's policies decide, they
+ * are asked (lib/storage/sql-policies.ts).
  */
 export function uploadDecision(
   rule: unknown,
   caller: { serviceRole?: boolean | null },
-): { may: true } | { may: false } | { may: 'if_listed'; list: UploadList } {
+): { may: true } | { may: false } | { may: 'if_listed'; list: UploadList } | { may: 'if_policies' } {
   if (caller.serviceRole === true) return { may: true }
   const read = uploadRuleOf(rule)
   if (read === 'signed_in') return { may: true }
+  if (read === 'policies') return { may: 'if_policies' }
   const list = uploadListOf(read)
   return list ? { may: 'if_listed', list } : { may: false }
 }
@@ -184,6 +190,12 @@ export function letListedUsersCall(bucketName: string, list: UploadList | null =
 export function whoMayUpload(bucketName: string, rule: unknown): string {
   const read = uploadRuleOf(rule)
   if (read === 'signed_in') return `Any signed-in user of your app can upload into ${bucketName}; each changes only their own files.`
+  if (read === 'policies') {
+    return (
+      `Your own policies on storage_objects decide who can upload into ${bucketName} (INSERT) and delete from it (DELETE), ` +
+      'and your server can with a service-role key. With no policy, no user can.'
+    )
+  }
   const list = uploadListOf(read)
   if (list) {
     return (
@@ -203,6 +215,7 @@ export function whoMayUpload(bucketName: string, rule: unknown): string {
 export function howToUpload(rule: unknown): string {
   const read = uploadRuleOf(rule)
   if (read === 'signed_in') return 'Upload from the app as a signed-in user (the SDK, or the storage API with X-User-Token).'
+  if (read === 'policies') return 'Upload from the app as a signed-in user your INSERT policy on storage_objects lets in (the SDK, or the storage API with X-User-Token).'
   const list = uploadListOf(read)
   return list
     ? `Upload from the app as a signed-in user who has a row in ${list.table} (the SDK, or the storage API with X-User-Token).`
@@ -214,6 +227,12 @@ export function uploadsNowWords(bucketName: string, rule: unknown): string {
   const read = uploadRuleOf(rule)
   if (read === 'signed_in') {
     return `Bucket "${bucketName}" uploads are now signed_in: any signed-in user of your app can upload into it, and each changes only their own files.`
+  }
+  if (read === 'policies') {
+    return (
+      `Bucket "${bucketName}" uploads are now policies: your own row-level security on storage_objects decides each upload (INSERT) and delete (DELETE). ` +
+      'Until it has a policy for them, no user can do either; your server still can with a service-role key.'
+    )
   }
   const list = uploadListOf(read)
   if (list) {
@@ -268,11 +287,17 @@ export function listMissingRefusal(bucketName: string, list: UploadList): string
   )
 }
 
-/** What a rule that is none of the three is answered with, wherever one is set. */
+/** What an upload the project's own policies refuse is answered with. `said`: what one of them raised, in its own words. */
+export function policyRefusal(bucketName: string, said?: string): string {
+  return said ?? `The policies on storage_objects do not let this user upload this file into "${bucketName}".`
+}
+
+/** What a rule that is none of them is answered with, wherever one is set. */
 export function unknownRuleWords(value: unknown): string {
   return (
     `Unknown uploads value "${String(value)}". A bucket takes uploads from signed_in (any signed-in user of the app; ` +
     'each changes only their own files), from listed:<table>.<column> (only the signed-in users with a row in that table, ' +
-    "their id in that column, such as listed:admins.user_id), or from server_only (only the app's server, with a service-role key)."
+    "their id in that column, such as listed:admins.user_id), from server_only (only the app's server, with a service-role key), " +
+    'or from policies (your own policies on storage_objects decide; only on a project whose security its own migrations manage).'
   )
 }

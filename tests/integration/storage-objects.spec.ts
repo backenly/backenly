@@ -452,12 +452,14 @@ describe('storage_objects, for a customer-managed project', () => {
     expect(published.path).toMatch(new RegExp(`^lock-.* as ${owner}$`))
     const [meta] = await prisma.$queryRawUnsafe<Array<{ metadata: any }>>(`SELECT metadata FROM "${schema}".storage_objects WHERE id = $1::uuid`, stored.body.data.id)
     expect(meta.metadata).toMatchObject({ published: true })
-    // The policies admit the owner role and nobody else.
+    // The policies admit the owner role and Backenly's, which writes the record, and nobody else.
+    const [{ me }] = await prisma.$queryRawUnsafe<Array<{ me: string }>>(`SELECT current_user::text AS me`)
     const policies = await prisma.$queryRawUnsafe<Array<{ policyname: string; roles: string[] }>>(
       `SELECT policyname, roles::text[] AS roles FROM pg_policies WHERE schemaname = $1 AND tablename = 'storage_objects' ORDER BY policyname`,
       schema,
     )
     expect(policies).toEqual([
+      { policyname: 'storage_objects_backenly_writes', roles: [me] },
       { policyname: 'storage_objects_owner_reads', roles: [owner] },
       { policyname: 'storage_objects_owner_updates', roles: [owner] },
     ])
@@ -488,6 +490,11 @@ describe('storage_objects, for a customer-managed project', () => {
     // The reconciliation, which deletes rows it does not know, refuses the table.
     await expect(reconcileStorageObjects(foreignProjectId)).rejects.toMatchObject({ code: 'STORAGE_OBJECTS_TABLE_TAKEN' })
     expect(await prisma.$queryRawUnsafe(`SELECT id::text AS id FROM "${schema}".storage_objects`)).toEqual([{ id: mine }])
+
+    // Nor can a bucket be given to policies, which are written on Backenly's table: said with what to do.
+    const { enableStoragePolicies, storagePoliciesRefusal } = await import('@/lib/storage/sql-policies')
+    const refused = storagePoliciesRefusal(await enableStoragePolicies(foreignProjectId).then(() => null, (e) => e))
+    expect(refused).toMatchObject({ status: 409, code: 'STORAGE_OBJECTS_TABLE_TAKEN', message: expect.stringContaining('Rename yours, then set the bucket again.') })
 
     // The change history sees the project's table, and not Backenly's.
     const runner = { query: async <T,>(sql: string, values: unknown[] = []) => prisma.$queryRawUnsafe<T[]>(sql, ...values) }

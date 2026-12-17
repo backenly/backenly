@@ -173,8 +173,21 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
         },
       })
     }
+    // The file's name in the bucket: the folder and file name as given,
+    // path + "/" + filename, checked rather than rewritten, as the form
+    // upload keeps it (lib/storage/object-name.ts). Exact names keep their
+    // stricter rule. The name used to be the file name alone with every other
+    // character replaced by "_", so `qa/u1` + `my photo é.png` was stored as
+    // `my_photo__.png`.
+    const prefix = typeof pathPrefix === 'string' ? pathPrefix.replace(/^\/+|\/+$/g, '') : ''
+    const asked = prefix ? `${prefix}/${filename}` : filename
+    const checked = exact ? exactObjectName(asked) : objectName(asked)
     // The bucket says who may upload into it, before anything is signed.
-    const uploadRuleCheck = await requireUploadRule(context, bucketRecord)
+    const uploadRuleCheck = await requireUploadRule(
+      context,
+      bucketRecord,
+      typeof checked === 'string' ? { name: checked, size: contentLength, mimeType: contentType, checksumSha256, exact } : null,
+    )
     if (uploadRuleCheck) return uploadRuleCheck
     // The file follows its bucket unless the upload says otherwise, and never
     // past it (lib/storage/access-policy.ts).
@@ -182,16 +195,6 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
 
     // ── Build storage path ────────────────────────────────────────────────
     const uploadId = crypto.randomUUID()
-    const prefix = typeof pathPrefix === 'string' ? pathPrefix.replace(/^\/+|\/+$/g, '') : ''
-
-    // The file's name in the bucket: the folder and file name as given,
-    // path + "/" + filename, checked rather than rewritten, as the form
-    // upload keeps it (lib/storage/object-name.ts). Exact names keep their
-    // stricter rule. The name used to be the file name alone with every other
-    // character replaced by "_", so `qa/u1` + `my photo é.png` was stored as
-    // `my_photo__.png`.
-    const asked = prefix ? `${prefix}/${filename}` : filename
-    const checked = exact ? exactObjectName(asked) : objectName(asked)
     if (typeof checked !== 'string') {
       return createErrorResponse(ErrorCodes.BAD_REQUEST, checked.message, 400, { reason: checked.code })
     }

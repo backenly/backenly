@@ -70,12 +70,16 @@ export const uploaderTitle = (file: StorageFile): string =>
 
 // ── Read rules ──────────────────────────────────────────────────────────────
 
-/** The four read rules, in plain words (the policy dialog's options). */
+/** The read rules, in plain words (the policy dialog's options). */
 export const POLICY_WORDS: Record<AccessPolicy, { title: string; means: string }> = {
   public_read: { title: 'Public', means: 'Anyone with the link.' },
   cdn_cacheable: { title: 'Public, cached by the CDN', means: 'Same, with a shorter cache for files that change.' },
   private: { title: 'Private', means: 'Your team, or a signed link your app asks for.' },
   owner_only: { title: 'Owner only', means: 'The person who uploaded it, and your team. Signed links don’t work.' },
+  policies: {
+    title: 'Your SQL policies',
+    means: 'The row-level security you write on storage_objects.',
+  },
 }
 
 /** A bucket's policy as stored, read safely: anything unknown is private (the server's own fallback). */
@@ -116,6 +120,11 @@ export const UPLOAD_WORDS: Record<UploadKind, { title: string; short: string; me
     title: 'Only your server',
     short: 'Your server',
     means: 'Uploads need a service-role key, which only your server holds. Your team can still upload here.',
+  },
+  policies: {
+    title: 'Your SQL policies',
+    short: 'Your SQL policies',
+    means: 'The row-level security you write on storage_objects, for adding and deleting files.',
   },
 }
 

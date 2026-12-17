@@ -435,6 +435,7 @@ export class LocalStorageService implements StorageService {
         blockExecutables: true,
         maxFileSizeBytes: true,
         overwriteStrategy: true,
+        uploadPolicy: true,
       },
     })
 
@@ -1191,9 +1192,9 @@ export class LocalStorageService implements StorageService {
 
     // A file that was never to be written over does not come back over one
     // that took its name meanwhile (lib/storage/object-claims.ts).
-    const bucketOf = await prisma.storageBucket.findUnique({ where: { id: file.bucketId }, select: { overwriteStrategy: true } })
+    const bucketOf = await prisma.storageBucket.findUnique({ where: { id: file.bucketId }, select: { overwriteStrategy: true, uploadPolicy: true } })
     const exact = (file.metadata as { exact?: unknown } | null)?.exact === true
-    const guarded = mustNotOverwrite(bucketOf ?? {}, exact)
+    const guarded = mustNotOverwrite(bucketOf ?? { uploadPolicy: null }, exact)
 
     // Restore file and increment storage counter
     await prisma.$transaction(async (tx) => {

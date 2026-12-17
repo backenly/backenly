@@ -18,6 +18,7 @@
  */
 
 import { workspaceRawClient } from '@/lib/data-plane/regional'
+import { MARKED_PLATFORM_TABLES } from '@/lib/changes/catalog'
 
 export type Operation = 'list' | 'get' | 'create' | 'update' | 'delete'
 
@@ -58,6 +59,31 @@ function isInternalTable(table: string): boolean {
 }
 
 /**
+ * Whether this is Backenly's table of a name a project may also give one of its
+ * own: `storage_objects`, its record of a project's files. The API roles hold it
+ * so that a project's policies on it can be asked (lib/storage/sql-policies.ts),
+ * which is no reason to serve it. Backenly's carries its marker as its comment;
+ * the project's own table of the name is served like any other. A name that is
+ * not one of these costs nothing, and one that cannot be looked up is not served.
+ */
+async function isMarkedPlatformTable(projectId: string, table: string): Promise<boolean> {
+  const marked = MARKED_PLATFORM_TABLES.find((m) => m.name === table.toLowerCase())
+  if (!marked) return false
+  try {
+    const db = await workspaceRawClient(projectId)
+    const [row] = await db.$queryRawUnsafe<Array<{ note: string | null }>>(
+      `SELECT obj_description(c.oid, 'pg_class') AS note FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = $1 AND c.relname = $2`,
+      `workspace_${projectId}`,
+      marked.name,
+    )
+    return row?.note === marked.marker
+  } catch {
+    return true
+  }
+}
+
+/**
  * Deny-list only. The catalog decides what exists; grants and RLS decide who may
  * touch it. This function's whole job is refusing the tables that must never be
  * client-reachable by NAME, early and cheaply.
@@ -92,7 +118,7 @@ export async function checkExposure(
   table: string,
   _operation: Operation,
 ): Promise<ExposureDecision> {
-  if (isInternalTable(table)) {
+  if (isInternalTable(table) || (await isMarkedPlatformTable(projectId, table))) {
     // Deliberately the same 404 an unknown table gets. A distinct "forbidden"
     // would confirm the table exists, which is a small disclosure but a free one
     // to avoid.
