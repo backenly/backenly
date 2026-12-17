@@ -7,7 +7,7 @@
 import { cacheControlFor, clampIsPublic, mayRead, type Reader } from '@/lib/storage/access-policy'
 import { readableFilesWhere } from '@/lib/storage/file-listing'
 import { isUploadRule, uploadDecision, uploadKindOf, uploadRuleOf, whoMayUpload } from '@/lib/storage/upload-access'
-import { mustNotOverwrite } from '@/lib/storage/object-claims'
+import { directMustNotOverwrite, mustNotOverwrite } from '@/lib/storage/object-claims'
 import { withAuthSchema } from '@/lib/recovery/restore'
 
 const USER = 'a3c1f0de-0000-4000-8000-000000000001'
@@ -58,6 +58,8 @@ describe('uploading into such a bucket', () => {
   ])('uploads: %s with %s: a taken name is refused: %s', (uploadPolicy, overwriteStrategy, refused) => {
     expect(mustNotOverwrite({ uploadPolicy, overwriteStrategy }, false)).toBe(refused)
     expect(mustNotOverwrite({ uploadPolicy, overwriteStrategy }, true)).toBe(true)
+    // By a signed link or in parts, which replace nothing: a replacing bucket refuses a taken name too.
+    expect(directMustNotOverwrite({ uploadPolicy, overwriteStrategy }, false)).toBe(uploadPolicy === 'policies' || refused)
   })
 })
 

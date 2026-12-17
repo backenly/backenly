@@ -159,6 +159,8 @@ export const CAPTURE_TRIGGER = 'backenly_webhook_capture'
  * other, and never written by Backenly.
  */
 export const MARKED_PLATFORM_TABLES = [{ name: 'storage_objects', marker: 'backenly:storage_objects' }] as const
+/** The policy on storage_objects that keeps it out of REST requests, there where Backenly granted it to the API roles (lib/storage/sql-policies.ts). */
+export const STORAGE_NOT_OVER_REST = 'storage_objects_not_over_rest'
 
 export const PLATFORM_OBJECTS = {
   // End users' sessions and the helpers that read them (lib/auth/end-user-sessions.ts,

@@ -150,6 +150,11 @@ export function uploadKindOf(value: unknown): UploadKind {
   return rule === 'signed_in' || rule === 'server_only' || rule === 'policies' ? rule : 'listed'
 }
 
+/** Whether the project's own policies decide what goes into a bucket with this rule. */
+export function decidedByPolicies(uploadPolicy: unknown): boolean {
+  return uploadRuleOf(uploadPolicy) === 'policies'
+}
+
 /**
  * What an upload into a bucket with this rule comes down to, for this caller of
  * the public API. A service-role key always may. Anyone else reaching here is

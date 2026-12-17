@@ -43,8 +43,10 @@ import { resolveJwtSecret } from '@/lib/services/jwtSecretManager'
 import { executeAction } from '@/lib/ai/minimal-executor'
 import { readCatalog } from '@/lib/changes/catalog'
 import { closeChangeLockPool } from '@/lib/changes/lock'
-import { clearStorageObjectsCache, reconcileStorageObjects } from '@/lib/storage/object-metadata'
-import { forgetStoragePolicyInstalls } from '@/lib/storage/sql-policies'
+import { clearStorageObjectsCache, makeStorageObjectsTable, reconcileStorageObjects } from '@/lib/storage/object-metadata'
+import { decideRead, forgetStoragePolicyInstalls, storagePoliciesAfterRestore } from '@/lib/storage/sql-policies'
+import { checksumOf } from '@/lib/storage/object-claims'
+import { storageService } from '@/lib/services/storage'
 import { storageSchemaIsOurs } from '@/lib/postgrest/storage-schema'
 import { clearRpcAllowedCache } from '@/lib/postgrest/rpc'
 import { flushRecordedRequests } from '@/lib/traffic/request-recorder'
@@ -184,13 +186,34 @@ const STORAGE = `/api/v1/${projectId}/storage`
 type Caller = Person | 'server' | 'visitor'
 const credentials = (who: Caller) => ({ key: who === 'server' ? serviceKey : publicKey, as: typeof who === 'object' ? who : undefined })
 
-async function upload(who: Caller, name: string, opts: { bucket?: string; bytes?: string; type?: string } = {}) {
+async function upload(who: Caller, name: string, opts: { bucket?: string; bytes?: string | Buffer; type?: string; query?: string } = {}) {
   const { POST } = await import('@/app/api/v1/[projectId]/storage/upload/route')
   const form = new FormData()
-  form.set('file', new File([opts.bytes ?? 'hello'], path.basename(name) || 'x.txt', { type: opts.type ?? 'text/plain' }))
+  form.set('file', new File([(opts.bytes ?? 'hello') as BlobPart], path.basename(name) || 'x.txt', { type: opts.type ?? 'text/plain' }))
   form.set('bucket', opts.bucket ?? 'photos')
   form.set('path', name)
-  return answer(await POST(req({ method: 'POST', path: `${STORAGE}/upload`, ...credentials(who), form }), params()))
+  return answer(await POST(req({ method: 'POST', path: `${STORAGE}/upload`, query: opts.query, ...credentials(who), form }), params()))
+}
+
+/** The runtime's own doors, as an app calls them: the REST API and RPC. */
+async function rest(who: Caller, door: string, body?: unknown): Promise<{ status: number; body: any }> {
+  const { key, as } = credentials(who)
+  const res = await fetch(`${base}${door}`, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: { 'x-api-key': key, ...(as ? { 'x-user-token': as.token } : {}), ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  })
+  return { status: res.status, body: await res.json().catch(() => null) }
+}
+
+/** `work` under a restrictive INSERT policy of the project's, which is taken away after. */
+async function alsoChecking(check: string, work: () => Promise<void>): Promise<void> {
+  await migrate(`CREATE POLICY "Also" ON storage_objects AS RESTRICTIVE FOR INSERT TO authenticated WITH CHECK (${check})`)
+  try {
+    await work()
+  } finally {
+    await migrate(`DROP POLICY "Also" ON storage_objects`)
+  }
 }
 
 async function list(who: Caller, opts: { bucket?: string; prefix?: string; limit?: number; offset?: number } = {}) {
@@ -230,6 +253,14 @@ async function multipart(who: Caller, query: string, opts: { json?: unknown; byt
       params(),
     )) as Response,
   )
+}
+
+async function eventually(check: () => Promise<boolean>): Promise<void> {
+  for (let i = 0; i < 50; i++) {
+    if (await check()) return
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+  throw new Error('it never came')
 }
 
 /** What storage holds: rows of the platform's record and files on disk. Neither may move for a refused upload. */
@@ -365,6 +396,15 @@ suite('storage policies', () => {
       }
       const bucket = await prisma.storageBucket.findFirstOrThrow({ where: { projectId: managedProjectId, name: 'photos' } })
       expect(bucket).toMatchObject({ accessPolicy: 'private', uploadPolicy: 'server_only' })
+    })
+
+    it('leaves storage_objects to the project’s own grants until then', async () => {
+      await makeStorageObjectsTable(projectId)
+      await syncDirectAccessGrants(projectId)
+      expect((await rest(ana, `/api/v2/${projectId}/storage_objects`)).status).toBe(403)
+      await migrate(`GRANT SELECT ON storage_objects TO authenticated`, `CREATE POLICY "Mine" ON storage_objects FOR SELECT TO authenticated USING (uploaded_by = auth.uid()::text)`)
+      expect(await rest(ana, `/api/v2/${projectId}/storage_objects?select=path`)).toEqual({ status: 200, body: [] })
+      await migrate(`DROP POLICY "Mine" ON storage_objects`, `REVOKE SELECT ON storage_objects FROM authenticated`)
     })
 
     it('is taken on a customer-managed project, for uploads as the bucket is made and for reads after', async () => {
@@ -617,6 +657,26 @@ suite('storage policies', () => {
       })
     })
 
+    it('asks about the type a signed upload was really sent with, and records that one', async () => {
+      const { POST: sign } = await import('@/app/api/v1/[projectId]/storage/signed-upload/route')
+      const { POST: confirm } = await import('@/app/api/v1/[projectId]/storage/confirm-upload/route')
+      let type = 'text/html'
+      await onS3({ HeadObject: () => ({ ContentLength: 5, ContentType: type }) }, async () => {
+        const signed = await answer((await sign(
+          req({ method: 'POST', path: `${STORAGE}/signed-upload`, ...credentials(ana), json: { bucket: 'photos', path: ana.id, filename: 'typed.png', contentType: 'image/png', contentLength: 5 } }),
+          params(),
+        )) as Response)
+        const { fileId } = signed.body.data
+        const finish = async () => (await confirm(req({ method: 'POST', path: `${STORAGE}/confirm-upload`, ...credentials(ana), json: { fileId } }), params())).status
+        await alsoChecking(`mime_type LIKE 'image/%'`, async () => {
+          expect(await finish()).toBe(403)
+          type = 'image/webp'
+          expect(await finish()).toBe(200)
+        })
+        expect(await asSuper(`SELECT mime_type FROM "${schema}".storage_objects WHERE id = '${fileId}'`)).toEqual([{ mime_type: 'image/webp' }])
+      })
+    })
+
     it('hands the uploader a link only to a file their SELECT policy shows, however it was uploaded and however often they ask', async () => {
       const { POST: sign } = await import('@/app/api/v1/[projectId]/storage/signed-upload/route')
       const { POST: confirm } = await import('@/app/api/v1/[projectId]/storage/confirm-upload/route')
@@ -653,36 +713,70 @@ suite('storage policies', () => {
       expect((await confirmed(fileId)).url).toContain('token=')
     })
 
-    it('asks about the size a multipart upload’s parts have on S3 before S3 puts them together', async () => {
-      let parts = [4, 400]
-      const sent: string[][] = []
+    it('asks about the file S3 puts together from the parts, and keeps none it refuses', async () => {
+      const start = async (name: string) =>
+        (await multipart(ana, '?action=initiate', { json: { bucket: 'photos', filename: `${ana.id}/${name}`, contentType: 'text/plain', contentLength: 8 } })).body.data as { uploadId: string; fileId: string }
+      const complete = (uploadId: string) =>
+        multipart(ana, `?action=complete&uploadId=${uploadId}&totalParts=2`, { json: { parts: [{ partNumber: 1, etag: '"1"' }, { partNumber: 2, etag: '"2"' }] } })
+      let whole: number | undefined = 400
       const answers = {
         CreateMultipartUpload: () => ({ UploadId: 'S3-upload' }),
-        // Two pages, as S3 answers a long upload.
-        ListParts: (input: any) =>
-          input.PartNumberMarker
-            ? { Parts: [{ PartNumber: 2, Size: parts[1] }, { PartNumber: 3, Size: 9_999 }] }
-            : { Parts: [{ PartNumber: 1, Size: parts[0] }], IsTruncated: true, NextPartNumberMarker: '1' },
         CompleteMultipartUpload: () => ({ ETag: '"whole"' }),
+        HeadObject: () => ({ ContentLength: whole }),
       }
       await smallFilesOnly(async () => {
-        let uploadId = ''
-        sent.push(await onS3(answers, async () => {
-          const started = await multipart(ana, '?action=initiate', { json: { bucket: 'photos', filename: `${ana.id}/long.txt`, contentType: 'text/plain', contentLength: 8 } })
-          expect(started.status).toBe(200)
-          uploadId = started.body.data.uploadId
-          expect((await multipart(ana, `?action=complete&uploadId=${uploadId}&totalParts=2`, { json: { parts: [{ partNumber: 1, etag: '"1"' }, { partNumber: 2, etag: '"2"' }] } })).status).toBe(403)
-        }))
-        // The third part was sent and left out of the file, so it is not counted.
-        parts = [4, 5]
-        sent.push(await onS3(answers, async () => {
-          const done = await multipart(ana, `?action=complete&uploadId=${uploadId}&totalParts=2`, { json: { parts: [{ partNumber: 1, etag: '"1"' }, { partNumber: 2, etag: '"2"' }] } })
+        const big = await onS3(answers, async () => {
+          const { uploadId, fileId } = await start('big.txt')
+          expect((await complete(uploadId)).status).toBe(403)
+          expect(await prisma.storageFile.count({ where: { id: fileId } })).toBe(0)
+        })
+        expect(big.slice(-3)).toEqual(['CompleteMultipartUpload', 'HeadObject', 'DeleteObject'])
+
+        // S3 cannot say how large it is: not stored either.
+        whole = undefined
+        expect((await onS3(answers, async () => expect((await complete((await start('unknown.txt')).uploadId)).status).toBe(503))).slice(-1)).toEqual(['DeleteObject'])
+
+        whole = 9
+        await onS3(answers, async () => {
+          const { uploadId, fileId } = await start('long.txt')
+          const done = await complete(uploadId)
           expect(done.status).toBe(200)
-          expect((await recorded()).find((r) => r.id === done.body.data.id)).toMatchObject({ path: `${ana.id}/long.txt`, size: '9' })
-        }))
+          expect((await recorded()).find((r) => r.id === fileId)).toMatchObject({ path: `${ana.id}/long.txt`, size: '9' })
+        })
       })
-      expect(sent[0]).not.toContain('CompleteMultipartUpload')
-      expect(sent[1]).toContain('CompleteMultipartUpload')
+    })
+
+    it('is over once the file is stored: its steps neither delete the file nor change it', async () => {
+      let over = false
+      const answers = {
+        CreateMultipartUpload: () => ({ UploadId: 'S3-upload' }),
+        // S3 forgets an upload once it is completed.
+        CompleteMultipartUpload: () => {
+          if (over) throw Object.assign(new Error('The specified upload does not exist'), { name: 'NoSuchUpload', $metadata: { httpStatusCode: 404 } })
+          over = true
+          return { ETag: '"whole"' }
+        },
+        HeadObject: () => ({ ContentLength: 8 }),
+      }
+      await migrate(`ALTER POLICY "Delete own" ON storage_objects USING (false)`)
+      try {
+        await onS3(answers, async () => {
+          const { uploadId, fileId } = (await multipart(ana, '?action=initiate', { json: { bucket: 'photos', filename: `${ana.id}/kept.txt`, contentType: 'text/plain', contentLength: 8 } })).body.data
+          const complete = () => multipart(ana, `?action=complete&uploadId=${uploadId}&totalParts=1`, { json: { parts: [{ partNumber: 1, etag: '"1"' }] } })
+          expect((await complete()).status).toBe(200)
+
+          const { DELETE } = await import('@/app/api/v1/[projectId]/storage/upload-multipart/route')
+          const aborted = await answer((await DELETE(req({ method: 'DELETE', path: `${STORAGE}/upload-multipart`, query: `?uploadId=${uploadId}`, ...credentials(ana) }), params())) as Response)
+          expect(aborted.status).toBe(409)
+          expect((await multipart(ana, `?action=upload&uploadId=${uploadId}&partNumber=1&totalParts=1`, { bytes: 'other', method: 'PUT' })).status).toBe(409)
+          // Asked again because the first answer was lost, after S3 forgot the upload.
+          expect(await complete()).toMatchObject({ status: 200, body: { data: { id: fileId, name: `${ana.id}/kept.txt` } } })
+          expect((await remove(ana, fileId)).status).toBe(403)
+          expect((await info(ana, fileId)).status).toBe(200)
+        })
+      } finally {
+        await migrate(`ALTER POLICY "Delete own" ON storage_objects USING (uploaded_by = (SELECT auth.uid()::text))`)
+      }
     })
 
     it('asks at each part of a multipart upload, and about the size the parts add up to', async () => {
@@ -716,6 +810,29 @@ suite('storage policies', () => {
     })
   })
 
+  describe('what a policy is asked about', () => {
+    it('is the image processing makes, not the one that was sent', async () => {
+      const sharp = (await import('sharp')).default
+      const small = await sharp({ create: { width: 500, height: 500, channels: 3, background: '#336699' } }).png({ compressionLevel: 9 }).toBuffer()
+      expect(small.length).toBeLessThan(20_000)
+      await alsoChecking(`size <= 20000`, async () => {
+        const before = await stored()
+        // Kept as a PNG, uncompressed: the same name and type, and many times the size.
+        const refused = await upload(ana, `${ana.id}/grown.png`, { bytes: small, type: 'image/png', query: '?width=500&quality=100' })
+        expect({ status: refused.status, code: codeOf(refused) }).toEqual({ status: 403, code: 'UPLOADS_NOT_ALLOWED' })
+        expect(await stored()).toEqual(before)
+        expect((await upload(ana, `${ana.id}/as-sent.png`, { bytes: small, type: 'image/png' })).status).toBe(200)
+      })
+    })
+
+    it('has the SHA-256 of the bytes, whether or not they were sent with one', async () => {
+      await alsoChecking(`checksum_sha256 IS NOT NULL AND checksum_sha256 <> '${checksumOf(Buffer.from('known bad'))}'`, async () => {
+        expect((await upload(ana, `${ana.id}/bad.txt`, { bytes: 'known bad' })).status).toBe(403)
+        expect((await upload(ana, `${ana.id}/good.txt`, { bytes: 'fine' })).status).toBe(200)
+      })
+    })
+  })
+
   describe('a bucket that replaces files of the same name', () => {
     it('asks for UPDATE on the file an upload would replace, as an upsert does', async () => {
       expect((await act('CREATE_BUCKET', { bucketName: 'avatars', uploads: 'policies' })).success).toBe(true)
@@ -733,6 +850,64 @@ suite('storage policies', () => {
       await migrate(`CREATE POLICY "Replace own avatar" ON storage_objects FOR UPDATE TO authenticated USING (uploaded_by = auth.uid()::text)`)
       expect((await upload(ana, face, { bucket: 'avatars', bytes: 'second' })).status).toBe(200)
       expect(await at()).toEqual([[face, '6']])
+    })
+
+    it('asks whether the file may become the one that takes its place', async () => {
+      // As a Supabase upsert: the person who may replace it becomes its owner, and the new file is the one checked.
+      await migrate(
+        `CREATE POLICY "Shared uploads" ON storage_objects FOR INSERT TO authenticated WITH CHECK (bucket_name = 'avatars' AND path = 'shared.txt')`,
+        `CREATE POLICY "Shared seen" ON storage_objects FOR SELECT TO authenticated USING (path = 'shared.txt')`,
+        `CREATE POLICY "Shared replaced" ON storage_objects FOR UPDATE TO authenticated USING (path = 'shared.txt') WITH CHECK (uploaded_by = auth.uid()::text)`,
+        `CREATE POLICY "Shared short" ON storage_objects AS RESTRICTIVE FOR UPDATE TO authenticated USING (true) WITH CHECK (size < 10)`,
+      )
+      try {
+        expect((await upload(ana, 'shared.txt', { bucket: 'avatars', bytes: 'from ana' })).status).toBe(200)
+        expect((await upload(ben, 'shared.txt', { bucket: 'avatars', bytes: 'far too long for it' })).status).toBe(403)
+        expect((await upload(ben, 'shared.txt', { bucket: 'avatars', bytes: 'from ben' })).status).toBe(200)
+        expect((await recorded()).filter((r) => r.path === 'shared.txt').map((r) => r.uploaded_by)).toEqual([ben.id])
+      } finally {
+        await migrate(...['uploads', 'seen', 'replaced', 'short'].map((p) => `DROP POLICY "Shared ${p}" ON storage_objects`))
+      }
+    })
+
+    it('replaces the file that was asked about, never another that took the name meanwhile', async () => {
+      await migrate(`CREATE POLICY "Open uploads" ON storage_objects FOR INSERT TO authenticated WITH CHECK (bucket_name = 'avatars')`)
+      const live = async () => (await recorded()).filter((r) => r.path === 'logo.txt').map((r) => [r.uploaded_by, r.size])
+      try {
+        // Nobody holds the name when Ben is asked about. The app's server stores it before his file is.
+        const original = storageService.uploadFile.bind(storageService)
+        const late = jest.spyOn(storageService, 'uploadFile').mockImplementationOnce(async (...args: Parameters<typeof original>) => {
+          expect((await upload('server', 'logo.txt', { bucket: 'avatars', bytes: 'the logo' })).status).toBe(200)
+          return original(...args)
+        })
+        expect((await upload(ben, 'logo.txt', { bucket: 'avatars', bytes: 'not it' })).status).toBe(409)
+        late.mockRestore()
+        expect(await live()).toEqual([[null, '8']])
+
+        // Two files under one name, from before the bucket was the policies': neither is replaced on a word about the other.
+        const avatars = await prisma.storageBucket.findFirstOrThrow({ where: { projectId, name: 'avatars' } })
+        const second = await prisma.storageFile.create({ data: { bucketId: avatars.id, projectId, name: 'logo.txt', path: '/nowhere', size: BigInt(3), uploadedBy: ben.id } })
+        await reconcileStorageObjects(projectId)
+        expect((await upload(ben, 'logo.txt', { bucket: 'avatars', bytes: 'not it' })).status).toBe(409)
+        expect(await live()).toHaveLength(2)
+        await prisma.storageFile.delete({ where: { id: second.id } })
+        await reconcileStorageObjects(projectId)
+
+        // The app's server is not asked, and replaces it as the bucket says.
+        expect((await upload('server', 'logo.txt', { bucket: 'avatars', bytes: 'logo two' })).status).toBe(200)
+        expect(await live()).toEqual([[null, '8']])
+      } finally {
+        await migrate(`DROP POLICY "Open uploads" ON storage_objects`)
+      }
+    })
+
+    it('takes no signed or multipart upload to a name that is taken, since those replace nothing', async () => {
+      const { POST: sign } = await import('@/app/api/v1/[projectId]/storage/signed-upload/route')
+      const signed = await sign(
+        req({ method: 'POST', path: `${STORAGE}/signed-upload`, ...credentials(ana), json: { bucket: 'avatars', filename: `${ana.id}.txt`, contentType: 'application/octet-stream', contentLength: 5 } }), params(),
+      )
+      expect(signed.status).toBe(409)
+      expect((await multipart(ana, '?action=initiate', { json: { bucket: 'avatars', filename: `${ana.id}.txt`, contentType: 'text/plain', contentLength: 5 } })).status).toBe(409)
     })
   })
 
@@ -812,7 +987,8 @@ suite('storage policies', () => {
       await during(`CREATE POLICY "Broken" ON storage_objects FOR INSERT TO authenticated WITH CHECK ((storage.foldername(path))[1]::uuid = auth.uid())`, async () => {
         const refused = await upload(ana, 'not-a-uuid/x.txt')
         expect(refused.status).toBe(403)
-        expect(wordsOf(refused)).toContain('invalid input syntax for type uuid: "not-a-uuid"')
+        // Without the value: a list asks about every file, and the folder may be of one this user may not see.
+        expect(wordsOf(refused)).toBe('invalid input syntax for type uuid')
         expect((await upload(ana, `${ana.id}/a-uuid.txt`)).status).toBe(200)
       })
     })
@@ -821,11 +997,72 @@ suite('storage policies', () => {
   describe('storage_objects itself', () => {
     it('is not served by the REST API, to users or to the app’s server', async () => {
       for (const key of [publicKey, serviceKey]) {
-        for (const door of [`/api/v2/${projectId}/storage_objects`, `/api/v1/${projectId}/db/storage_objects`]) {
+        for (const door of ['storage_objects', '%20storage_objects', 'STORAGE_OBJECTS%20'].flatMap((name) => [`/api/v2/${projectId}/${name}`, `/api/v1/${projectId}/db/${name}`])) {
           const res = await fetch(`${base}${door}`, { headers: { 'x-api-key': key, ...(key === publicKey ? { 'x-user-token': ana.token } : {}) } })
           expect({ door, status: res.status }).toEqual({ door, status: 404 })
         }
       }
+    })
+
+    it('is not read through a table that references it, and is by the project’s own functions, as their caller may', async () => {
+      const mine = (await recorded()).find((r) => r.uploaded_by === ana.id && r.bucket_name === 'photos')!
+      await migrate(
+        `CREATE TABLE pins (id int PRIMARY KEY, file_id uuid REFERENCES storage_objects(id))`,
+        `ALTER TABLE pins ENABLE ROW LEVEL SECURITY`,
+        `GRANT SELECT ON pins TO authenticated`,
+        `CREATE POLICY "All pins" ON pins FOR SELECT TO authenticated USING (true)`,
+        `INSERT INTO pins VALUES (1, '${mine.id}')`,
+        `CREATE FUNCTION my_files() RETURNS bigint LANGUAGE sql STABLE SET search_path = '' AS $$ SELECT count(*) FROM "${schema}".storage_objects WHERE deleted_at IS NULL $$`,
+        `GRANT EXECUTE ON FUNCTION my_files() TO authenticated`,
+      )
+      try {
+        await eventually(async () => (await rest(ana, `/api/v2/${projectId}/pins?select=id,storage_objects(path)`)).status === 200)
+        expect(await rest(ana, `/api/v2/${projectId}/pins?select=id,storage_objects(path)`)).toEqual({ status: 200, body: [{ id: 1, storage_objects: null }] })
+        clearRpcAllowedCache(projectId)
+        const counted = await rest(ana, `/api/v1/${projectId}/rpc/my_files`, {})
+        expect(counted).toEqual({ status: 200, body: (await recorded()).filter((r) => r.uploaded_by === ana.id).length })
+        expect(await rest(carol, `/api/v1/${projectId}/rpc/my_files`, {})).toEqual({ status: 200, body: 0 })
+      } finally {
+        await migrate(`DROP TABLE pins`, `DROP FUNCTION my_files()`)
+      }
+    })
+
+    it('gives the API roles no more than the question needs, and never the schema', async () => {
+      const [held] = await asSuper(
+        `SELECT (SELECT string_agg(privilege_type, ',' ORDER BY privilege_type) FROM information_schema.role_table_grants WHERE table_schema = '${schema}' AND table_name = 'storage_objects' AND grantee = 'anon') AS anon,
+                (SELECT string_agg(privilege_type, ',' ORDER BY privilege_type) FROM information_schema.role_table_grants WHERE table_schema = '${schema}' AND table_name = 'storage_objects' AND grantee = 'authenticated') AS authenticated,
+                (SELECT count(*)::int FROM information_schema.role_table_grants WHERE table_schema = '${schema}' AND table_name = 'storage_objects' AND grantee = 'service_role') AS service_role`,
+      )
+      expect(held).toEqual({ anon: 'SELECT', authenticated: 'DELETE,INSERT,SELECT,UPDATE', service_role: 0 })
+    })
+
+    it('answers a visitor the project turned away at once, and changes nothing to do it', async () => {
+      await migrate(`REVOKE SELECT ON storage_objects FROM anon`)
+      const reading = new Client({ connectionString: url(DATABASE) })
+      await reading.connect()
+      try {
+        // A long read of the table, a pg_dump say: any change to the table would wait for it, and every upload behind that.
+        await reading.query('BEGIN')
+        await reading.query(`LOCK TABLE "${schema}".storage_objects IN ACCESS SHARE MODE`)
+        const asked = (async () => {
+          for (let i = 0; i < 3; i++) expect(await list('visitor')).toMatchObject({ status: 200, names: [], total: 0 })
+          return 'answered'
+        })()
+        let late: NodeJS.Timeout | undefined
+        expect(await Promise.race([asked, new Promise((resolve) => { late = setTimeout(() => resolve('waiting for the lock'), 5_000) })])).toBe('answered')
+        clearTimeout(late)
+      } finally {
+        await reading.query('ROLLBACK').catch(() => {})
+        await reading.end()
+        await migrate(`GRANT SELECT ON storage_objects TO anon`)
+      }
+    })
+
+    it('treats someone signed in to Backenly who has no part in the project as the visitor they are', async () => {
+      const files = await recorded()
+      const read = (id: string) => decideRead(projectId, { id, bucketPolicy: 'policies', fileIsPublic: false, uploadedBy: null }, { kind: 'stranger', userId: 'another-account' }, {})
+      expect((await read(files.find((r) => r.path === 'public/logo.txt')!.id)).allowed).toBe(true)
+      expect((await read(files.find((r) => r.uploaded_by === ana.id)!.id)).allowed).toBe(false)
     })
 
     it('does not answer the question itself over RPC', async () => {
@@ -879,6 +1116,57 @@ suite('storage policies', () => {
     })
   })
 
+  describe('the record the policies read', () => {
+    it('keeps a file that is stored while the reconciliation looks', async () => {
+      const original = prisma.storageFile.findMany.bind(prisma.storageFile)
+      let late = ''
+      const looking = jest.spyOn(prisma.storageFile, 'findMany').mockImplementationOnce((async (args: any) => {
+        const files = await original(args)
+        late = (await upload(ana, `${ana.id}/meanwhile.txt`)).body.data.id
+        return files
+      }) as any)
+      expect(await reconcileStorageObjects(projectId)).toMatchObject({ removed: 0 })
+      looking.mockRestore()
+      expect((await info(ana, late)).status).toBe(200)
+    })
+
+    it('is put right a minute after a write to it fails, not at the daily pass', async () => {
+      // A constraint of the project's that Backenly's own write does not meet.
+      await migrate(`ALTER TABLE storage_objects ADD CONSTRAINT short CHECK (length(path) < 20) NOT VALID`)
+      const timers = jest.spyOn(global, 'setTimeout')
+      let fileId = ''
+      try {
+        fileId = (await upload('server', 'public/a-longer-name-than-that.txt')).body.data.id
+        expect((await recorded()).map((r) => r.id)).not.toContain(fileId)
+      } finally {
+        await migrate(`ALTER TABLE storage_objects DROP CONSTRAINT short`)
+      }
+      const repair = timers.mock.calls.find(([, ms]) => ms === 60_000)?.[0] as (() => void) | undefined
+      timers.mockRestore()
+      expect(repair).toBeDefined()
+      repair!()
+      await eventually(async () => (await recorded()).some((r) => r.id === fileId))
+      expect((await info('visitor', fileId)).status).toBe(200)
+    })
+
+    it('is level with the files again after a snapshot restore, and guarded before anyone can write to it', async () => {
+      const all = (await recorded()).map((r) => r.id).sort()
+      // What a snapshot from before the bucket was the policies' leaves: fewer rows, and no guard.
+      await asSuper(
+        `DROP TRIGGER backenly_storage_guard ON "${schema}".storage_objects`,
+        `DROP POLICY storage_objects_not_over_rest ON "${schema}".storage_objects`,
+        `DELETE FROM "${schema}".storage_objects WHERE uploaded_by = '${ana.id}'`,
+      )
+      await storagePoliciesAfterRestore(projectId)
+      expect((await recorded()).map((r) => r.id).sort()).toEqual(all)
+      expect(await asSignedIn(ana, `DELETE FROM storage_objects WHERE uploaded_by = '${ana.id}'`)).toMatchObject({ code: '42501' })
+      expect((await rest(ana, `/api/v2/${projectId}/storage_objects`)).status).toBe(404)
+      // Done by the restore itself, once the grants are back.
+      const restore = fs.readFileSync(path.join('lib', 'services', 'workspace-backup.ts'), 'utf8')
+      expect(restore.indexOf('storagePoliciesAfterRestore(projectId)')).toBeGreaterThan(restore.indexOf('restoreAccess(db, {'))
+    })
+  })
+
   describe('when the question cannot be asked', () => {
     it('puts back what a restore took, and answers', async () => {
       await asSuper(`DROP FUNCTION "${schema}".backenly_storage_may(text, jsonb)`, `DROP FUNCTION "${schema}".backenly_storage_list(text, text, int, int)`)
@@ -890,10 +1178,10 @@ suite('storage policies', () => {
       const policies = await asSuper<{ sql: string }>(
         `SELECT format('CREATE POLICY %I ON storage_objects AS %s FOR %s TO %s%s%s', policyname, permissive, cmd, array_to_string(roles, ', '),
                        ' USING (' || qual || ')', ' WITH CHECK (' || with_check || ')') AS sql
-           FROM pg_policies WHERE schemaname = '${schema}' AND tablename = 'storage_objects' AND roles && ARRAY['anon', 'authenticated']::name[]`,
+           FROM pg_policies WHERE schemaname = '${schema}' AND tablename = 'storage_objects' AND policyname NOT LIKE 'storage\\_objects\\_%' AND roles && ARRAY['anon', 'authenticated']::name[]`,
       )
       const mine = (await recorded()).filter((r) => r.uploaded_by === ana.id)
-      await migrate(`DROP TABLE storage_objects CASCADE`)
+      await migrate(`DROP TABLE storage_objects CASCADE`, `REVOKE USAGE ON SCHEMA "${schema}" FROM anon`)
       // Made again by the next upload, the app's server's here, and by the daily reconciliation.
       expect((await upload('server', 'public/after-a-drop.txt')).status).toBe(200)
       await reconcileStorageObjects(projectId)
@@ -902,6 +1190,11 @@ suite('storage policies', () => {
       expect((await upload(ana, `${ana.id}/no-policy-now.txt`)).status).toBe(403)
       expect(await list(ana)).toMatchObject({ status: 200, names: [], total: 0 })
       expect(await asSignedIn(ana, `SELECT 1 FROM storage_objects`)).toBe('ok')
+
+      // Opened to the question again, and to nothing the project had closed.
+      expect(await asSuper(`SELECT has_schema_privilege('anon', '${schema}', 'USAGE') AS open`)).toEqual([{ open: false }])
+      expect(await list('visitor')).toMatchObject({ status: 200, names: [], total: 0 })
+      await migrate(`GRANT USAGE ON SCHEMA "${schema}" TO anon`)
 
       await syncDirectAccessGrants(projectId)
       await migrate(...policies.map((p) => p.sql))

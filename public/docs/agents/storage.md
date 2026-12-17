@@ -56,7 +56,7 @@ On a project whose security its own migrations manage (Settings, Security), row-
 | --- | --- |
 | reads a file, gets its link, lists the bucket | `SELECT` |
 | uploads a file | `INSERT`, on the row the upload would make |
-| uploads over a file, in a bucket that replaces files of the same name | `INSERT`, then `UPDATE` and `SELECT` on the file it replaces |
+| uploads over a file, in a bucket that replaces files of the same name | `INSERT`, then `UPDATE` and `SELECT` on the file it replaces, changed to what it becomes: its new `size`, `mime_type`, `checksum_sha256` and `uploaded_by` |
 | deletes a file | `DELETE` and `SELECT` |
 
 ```sql
@@ -81,13 +81,14 @@ How it behaves:
 
 - A policy is asked as the caller, through the project's own REST data plane, so `auth.uid()`, `auth.jwt()` and `backenly_session_is_live()` answer in it as in any other. A table it reads needs a `SELECT` grant for the caller's role, or a `SECURITY DEFINER` function around it.
 - An upload is tried in the database and taken back, so the project's own triggers and constraints on `storage_objects` are asked too, and nothing they do then is kept. The file is stored after, and its row written once, by Backenly: a trigger that needs the user reads `NEW.uploaded_by`, because `auth.uid()` is null for that write.
-- A file is stored under the name the policy was asked about. One that is taken is refused, 409 `CONFLICT` with `details.reason` `FILE_EXISTS`, never numbered as in other buckets, unless the bucket replaces files of the same name.
-- It is asked again at each step of an upload: before a link to upload with is signed and at `confirm-upload`; at the start of a multipart upload, at each part, and at the end. `size` is then what was really sent, not what was declared. So a reservation that ran out meanwhile is refused.
-- A refused upload or delete answers 403 (`UPLOADS_NOT_ALLOWED`, `FORBIDDEN`), and a refused read 404. Where the project's SQL says why, the answer does too: `RAISE EXCEPTION 'Reserve this upload first'` in a function the policy calls answers those words, and so does a policy that fails, such as `permission denied for table members` (403 `STORAGE_POLICY_FAILED` for a read or a list). When the database cannot be asked, nothing is allowed: 503 `STORAGE_POLICY_UNAVAILABLE`.
+- A file is stored under the name the policy was asked about. One that is taken is refused, 409 `CONFLICT` with `details.reason` `FILE_EXISTS`, never numbered as in other buckets. In a bucket that replaces files of the same name, `/storage/upload` replaces it and a signed or multipart upload is still refused.
+- It is asked about the row the file will have. On `/storage/upload` that is the file as it is stored, after any image processing, with its SHA-256. On the other paths it is asked again at each step: before a link to upload with is signed and at `confirm-upload`; at the start of a multipart upload, at each part, and at the end. `size` and `mime_type` are by then what was really sent, not what was declared, and a reservation that ran out meanwhile is refused.
+- A link to upload with works until it ends, 15 minutes after it is signed, also once the file is confirmed, for a file of the same size. Sign it with `checksumSha256` to hold it to the same bytes.
+- A refused upload or delete answers 403 (`UPLOADS_NOT_ALLOWED`, `FORBIDDEN`), and a refused read 404. `RAISE EXCEPTION 'Reserve this upload first'` in a function the policy calls answers those words. A policy that fails refuses in PostgreSQL's words, such as `permission denied for table members` or `invalid input syntax for type uuid` with the value left out: 403 `STORAGE_POLICY_FAILED` for a read or a list. When the database cannot be asked, nothing is allowed: 503 `STORAGE_POLICY_UNAVAILABLE`.
 - An upload's answer has a link to the file (`url`) only when the uploader's `SELECT` policy shows it to them, and null otherwise, so a bucket can take files its users do not see again.
 - A signed link was the question when it was made. Whoever holds it reads the file until it ends.
 - Uploads and deletes still take a signed-in user. A policy for `anon` opens reads to visitors.
-- `anon`, `authenticated` and `service_role` may not change rows of `storage_objects` directly: storing and deleting files does. A deleted file's row stays, with `deleted_at` set, until the file is removed for good.
+- Setting a bucket to `policies` grants `storage_objects` to `authenticated`, and `SELECT` on it to `anon`, once: revoke what your policies do not need. Neither may change its rows directly, since storing and deleting files does that, and the REST API does not serve it, by its name or through a table that references it. Your own functions read it as their caller may. A deleted file's row stays, with `deleted_at` set, until the file is removed for good.
 - The policies are the project's own, from its own migrations. They are not in History, so restoring the state before a change leaves them as they are.
 
 ## Links, names and records from the app's server

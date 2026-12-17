@@ -18,7 +18,7 @@
  */
 
 import { workspaceRawClient } from '@/lib/data-plane/regional'
-import { MARKED_PLATFORM_TABLES } from '@/lib/changes/catalog'
+import { MARKED_PLATFORM_TABLES, STORAGE_NOT_OVER_REST } from '@/lib/changes/catalog'
 
 export type Operation = 'list' | 'get' | 'create' | 'update' | 'delete'
 
@@ -59,25 +59,25 @@ function isInternalTable(table: string): boolean {
 }
 
 /**
- * Whether this is Backenly's table of a name a project may also give one of its
- * own: `storage_objects`, its record of a project's files. The API roles hold it
- * so that a project's policies on it can be asked (lib/storage/sql-policies.ts),
- * which is no reason to serve it. Backenly's carries its marker as its comment;
- * the project's own table of the name is served like any other. A name that is
- * not one of these costs nothing, and one that cannot be looked up is not served.
+ * Whether the API roles hold storage_objects only so that the project's policies
+ * on it can be asked (lib/storage/sql-policies.ts), which is no reason to serve
+ * it: the policy put on the table with that grant says so, and shows a request no
+ * row of it either way. Where that policy is not there, the table is the
+ * project's to serve or not, by its own grants, as it always was. Any other name
+ * costs nothing, and this one is not served when it cannot be looked up.
  */
-async function isMarkedPlatformTable(projectId: string, table: string): Promise<boolean> {
-  const marked = MARKED_PLATFORM_TABLES.find((m) => m.name === table.toLowerCase())
-  if (!marked) return false
+async function isStorageRecordOnly(projectId: string, table: string): Promise<boolean> {
+  const record = MARKED_PLATFORM_TABLES[0].name
+  if (table.toLowerCase() !== record) return false
   try {
     const db = await workspaceRawClient(projectId)
-    const [row] = await db.$queryRawUnsafe<Array<{ note: string | null }>>(
-      `SELECT obj_description(c.oid, 'pg_class') AS note FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = $1 AND c.relname = $2`,
+    const [row] = await db.$queryRawUnsafe<Array<{ held: boolean }>>(
+      `SELECT EXISTS (SELECT 1 FROM pg_policies WHERE schemaname = $1 AND tablename = $2 AND policyname = $3) AS held`,
       `workspace_${projectId}`,
-      marked.name,
+      record,
+      STORAGE_NOT_OVER_REST,
     )
-    return row?.note === marked.marker
+    return row?.held !== false
   } catch {
     return true
   }
@@ -118,7 +118,9 @@ export async function checkExposure(
   table: string,
   _operation: Operation,
 ): Promise<ExposureDecision> {
-  if (isInternalTable(table) || (await isMarkedPlatformTable(projectId, table))) {
+  // The name as it is sent on: upstreamUrl (gateway.ts) trims it, so " users" is users.
+  const name = String(table ?? '').trim()
+  if (isInternalTable(name) || (await isStorageRecordOnly(projectId, name))) {
     // Deliberately the same 404 an unknown table gets. A distinct "forbidden"
     // would confirm the table exists, which is a small disclosure but a free one
     // to avoid.

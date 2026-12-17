@@ -815,6 +815,19 @@ export async function restoreWorkspace(
       )
     }
 
+    // The project's record of its files went back to the snapshot with the rest,
+    // and the files did not. Its own policies may decide who reads them
+    // (lib/storage/sql-policies.ts). Logged, never a failed restore: the
+    // restored data is in place, and the daily pass tries again.
+    try {
+      const { storagePoliciesAfterRestore } = await import('@/lib/storage/sql-policies')
+      await storagePoliciesAfterRestore(projectId)
+    } catch (storageErr: any) {
+      console.error(
+        `[Restore] Restored ${projectId}, but its record of stored files was not brought level with them: ${sanitizeError(storageErr?.message ?? '')}`,
+      )
+    }
+
     // The replay made the schema's code anew as the application's role from a
     // dump that carries no privileges: a function a project planted, and that
     // was switched off, is the platform's again with EXECUTE for everyone, and

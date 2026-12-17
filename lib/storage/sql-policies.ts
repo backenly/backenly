@@ -13,7 +13,8 @@
  *
  *   read, list, link   SELECT on the file's row
  *   upload             INSERT of the row the upload would make, and UPDATE of
- *                      the one it replaces where the bucket replaces files
+ *                      the one it replaces, to what it would become, where the
+ *                      bucket replaces files
  *   delete             DELETE of the file's row
  *
  * ── Asked as the caller, by the database that will be asked ─────────────────
@@ -32,15 +33,23 @@
  *
  * ── What the API roles can do to the table ───────────────────────────────────
  *
- * A policy is only asked of a role that holds the privilege, so anon,
- * authenticated and service_role are granted the table when a bucket first uses
- * its policies: once, with the trigger below. A privilege the project's
- * migrations take away after that stays away, and its holder is refused.
- * Row-level security is on and starts with no policy, so the grant opens
- * nothing by itself. The table is still never served
- * (lib/postgrest/exposure.ts), and the trigger refuses any change one of those
- * roles makes to it outside the question above: a row there says a file is
- * stored, so nobody writes one by hand.
+ * A policy is only asked of a role that holds the privilege, so when a bucket
+ * first uses its policies, authenticated is granted the table, and anon the
+ * reading of it, since a visitor never writes. Row-level security is on and
+ * starts with no policy, so the grant opens nothing by itself. Two things are
+ * put on the table with it, so that it opens nothing else either:
+ *
+ *   backenly_storage_guard          a trigger that refuses any change an API role
+ *                                   makes outside the question above: a row says a
+ *                                   file is stored, so nobody writes one by hand.
+ *   storage_objects_not_over_rest   a restrictive policy that shows an API role no
+ *                                   row in a REST request for a table, this one or
+ *                                   another that embeds it. The project's own
+ *                                   functions still read it as their caller may.
+ *
+ * All of it once. A privilege the project's migrations take away after that
+ * stays away, and its holder is refused. The schema itself is never granted: a
+ * project that closed it to visitors keeps it closed.
  *
  * ── When there is no yes or no ───────────────────────────────────────────────
  *
@@ -48,11 +57,12 @@
  *
  *   the project's SQL failed   a policy that casts a folder that is no uuid, or
  *                              reads a table the caller may not. Refused in
- *                              PostgreSQL's own words, as the REST API answers
- *                              the same mistake, since asking again changes
- *                              nothing (StoragePolicyFailed where a page of
- *                              files or one file was asked for, which would
- *                              otherwise read as having none).
+ *                              PostgreSQL's own words, without the value that
+ *                              broke it, which may be of a file the caller may
+ *                              not see; asking again changes nothing
+ *                              (StoragePolicyFailed where a page of files or one
+ *                              file was asked for, which would otherwise read as
+ *                              having none).
  *   it could not be asked      StoragePolicyUnavailable, which every door
  *                              answers 503.
  *
@@ -66,6 +76,7 @@
 
 import { randomUUID } from 'crypto'
 import { prisma } from '@/lib/db/prisma'
+import { STORAGE_NOT_OVER_REST } from '@/lib/changes/catalog'
 import { projectPostgrest, workspaceRawClient, type WorkspaceRawClient } from '@/lib/data-plane/regional'
 import { buildUpstreamHeaders, internalClaimsFor, mintInternalToken } from '@/lib/postgrest/gateway'
 import { rpcUpstreamUrl } from '@/lib/postgrest/rpc'
@@ -170,6 +181,14 @@ const qi = (name: string) => `"${name.replace(/"/g, '""')}"`
  */
 function functionsFor(schema: string): Array<{ name: string; head: string; body: string }> {
   const t = `${qi(schema)}.${qi(STORAGE_OBJECTS_TABLE)}`
+  // Not on a table made again since, or put back by a restore: it has neither
+  // the guard nor the grants.
+  const guarded = `IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger g WHERE g.tgrelid = '${t.replace(/'/g, "''")}'::regclass AND g.tgname = '${GUARD}') THEN
+    RAISE EXCEPTION '${GUARD} is not on ${STORAGE_OBJECTS_TABLE}' USING ERRCODE = 'undefined_object';
+  END IF;`
+  // About this table: a policy's no, or a privilege the project took away.
+  // About anything else: a policy reads what the caller may not. Say so.
+  const aboutThisTable = `position('${STORAGE_OBJECTS_TABLE}' IN SQLERRM) > 0`
   return [
     {
       name: MAY,
@@ -178,34 +197,34 @@ function functionsFor(schema: string): Array<{ name: string; head: string; body:
 DECLARE
   touched bigint := 0;
 BEGIN
-  -- Not on a table made again since: it has neither the guard nor the grants.
-  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger g WHERE g.tgrelid = '${t.replace(/'/g, "''")}'::regclass AND g.tgname = '${GUARD}') THEN
-    RAISE EXCEPTION '${GUARD} is not on ${STORAGE_OBJECTS_TABLE}' USING ERRCODE = 'undefined_object';
-  END IF;
+  ${guarded}
   BEGIN
-    IF p_operation = 'read' THEN
-      RETURN EXISTS (SELECT 1 FROM ${t} o WHERE o.id = (p_object ->> 'id')::uuid AND o.deleted_at IS NULL);
-    END IF;
     PERFORM set_config('backenly.storage_question', 'on', true);
-    IF p_operation = 'create' THEN
+    IF p_operation = 'read' THEN
+      SELECT count(*) INTO touched FROM ${t} o WHERE o.id = (p_object ->> 'id')::uuid AND o.deleted_at IS NULL;
+    ELSIF p_operation = 'create' THEN
       INSERT INTO ${t} (id, bucket_id, bucket_name, path, size, mime_type, checksum_sha256, uploaded_by)
       VALUES ((p_object ->> 'id')::uuid, p_object ->> 'bucket_id', p_object ->> 'bucket_name', p_object ->> 'path',
               (p_object ->> 'size')::bigint, p_object ->> 'mime_type', p_object ->> 'checksum_sha256', p_object ->> 'uploaded_by');
+      GET DIAGNOSTICS touched = ROW_COUNT;
     ELSIF p_operation = 'replace' THEN
-      UPDATE ${t} o SET updated_at = now() WHERE o.id = (p_object ->> 'id')::uuid AND o.deleted_at IS NULL;
+      -- To what it would become, so a check sees the file that takes its place.
+      UPDATE ${t} o
+         SET size = (p_object ->> 'size')::bigint, mime_type = p_object ->> 'mime_type', checksum_sha256 = p_object ->> 'checksum_sha256',
+             uploaded_by = p_object ->> 'uploaded_by', updated_at = now()
+       WHERE o.id = (p_object ->> 'replaces')::uuid AND o.deleted_at IS NULL;
+      GET DIAGNOSTICS touched = ROW_COUNT;
     ELSIF p_operation = 'delete' THEN
       DELETE FROM ${t} o WHERE o.id = (p_object ->> 'id')::uuid AND o.deleted_at IS NULL;
+      GET DIAGNOSTICS touched = ROW_COUNT;
     ELSE
       RAISE EXCEPTION 'unknown storage operation %', p_operation USING ERRCODE = 'invalid_parameter_value';
     END IF;
-    GET DIAGNOSTICS touched = ROW_COUNT;
     RAISE EXCEPTION 'asked' USING ERRCODE = '${TAKE_BACK}';
   EXCEPTION
     WHEN SQLSTATE '${TAKE_BACK}' THEN RETURN touched > 0;
     WHEN insufficient_privilege THEN
-      -- About this table: a policy's no, or a privilege the project took away.
-      -- About anything else: a policy reads what the caller may not. Say so.
-      IF position('${STORAGE_OBJECTS_TABLE}' IN SQLERRM) > 0 THEN RETURN false; END IF;
+      IF ${aboutThisTable} THEN RETURN false; END IF;
       RAISE;
   END;
 END
@@ -213,16 +232,31 @@ END
     },
     {
       name: LIST,
-      head: `(p_bucket_id text, p_prefix text, p_limit int, p_offset int) RETURNS jsonb LANGUAGE sql STABLE SECURITY INVOKER`,
+      head: `(p_bucket_id text, p_prefix text, p_limit int, p_offset int) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY INVOKER`,
       body: `
-  WITH seen AS (
-    SELECT o.id, o.created_at FROM ${t} o
-     WHERE o.bucket_id = p_bucket_id AND o.deleted_at IS NULL AND (p_prefix IS NULL OR starts_with(o.path, p_prefix))
-  ), page AS (
-    SELECT id, created_at FROM seen ORDER BY created_at DESC, id DESC LIMIT p_limit OFFSET p_offset
-  )
-  SELECT jsonb_build_object('total', (SELECT count(*) FROM seen),
-                            'ids', (SELECT coalesce(jsonb_agg(id ORDER BY created_at DESC, id DESC), '[]'::jsonb) FROM page))
+DECLARE
+  answer jsonb;
+BEGIN
+  ${guarded}
+  BEGIN
+    PERFORM set_config('backenly.storage_question', 'on', true);
+    WITH seen AS (
+      SELECT o.id, o.created_at FROM ${t} o
+       WHERE o.bucket_id = p_bucket_id AND o.deleted_at IS NULL AND (p_prefix IS NULL OR starts_with(o.path, p_prefix))
+    ), page AS (
+      SELECT id, created_at FROM seen ORDER BY created_at DESC, id DESC LIMIT p_limit OFFSET p_offset
+    )
+    SELECT jsonb_build_object('total', (SELECT count(*) FROM seen),
+                              'ids', (SELECT coalesce(jsonb_agg(id ORDER BY created_at DESC, id DESC), '[]'::jsonb) FROM page))
+      INTO answer;
+    RAISE EXCEPTION 'asked' USING ERRCODE = '${TAKE_BACK}';
+  EXCEPTION
+    WHEN SQLSTATE '${TAKE_BACK}' THEN RETURN answer;
+    WHEN insufficient_privilege THEN
+      IF ${aboutThisTable} THEN RETURN '{"total": 0, "ids": []}'::jsonb; END IF;
+      RAISE;
+  END;
+END
 `,
     },
     {
@@ -246,13 +280,16 @@ END
 const INSTALL_LOCK = 0x7374706c
 const installed = new Set<string>()
 
+/** A look taken again for one schema, shared by the questions that arrive while it runs. */
+const lookingAgain = new Map<string, Promise<boolean>>()
+
 /**
  * The functions, where one is missing or out of date, and the guard with the
- * API roles' grants on storage_objects, where the guard is not there. The grants
- * go only with it: with the guard in place they were made, and any the table
- * lacks since is one the project's migrations revoked. Looked at once per schema
- * in each process, and `again` when a question found one missing. Answers
- * whether it made anything.
+ * policy and the API roles' grants on storage_objects, where the guard is not
+ * there. Those go only with it: with the guard in place they were made, and any
+ * the table lacks since is one the project's migrations took away. Looked at once
+ * per schema in each process, and again (lookAgain) when a question found one
+ * missing. Answers whether it made anything.
  */
 async function installQuestion(db: WorkspaceRawClient, projectId: string, schema: string, again = false): Promise<boolean> {
   if (again) installed.delete(schema)
@@ -282,12 +319,19 @@ async function installQuestion(db: WorkspaceRawClient, projectId: string, schema
         table,
       )
       if (!state?.guarded) {
-        // The guard before the grants: the roles never hold the table unguarded.
+        // The guard and the policy before the grants: no role ever holds the table without them.
         await tx.$executeRawUnsafe(
           `CREATE TRIGGER ${GUARD} BEFORE INSERT OR UPDATE OR DELETE ON ${table} FOR EACH ROW EXECUTE FUNCTION ${qi(schema)}.${qi(GUARD)}()`,
         )
-        await tx.$executeRawUnsafe(`GRANT USAGE ON SCHEMA ${qi(schema)} TO ${API_ROLES.join(', ')}`)
-        await tx.$executeRawUnsafe(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${table} TO ${API_ROLES.join(', ')}`)
+        await tx.$executeRawUnsafe(`DROP POLICY IF EXISTS ${STORAGE_NOT_OVER_REST} ON ${table}`)
+        // request.path is PostgREST's: '/rpc/<function>' for a call, '/<table>' for anything else, unset outside a request.
+        await tx.$executeRawUnsafe(
+          `CREATE POLICY ${STORAGE_NOT_OVER_REST} ON ${table} AS RESTRICTIVE FOR SELECT TO ${API_ROLES.join(', ')}
+             USING (coalesce(current_setting('backenly.storage_question', true), '') = 'on'
+                    OR coalesce(nullif(current_setting('request.path', true), ''), '/rpc/') LIKE '/rpc/%')`,
+        )
+        await tx.$executeRawUnsafe(`GRANT SELECT ON ${table} TO anon`)
+        await tx.$executeRawUnsafe(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${table} TO authenticated`)
         made = true
       }
       // A project database's event trigger says this for the functions; a
@@ -299,6 +343,15 @@ async function installQuestion(db: WorkspaceRawClient, projectId: string, schema
   )
   installed.add(schema)
   return made
+}
+
+/** installQuestion again, once for all the questions that ask for it at the same moment. */
+function lookAgain(db: WorkspaceRawClient, projectId: string, schema: string): Promise<boolean> {
+  const running = lookingAgain.get(schema)
+  if (running) return running
+  const look = installQuestion(db, projectId, schema, true).finally(() => lookingAgain.delete(schema))
+  lookingAgain.set(schema, look)
+  return look
 }
 
 /**
@@ -313,6 +366,20 @@ export async function enableStoragePolicies(projectId: string): Promise<void> {
   if (!(await keepsStorageObjects(projectId))) throw new StoragePoliciesNotOffered()
   await installQuestion(await workspaceRawClient(projectId), projectId, `workspace_${projectId}`, true)
   await syncDirectAccessGrants(projectId)
+  await reconcileStorageObjects(projectId)
+}
+
+/**
+ * After a snapshot restore (lib/services/workspace-backup.ts) put an earlier
+ * storage_objects in place: the guard is back on it before anyone can write to
+ * it, where a bucket of the project uses policies, and the record is level with
+ * the files, which a restore of the database does not touch. Until then every
+ * file stored since the snapshot was refused to its users.
+ */
+export async function storagePoliciesAfterRestore(projectId: string): Promise<void> {
+  if (!(await keepsStorageObjects(projectId))) return
+  const using = await prisma.storageBucket.count({ where: { projectId, OR: [{ accessPolicy: 'policies' }, { uploadPolicy: 'policies' }] } })
+  if (using > 0) await lookAgain(await workspaceRawClient(projectId), projectId, `workspace_${projectId}`)
   await reconcileStorageObjects(projectId)
 }
 
@@ -338,13 +405,28 @@ const codeOf = (text: string): { code: string; message: string } => {
 const SCHEMA_PREFIX = /"?workspace_[0-9a-f-]{36}"?\./gi
 
 /**
- * A function, the guard, the table or a grant made with it may be missing: a
- * restore or the project's own DROP took it. Looked at, put back if so, and
- * asked again. (Every name of ours holds one of these two words.)
+ * A function, the guard or the table is missing: a restore or the project's own
+ * DROP took it. Looked at, put back if so, and asked again. Never for a refusal
+ * about the table: the functions answer that themselves, and looking again for
+ * each visitor a project turned away would have them run its DDL.
  */
 const missesOurs = (code: string, message: string) =>
   code === 'PGRST202' ||
-  (['42501', '42883', '42704', '42P01'].includes(code) && (message.includes('backenly_storage_') || message.includes(STORAGE_OBJECTS_TABLE)))
+  (['42501', '42883', '42704'].includes(code) && message.includes('backenly_storage_')) ||
+  (code === '42P01' && message.includes(STORAGE_OBJECTS_TABLE))
+
+/** The project closed its schema to this caller's role, which closes its files to them too. */
+const closedToTheRole = (code: string, message: string) => code === '42501' && /^permission denied for schema /i.test(message)
+
+/**
+ * What PostgreSQL said, without the schema's name and, where a value broke the
+ * policy (class 22, which quotes it), without the value: a list asks about every
+ * file of the bucket, and it may be of one the caller may not see.
+ */
+const wordsFor = (code: string, message: string) => {
+  const words = message.replace(SCHEMA_PREFIX, '')
+  return (code.startsWith('22') ? words.replace(/:? ?"[\s\S]*"/, '') : words) || code
+}
 
 /**
  * Codes that say the database or PostgREST could not do the work, not that the
@@ -404,7 +486,7 @@ async function ask<T>(projectId: string, caller: StorageCaller, fn: string, args
       if (reply.upstream.ok || !missesOurs(code, message)) break
       // Nothing was missing: PostgREST has still to learn of it (PGRST202), or
       // the refusal is the project's own, a privilege its migrations took away.
-      if (!(await installQuestion(db, projectId, schema, true)) && code !== 'PGRST202') break
+      if (!(await lookAgain(db, projectId, schema)) && code !== 'PGRST202') break
       await new Promise((resolve) => setTimeout(resolve, wait))
       reply = await call()
     }
@@ -414,12 +496,23 @@ async function ask<T>(projectId: string, caller: StorageCaller, fn: string, args
   if (reply.upstream.ok) return { answer: JSON.parse(reply.text) as T }
 
   const { code, message } = codeOf(reply.text)
-  if (code === '42501' && message.includes(STORAGE_OBJECTS_TABLE)) return { said: '' }
+  if (closedToTheRole(code, message)) return { said: '' }
   if (missesOurs(code, message) || COULD_NOT_ASK.test(code)) {
     console.error('[storage policies] %s: %s answered %d %s: %s', projectId, fn, reply.upstream.status, code, message.slice(0, 300))
     throw new StoragePolicyUnavailable(code || `status ${reply.upstream.status}`)
   }
-  return { said: message.replace(SCHEMA_PREFIX, '') || code }
+  return { said: wordsFor(code, message) }
+}
+
+/** The file an upload would store, as its row would say it. `replaces`: the stored file it takes the place of. */
+export interface FileToStore {
+  bucketId: string
+  bucketName: string
+  path: string
+  size: number | bigint
+  mimeType?: string | null
+  checksumSha256?: string | null
+  replaces?: string | null
 }
 
 /** Whether the project's policies let the caller do this to the file: `id` of a stored one, or the one an upload would store. */
@@ -427,9 +520,7 @@ export async function policyAllows(
   projectId: string,
   caller: StorageCaller,
   operation: StorageOperation,
-  object:
-    | { id: string }
-    | { bucketId: string; bucketName: string; path: string; size: number | bigint; mimeType?: string | null; checksumSha256?: string | null },
+  object: { id: string } | FileToStore,
 ): Promise<PolicyAnswer> {
   const row =
     'id' in object
@@ -437,6 +528,7 @@ export async function policyAllows(
       : {
           // The id the file will have is not known yet, and a policy has no use for it.
           id: randomUUID(),
+          replaces: object.replaces ?? null,
           bucket_id: object.bucketId,
           bucket_name: object.bucketName,
           path: object.path,
@@ -481,7 +573,8 @@ export async function decideRead(
 ): Promise<AccessDecision> {
   const decided = mayRead(object, reader)
   if (decided.allowed || normalisePolicy(object.bucketPolicy) !== 'policies') return decided
-  if (reader.kind !== 'endUser' && reader.kind !== 'anonymous') return decided
+  // Someone signed in to Backenly with no part in this project is a visitor to its app.
+  if (reader.kind !== 'endUser' && reader.kind !== 'anonymous' && reader.kind !== 'stranger') return decided
   const { allowed, said } = await policyAllows(projectId, reader.kind === 'endUser' ? caller : {}, 'read', { id: object.id })
   if (said) throw new StoragePolicyFailed(said)
   return allowed
@@ -511,7 +604,8 @@ export async function linkAfterUpload(
 /**
  * The stored file an upload of this name would replace, in a bucket that
  * replaces files: the caller needs UPDATE on it too, as an upsert does on
- * Supabase.
+ * Supabase. Asked about and then replaced by its id (UploadOptions.replaces,
+ * lib/services/storage.ts), never by its name, which another file may hold by then.
  */
 export async function replacedFileId(projectId: string, bucketId: string, name: string): Promise<string | null> {
   const row = await prisma.storageFile.findFirst({

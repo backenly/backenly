@@ -12,7 +12,7 @@ import { recordedV1 } from '@/lib/traffic/recorded-v1'
 import { clampIsPublic } from '@/lib/storage/access-policy'
 import { apiUploader } from '@/lib/storage/uploader'
 import { keepFileNames, storedFileName } from '@/lib/storage/file-names'
-import { createClaimedRow, exactObjectName, fileExistsError, mustNotOverwrite, nameHeld } from '@/lib/storage/object-claims'
+import { createClaimedRow, directMustNotOverwrite, exactObjectName, fileExistsError, nameHeld } from '@/lib/storage/object-claims'
 import { objectName, storageKeyName } from '@/lib/storage/object-name'
 import { isUploadRejected } from '@/lib/storage/upload-policy'
 
@@ -186,7 +186,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     const uploadRuleCheck = await requireUploadRule(
       context,
       bucketRecord,
-      typeof checked === 'string' ? { name: checked, size: contentLength, mimeType: contentType, checksumSha256, exact } : null,
+      typeof checked === 'string' ? { name: checked, size: contentLength, mimeType: contentType, checksumSha256 } : null,
     )
     if (uploadRuleCheck) return uploadRuleCheck
     // The file follows its bucket unless the upload says otherwise, and never
@@ -201,7 +201,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     const objectNameInBucket = checked
     // An exact upload, or a bucket that refuses overwrites, claims its name
     // now, so a second signer for it is refused before anything is sent.
-    const noOverwrite = mustNotOverwrite(bucketRecord, exact)
+    const noOverwrite = directMustNotOverwrite(bucketRecord, exact)
     // The key under the bucket: unique by its upload id, ending in the file
     // name cleaned to what a key carries. The folders stay in the name, not in
     // the key. The path is recorded on the platform row, so a regional
