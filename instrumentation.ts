@@ -922,8 +922,9 @@ export async function register() {
       // A pass of its own, not a step of the reconciler above: that visits only
       // projects Backenly built something in, and a project whose tables all
       // come from its own migrations is the one that needs this. Whatever its
-      // autonomy is set to: it grants only to the logins Backenly issued, and
-      // only where one is behind, which is two short reads to find out.
+      // autonomy is set to: it grants only to the logins Backenly issued, only
+      // where one is behind, which is a few short reads to find out, and once
+      // the migration that left it behind has been quiet for a minute.
       cron.schedule('* * * * *', async () => {
         const { projectsWithLogins, refreshLoginAccess } = await import('./lib/services/direct-access')
         const { allSettledPaced, reportPassBehind } = await import('./lib/scheduler/paced')

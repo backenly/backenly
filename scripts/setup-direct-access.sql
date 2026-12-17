@@ -583,6 +583,14 @@ REVOKE ALL ON FUNCTION public.backenly_direct_retire_role(text) FROM PUBLIC;
 -- permission error. On a database shared by several projects no login may
 -- change the schema, and each sync takes from it whatever would let it
 -- (section 5c).
+--
+-- Every write is made only where something is missing. An ALTER ... OWNER TO and
+-- a GRANT both write a table's catalog row, and take or wait for its lock, even
+-- when they change nothing: over every table of a project, that held its queries
+-- up behind a pg_dump, and a statement of a migration the project was running at
+-- the same time failed with "tuple concurrently updated". A table that has what
+-- it needs is left alone. One that does not is locked before it is written, so
+-- that such a statement waits for this transaction instead.
 CREATE OR REPLACE FUNCTION public.backenly_direct_sync_schema(
   p_schema text,
   p_ro     text DEFAULT NULL,
@@ -593,9 +601,11 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public
 AS $fn$
 DECLARE
   t record;
+  g record;
   v_backup text;
   v_creator text;
   v_rw_ddl boolean;
+  v_schema oid := (SELECT n.oid FROM pg_namespace n WHERE n.nspname = p_schema);
 BEGIN
   IF p_schema !~ '^workspace_[0-9a-fA-F][0-9a-fA-F-]{10,60}$' THEN
     RAISE EXCEPTION 'backenly_direct_sync_schema: invalid schema %', p_schema;
@@ -609,7 +619,7 @@ BEGIN
   IF p_owner IS NOT NULL AND p_owner !~ '^bkn_own_[0-9a-f]{12}$' THEN
     RAISE EXCEPTION 'backenly_direct_sync_schema: invalid owner role %', p_owner;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = p_schema) THEN
+  IF v_schema IS NULL THEN
     RETURN true; -- workspace not provisioned yet — nothing to sync
   END IF;
 
@@ -654,15 +664,13 @@ BEGIN
     IF v_rw_ddl THEN
       EXECUTE format('GRANT %I TO %I', p_owner, p_rw);
     END IF;
-    EXECUTE format('ALTER SCHEMA %I OWNER TO %I', p_schema, p_owner);
-    -- Only what is not the owner role's already. ALTER ... OWNER TO takes the
-    -- strongest lock there is even where it changes nothing, and this runs as
-    -- one transaction, so handing over every table again held all of them at
-    -- once: behind a pg_dump, the whole project waited for the dump to end.
+    IF NOT EXISTS (SELECT 1 FROM pg_namespace n JOIN pg_roles o ON o.oid = n.nspowner WHERE n.oid = v_schema AND o.rolname = p_owner) THEN
+      EXECUTE format('ALTER SCHEMA %I OWNER TO %I', p_schema, p_owner);
+    END IF;
     FOR t IN
       SELECT c.relname, c.relkind
-      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-      WHERE n.nspname = p_schema AND c.relkind IN ('r', 'p', 'S', 'v', 'm')
+      FROM pg_class c
+      WHERE c.relnamespace = v_schema AND c.relkind IN ('r', 'p', 'S', 'v', 'm')
         AND c.relowner <> (SELECT o.oid FROM pg_roles o WHERE o.rolname = p_owner)
         -- Sequences owned by a serial/identity column follow their table's
         -- owner automatically; ALTERing them directly errors (0A000).
@@ -685,22 +693,41 @@ BEGIN
     END LOOP;
   END IF;
 
-  -- ── Grants (idempotent — GRANT is a no-op when already granted) ────────────
-  IF p_ro IS NOT NULL THEN
-    EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', p_schema, p_ro);
-    EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO %I', p_schema, p_ro);
-    EXECUTE format('GRANT SELECT ON ALL SEQUENCES IN SCHEMA %I TO %I', p_schema, p_ro);
-  END IF;
-  IF p_rw IS NOT NULL THEN
-    IF v_rw_ddl THEN
-      EXECUTE format('GRANT USAGE, CREATE ON SCHEMA %I TO %I', p_schema, p_rw);
-    ELSE
-      -- Stripped above (section 5c).
-      EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', p_schema, p_rw);
+  -- ── Grants ─────────────────────────────────────────────────────────────────
+  -- To the two logins, and to the backup role in every workspace (below). What
+  -- a role can already do counts, however it came by it: the read-write login
+  -- holds the owner role's privileges while it may change the schema, and is
+  -- granted its own here once that membership is taken from it (section 5c).
+  v_backup := coalesce(nullif(current_setting('backenly.backup_role', true), ''), 'backenly_backup');
+  FOR g IN
+    SELECT r.oid, r.rolname, w.on_schema, w.on_tables, w.on_sequences
+      FROM (VALUES
+        (p_ro,     ARRAY['USAGE'], ARRAY['SELECT'], ARRAY['SELECT']),
+        (p_rw,     CASE WHEN v_rw_ddl THEN ARRAY['USAGE', 'CREATE'] ELSE ARRAY['USAGE'] END,
+                   ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'REFERENCES'], ARRAY['USAGE', 'SELECT', 'UPDATE']),
+        (v_backup, ARRAY['USAGE'], ARRAY['SELECT'], ARRAY['SELECT'])
+      ) AS w(role, on_schema, on_tables, on_sequences)
+      JOIN pg_roles r ON r.rolname = w.role
+  LOOP
+    IF EXISTS (SELECT 1 FROM unnest(g.on_schema) AS p(priv) WHERE NOT has_schema_privilege(g.oid, v_schema, p.priv)) THEN
+      EXECUTE format('GRANT %s ON SCHEMA %I TO %I', array_to_string(g.on_schema, ', '), p_schema, g.rolname);
     END IF;
-    EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE, REFERENCES ON ALL TABLES IN SCHEMA %I TO %I', p_schema, p_rw);
-    EXECUTE format('GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA %I TO %I', p_schema, p_rw);
-  END IF;
+    FOR t IN
+      SELECT c.relname, c.relkind, CASE WHEN c.relkind = 'S' THEN g.on_sequences ELSE g.on_tables END AS privs
+        FROM pg_class c
+       WHERE c.relnamespace = v_schema AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+         AND EXISTS (
+           SELECT 1 FROM unnest(CASE WHEN c.relkind = 'S' THEN g.on_sequences ELSE g.on_tables END) AS p(priv)
+            WHERE NOT CASE WHEN c.relkind = 'S' THEN has_sequence_privilege(g.oid, c.oid, p.priv)
+                           ELSE has_table_privilege(g.oid, c.oid, p.priv) END)
+    LOOP
+      IF t.relkind IN ('r', 'p') THEN
+        EXECUTE format('LOCK TABLE ONLY %I.%I IN ACCESS SHARE MODE', p_schema, t.relname);
+      END IF;
+      EXECUTE format('GRANT %s ON %s %I.%I TO %I', array_to_string(t.privs, ', '),
+                     CASE WHEN t.relkind = 'S' THEN 'SEQUENCE' ELSE 'TABLE' END, p_schema, t.relname, g.rolname);
+    END LOOP;
+  END LOOP;
 
   -- ── The backup role: every workspace, with or without direct access ───────
   -- Snapshots dump each workspace as the read-only backup role: pg_dump
@@ -728,20 +755,21 @@ BEGIN
   -- The role is BYPASSRLS, so it needs no policy. Name it with
   --   ALTER DATABASE <db> SET backenly.backup_role = '<role>';
   -- when BACKENLY_BACKUP_ROLE is not the default. No role, no grant.
-  v_backup := coalesce(nullif(current_setting('backenly.backup_role', true), ''), 'backenly_backup');
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_backup) THEN
-    EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', p_schema, v_backup);
-    EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO %I', p_schema, v_backup);
-    EXECUTE format('GRANT SELECT ON ALL SEQUENCES IN SCHEMA %I TO %I', p_schema, v_backup);
     -- One check per statement: a privilege check on a missing role raises.
     FOREACH v_creator IN ARRAY ARRAY[public.backenly_app_role(), p_rw] LOOP
       CONTINUE WHEN v_creator IS NULL;
       CONTINUE WHEN NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_creator);
       CONTINUE WHEN NOT pg_has_role(current_user, v_creator, 'USAGE');
-      EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I GRANT SELECT ON TABLES TO %I',
-                     v_creator, p_schema, v_backup);
-      EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I GRANT SELECT ON SEQUENCES TO %I',
-                     v_creator, p_schema, v_backup);
+      FOR g IN SELECT k.word, k.kind FROM (VALUES ('TABLES', 'r'), ('SEQUENCES', 'S')) AS k(word, kind) LOOP
+        CONTINUE WHEN EXISTS (
+          SELECT 1 FROM pg_default_acl d CROSS JOIN LATERAL aclexplode(d.defaclacl) a
+           WHERE d.defaclrole = (SELECT r.oid FROM pg_roles r WHERE r.rolname = v_creator)
+             AND d.defaclnamespace = v_schema AND d.defaclobjtype = g.kind::"char"
+             AND a.grantee = (SELECT r.oid FROM pg_roles r WHERE r.rolname = v_backup) AND a.privilege_type = 'SELECT');
+        EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I GRANT SELECT ON %s TO %I',
+                       v_creator, p_schema, g.word, v_backup);
+      END LOOP;
     END LOOP;
   END IF;
 

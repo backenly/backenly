@@ -43,6 +43,7 @@ const hex = randomBytes(4).toString('hex')
 const DATABASE = `p_${randomBytes(16).toString('hex')}`
 const APP = `bkn_test_app_${hex}`
 const AUTHENTICATOR = `bkn_test_auth_${hex}`
+const BACKUP = `bkn_test_backup_${hex}`
 const PASSWORD = `pw-${randomBytes(18).toString('hex')}`
 const projectId = randomUUID()
 const schema = `workspace_${projectId}`
@@ -107,10 +108,12 @@ beforeAll(async () => {
 
   await on(url('postgres'), [
     `CREATE ROLE ${APP} LOGIN PASSWORD '${PASSWORD}' NOSUPERUSER NOCREATEROLE NOBYPASSRLS`,
+    `CREATE ROLE ${BACKUP} NOLOGIN BYPASSRLS`,
     `CREATE DATABASE ${DATABASE}`,
   ])
   await on(url('postgres'), [
     `ALTER DATABASE ${DATABASE} SET backenly.app_role = '${APP}'`,
+    `ALTER DATABASE ${DATABASE} SET backenly.backup_role = '${BACKUP}'`,
     `ALTER DATABASE ${DATABASE} SET backenly.database_tenancy = 'dedicated'`,
     `REVOKE ALL ON DATABASE ${DATABASE} FROM PUBLIC`,
     `GRANT CONNECT, TEMPORARY, CREATE ON DATABASE ${DATABASE} TO ${APP}`,
@@ -118,7 +121,9 @@ beforeAll(async () => {
   for (const file of ['postgrest-schema-registry.sql', 'postgrest-ddl-sync.sql']) {
     await asSuper(fs.readFileSync(path.join('scripts', 'sql', file), 'utf8').replace(/backenly_authenticator/g, AUTHENTICATOR))
   }
-  execFileSync('psql', ['-v', 'ON_ERROR_STOP=1', '-q', '-f', 'scripts/setup-direct-access.sql', '-d', url(DATABASE)], { stdio: 'pipe' })
+  for (const file of ['scripts/setup-direct-access.sql', 'scripts/sql/schema-drift-events.sql']) {
+    execFileSync('psql', ['-v', 'ON_ERROR_STOP=1', '-q', '-f', file, '-d', url(DATABASE)], { stdio: 'pipe' })
+  }
 
   ownerId = (await prisma.user.create({ data: { email: `auth-names-${hex}@example.test`, name: 'auth names fixture' }, select: { id: true } })).id
   await prisma.project.create({
@@ -149,8 +154,11 @@ afterAll(async () => {
   await prisma.project.deleteMany({ where: { id: projectId } }).catch(() => {})
   await prisma.user.deleteMany({ where: { id: ownerId } }).catch(() => {})
   await on(url('postgres'), `DROP DATABASE IF EXISTS ${DATABASE} WITH (FORCE)`).catch(() => {})
-  for (const role of [ro, rw, owner, APP, AUTHENTICATOR]) await on(url('postgres'), `DROP ROLE IF EXISTS "${role}"`).catch(() => {})
+  for (const role of [ro, rw, owner, APP, AUTHENTICATOR, BACKUP]) await on(url('postgres'), `DROP ROLE IF EXISTS "${role}"`).catch(() => {})
 }, 120_000)
+
+/** As if the last schema change over the login were two minutes ago, which the every-minute pass waits for. */
+const quiet = () => asSuper(`UPDATE public.schema_drift_events SET "capturedAt" = "capturedAt" - interval '2 minutes'`)
 
 /** A login as provisioning makes one, without the pooler: the helper, its credential row, the sync. */
 async function issueLogin(mode: 'READ_ONLY' | 'READ_WRITE'): Promise<void> {
@@ -337,6 +345,17 @@ describe('what the logins can reach as tables appear', () => {
     expect(await code(asLogin(ro, `INSERT INTO "_made_later" (note) VALUES ('x')`))).not.toBe('ok')
   })
 
+  it('gives that to logins issued before there was such a grant, without waiting for a table to be missing', async () => {
+    await refreshLoginAccess(projectId)
+    const db = await workspaceRawClient(projectId)
+    await db.$executeRawUnsafe(`ALTER DEFAULT PRIVILEGES IN SCHEMA "${schema}" REVOKE ALL ON TABLES FROM "${ro}", "${rw}"`)
+    expect(await refreshLoginAccess(projectId)).toBe(true)
+    expect(await refreshLoginAccess(projectId)).toBe(false)
+    await db.$executeRawUnsafe(`CREATE TABLE "${schema}"."_made_after" (id int)`)
+    expect(await code(asLogin(ro, `SELECT * FROM "_made_after"`))).toBe('ok')
+    expect(await code(asLogin(rw, `INSERT INTO "_made_after" VALUES (1)`))).toBe('ok')
+  })
+
   it('hands it to the login that may change the schema, whose migrations put triggers and policies on it', async () => {
     // Nothing else is behind, so it is this table's owner that the next refresh notices.
     await refreshLoginAccess(projectId)
@@ -364,9 +383,78 @@ describe('what the logins can reach as tables appear', () => {
     expect(await refreshLoginAccess(projectId)).toBe(false)
   })
 
+  it('leaves a migration that is still running to finish, and waits for one that never does ten minutes at most', async () => {
+    const pass = () => refreshLoginAccess(projectId, { everyMinute: true })
+    const reads = (table: string) => code(asLogin(ro, `SELECT * FROM "${table}"`))
+    await asLogin(rw, `CREATE TABLE step_one (id int)`)
+    expect(await pass()).toBe(false)
+    expect(await reads('step_one')).toBe('42501')
+    await asLogin(rw, `ALTER TABLE step_one ENABLE ROW LEVEL SECURITY`)
+    await quiet()
+    // A policy, whose record names no project.
+    await asLogin(rw, `CREATE POLICY everyone ON step_one FOR SELECT TO authenticated USING (true)`)
+    expect(await pass()).toBe(false)
+    await quiet()
+    expect(await pass()).toBe(true)
+    expect(await reads('step_one')).toBe('ok')
+
+    // A schema that changes all the time.
+    await asLogin(rw, `CREATE TABLE step_two (id int)`)
+    expect(await pass()).toBe(false)
+    const later = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 11 * 60_000)
+    try {
+      expect(await pass()).toBe(true)
+    } finally {
+      later.mockRestore()
+    }
+    expect(await reads('step_two')).toBe('ok')
+  })
+
+  it('makes no statement of a migration fail that meets it: one on a table it is writing waits, the rest do not notice', async () => {
+    // One to be handed over, and one that only lacks a grant.
+    await asLogin(rw, [`CREATE TABLE met (id int PRIMARY KEY)`, `REVOKE SELECT ON plans FROM "${ro}"`])
+    // Every catalog row of the schema's with the transaction that wrote it last.
+    const rows = `SELECT 'table ' || relname AS what, xmin::text AS by FROM pg_class WHERE relnamespace = '"${schema}"'::regnamespace AND relkind = 'r' AND relname NOT IN ('met', 'plans')
+        UNION ALL SELECT 'schema', xmin::text FROM pg_namespace WHERE oid = '"${schema}"'::regnamespace
+        UNION ALL SELECT 'standing grants of ' || defaclrole::regrole, xmin::text FROM pg_default_acl WHERE defaclnamespace = '"${schema}"'::regnamespace ORDER BY 1, 2`
+    const sync = new Client({ connectionString: url(DATABASE) })
+    await sync.connect()
+    try {
+      await sync.query('BEGIN')
+      const before = (await sync.query(rows)).rows
+      expect(before.map((r) => r.what)).toEqual(expect.arrayContaining(['schema', `standing grants of ${rw}`, 'table profiles']))
+      await sync.query(`SELECT public.backenly_direct_sync_schema($1, $2, $3, $4)`, [schema, ro, rw, owner])
+      // It wrote nothing that had what it needs, so each of these, which would have failed with "tuple concurrently
+      // updated", does not even wait.
+      expect((await sync.query(rows)).rows).toEqual(before)
+      for (const statement of [
+        `GRANT SELECT ON profiles TO PUBLIC`,
+        `ALTER TABLE profiles ADD COLUMN met_by int`,
+        `CREATE TABLE met_too (id int REFERENCES notes(id))`,
+        `GRANT USAGE ON SCHEMA "${schema}" TO PUBLIC`,
+        `ALTER DEFAULT PRIVILEGES IN SCHEMA "${schema}" GRANT SELECT ON TABLES TO authenticated`,
+      ]) {
+        expect({ statement, code: await code(asLogin(rw, [`SET statement_timeout = '5s'`, statement])) }).toEqual({ statement, code: 'ok' })
+      }
+      const waits = ['met', 'plans'].map((table) => code(asLogin(rw, `ALTER TABLE ${table} ADD COLUMN later int`)))
+      expect(await Promise.race([...waits, new Promise((resolve) => setTimeout(resolve, 400, 'waiting'))])).toBe('waiting')
+      await sync.query('COMMIT')
+      expect(await Promise.all(waits)).toEqual(['ok', 'ok'])
+    } finally {
+      await sync.end()
+    }
+    await asLogin(rw, [
+      `REVOKE SELECT ON profiles FROM PUBLIC`,
+      `REVOKE USAGE ON SCHEMA "${schema}" FROM PUBLIC`,
+      `ALTER DEFAULT PRIVILEGES IN SCHEMA "${schema}" REVOKE SELECT ON TABLES FROM authenticated`,
+    ])
+    await refreshLoginAccess(projectId)
+  })
+
   it('never holds a table up: behind a session that has it, it gives up at once and comes back later', async () => {
     const warn = jest.spyOn(console, 'warn').mockImplementation(() => {})
     await asLogin(rw, `CREATE TABLE busy (id int)`)
+    await quiet()
     const reader = new Client({ connectionString: url(DATABASE) })
     await reader.connect()
     try {

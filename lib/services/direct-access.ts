@@ -1335,8 +1335,8 @@ export async function reconcileDirectConnectionLimits(): Promise<{ projects: num
  * project's first sign-in, so this installs them in a project that had its
  * login before they were installed earlier, and in a schema that lost them (a
  * restore from before them). It installs Supabase's names for them likewise
- * (lib/postgrest/auth-schema.ts), and gives the logins any table they do not
- * have (refreshLoginAccess). Projects in a region this process cannot reach
+ * (lib/postgrest/auth-schema.ts), which the every-minute pass then opens to the
+ * logins (refreshLoginAccess). Projects in a region this process cannot reach
  * are left to the next pass, and said once per pass, not per project. One
  * project at a time; one that fails is counted and named in one line, and the
  * next pass tries again. Says how many it installed, and only when it did.
@@ -1358,10 +1358,8 @@ export async function ensureSessionHelpersForLogins(): Promise<{ projects: numbe
       const db = await workspaceRawClient(id)
       const schema = await resolveWorkspaceSchema(id)
       if (await ensureSessionHelpers(db, schema)) installed += 1
-      // Supabase's names for them, in a database of the project's own; then
-      // whatever the logins cannot reach yet, those included.
+      // Supabase's names for them, in a database of the project's own.
       await ensureAuthSchema(db, schema)
-      await refreshLoginAccess(id)
     } catch (err) {
       failed.push(`${id} (${err instanceof Error ? err.name : 'Error'})`)
     }
@@ -1385,12 +1383,13 @@ export async function ensureSessionHelpersForLogins(): Promise<{ projects: numbe
 
 /**
  * How long a sync that nobody asked for may hold a project up. The helper
- * takes the strongest lock on each table it hands over, all in one
- * transaction, so behind a pg_dump or a migration of the project's own it
- * would wait holding what it has, and every query on those tables would wait
- * behind it. It gives up after 250 ms on one table and 900 ms in all. That is
- * under the second after which PostgreSQL looks for a deadlock, so it is never
- * the reason a developer's migration fails with one.
+ * takes the strongest lock on each table it hands over (an install of it from
+ * before 2026-12-17, on every table there is), all in one transaction, so behind
+ * a pg_dump or a migration of the project's own it would wait holding what it
+ * has, and every query on those tables would wait behind it. It gives up after
+ * 250 ms on one table and 900 ms in all. That is under the second after which
+ * PostgreSQL looks for a deadlock, so it is never the reason a developer's
+ * migration fails with one.
  */
 const BRIEF = { lockMs: 250, totalMs: 900 } as const
 
@@ -1613,6 +1612,8 @@ export const DIRECT_OWNER_POLICY = 'bkn_direct_owner'
  *   with a read-write login, anything the project's owner role does not own:
  *   the login reads and writes a table Backenly made after it, and is refused
  *   a trigger, a policy or a column on it ("must be owner of table");
+ *   the default privileges that give a login the application's tables to come
+ *   (grantTablesToCome), which one issued before there were any has not;
  *   on a database of the project's own, a table that forces row-level security
  *   without admitting the project's own functions (completeLoginAccess), and
  *   auth.users and auth.sessions.
@@ -1632,8 +1633,20 @@ async function loginsBehind(
        SELECT c.oid, c.relkind, c.relowner, c.relrowsecurity, c.relforcerowsecurity
          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'v', 'm', 'S')
+     ), promised AS (
+       SELECT a.grantee, count(DISTINCT d.defaclobjtype) AS kinds
+         FROM pg_default_acl d JOIN pg_namespace n ON n.oid = d.defaclnamespace CROSS JOIN LATERAL aclexplode(d.defaclacl) a
+        WHERE n.nspname = $1 AND d.defaclobjtype IN ('r', 'S') AND pg_get_userbyid(d.defaclrole) = current_user
+        GROUP BY 1
      )
      SELECT EXISTS (
+              SELECT 1 FROM login
+               WHERE coalesce((SELECT p.kinds FROM promised p WHERE p.grantee = login.oid), 0) < 2
+                 AND (login.policy = 'bkn_direct_read'
+                      OR ($5::boolean AND NOT EXISTS (
+                        SELECT 1 FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid
+                         WHERE m.member = login.oid AND g.rolname = 'backenly_no_schema_changes'))))
+         OR EXISTS (
               SELECT 1 FROM it CROSS JOIN login
                WHERE NOT has_table_privilege(login.oid, it.oid, 'SELECT')
                   OR (it.relkind IN ('r', 'p') AND it.relrowsecurity
@@ -1647,6 +1660,7 @@ async function loginsBehind(
          OR ($5::boolean AND (
               EXISTS (SELECT 1 FROM it JOIN pg_roles o ON o.rolname = $4
                        WHERE it.relkind IN ('r', 'p') AND it.relrowsecurity AND it.relforcerowsecurity
+                         AND pg_has_role(current_user, it.relowner, 'USAGE')
                          AND NOT EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = it.oid AND p.polname = $6))
               OR EXISTS (SELECT 1 FROM pg_class v JOIN pg_namespace a ON a.oid = v.relnamespace CROSS JOIN login
                           WHERE a.nspname = $7 AND obj_description(a.oid, 'pg_namespace') = $8 AND v.relkind = 'v'
@@ -1661,6 +1675,32 @@ async function loginsBehind(
     AUTH_SCHEMA_MARKER,
   )
   return row?.behind === true
+}
+
+/**
+ * How long the project's own schema changes must have stopped before the
+ * every-minute pass hands over what they made. Handing a table over writes its
+ * catalog row, and a GRANT on the same table that a migration still running
+ * sends at that moment fails ("tuple concurrently updated"): it takes no lock
+ * that could make it wait.
+ */
+const QUIET_SECONDS = 60
+
+/** The longest it waits for that, for an application that never stops changing its schema. */
+const WAIT_FOR_QUIET_MS = 10 * 60_000
+
+/** When the every-minute pass first found each project behind. */
+const behindSince = new Map<string, number>()
+
+/** Whether a migration over one of the logins is probably still running, as the DDL capture recorded it. */
+async function stillChanging(projectId: string, roleNames: string[]): Promise<boolean> {
+  const since = behindSince.get(projectId) ?? Date.now()
+  behindSince.set(projectId, since)
+  if (Date.now() - since > WAIT_FOR_QUIET_MS) return false
+  // A database that captures nothing cannot say, and is not waited for.
+  return projectDriftEvents(projectId)
+    .then((events) => events.ranWithin(roleNames, QUIET_SECONDS))
+    .catch(() => false)
 }
 
 /**
@@ -1688,7 +1728,8 @@ function holdOff(projectId: string): number {
  * on every table. Answers whether it had to.
  *
  * Never throws, and never holds the project up (BRIEF): what it could not do
- * now is the next one's. `everyMinute` waits longer after each failure.
+ * now is the next one's. `everyMinute` also leaves a migration of the project's
+ * own to finish first (QUIET_SECONDS), and waits longer after each failure.
  */
 export async function refreshLoginAccess(projectId: string, opts: { everyMinute?: boolean } = {}): Promise<boolean> {
   if (opts.everyMinute && Date.now() < (heldOff.get(projectId)?.until ?? 0)) return false
@@ -1702,8 +1743,10 @@ export async function refreshLoginAccess(projectId: string, opts: { everyMinute?
     const behind = () => loginsBehind(db, schema, logins, owner)
     if (!(await behind())) {
       heldOff.delete(projectId)
+      behindSince.delete(projectId)
       return false
     }
+    if (opts.everyMinute && (await stillChanging(projectId, logins.map((l) => l.roleName)))) return false
     // What needs no table handed over first: it may be all there is.
     const named = (mode: string) => logins.find((l) => l.mode === mode)?.roleName ?? null
     await completeLoginAccess(db, schema, { ro: named('READ_ONLY'), rw: named('READ_WRITE'), owner }, BRIEF.lockMs)
@@ -1712,6 +1755,7 @@ export async function refreshLoginAccess(projectId: string, opts: { everyMinute?
       if (await behind()) throw new Error('the grants were synced, and something in its schema is still out of their reach')
     }
     heldOff.delete(projectId)
+    behindSince.delete(projectId)
     return true
   } catch (err) {
     const minutes = holdOff(projectId)
