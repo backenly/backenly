@@ -44,7 +44,7 @@ import { createProvisionedProject } from '@/lib/projects/provision'
 import { hashApiKey, resolveEndUserFromToken } from '@/server/lib/end-user-identity'
 import { saveAuthEmailPolicy, getAuthEmailPolicy } from '@/lib/services/auth-email-policy'
 import { requestMagicLink, verifyMagicLink } from '@/lib/services/end-user-auth-flows'
-import { clearSessionCache } from '@/lib/auth/end-user-sessions'
+import { forgetSessionsTables } from '@/lib/auth/end-user-sessions'
 import { WorkspaceOAuthService } from '@/lib/services/workspaceOAuth'
 import { internalTrafficHeaders } from '@/lib/traffic/request-recorder'
 import { flushRecordedRequests } from '@/lib/traffic/request-recorder'
@@ -181,7 +181,7 @@ beforeAll(async () => {
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
 }, 180_000)
 
-afterEach(() => clearSessionCache())
+afterEach(() => forgetSessionsTables())
 
 afterAll(async () => {
   jest.restoreAllMocks()
@@ -471,7 +471,7 @@ describe('the admin users API', () => {
     const email = address('credentials')
     const id = (await admin('POST', '', { email, password: PASSWORD, role: 'user' })).body.data.user.id as string
     const live = async (token: string) => {
-      clearSessionCache()
+      forgetSessionsTables()
       const identity = await resolveEndUserFromToken(projectId, token, null, { countActivity: false })
       return identity !== null && identity !== 'blocked'
     }
@@ -523,14 +523,14 @@ describe('the admin users API', () => {
 
     const signedOut = await admin('DELETE', `/${id}/sessions`)
     expect(signedOut.body.data).toEqual({ revoked: 2 })
-    clearSessionCache()
+    forgetSessionsTables()
     await expect(resolveEndUserFromToken(projectId, first, null, { countActivity: false })).resolves.toBeNull()
     await expect(resolveEndUserFromToken(projectId, second, null, { countActivity: false })).resolves.toBeNull()
 
     const third = (await runtimeSignIn(email)).body.data.token as string
     const blocked = await admin('PATCH', `/${id}`, { blocked: true })
     expect(blocked.body.data.user).toMatchObject({ blocked: true })
-    clearSessionCache()
+    forgetSessionsTables()
     const after = await resolveEndUserFromToken(projectId, third, null, { countActivity: false })
     expect(after === null || after === 'blocked').toBe(true)
     expect((await runtimeSignIn(email)).status).toBe(403)
@@ -559,7 +559,7 @@ describe('the admin users API', () => {
     expect(deleted.body.data).toEqual({ id, deleted: true })
     expect((await admin('GET', `/${id}`)).status).toBe(404)
     expect((await admin('DELETE', `/${id}`)).status).toBe(404)
-    clearSessionCache()
+    forgetSessionsTables()
     await expect(resolveEndUserFromToken(projectId, token, null, { countActivity: false })).resolves.toBeNull()
     const [session] = await prisma.$queryRawUnsafe<Array<{ revoked_reason: string | null }>>(
       `SELECT revoked_reason FROM "${schema}"."_sessions" WHERE user_id = $1`,

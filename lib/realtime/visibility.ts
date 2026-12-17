@@ -215,19 +215,53 @@ export const REALTIME_NOT_AVAILABLE_MESSAGE =
   "read. A server's service-role key still receives every change."
 
 /**
+ * A stream ended because the session it was opened under was signed out, or
+ * ended. The code every other door answers 401 with. Not final for the SDK: it
+ * reconnects as whoever is signed in then, or as nobody.
+ */
+export const SESSION_NOT_VALID = 'SESSION_NOT_VALID'
+
+/**
+ * Why the subscriber's session can no longer carry the stream, or null while it
+ * can. A read that fails keeps the stream, as a failed look at the project's
+ * own state does: a database blip is not a sign-out. Blocking a user ends their
+ * sessions, so this is how a stream learns of that too.
+ */
+async function liveSessionEnded(subscriber: RealtimeSubscriber): Promise<string | null> {
+  const session = subscriber.endUserClaims?.session
+  if (!session || !subscriber.endUserId) return null
+  try {
+    const { workspaceRawClient } = await import('@/lib/data-plane/regional')
+    const { endedSessionMessage } = await import('@/lib/auth/end-user-sessions')
+    return await endedSessionMessage(await workspaceRawClient(subscriber.projectId), `workspace_${subscriber.projectId}`, {
+      session_id: session.session_id,
+      sub: subscriber.endUserId,
+    })
+  } catch {
+    return null
+  }
+}
+
+/**
  * The error frame that refuses a stream for `subscriber`, or null when it may
  * be opened. Asked when a stream opens and at each of its periodic checks, so
- * one opened before its project was switched is closed. Only a project known
- * to be customer-managed is refused: while the mode cannot be read the stream
- * opens, or stays open, and its table changes are reported as not delivered.
+ * one opened before its project was switched is closed, and so is one whose
+ * user signed out since: a stream used to go on delivering for as long as it
+ * stayed connected. Only a project known to be customer-managed is refused:
+ * while the mode cannot be read the stream opens, or stays open, and its table
+ * changes are reported as not delivered.
  */
 export async function realtimeRefusal(
   subscriber: RealtimeSubscriber,
   checker: VisibilityChecker = liveChecker(),
+  sessionEnded: (subscriber: RealtimeSubscriber) => Promise<string | null> = liveSessionEnded,
 ): Promise<{ type: 'error'; code: string; message: string } | null> {
-  if (subscriber.serviceRole || !checker.securityMode) return null
-  if ((await checker.securityMode(subscriber.projectId)) !== 'customer') return null
-  return { type: 'error', code: REALTIME_NOT_AVAILABLE, message: REALTIME_NOT_AVAILABLE_MESSAGE }
+  if (subscriber.serviceRole) return null
+  if (checker.securityMode && (await checker.securityMode(subscriber.projectId)) === 'customer') {
+    return { type: 'error', code: REALTIME_NOT_AVAILABLE, message: REALTIME_NOT_AVAILABLE_MESSAGE }
+  }
+  const ended = await sessionEnded(subscriber)
+  return ended ? { type: 'error', code: SESSION_NOT_VALID, message: ended } : null
 }
 
 /** The SDK passes an error frame to subscribers, and closes the stream only for codes it knows are fatal. */

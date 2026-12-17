@@ -21,12 +21,17 @@
  * or whose current token is a newer one refuses. The limit is the one the
  * project sets; one that sets none has none, as before sessions, unless its own
  * migrations manage its security, where it is 30 days
- * (projectSessionLifetimeDays). A token a process read as newer than the row
- * it cached is checked against the row itself before it is refused, so a token
- * fresh from a refresh on another process is never refused for the cache. A refresh keeps the session, its sign-in method and time, and
- * gives the token a new jti; the previous one keeps working for
+ * (projectSessionLifetimeDays). A refresh keeps the session, its sign-in method
+ * and time, and gives the token a new jti; the previous one keeps working for
  * REFRESH_REUSE_GRACE_SECONDS, so two refreshes racing on one device both end
  * with a working token rather than one of them signed out.
+ *
+ * The row is read for every request, never remembered. It used to be kept for
+ * five seconds in each process, so a session ended from another device, by the
+ * app's server or by blocking its user went on answering until every process
+ * had let go of its copy. Reading it is one primary-key lookup in the project's
+ * own database, beside the two the same check already makes there, and it makes
+ * "signed out" true from the next request, wherever it lands.
  *
  * A token without session_id was issued before sessions existed. It keeps
  * working until it expires, as it always did, except on a project whose own
@@ -59,10 +64,6 @@ export const MAX_SESSION_LIFETIME_DAYS = 365
 
 /** How long the token a refresh replaced keeps working. */
 export const REFRESH_REUSE_GRACE_SECONDS = 30
-
-/** How long a session's row is trusted without reading it again. */
-const SESSION_CACHE_MS = 5_000
-const SESSION_CACHE_MAX = 10_000
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -368,18 +369,8 @@ interface SessionRow {
   revoked: boolean
 }
 
-const cache = new Map<string, { row: SessionRow | null; at: number }>()
-
-/** Forget a session this process may have cached, as soon as it is revoked here. */
-function forget(schemaName: string, sessionId: string): void {
-  cache.delete(`${schemaName}\u0000${sessionId}`)
-}
-
-async function readSession(db: WorkspaceRawClient, schemaName: string, sessionId: string, fresh = false): Promise<SessionRow | null> {
-  const key = `${schemaName}\u0000${sessionId}`
-  const hit = cache.get(key)
-  if (!fresh && hit && Date.now() - hit.at < SESSION_CACHE_MS) return hit.row
-  let row: SessionRow | null
+/** A session's row as it is now, or null when there is none. */
+async function readSession(db: WorkspaceRawClient, schemaName: string, sessionId: string): Promise<SessionRow | null> {
   try {
     const rows = await db.$queryRawUnsafe<SessionRow[]>(
       `SELECT user_id, current_jti, previous_jti,
@@ -390,16 +381,33 @@ async function readSession(db: WorkspaceRawClient, schemaName: string, sessionId
       sessionId,
       REFRESH_REUSE_GRACE_SECONDS,
     )
-    row = rows[0] ?? null
+    return rows[0] ?? null
   } catch (e) {
     // No table: no session was ever started in this schema, so a token that
     // names one names nothing that exists.
-    if (hasSqlState(e, ['42P01'])) row = null
-    else throw e
+    if (hasSqlState(e, ['42P01'])) return null
+    throw e
   }
-  if (cache.size >= SESSION_CACHE_MAX) cache.delete(cache.keys().next().value as string)
-  cache.set(key, { row, at: Date.now() })
-  return row
+}
+
+/**
+ * Why the session a realtime stream was opened under can no longer carry it
+ * (signed out, past its limit, or gone), or null while it can: for a stream,
+ * which is checked when it opens and then lives on (lib/realtime/visibility.ts).
+ * The session and its user only, never the token: a stream outlives the token
+ * it was opened with, and a refresh on the same device must not end it.
+ */
+export async function endedSessionMessage(
+  db: WorkspaceRawClient,
+  schemaName: string,
+  session: { session_id: string; sub: string },
+): Promise<string | null> {
+  if (!UUID.test(session.session_id)) return sessionRefusalMessage('unknown_session')
+  const row = await readSession(db, schemaName, session.session_id)
+  if (!row) return sessionRefusalMessage('unknown_session')
+  if (row.user_id !== session.sub) return sessionRefusalMessage('wrong_user')
+  if (row.revoked) return sessionRefusalMessage('revoked')
+  return row.live ? null : sessionRefusalMessage('expired')
 }
 
 export type SessionVerdict =
@@ -460,12 +468,7 @@ export async function checkEndUserSession(
     if (jti && jti === row.previous_jti && row.rotated_recently) return { ok: true, claims }
     return { ok: false, reason: 'superseded' }
   }
-  const verdict = judge(await readSession(db, schemaName, claims.session_id))
-  // A token newer than the row this process cached: another process may have
-  // refreshed the session since. Asked of the row itself before refusing.
-  // Revoked and ended stay as cached: neither can be undone.
-  if ('reason' in verdict && verdict.reason === 'superseded') return judge(await readSession(db, schemaName, claims.session_id, true))
-  return verdict
+  return judge(await readSession(db, schemaName, claims.session_id))
 }
 
 /** What a refused session says to whoever presented its token. */
@@ -512,7 +515,6 @@ export async function rotateSession(db: WorkspaceRawClient, schemaName: string, 
       next,
       presented,
     )
-    forget(schemaName, claims.session_id)
     const limit = (value: string | number | null) => (value === null ? null : Number(value))
     if (rotated.length === 1) return { ok: true, jti: next, claims, notAfter: limit(rotated[0].not_after) }
 
@@ -558,7 +560,6 @@ export async function revokeSession(
         RETURNING id::text AS id`,
       ...(onlyForUser !== undefined ? [sessionId, reason, onlyForUser] : [sessionId, reason]),
     )
-    forget(schemaName, sessionId)
     return rows.length > 0
   } catch (e) {
     if (hasSqlState(e, ['42P01'])) return false
@@ -589,7 +590,6 @@ export async function revokeUserSessions(
         RETURNING id::text AS id`,
       ...(except ? [userId, opts.reason, except] : [userId, opts.reason]),
     )
-    for (const r of rows) forget(schemaName, r.id)
     revoked = rows.length
   } catch (e) {
     if (!hasSqlState(e, ['42P01'])) throw e
@@ -598,28 +598,19 @@ export async function revokeUserSessions(
   return revoked
 }
 
-const cutoffs = new Map<string, { at: number | null; read: number }>()
-
 /** When the user's tokens from before sessions stopped working, in seconds; null when they never did. */
 async function readCutoff(db: WorkspaceRawClient, schemaName: string, userId: string): Promise<number | null> {
-  const key = `${schemaName}\u0000${userId}`
-  const hit = cutoffs.get(key)
-  if (hit && Date.now() - hit.read < SESSION_CACHE_MS) return hit.at
-  let at: number | null
   try {
     const rows = await db.$queryRawUnsafe<Array<{ at: string | number }>>(
       `SELECT floor(extract(epoch FROM not_before))::bigint AS at FROM ${qc(schemaName)} WHERE user_id = $1`,
       userId,
     )
-    at = rows[0] ? Number(rows[0].at) : null
+    return rows[0] ? Number(rows[0].at) : null
   } catch (e) {
     // No table: nobody of this schema was ever signed out of every session.
-    if (hasSqlState(e, ['42P01'])) at = null
-    else throw e
+    if (hasSqlState(e, ['42P01'])) return null
+    throw e
   }
-  if (cutoffs.size >= SESSION_CACHE_MAX) cutoffs.delete(cutoffs.keys().next().value as string)
-  cutoffs.set(key, { at, read: Date.now() })
-  return at
 }
 
 /** Record that the user's tokens from before sessions issued up to `before` (seconds; now when absent) no longer work. */
@@ -643,7 +634,6 @@ async function writeCutoff(db: WorkspaceRawClient, schemaName: string, userId: s
       })
     await write()
   }
-  cutoffs.delete(`${schemaName}\u0000${userId}`)
 }
 
 /** A user's live sessions, newest first. */
@@ -696,9 +686,7 @@ export async function projectSessionLifetimeDays(projectId: string): Promise<num
   }
 }
 
-/** Forget every cached session read, so the next check reads the table: for tests and tools that change rows directly. */
-export function clearSessionCache(): void {
-  cache.clear()
-  cutoffs.clear()
+/** Forget which schemas hold a sessions table, so the next sign-in looks again: for tests and tools that drop one. */
+export function forgetSessionsTables(): void {
   ensured.clear()
 }
