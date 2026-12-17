@@ -471,11 +471,12 @@ export function credentialStrings(
     // security policy"). With the flag on, the role reads through its
     // pass-through SELECT policy and the dump completes. On the session port.
     //
-    // The auth schema goes with the project's own: a policy calling auth.uid()
-    // is not restorable without it (lib/postgrest/auth-schema.ts). Its views are
-    // definitions only, so no one's data is in the dump twice, and on a database
-    // that has no such schema the pattern matches nothing, which is not an error.
-    pgDumpCommand: `pg_dump "${libpq}" --schema="${schema}" --schema="auth" --enable-row-security --no-owner --no-privileges > backup.sql`,
+    // The auth and storage schemas go with the project's own: a policy calling
+    // auth.uid() or storage.foldername() is not restorable without them
+    // (lib/postgrest/auth-schema.ts, storage-schema.ts). They hold definitions
+    // only, so no one's data is in the dump twice, and on a database that has no
+    // such schema the pattern matches nothing, which is not an error.
+    pgDumpCommand: `pg_dump "${libpq}" --schema="${schema}" --schema="auth" --schema="storage" --enable-row-security --no-owner --no-privileges > backup.sql`,
   }
 }
 

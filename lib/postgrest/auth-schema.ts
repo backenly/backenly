@@ -54,6 +54,7 @@
  */
 
 import type { WorkspaceRawClient } from '@/lib/data-plane/regional'
+import { ensureStorageSchema } from './storage-schema'
 
 export const AUTH_SCHEMA = 'auth'
 
@@ -322,10 +323,22 @@ const AUTH_SCHEMA_LOCK = 0x61757468
  *
  * `schemaName` is the project's own schema. A preview branch shares its
  * project's database, and auth.users there stays production's people.
+ *
+ * The functions a Supabase storage policy calls go in after it, in their own
+ * `storage` schema (storage-schema.ts). The answer is about `auth`; a failure
+ * of theirs is logged, and the next call tries again.
  */
 export async function ensureAuthSchema(db: WorkspaceRawClient, schemaName: string): Promise<AuthSchemaOutcome> {
   if (!MAIN_SCHEMA.test(schemaName)) return 'shared_database'
   if (!(await ownDatabase(db))) return 'shared_database'
+  const outcome = await installAuthSchema(db, schemaName)
+  await ensureStorageSchema(db).catch((err) =>
+    console.warn('[storage schema] not installed', { schema: schemaName, error: err instanceof Error ? err.message : String(err) }),
+  )
+  return outcome
+}
+
+async function installAuthSchema(db: WorkspaceRawClient, schemaName: string): Promise<AuthSchemaOutcome> {
   const before = await readState(db, schemaName)
   if (before.exists && before.marker !== AUTH_SCHEMA_MARKER) return 'not_ours'
   if (isCurrent(before, schemaName)) return 'present'

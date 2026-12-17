@@ -57,6 +57,7 @@ import {
 } from './crypto'
 import { isChangeVaultSchema, isMovedSchema } from '@/lib/security/workspace-schema'
 import { authSchemaStatements } from '@/lib/postgrest/auth-schema'
+import { storageSchemaStatements } from '@/lib/postgrest/storage-schema'
 import { ALL_FUNCTION_STATE_SQL, currentFunctionSql, type RealtimeFunctionName } from '@/lib/realtime/channel-sql'
 import { BUNDLE_FILES, MANIFEST_FILE } from './export'
 import { extractTar } from './tar'
@@ -484,20 +485,23 @@ async function runStep(
 }
 
 /**
- * The workspace dump, with the `auth` schema its policies and views may name
- * (auth.uid(), auth.users; lib/postgrest/auth-schema.ts) made first. The dump
- * holds the workspace's own schema only, so on a new machine a policy calling
+ * The workspace dump, with the `auth` and `storage` schemas its policies and
+ * views may name (auth.uid(), auth.users, storage.foldername();
+ * lib/postgrest/auth-schema.ts, storage-schema.ts) made first. The dump holds
+ * the workspace's own schema only, so on a new machine a policy calling
  * auth.uid() failed the replay at its first use. Only for a bundle of one
- * workspace, which is the only kind whose database had an `auth` schema, and
- * only when the dump names it: nothing is added to any other restore.
+ * workspace, which is the only kind whose database had these schemas, and only
+ * the ones the dump names: nothing is added to any other restore.
  */
 export function withAuthSchema(dump: Buffer | null): Buffer | null {
   if (!dump || dump.length === 0) return dump
   const sql = dump.toString('utf8')
-  if (!/\bauth\.(?:uid|role|email|jwt|users|sessions)\b/.test(sql)) return dump
+  const auth = /\bauth\.(?:uid|role|email|jwt|users|sessions)\b/.test(sql)
+  const storage = /\bstorage\.(?:foldername|filename|extension)\b/.test(sql)
+  if (!auth && !storage) return dump
   const schemas = [...new Set([...sql.matchAll(/^CREATE SCHEMA "(workspace_[0-9a-f-]{36})";/gim)].map((m) => m[1]))]
   if (schemas.length !== 1) return dump
-  const statements = authSchemaStatements(schemas[0])
+  const statements = [...(auth ? authSchemaStatements(schemas[0]) : []), ...(storage ? storageSchemaStatements() : [])]
   return Buffer.from(`BEGIN;\n${statements.join(';\n')};\nCOMMIT;\n${sql}`, 'utf8')
 }
 

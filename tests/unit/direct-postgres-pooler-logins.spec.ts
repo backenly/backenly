@@ -72,7 +72,7 @@ describe('a project with a database of its own', () => {
     expect(s).toMatchObject({ host: 'ap-south-1.db.backenly.com', port: 5432, transactionPort: 6543, database: DB })
     // psql and pg_dump on the session port, with the system's trusted roots; the strings without.
     expect(s.psqlCommand).toBe(`psql "${s.connectionString}&sslrootcert=system"`)
-    expect(s.pgDumpCommand.startsWith(`pg_dump "${s.connectionString}&sslrootcert=system" --schema="workspace_p1" --schema="auth" --enable-row-security`)).toBe(true)
+    expect(s.pgDumpCommand.startsWith(`pg_dump "${s.connectionString}&sslrootcert=system" --schema="workspace_p1" --schema="auth" --schema="storage" --enable-row-security`)).toBe(true)
     expect(s.connectionString).not.toContain('sslrootcert')
   })
 
