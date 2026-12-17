@@ -145,12 +145,14 @@ export async function adoptExternalSchema(
   //    no privileges on it yet) cannot even SEE it in information_schema — the
   //    catalog views filter by privilege. The sync chowns it to the project's
   //    owner role (backenly_user is a member), making it visible and operable
-  //    for everything below.
+  //    for everything below. Brief: a table another session holds leaves the
+  //    adoption partial, to be taken up again, rather than every query on the
+  //    project waiting behind it.
   const incompleteSteps: string[] = []
   let grantsSynced = true
   try {
     const { syncDirectAccessGrants } = await import('@/lib/services/direct-access')
-    await syncDirectAccessGrants(projectId)
+    await syncDirectAccessGrants(projectId, { brief: true })
   } catch {
     // NOT non-fatal, which is what the old comment claimed. This is the step
     // that makes an externally-created table visible at all: information_schema
@@ -266,7 +268,7 @@ export async function adoptExternalSchema(
   } catch { /* non-fatal — next governed mutation snapshots anyway */ }
   try {
     const { syncDirectAccessGrants } = await import('@/lib/services/direct-access')
-    await syncDirectAccessGrants(projectId)
+    await syncDirectAccessGrants(projectId, { brief: true })
   } catch { /* non-fatal */ }
 
   // 5. Mark the events adopted, but ONLY if adoption actually happened.

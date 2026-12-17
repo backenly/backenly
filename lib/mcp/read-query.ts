@@ -520,9 +520,11 @@ export async function runReadQuery(
     // baffling "permission denied" for a table it can plainly see in
     // list_tables. Re-syncing is idempotent and only ever grants THIS project's
     // own schema, so a genuine cross-tenant attempt still fails after the retry.
+    // Brief, and its failure is not the answer: with a table held by another
+    // session the retry says again what was refused.
     if ((err as { code?: string })?.code !== '42501') throw err
     const { syncDirectAccessGrants } = await import('@/lib/services/direct-access')
-    await syncDirectAccessGrants(projectId)
+    await syncDirectAccessGrants(projectId, { brief: true }).catch(() => {})
     return execute(projectId, sql, limit, statement)
   }
 }

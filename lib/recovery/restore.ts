@@ -56,8 +56,8 @@ import {
   unwrapDataKey,
 } from './crypto'
 import { isChangeVaultSchema, isMovedSchema } from '@/lib/security/workspace-schema'
-import { authSchemaStatements } from '@/lib/postgrest/auth-schema'
-import { storageSchemaStatements } from '@/lib/postgrest/storage-schema'
+import { AUTH_SCHEMA, authSchemaStatements, ifSchemaMissing } from '@/lib/postgrest/auth-schema'
+import { STORAGE_SCHEMA, storageSchemaStatements } from '@/lib/postgrest/storage-schema'
 import { ALL_FUNCTION_STATE_SQL, currentFunctionSql, type RealtimeFunctionName } from '@/lib/realtime/channel-sql'
 import { BUNDLE_FILES, MANIFEST_FILE } from './export'
 import { extractTar } from './tar'
@@ -491,7 +491,9 @@ async function runStep(
  * the workspace's own schema only, so on a new machine a policy calling
  * auth.uid() failed the replay at its first use. Only for a bundle of one
  * workspace, which is the only kind whose database had these schemas, and only
- * the ones the dump names: nothing is added to any other restore.
+ * the ones the dump names: nothing is added to any other restore. Nor is
+ * anything changed on a machine that has a schema of either name already, which
+ * may be somebody else's.
  */
 export function withAuthSchema(dump: Buffer | null): Buffer | null {
   if (!dump || dump.length === 0) return dump
@@ -501,8 +503,11 @@ export function withAuthSchema(dump: Buffer | null): Buffer | null {
   if (!auth && !storage) return dump
   const schemas = [...new Set([...sql.matchAll(/^CREATE SCHEMA "(workspace_[0-9a-f-]{36})";/gim)].map((m) => m[1]))]
   if (schemas.length !== 1) return dump
-  const statements = [...(auth ? authSchemaStatements(schemas[0]) : []), ...(storage ? storageSchemaStatements() : [])]
-  return Buffer.from(`BEGIN;\n${statements.join(';\n')};\nCOMMIT;\n${sql}`, 'utf8')
+  const first = [
+    ...(auth ? [ifSchemaMissing(AUTH_SCHEMA, authSchemaStatements(schemas[0]))] : []),
+    ...(storage ? [ifSchemaMissing(STORAGE_SCHEMA, storageSchemaStatements())] : []),
+  ]
+  return Buffer.from(`${first.join('')}${sql}`, 'utf8')
 }
 
 async function provisionRolesAndExtensions(

@@ -76,6 +76,7 @@ import {
 } from '@/lib/data-plane/regional'
 import { serviceRegion } from '@/lib/data-plane/serving'
 import { enqueueRegionalJob } from '@/lib/queue'
+import { nameSchemasForSnapshot } from '@/lib/postgrest/auth-schema'
 
 const execFileAsync = promisify(execFile)
 
@@ -428,6 +429,26 @@ export async function requestRestore(
 }
 
 /**
+ * What goes before the dump in the file. The dump is of the project's schema
+ * alone, and a policy in it may call auth.uid() or storage.foldername(), which
+ * live in schemas beside it (lib/postgrest/auth-schema.ts): downloaded and
+ * restored on another server, it stopped at the first one. Kept in the file rather than added to a
+ * download, because another region's snapshot is downloaded straight from its
+ * bucket (regionalSnapshotLink). A restore in place finds them there and
+ * changes nothing. Never a reason for the snapshot to fail: without it, it
+ * still restores in place.
+ */
+async function namesForRestore(projectId: string, schemaName: string): Promise<string> {
+  try {
+    const names = await nameSchemasForSnapshot(await workspaceRawClient(projectId), schemaName)
+    return names && `-- Backenly: auth.uid(), storage.foldername() and the rest, which this project's\n-- policies and functions may call. Each schema is made only where there is none.\n${names}\n`
+  } catch (err: any) {
+    console.warn(`[Backup] ${projectId}: its snapshot does not carry the auth and storage schemas: ${sanitizeError(err?.message ?? '')}`)
+    return ''
+  }
+}
+
+/**
  * Create a compressed SQL dump of workspace_{projectId} schema.
  * Runs pg_dump with --schema=workspace_{projectId} so only that tenant's
  * data is captured. Returns the file path of the created backup.
@@ -466,9 +487,13 @@ export async function backupWorkspace(projectId: string): Promise<BackupResult> 
       { timeout: 120_000, env: conn.env },
     )
 
-    // Compress the dump
+    // Compress the dump, with what it needs first on another server
+    const before = await namesForRestore(projectId, schemaName)
     await pipeline(
-      fs.createReadStream(/*turbopackIgnore: true*/ sqlPath),
+      async function* () {
+        if (before) yield Buffer.from(before, 'utf8')
+        yield* fs.createReadStream(/*turbopackIgnore: true*/ sqlPath)
+      },
       zlib.createGzip({ level: 6 }),
       fs.createWriteStream(/*turbopackIgnore: true*/ gzPath)
     )

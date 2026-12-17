@@ -439,12 +439,8 @@ async function makePlatformTables(projectId: string): Promise<void> {
   } catch (err) {
     console.warn('[SecurityMode] its storage_objects table was not made yet', { projectId, error: (err as Error)?.message })
   }
-  try {
-    const { syncDirectAccessGrants } = await import('@/lib/services/direct-access')
-    await syncDirectAccessGrants(projectId)
-  } catch (err) {
-    console.warn("[SecurityMode] its logins' access was not synced", { projectId, error: (err as Error)?.message })
-  }
+  const { refreshLoginAccess } = await import('@/lib/services/direct-access')
+  await refreshLoginAccess(projectId)
 }
 
 /**

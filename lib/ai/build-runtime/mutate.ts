@@ -158,8 +158,10 @@ export async function runMutation<T>(
       // created, so the next snapshot can dump it. With external DB
       // credentials (bkn_ro_/bkn_rw_ roles) also grants + RLS pass-through,
       // so those tables are immediately visible over psql/BI connections.
+      // Brief: nobody waits on it, so a table another session holds (a
+      // pg_dump) is left to the every-minute pass, not waited for.
       import('@/lib/services/direct-access')
-        .then(m => m.syncDirectAccessGrants(projectId))
+        .then(m => m.syncDirectAccessGrants(projectId, { brief: true }))
         .catch(() => {})
     }
 

@@ -85,7 +85,7 @@ import { projectPostgrest, workspaceRawClient, type WorkspaceRawClient } from '@
 import { buildUpstreamHeaders, internalClaimsFor, mintInternalToken } from '@/lib/postgrest/gateway'
 import { rpcUpstreamUrl } from '@/lib/postgrest/rpc'
 import { retrySchemaCacheRefusals } from '@/lib/postgrest/schema-cache-retry'
-import { syncDirectAccessGrants } from '@/lib/services/direct-access'
+import { refreshLoginAccess } from '@/lib/services/direct-access'
 import type { EndUserSqlClaims } from '@/lib/services/rls-session'
 import { mayRead, normalisePolicy, type AccessDecision, type Reader, type StoredObject } from '@/lib/storage/access-policy'
 import { STORED_FILES } from '@/lib/storage/file-listing'
@@ -386,15 +386,15 @@ function lookAgain(db: WorkspaceRawClient, projectId: string, schema: string): P
 /**
  * Make ready for a bucket to be decided by the project's policies: called
  * before one is set to `policies`. Refuses on a project Backenly manages. The
- * table is handed to the project's owner role, as the grants sync hands it
- * every table, so the project's next migration can write policies on it; and
- * the record is brought level with what is stored, so a file from before is one
- * the policies can see.
+ * table is handed to the project's owner role, as every table is where the
+ * project has a read-write login (refreshLoginAccess), so its next migration
+ * can write policies on it; and the record is brought level with what is
+ * stored, so a file from before is one the policies can see.
  */
 export async function enableStoragePolicies(projectId: string): Promise<void> {
   if (!(await keepsStorageObjects(projectId))) throw new StoragePoliciesNotOffered()
   await installQuestion(await workspaceRawClient(projectId), projectId, `workspace_${projectId}`, { again: true, grants: 'make' })
-  await syncDirectAccessGrants(projectId)
+  await refreshLoginAccess(projectId)
   await reconcileStorageObjects(projectId)
 }
 

@@ -915,6 +915,30 @@ export async function register() {
         )
       })
 
+      // ── Direct Postgres logins reach every table — every minute ────────────
+      // A table a developer's migration makes over the read-write login belongs
+      // to that login, and the read-only one cannot read it, so a pg_dump fails
+      // until the project's grants are synced (lib/services/direct-access.ts).
+      // A pass of its own, not a step of the reconciler above: that visits only
+      // projects Backenly built something in, and a project whose tables all
+      // come from its own migrations is the one that needs this. Whatever its
+      // autonomy is set to: it grants only to the logins Backenly issued, and
+      // only where one is behind, which is two short reads to find out.
+      cron.schedule('* * * * *', async () => {
+        const { projectsWithLogins, refreshLoginAccess } = await import('./lib/services/direct-access')
+        const { allSettledPaced, reportPassBehind } = await import('./lib/scheduler/paced')
+        const projects = await projectsWithLogins(serviceRegion()).catch((err: any) => {
+          console.error('[DirectAccess] logins pass error:', err?.message)
+          return []
+        })
+        await allSettledPaced(projects, (p) => refreshLoginAccess(p.id, { everyMinute: true }), {
+          pass: 'login-access',
+          key: (p) => p.id,
+          isLeader: isSchedulerLeader,
+          onBehind: reportPassBehind,
+        })
+      })
+
       // ── Direct Postgres connection limits — hourly, from home ──────────────
       // Each project's logins hold at most its plan's number of connections at
       // once (lib/services/direct-access.ts). A plan changes in Cloud's billing,

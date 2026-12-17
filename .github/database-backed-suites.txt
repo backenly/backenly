@@ -2903,6 +2903,11 @@ tests/integration/email-codes.spec.ts
 # narrow EXECUTE, rollback, compare-and-set under FOR UPDATE). Needs a real
 # Postgres for the roles, policies, locks and the project's rows.
 tests/integration/rpc-endpoint.spec.ts
+# Which of several functions of one name a call means, as the gateway decides
+# it before sending the call and as a real PostgREST does (the binary the
+# PostgREST host suite runs). They must agree: wrong one way, a caller runs a
+# function it was refused; wrong the other way, an allowed call is refused.
+tests/integration/rpc-overloads-match-postgrest.spec.ts
 # Storage from the app's server: link lifetimes (60 s works at 59 s, not at
 # 61 s; longer only for a server key or the uploader), batch signing for
 # service-role keys only, no file written over a name another holds on the

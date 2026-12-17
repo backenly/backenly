@@ -18,11 +18,12 @@ import { ensureSchemaRegistered } from '@/lib/postgrest/registration'
 import { isSchemaCacheRefusal, retrySchemaCacheRefusals, SCHEMA_CACHE_RETRY_AFTER_SECONDS } from '@/lib/postgrest/schema-cache-retry'
 import { isRegionError, projectPostgrest, workspaceRawClient } from '@/lib/data-plane/regional'
 import {
-  executeRefused,
+  argumentsGiven,
   RPC_DISABLED_CODE,
   RPC_DISABLED_MESSAGE,
   rpcAllowed,
   rpcNameRefusal,
+  rpcPermission,
   rpcUpstreamUrl,
   sanitizeRpcError,
 } from '@/lib/postgrest/rpc'
@@ -98,12 +99,16 @@ export async function handleRpcViaPostgrest(
     serviceRole: ctx.isServiceRole,
     database,
   })
-  // EXECUTE, for the role this call runs as, before it is sent (executeRefused).
+  // EXECUTE, for the role this call runs as, before it is sent (rpcPermission).
   try {
-    const sent = method === 'POST' ? (req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? Object.keys(req.body) : []) : [...query.keys()]
-    if (await executeRefused(await workspaceRawClient(ctx.projectId), schema, fn, claims.role, sent)) {
-      const refused = sanitizeRpcError(claims.role === 'anon' ? 401 : 403, { code: '42501' }, fn)
-      return send(refused.status, refused.body)
+    const given = argumentsGiven(method, query, req.body)
+    const may = await rpcPermission(await workspaceRawClient(ctx.projectId), schema, fn, claims.role, given, method === 'POST')
+    if (may !== 'allowed') {
+      const answer =
+        may === 'refused'
+          ? sanitizeRpcError(claims.role === 'anon' ? 401 : 403, { code: '42501' }, fn)
+          : sanitizeRpcError(404, { code: 'PGRST202' }, fn)
+      return send(answer.status, answer.body)
     }
   } catch (err) {
     // Not known is not allowed. Nothing was sent, so it is safe to ask again.
