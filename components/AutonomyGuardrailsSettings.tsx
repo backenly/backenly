@@ -185,13 +185,13 @@ function useHealthPulse(projectId: string, tick: number): [HealthPulse | null, (
 }
 
 /** The header's one fact: when Backenly last checked, or why it is not repairing. */
-function Heartbeat({ watching, level, pulse }: { watching: boolean; level: Level | null; pulse: HealthPulse | null }) {
+function Heartbeat({ shadow, level, pulse }: { shadow: boolean; level: Level | null; pulse: HealthPulse | null }) {
   const now = useNow()
   // The deployment wins over the dial. The dial is what the owner ASKED for; a
   // deployment that applies nothing does not do it, and rendering the ask as
   // though it were the outcome is what let a backend read "Autopilot" while
   // the loop could not apply a single fix.
-  const badge = watching
+  const badge = shadow
     ? { label: 'Watching only', glyph: 'paused' as const }
     : level === 'OFF'
       ? { label: 'Off', glyph: 'paused' as const }
@@ -287,7 +287,7 @@ export function AutonomyGuardrailsSettings({ projectId }: { projectId: string })
 
   // Nothing is applied here whatever the owner picks. Off is the owner's own
   // pick, and says what it does in its sentence.
-  const watching = data?.executionMode?.repairsAreApplied === false && data.executionMode.reason !== 'project_dial_off'
+  const shadow = data?.executionMode?.repairsAreApplied === false && data.executionMode.reason !== 'project_dial_off'
   const current = data ? displayLevel(data.level) : null
   const sentence = LEVELS.find((l) => l.id === current)?.sentence
 
@@ -322,7 +322,7 @@ export function AutonomyGuardrailsSettings({ projectId }: { projectId: string })
     <PageHeader
       flush
       title="Autonomy"
-      meta={data || pulse ? <Heartbeat watching={watching} level={data?.level ?? null} pulse={pulse} /> : undefined}
+      meta={data || pulse ? <Heartbeat shadow={shadow} level={data?.level ?? null} pulse={pulse} /> : undefined}
       description={
         sentence ? (
           <span aria-live="polite">{sentence}</span>
@@ -398,7 +398,7 @@ export function AutonomyGuardrailsSettings({ projectId }: { projectId: string })
              everything below it is a list of things that are NOT being acted
              on, and reading those first gives exactly the wrong impression.
              Not for Off: that is the owner's choice, said under the title. ── */}
-        {watching && data.executionMode && (
+        {shadow && data.executionMode && (
           <KitNote tone="warn" icon={AlertTriangle} title="Watching, not repairing">
             {data.executionMode.explanation}
           </KitNote>

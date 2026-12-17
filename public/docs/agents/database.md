@@ -65,9 +65,9 @@ Backenly's own tables, `users` and the ones starting with `_`, stay closed to th
 
 In either mode, a table whose row-level security is on but not forced is served by those owner-run paths to service-role keys only (403 `ROW_SECURITY_NOT_FORCED`), because PostgreSQL does not apply a table's policies to its owner unless the table forces them. Every rule Backenly installs forces it; for a table of your own, run `ALTER TABLE ... FORCE ROW LEVEL SECURITY` or use the REST API.
 
-## Supabase's SQL names
+## The `auth` schema
 
-In a database of the project's own (every new Cloud project, and a self-hosted install), SQL written for Supabase keeps these names:
+In a database of the project's own (every new Cloud project, and a self-hosted install), the SQL of an app written with supabase-js keeps the names it uses:
 
 | Name | What it is |
 | --- | --- |
@@ -75,10 +75,10 @@ In a database of the project's own (every new Cloud project, and a self-hosted i
 | `auth.role()` | `authenticated`, `anon` or `service_role` |
 | `auth.email()` | the signed-in user's address |
 | `auth.jwt()` | every claim, as `jsonb` (`session_id`, `amr`, `aal`, `auth_time`, `user_role` …); null outside a request |
-| `auth.users` | the project's end users, read only. `role` is `authenticated`, as on Supabase; the app's own role is `raw_app_meta_data ->> 'role'`. Never the password hash |
+| `auth.users` | the project's end users, read only. `role` is always `authenticated`; the app's own role is `raw_app_meta_data ->> 'role'`. Never the password hash |
 | `auth.sessions` | their sessions that were not signed out, read only |
 
-So `CREATE POLICY … USING (auth.uid() = user_id)` runs as written. The views are for the project's database logins and its `SECURITY DEFINER` functions: `anon`, `authenticated` and `service_role` are refused, as on Supabase. What to change in a migration:
+So `CREATE POLICY … USING (auth.uid() = user_id)` runs as written. The views are for the project's database logins and its `SECURITY DEFINER` functions: `anon`, `authenticated` and `service_role` are refused. What to change in a migration:
 
 - `REFERENCES auth.users(id)` becomes `REFERENCES users(id)`. PostgreSQL lets no foreign key point at a view. `ON DELETE CASCADE` and `RESTRICT` work: deleting a user is a real `DELETE`.
 - A trigger `ON auth.users` goes on `users`, whose columns are `id`, `email`, `name`, `role`, `metadata`.

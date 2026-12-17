@@ -437,13 +437,13 @@ async function makePlatformTables(projectId: string): Promise<void> {
     const { makeStorageObjectsTable } = await import('@/lib/storage/object-metadata')
     await makeStorageObjectsTable(projectId)
   } catch (err) {
-    console.warn(`[SecurityMode] ${projectId}: its storage_objects table was not made yet:`, (err as Error)?.message)
+    console.warn('[SecurityMode] its storage_objects table was not made yet', { projectId, error: (err as Error)?.message })
   }
   try {
     const { syncDirectAccessGrants } = await import('@/lib/services/direct-access')
     await syncDirectAccessGrants(projectId)
   } catch (err) {
-    console.warn(`[SecurityMode] ${projectId}: its logins' access was not synced:`, (err as Error)?.message)
+    console.warn("[SecurityMode] its logins' access was not synced", { projectId, error: (err as Error)?.message })
   }
 }
 
@@ -472,7 +472,7 @@ export async function makeUsersTableForOwnSql(projectId: string): Promise<void> 
     const { ensureAuthUsersTable } = await import('@/lib/services/end-user-auth-table')
     await ensureAuthUsersTable(projectId, { email: null })
   } catch (err) {
-    console.warn(`[SecurityMode] ${projectId}: its users table was not made yet:`, (err as Error)?.message)
+    console.warn('[SecurityMode] its users table was not made yet', { projectId, error: (err as Error)?.message })
   }
 }
 

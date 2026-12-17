@@ -573,7 +573,7 @@ export async function followUsersTable(projectId: string): Promise<void> {
     const { syncDirectAccessGrants } = await import('@/lib/services/direct-access')
     await syncDirectAccessGrants(projectId)
   } catch (err) {
-    console.warn(`[AuthUsersTable] ${projectId}: the users table changed, but its logins' access was not synced:`, (err as Error)?.message ?? err)
+    console.warn("[AuthUsersTable] the users table changed, but its logins' access was not synced", { projectId, error: (err as Error)?.message ?? String(err) })
   }
 }
 
