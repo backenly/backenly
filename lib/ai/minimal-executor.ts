@@ -15509,6 +15509,17 @@ async function executeAdoptExternalSchema(projectId: string): Promise<ExecutionR
       return r.success
     })
 
+    // Nothing was adopted because it could not be: not the same as nothing
+    // to adopt, which is what this used to answer.
+    if (result.outcome === 'unverified') {
+      return {
+        success: false,
+        message: `Nothing was adopted: ${result.reason}. Any schema change made over a direct connection is still pending. Try again in a minute.`,
+        error: result.reason ?? 'the live schema could not be established',
+        data: result,
+      }
+    }
+
     if (result.adoptedEvents === 0) {
       return {
         success: true,
