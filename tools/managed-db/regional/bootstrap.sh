@@ -228,7 +228,7 @@ credentials() {
 # recorded in the database's own ledger. A clone inherits the template's
 # ledger, so it starts out recorded at the version it was cloned from.
 TEMPLATE=backenly_project_template
-PROJECT_STEPS=(project-db postgrest drift-events direct-access extensions)
+PROJECT_STEPS=(project-db postgrest drift-events direct-access own-roles extensions)
 
 project_step_files() {
   case "$1" in
@@ -236,6 +236,9 @@ project_step_files() {
     postgrest) printf '%s' "$POSTGREST_FILES" ;;
     drift-events) printf '%s' "$ROOT/scripts/sql/schema-drift-events.sql" ;;
     direct-access) printf '%s' "$ROOT/scripts/setup-direct-access.sql" ;;
+    # Schemas and roles of the project's own: only in a database that holds one
+    # project, so the region's own database has no such step.
+    own-roles) printf '%s' "$ROOT/scripts/sql/own-roles.sql" ;;
     extensions) printf '%s' "$HERE/sql/extensions.sql" ;;
     *) echo "no project step $1" >&2; return 1 ;;
   esac

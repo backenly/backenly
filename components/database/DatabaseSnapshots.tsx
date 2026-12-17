@@ -18,8 +18,8 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
-import { Camera, RotateCcw } from 'lucide-react'
-import { KitButton, KitConfirmDialog } from '@/components/inspector/kit'
+import { Camera, Download, RotateCcw } from 'lucide-react'
+import { BUTTON_BASE, BUTTON_SIZES, BUTTON_VARIANTS, KitButton, KitConfirmDialog } from '@/components/inspector/kit'
 import { EmptyLine, Fact, Facts, Panel, Row, RowList, RowSkeleton, ROW_TITLE, Section } from '@/components/autonomy/rows'
 import { ErrorRow, RefusedLine } from '@/components/console/states'
 import { Time } from '@/components/console/Time'
@@ -35,6 +35,8 @@ interface Snapshot {
   status: string
   error: string | null
   createdAt: string
+  /** Set when it holds the schemas the project made itself, which are downloaded rather than restored here. */
+  ownSchemas?: string[]
 }
 
 /** A snapshot or restore of a project kept in another region, which runs there; the panel waits on it. */
@@ -232,7 +234,16 @@ export function DatabaseSnapshots({ projectId, canWrite = false, canAdminister =
                         </span>
                       }
                       actions={
-                        ok && canAdminister ? (
+                        ok && canAdminister && s.ownSchemas ? (
+                          <a
+                            href={`/api/projects/${projectId}/backup/${s.id}/download`}
+                            download
+                            className={`${BUTTON_BASE} ${BUTTON_SIZES.sm} ${BUTTON_VARIANTS.ghost}`}
+                          >
+                            <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
+                            Download
+                          </a>
+                        ) : ok && canAdminister ? (
                           <KitButton
                             size="sm"
                             variant="ghost"
@@ -249,6 +260,7 @@ export function DatabaseSnapshots({ projectId, canWrite = false, canAdminister =
                       <Facts className="!mt-[4px]">
                         {ok && <Fact>{formatBytes(s.sizeBytes)}</Fact>}
                         {!ok && <Fact>Failed</Fact>}
+                        {s.ownSchemas && <Fact>Your own schemas: {s.ownSchemas.join(', ')}</Fact>}
                       </Facts>
                       {s.error && <RefusedLine className="mt-[6px]">{s.error}</RefusedLine>}
                     </Row>

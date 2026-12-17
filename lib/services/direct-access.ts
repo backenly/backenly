@@ -88,6 +88,7 @@ import { assertValidProjectId, quoteIdent } from '@/lib/security/workspace-schem
 import { decryptValue, derivedKey, encryptValue } from '@/lib/security/projectEnvCrypto'
 import { rotateProjectChannel } from '@/lib/realtime/channels'
 import { directPostgresAllowanceFor } from '@/lib/entitlements/direct-postgres'
+import { ownRolesStatus, prepareOwnRoles, type OwnRolesStatus } from '@/lib/services/own-roles'
 
 export type DirectAccessMode = 'READ_ONLY' | 'READ_WRITE'
 
@@ -263,6 +264,11 @@ export interface DirectAccessStatus {
    * other.
    */
   connectionShares?: PoolerPortShares
+  /**
+   * The schemas and roles the project made itself (lib/services/own-roles.ts).
+   * Null where its database can have none, or could not be read.
+   */
+  own?: OwnRolesStatus | null
   pendingDriftEvents: number
 }
 
@@ -701,6 +707,19 @@ async function schemaChangesOf(projectId: string, roleName: string): Promise<Sch
          AND m.member = (SELECT oid FROM pg_roles WHERE rolname = ${roleName})
     ) AS refused`
   return row?.refused ? 'refused' : 'allowed'
+}
+
+/**
+ * Whether the project has a read-write login that may change the schema now:
+ * one its admin allowed to, where the database and its region let it.
+ */
+export async function schemaChangesAllowed(projectId: string): Promise<boolean> {
+  const row = await prisma.databaseCredential.findUnique({
+    where: { projectId_mode: { projectId, mode: 'READ_WRITE' } },
+    select: { roleName: true },
+  })
+  if (!row) return false
+  return (await schemaChangesOf(projectId, row.roleName)) === 'allowed' && (await schemaChangesUnavailable(projectId)) === null
 }
 
 /**
@@ -1173,8 +1192,9 @@ export async function getDirectAccessStatus(projectId: string): Promise<DirectAc
       pendingDriftEvents,
     }
   }
-  const [credentials, connectionLimit] = await Promise.all([
+  const [credentials, own, connectionLimit] = await Promise.all([
     Promise.all(rows.map((r) => withSchemaChanges(projectId, buildCredential(r, schema, target)))),
+    ownRolesStatus(projectId),
     // Every read of the credentials applies the plan's limit, so a plan
     // change reaches the logins at the next one (applyConnectionLimit).
     applyConnectionLimit(projectId, rows.map((r) => r.roleName)),
@@ -1194,6 +1214,7 @@ export async function getDirectAccessStatus(projectId: string): Promise<DirectAc
     ...(target.kind === 'pooler' && typeof connectionLimit === 'number'
       ? { connectionShares: poolerPortShares(connectionLimit) }
       : {}),
+    own,
     pendingDriftEvents,
   }
 }
@@ -1269,6 +1290,8 @@ export async function applyConnectionLimit(projectId: string, roleNames: string[
  */
 export async function applyPlanConnectionLimits(projectId: string): Promise<number | null> {
   const rows = await prisma.databaseCredential.findMany({ where: { projectId }, select: { roleName: true } }).catch(() => [])
+  // And the limits of the roles the project made itself.
+  await workspaceRawClient(projectId).then((db) => prepareOwnRoles(projectId, db, { renew: true }), () => false)
   return applyConnectionLimit(projectId, rows.map((r) => r.roleName))
 }
 
@@ -1370,6 +1393,10 @@ export async function syncDirectAccessGrants(projectId: string): Promise<void> {
   // Issuing a login and allowing schema changes both sync here, and so does
   // every DDL after; never at the cost of the sync (lib/auth/end-user-sessions.ts).
   await ensureSessionHelpersOrWarn(db, schema, `grants sync for project ${projectId}`)
+
+  // What its own database needs before the login can make schemas and roles of
+  // the project's own; the sync below gives the login the rest. Never throws.
+  if (rw) await prepareOwnRoles(projectId, db)
 
   await db.$queryRaw`SELECT public.backenly_direct_sync_schema(${schema}, ${ro}, ${rw}, ${owner})`
 

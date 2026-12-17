@@ -25,3 +25,4 @@ scripts/sql/schema-drift-events.sql
 scripts/sql/regional-bodies.sql
 scripts/sql/auth-projection.sql
 scripts/setup-direct-access.sql
+scripts/sql/own-roles.sql

@@ -15,7 +15,10 @@
  *     database whose role can log in, databases() lists only existing project
  *     databases with an active login (the only names the pooler serves),
  *     backenly_pooler_auth can do nothing but call the two, backenly_app can
- *     write the logins and nothing more, and PUBLIC can do nothing at all.
+ *     write the logins and ask for the key one project's database seals its own
+ *     logins under, never the secret those keys come from, and PUBLIC can do
+ *     nothing at all. What lookup answers for a role a project made itself is in
+ *     tests/integration/own-roles.spec.ts, where a region makes one.
  *
  * A throwaway cluster of its own (initdb), because roles are cluster-wide and
  * this creates backenly_app and backenly_pooler_auth by their real names; in
@@ -27,7 +30,7 @@
  */
 
 import { execFileSync, spawnSync } from 'child_process'
-import { randomBytes } from 'crypto'
+import { createHmac, randomBytes } from 'crypto'
 import fs from 'fs'
 import net from 'net'
 import os from 'os'
@@ -265,7 +268,7 @@ suite('pooler.sql', () => {
 
   it('runs as an administrator that is not a superuser, and again without changing anything', async () => {
     const first = runPoolerSql(adminUrl(POOLER_DB))
-    expect(first.output).toContain('backenly_pooler: logins table, lookup, databases and privileges as declared')
+    expect(first.output).toContain('backenly_pooler: logins table, own-login secret, lookup, databases and privileges as declared')
     expect(first.status).toBe(0)
     const before = await declared()
 
@@ -281,7 +284,10 @@ suite('pooler.sql', () => {
     )
     expect(owners).toEqual([
       { fn: 'backenly_pooler.databases()', owner: ADMIN },
+      { fn: 'backenly_pooler.hmac_sha256(bytea,bytea)', owner: ADMIN },
       { fn: 'backenly_pooler.lookup(text,text)', owner: ADMIN },
+      { fn: 'backenly_pooler.opened_login(text,text,text)', owner: ADMIN },
+      { fn: 'backenly_pooler.own_login_key(text)', owner: ADMIN },
     ])
   })
 
@@ -388,6 +394,9 @@ suite('pooler.sql', () => {
         'CREATE TABLE public.t (id int)',
         'CREATE TEMP TABLE t (id int)',
         'CREATE SCHEMA s',
+        'SELECT * FROM backenly_pooler.own_login_secret',
+        `SELECT backenly_pooler.own_login_key('${PROJECT_DB}')`,
+        `SELECT backenly_pooler.opened_login('bkn_role_000000000000_000000000000', '${PROJECT_DB}', 'x')`,
       ]) {
         const refused = await refusal(authUrl(), sql)
         expect([sql, refused?.code]).toEqual([sql, '42501'])
@@ -415,6 +424,37 @@ suite('pooler.sql', () => {
         'CREATE TABLE backenly_pooler.t (id int)',
         'CREATE TABLE public.t (id int)',
         'CREATE TEMP TABLE t (id int)',
+      ]) {
+        expect([sql, (await refusal(appUrl(), sql))?.code]).toEqual([sql, '42501'])
+      }
+    })
+
+    it('is told the key one project’s database seals its own logins under, never the secret, and a later run keeps it', async () => {
+      const key = async (database: string) =>
+        (await rows<{ key: string }>(appUrl(), 'SELECT backenly_pooler.own_login_key($1) AS key', [database]))[0].key
+      const mine = await key(PROJECT_DB)
+      const theirs = await key(OTHER_DB)
+      expect(mine).toMatch(/^[0-9a-f]{64}$/)
+      expect(theirs).toMatch(/^[0-9a-f]{64}$/)
+      expect(theirs).not.toBe(mine)
+
+      // HMAC-SHA-256 under the secret, so no key says anything of the secret or of another key.
+      const [{ secret }] = await rows<{ secret: Buffer }>(superUrl(POOLER_DB), 'SELECT secret FROM backenly_pooler.own_login_secret')
+      expect(secret).toHaveLength(32)
+      expect(createHmac('sha256', secret).update(`own logins v1 ${PROJECT_DB}`).digest('hex')).toBe(mine)
+
+      // Logins sealed under it must still open after the next release runs this file again.
+      expect(runPoolerSql(adminUrl(POOLER_DB)).status).toBe(0)
+      expect(await key(PROJECT_DB)).toBe(mine)
+
+      for (const name of ['postgres', POOLER_DB, 'p_XYZ', `${PROJECT_DB}x`, null]) {
+        expect([name, (await refusal(appUrl(), 'SELECT backenly_pooler.own_login_key($1)', [name]))?.message]).toEqual([name, "not a project database's name"])
+      }
+      for (const sql of [
+        'SELECT * FROM backenly_pooler.own_login_secret',
+        `INSERT INTO backenly_pooler.own_login_secret (secret) VALUES ('\\x00')`,
+        `SELECT backenly_pooler.opened_login('bkn_role_000000000000_000000000000', '${PROJECT_DB}', 'x')`,
+        `SELECT backenly_pooler.hmac_sha256('\\x00', '\\x00')`,
       ]) {
         expect([sql, (await refusal(appUrl(), sql))?.code]).toEqual([sql, '42501'])
       }
@@ -462,7 +502,10 @@ suite('pooler.sql', () => {
               has_schema_privilege('public', 'backenly_pooler', 'USAGE, CREATE') AS pooler_schema,
               has_table_privilege('public', 'backenly_pooler.logins', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') AS logins,
               has_function_privilege('public', 'backenly_pooler.lookup(text, text)', 'EXECUTE') AS lookup,
-              has_function_privilege('public', 'backenly_pooler.databases()', 'EXECUTE') AS databases`,
+              has_function_privilege('public', 'backenly_pooler.databases()', 'EXECUTE') AS databases,
+              has_table_privilege('public', 'backenly_pooler.own_login_secret', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') AS secret,
+              has_function_privilege('public', 'backenly_pooler.own_login_key(text)', 'EXECUTE') AS own_login_key,
+              has_function_privilege('public', 'backenly_pooler.opened_login(text, text, text)', 'EXECUTE') AS opened_login`,
     )
     expect(publicHas).toEqual({
       database: false,
@@ -471,6 +514,9 @@ suite('pooler.sql', () => {
       logins: false,
       lookup: false,
       databases: false,
+      secret: false,
+      own_login_key: false,
+      opened_login: false,
     })
   })
 })

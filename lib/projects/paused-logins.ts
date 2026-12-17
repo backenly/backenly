@@ -36,6 +36,10 @@
  * (lib/services/direct-access.ts stopPoolerLogins, restorePoolerLogins), so
  * the pooler stops signing them in too.
  *
+ * Roles the project made itself (lib/services/own-roles.ts) stop and come back
+ * with it as well, after the read-write login, which is what makes them. Their
+ * database keeps which of them log in, so they need no mark here.
+ *
  * Nothing here throws. A failure is logged, and the hourly pass
  * (reconcileDirectLoginsWithPause, instrumentation.ts) brings every project's
  * logins in line with whether it is paused, as the next pause or resume does.
@@ -45,6 +49,7 @@ import { prisma } from '@/lib/db/prisma'
 import { projectDatabase, workspaceRawClient } from '@/lib/data-plane/regional'
 import { decryptValue } from '@/lib/security/projectEnvCrypto'
 import { restorePoolerLogins, stopPoolerLogins } from '@/lib/services/direct-access'
+import { restoreOwnRoles, stopOwnRoles } from '@/lib/services/own-roles'
 import { resolveWorkspaceSchema } from '@/lib/services/workspace-pool'
 
 type RawClient = Awaited<ReturnType<typeof workspaceRawClient>>
@@ -83,6 +88,7 @@ async function hasHelper(db: RawClient, signature: string): Promise<boolean> {
  */
 export async function stopDirectLogins(projectId: string, why: string): Promise<string[]> {
   const stopped = await stopCredentialLogins(projectId, why)
+  await stopOwnRoles(projectId, why)
   await setOwnDatabaseOpen(projectId, false, why)
   return stopped
 }
@@ -151,6 +157,7 @@ async function stopCredentialLogins(projectId: string, why: string): Promise<str
  */
 export async function restoreDirectLogins(projectId: string, why: string): Promise<string[]> {
   const restored = await restoreCredentialLogins(projectId, why)
+  await restoreOwnRoles(projectId, why)
   await setOwnDatabaseOpen(projectId, true, why)
   return restored
 }

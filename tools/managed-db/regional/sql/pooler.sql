@@ -44,6 +44,24 @@
 --                                 are text, not name: a name argument would cut
 --                                 a longer value to 63 bytes before comparing.
 --
+-- Roles of a project's own (bkn_role_<database>_<random>,
+-- scripts/sql/own-roles.sql) have no row here. The project makes them in a
+-- session in its own database, which cannot write to this one. What both can
+-- read is the instance's shared catalogs, so the verifier is kept there as the
+-- role's comment, sealed under a key of the project's database:
+--
+--   backenly_pooler.own_login_key(database)
+--                                 that key, which backenly_app fetches once and
+--                                 hands to the project's database. Derived from
+--                                 own_login_secret, which only this database's
+--                                 owner can read.
+--   backenly_pooler.opened_login(role, database, comment)
+--                                 the verifier in a comment, or null when it was
+--                                 not sealed for that role in that database.
+--                                 lookup answers it for a role that can log in
+--                                 now, and databases() lists a database such a
+--                                 role may CONNECT to by name.
+--
 -- Turning a login off: active = false stops new logins through the pooler at
 -- once. A client already signed in keeps its keys, and in transaction mode
 -- the pooler reuses them to open new server connections, so the role itself
@@ -170,6 +188,101 @@ REVOKE ALL ON TABLE backenly_pooler.logins FROM PUBLIC;
 REVOKE ALL ON TABLE backenly_pooler.logins FROM backenly_app, backenly_pooler_auth;
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE backenly_pooler.logins TO backenly_app;
 
+-- ── Roles of a project's own ────────────────────────────────────────────────
+-- One secret for the instance, made by the first run and kept by every later
+-- one: replacing it would leave every sealed login unreadable until the
+-- application hands each database its new key. Three random UUIDs are 366 bits
+-- from the server's strong source.
+CREATE TABLE IF NOT EXISTS backenly_pooler.own_login_secret (
+  one     boolean     PRIMARY KEY DEFAULT true CHECK (one),
+  secret  bytea       NOT NULL CHECK (octet_length(secret) = 32),
+  made_at timestamptz NOT NULL DEFAULT now()
+);
+REVOKE ALL ON TABLE backenly_pooler.own_login_secret FROM PUBLIC;
+REVOKE ALL ON TABLE backenly_pooler.own_login_secret FROM backenly_app, backenly_pooler_auth;
+INSERT INTO backenly_pooler.own_login_secret (secret)
+VALUES (sha256(uuid_send(gen_random_uuid()) || uuid_send(gen_random_uuid()) || uuid_send(gen_random_uuid())))
+ON CONFLICT (one) DO NOTHING;
+
+-- RFC 2104, as backenly_meta.hmac_sha256 in scripts/sql/own-roles.sql.
+CREATE OR REPLACE FUNCTION backenly_pooler.hmac_sha256(p_key bytea, p_data bytea)
+RETURNS bytea
+LANGUAGE plpgsql
+IMMUTABLE
+STRICT
+SET search_path = pg_catalog, pg_temp
+AS $hmac$
+DECLARE
+  k    bytea := CASE WHEN octet_length(p_key) > 64 THEN sha256(p_key) ELSE p_key END;
+  ipad bytea := decode(repeat('36', 64), 'hex');
+  opad bytea := decode(repeat('5c', 64), 'hex');
+BEGIN
+  FOR i IN 0 .. octet_length(k) - 1 LOOP
+    ipad := set_byte(ipad, i, get_byte(k, i) # 54);
+    opad := set_byte(opad, i, get_byte(k, i) # 92);
+  END LOOP;
+  RETURN sha256(opad || sha256(ipad || p_data));
+END
+$hmac$;
+
+-- The key a project's database seals its own logins under, in hex.
+CREATE OR REPLACE FUNCTION backenly_pooler.own_login_key(database text)
+RETURNS text
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $key$
+BEGIN
+  IF database IS NULL OR database !~ '^p_[0-9a-f]{32}$' THEN
+    RAISE EXCEPTION 'not a project database''s name';
+  END IF;
+  RETURN encode(backenly_pooler.hmac_sha256((SELECT s.secret FROM backenly_pooler.own_login_secret AS s),
+                                            convert_to('own logins v1 ' || database, 'UTF8')), 'hex');
+END
+$key$;
+
+-- What backenly_meta.sealed_login sealed (scripts/sql/own-roles.sql):
+--   backenly login v1 <nonce> <sealed StoredKey and ServerKey> <check> <salt>
+-- in hex. The check covers the role, the database and the rest, so it is read
+-- before anything is opened; a comment that fails it, or is another kind of
+-- comment, answers null and the login is not served.
+CREATE OR REPLACE FUNCTION backenly_pooler.opened_login(p_role text, p_database text, p_comment text)
+RETURNS text
+LANGUAGE plpgsql
+STABLE
+STRICT
+SET search_path = pg_catalog, pg_temp
+AS $opened$
+DECLARE
+  parts  text[] := regexp_match(p_comment, '^backenly login v1 ([0-9a-f]{32}) ([0-9a-f]{128}) ([0-9a-f]{64}) ((?:[0-9a-f]{2})+)$');
+  root   bytea;
+  seal   bytea;
+  nonce  bytea;
+  keys   bytea;
+  salt   bytea;
+  stream bytea;
+BEGIN
+  IF parts IS NULL THEN RETURN NULL; END IF;
+  root := decode(backenly_pooler.own_login_key(p_database), 'hex');
+  nonce := decode(parts[1], 'hex');
+  keys := decode(parts[2], 'hex');
+  salt := decode(parts[4], 'hex');
+  IF decode(parts[3], 'hex') IS DISTINCT FROM backenly_pooler.hmac_sha256(
+       backenly_pooler.hmac_sha256(root, convert_to('check', 'UTF8')),
+       convert_to(p_role, 'UTF8') || '\x00'::bytea || convert_to(p_database, 'UTF8') || '\x00'::bytea || nonce || keys || salt) THEN
+    RETURN NULL;
+  END IF;
+  seal := backenly_pooler.hmac_sha256(root, convert_to('seal', 'UTF8'));
+  stream := backenly_pooler.hmac_sha256(seal, nonce || '\x01'::bytea) || backenly_pooler.hmac_sha256(seal, nonce || '\x02'::bytea);
+  FOR i IN 0 .. 63 LOOP
+    keys := set_byte(keys, i, get_byte(keys, i) # get_byte(stream, i));
+  END LOOP;
+  RETURN 'SCRAM-SHA-256$4096:' || encode(salt, 'base64')
+      || '$' || encode(substring(keys FROM 1 FOR 32), 'base64') || ':' || encode(substring(keys FROM 33 FOR 32), 'base64');
+END
+$opened$;
+
 -- ── The lookup and the list ─────────────────────────────────────────────────
 -- SECURITY DEFINER so backenly_pooler_auth reads no table itself, and a fixed
 -- search_path (pg_catalog first; operators and functions are never looked up
@@ -193,6 +306,17 @@ AS $lookup$
      AND r.rolcanlogin
      AND NOT r.rolsuper
      AND (r.rolvaliduntil IS NULL OR r.rolvaliduntil > now())
+  UNION ALL
+  SELECT r.rolname, o.verifier
+    FROM pg_catalog.pg_roles AS r
+   CROSS JOIN LATERAL (SELECT backenly_pooler.opened_login(r.rolname::text, $2, pg_catalog.shobj_description(r.oid, 'pg_authid')) AS verifier) AS o
+   WHERE $1 ~ '^bkn_role_[0-9a-f]{12}_[0-9a-f]{12}$'
+     AND $2 ~ '^p_[0-9a-f]{32}$'
+     AND r.rolname = $1::name
+     AND o.verifier IS NOT NULL
+     AND r.rolcanlogin
+     AND NOT r.rolsuper
+     AND (r.rolvaliduntil IS NULL OR r.rolvaliduntil > now())
 $lookup$;
 
 -- Only databases that exist, so the pooler never lists a name the server
@@ -200,7 +324,9 @@ $lookup$;
 -- the smallest connection limit among its active logins (the plan's limit,
 -- set on each login), so the pooler never opens more server connections for a
 -- login than the server lets it hold; NULL when every login is unlimited, and
--- the pooler then uses its default.
+-- the pooler then uses its default. A role of a project's own counts as an
+-- active login of the database that gives it CONNECT by name while it can log
+-- in, so its project may revoke the logins Backenly made and keep connecting.
 --
 -- An earlier form returned SETOF text; a function's result type cannot be
 -- replaced in place, so that form is dropped first.
@@ -227,10 +353,20 @@ SET search_path = pg_catalog, pg_temp
 AS $databases$
   SELECT l.database,
          min(NULLIF(GREATEST(r.rolconnlimit, 0), 0))::integer
-    FROM backenly_pooler.logins AS l
+    FROM (SELECT a.database, a.rolname::name AS rolname
+            FROM backenly_pooler.logins AS a
+           WHERE a.active
+           UNION
+          SELECT b.datname::text, g.rolname
+            FROM pg_catalog.pg_database AS b
+           CROSS JOIN LATERAL aclexplode(b.datacl) AS c
+            JOIN pg_catalog.pg_roles AS g ON g.oid = c.grantee
+           WHERE b.datname ~ '^p_[0-9a-f]{32}$'
+             AND c.privilege_type = 'CONNECT'
+             AND g.rolname ~ '^bkn_role_[0-9a-f]{12}_[0-9a-f]{12}$'
+             AND g.rolcanlogin) AS l
     JOIN pg_catalog.pg_database AS d ON d.datname = l.database::name
-    LEFT JOIN pg_catalog.pg_roles AS r ON r.rolname = l.rolname::name
-   WHERE l.active
+    LEFT JOIN pg_catalog.pg_roles AS r ON r.rolname = l.rolname
    GROUP BY l.database
    ORDER BY 1
 $databases$;
@@ -241,6 +377,12 @@ GRANT EXECUTE ON FUNCTION backenly_pooler.lookup(text, text) TO backenly_pooler_
 REVOKE ALL ON FUNCTION backenly_pooler.databases() FROM PUBLIC;
 REVOKE ALL ON FUNCTION backenly_pooler.databases() FROM backenly_app, backenly_pooler_auth;
 GRANT EXECUTE ON FUNCTION backenly_pooler.databases() TO backenly_pooler_auth;
+REVOKE ALL ON FUNCTION backenly_pooler.own_login_key(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION backenly_pooler.own_login_key(text) FROM backenly_app, backenly_pooler_auth;
+GRANT EXECUTE ON FUNCTION backenly_pooler.own_login_key(text) TO backenly_app;
+-- Called by the two above, as this database's owner, and by nobody else.
+REVOKE ALL ON FUNCTION backenly_pooler.hmac_sha256(bytea, bytea), backenly_pooler.opened_login(text, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION backenly_pooler.hmac_sha256(bytea, bytea), backenly_pooler.opened_login(text, text, text) FROM backenly_app, backenly_pooler_auth;
 
 -- ── What this file declares, checked ───────────────────────────────────────
 -- sql/verify-pooler.sql, read-only, which bootstrap.sh also runs on its own to

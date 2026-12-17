@@ -4120,7 +4120,8 @@ async function executeSingleAction(
           return { success: true, message: 'No backups yet. I\'ll create one daily automatically. You can also ask "backup my database" anytime.' }
         }
         const list = backups.map(b =>
-          `• **${b.filename}** — ${b.status} — ${b.sizeBytes / BigInt(1024)} KB — ${new Date(b.createdAt).toLocaleString()}`
+          `• **${b.filename}** — ${b.status} — ${b.sizeBytes / BigInt(1024)} KB — ${new Date(b.createdAt).toLocaleString()}` +
+          ('ownSchemas' in b ? ` — the schemas you made yourself: ${b.ownSchemas.join(', ')}` : '')
         ).join('\n')
         return { success: true, message: `**Backups** (${backups.length}):\n${list}`, data: backups.map(snapshotForJson) }
       }

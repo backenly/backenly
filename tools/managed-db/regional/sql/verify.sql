@@ -236,7 +236,9 @@ BEGIN
       ('public.backenly_pgrst_cutover_blockers(text)',                  false),
       ('public.backenly_capture_ddl()',                                 false),
       ('public.backenly_capture_drop()',                                false),
-      ('public.backenly_capture_home_schema(text)',                     false)
+      ('public.backenly_capture_home_schema(text)',                     false),
+      ('public.backenly_capture_outside(text,text)',                    false),
+      ('public.backenly_direct_own_role_elsewhere(text)',               false)
     ) AS f(signature, app_calls)
   LOOP
     IF to_regprocedure(r.signature) IS NULL THEN

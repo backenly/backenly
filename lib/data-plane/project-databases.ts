@@ -104,8 +104,8 @@ const CREATOR_STATEMENT_TIMEOUT_MS = 120_000
 /** The platform's roles a project database names in its grants (PROJECT_DATABASE_ACL_SQL). */
 const PLATFORM_ROLES = ['backenly_app', 'backenly_backup', 'backenly_authenticator'] as const
 
-/** A project's own logins: read-only, read-write and its functions'. */
-const PROJECT_LOGIN = /^bkn_(ro|rw|fn)_[0-9a-f]{12}$/
+/** A project's own logins: read-only, read-write, its functions', and the roles it made itself (lib/services/own-roles.ts). */
+const PROJECT_LOGIN = /^bkn_((ro|rw|fn)_[0-9a-f]{12}|role_[0-9a-f]{12}_[0-9a-f]{12})$/
 
 // ── The database creator ─────────────────────────────────────────────────────
 
@@ -687,12 +687,16 @@ export async function setProjectDatabaseConnect(
     return { changed: holding.filter((login) => !left.includes(login)), left }
   }
 
-  const [{ projectLoginNames }, credentials, schemas] = await Promise.all([
+  const [{ projectLoginNames }, { ownRoleNames }, credentials, schemas] = await Promise.all([
     import('@/lib/projects/logins'),
+    import('@/lib/services/own-roles'),
     prisma.databaseCredential.findMany({ where: { projectId }, select: { roleName: true } }),
     projectSchemasIn(databaseClient(region, database, projectId), projectId),
   ])
-  const names = projectLoginNames(projectId, credentials.map((c) => c.roleName), schemas)
+  const names = [
+    ...projectLoginNames(projectId, credentials.map((c) => c.roleName), schemas),
+    ...(await ownRoleNames(instance, database)),
+  ]
   if (names.length === 0) return { changed: [], left: [] }
   const canLogIn = (
     await instance.$queryRaw<Array<{ rolname: string }>>`

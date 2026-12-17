@@ -199,7 +199,26 @@ BEGIN
       ('public.backenly_pgrst_cutover_blockers(text)',                  false),
       ('public.backenly_capture_ddl()',                                 false),
       ('public.backenly_capture_drop()',                                false),
-      ('public.backenly_capture_home_schema(text)',                     false)
+      ('public.backenly_capture_home_schema(text)',                     false),
+      ('public.backenly_capture_outside(text,text)',                    false),
+      ('public.backenly_direct_own_role_elsewhere(text)',               false),
+      ('public.backenly_own_schemas()',                                 true),
+      ('public.backenly_own_roles_configure(text,integer,integer)',     true),
+      ('public.backenly_own_roles_state(text)',                         true),
+      ('public.backenly_own_roles_sync(text)',                          true),
+      ('public.backenly_own_roles_set_active(boolean)',                 true),
+      ('public.backenly_own_roles_list()',                              true),
+      ('public.backenly_own_role_remove(text)',                         true),
+      ('public.backenly_own_remove_all()',                              true),
+      ('public.backenly_own_schemas_readable()',                        true),
+      ('public.backenly_guard_own_schemas()',                           false),
+      ('backenly.create_role(text,text,text)',                          false),
+      ('backenly.drop_role(text)',                                      false),
+      ('backenly.role_name(text)',                                      false),
+      ('backenly.grant_role(text,text)',                                false),
+      ('backenly.revoke_role(text,text)',                               false),
+      ('backenly_meta.sealed_login(bytea,text,text,text)',              false),
+      ('backenly_meta.take_role(text)',                                 false)
     ) AS f(signature, app_calls)
   LOOP
     IF to_regprocedure(r.signature) IS NULL THEN
@@ -226,13 +245,17 @@ BEGIN
         FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
        WHERE n.nspname = 'public' AND p.prosecdef
          AND (p.proname LIKE 'backenly\_pgrst\_%' OR p.proname LIKE 'backenly\_direct\_%'
-              OR p.proname LIKE 'backenly\_capture\_%' OR p.proname LIKE 'backenly\_fn\_role\_%')
+              OR p.proname LIKE 'backenly\_capture\_%' OR p.proname LIKE 'backenly\_fn\_role\_%'
+              OR p.proname LIKE 'backenly\_own\_%')
     LOOP
       IF NOT pg_has_role(r.owner, 'backenly_app', 'USAGE') THEN
         problems := problems || format('the definer functions run as %s, which lacks the privileges of backenly_app', r.owner);
       END IF;
       IF NOT has_database_privilege(r.owner, db, 'CONNECT WITH GRANT OPTION') THEN
         problems := problems || format('the definer functions run as %s, which cannot give a login CONNECT on this database', r.owner);
+      END IF;
+      IF NOT has_database_privilege(r.owner, db, 'CREATE WITH GRANT OPTION') THEN
+        problems := problems || format('the definer functions run as %s, which cannot let the read-write login create schemas in this database', r.owner);
       END IF;
     END LOOP;
     -- Set for the role, not for one database: a clone does not copy settings
@@ -280,7 +303,7 @@ BEGIN
 
   -- ── Event triggers: PostgREST registration and sync, and DDL capture ──────
   FOREACH rname IN ARRAY ARRAY['backenly_pgrst_schema_create', 'backenly_pgrst_schema_drop', 'backenly_pgrst_ddl_sync',
-                               'backenly_pgrst_drop_sync', 'backenly_ddl_watch', 'backenly_drop_watch'] LOOP
+                               'backenly_pgrst_drop_sync', 'backenly_ddl_watch', 'backenly_drop_watch', 'backenly_own_schema_guard'] LOOP
     SELECT evtenabled::text AS enabled INTO r FROM pg_event_trigger WHERE evtname = rname;
     IF NOT FOUND THEN
       problems := problems || format('event trigger %s is missing', rname);
@@ -380,6 +403,51 @@ BEGIN
     END LOOP;
   END IF;
 
+  -- ── Schemas and roles of the project's own (scripts/sql/own-roles.sql) ────
+  -- What makes such a role reads pg_temp last, since it runs in the project's
+  -- own sessions; what it keeps is the administrator's alone; and no such role
+  -- is more than a login with what its project gave it.
+  FOR r IN
+    SELECT p.oid::regprocedure::text AS fn
+      FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+     WHERE p.prosecdef AND (n.nspname = 'backenly' OR p.proname ~ '^backenly_(own_|guard_own_)')
+       AND NOT coalesce('search_path=pg_catalog, pg_temp' = ANY (p.proconfig), false)
+  LOOP
+    problems := problems || format('%s is SECURITY DEFINER and does not name pg_temp last in its search_path', r.fn);
+  END LOOP;
+  FOREACH rname IN ARRAY ARRAY['backenly_meta.own_roles', 'backenly_meta.own_roles_settings'] LOOP
+    IF to_regclass(rname) IS NULL THEN
+      problems := problems || format('%s is missing', rname);
+    ELSE
+      IF has_table_privilege('public', rname, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') THEN
+        problems := problems || format('PUBLIC holds a privilege on %s', rname);
+      END IF;
+      IF app_exists THEN
+        IF has_table_privilege('backenly_app', rname, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') THEN
+          problems := problems || format('backenly_app holds a privilege on %s', rname);
+        END IF;
+      END IF;
+    END IF;
+  END LOOP;
+  IF to_regclass('backenly_meta.own_roles') IS NOT NULL THEN
+    FOR r IN
+      SELECT o.role_name, p.oid IS NOT NULL AS present,
+             p.rolsuper OR p.rolcreatedb OR p.rolcreaterole OR p.rolreplication OR p.rolbypassrls AS privileged,
+             (SELECT string_agg(g.rolname::text, ', ' ORDER BY g.rolname) FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid
+               WHERE m.member = p.oid AND g.rolname !~ '^(backenly_external|bkn_role_[0-9a-f]{12}_[0-9a-f]{12})$') AS member_of
+        FROM backenly_meta.own_roles o LEFT JOIN pg_roles p ON p.rolname = o.role_name
+       ORDER BY 1
+    LOOP
+      IF NOT r.present THEN
+        problems := problems || format('role %s of the project''s own is recorded and does not exist', r.role_name);
+      ELSIF r.privileged THEN
+        problems := problems || format('role %s of the project''s own holds an attribute none may', r.role_name);
+      ELSIF r.member_of IS NOT NULL THEN
+        problems := problems || format('role %s of the project''s own is a member of %s', r.role_name, r.member_of);
+      END IF;
+    END LOOP;
+  END IF;
+
   -- ── Extensions: installed in public, and working ──────────────────────────
   -- The probes are tools/managed-db/extension-spec.ts operationalProbe, verbatim.
   FOR r IN
@@ -413,7 +481,7 @@ BEGIN
   IF to_regclass('backenly_meta.bootstrap_steps') IS NULL THEN
     problems := problems || 'backenly_meta.bootstrap_steps is missing'::text;
   ELSE
-    FOREACH rname IN ARRAY ARRAY['project-db', 'postgrest', 'drift-events', 'direct-access', 'extensions'] LOOP
+    FOREACH rname IN ARRAY ARRAY['project-db', 'postgrest', 'drift-events', 'direct-access', 'own-roles', 'extensions'] LOOP
       IF NOT EXISTS (SELECT 1 FROM backenly_meta.bootstrap_steps s WHERE s.step = rname) THEN
         problems := problems || format('step %s is not recorded in backenly_meta.bootstrap_steps', rname);
       END IF;

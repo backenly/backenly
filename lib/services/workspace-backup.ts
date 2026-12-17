@@ -3,6 +3,9 @@
  * =================================
  * pg_dump of one project's workspace_{projectId} schema: its tables, rows,
  * indexes, constraints, RLS policies, and the triggers and functions inside it.
+ * The schemas a project made itself in its own database
+ * (lib/services/own-roles.ts) are dumped with it, as a snapshot of their own
+ * (snapshotOwnSchemas).
  *
  * WHAT A SNAPSHOT IS NOT
  * ----------------------
@@ -57,6 +60,7 @@ import {
   snapshotKey,
   s3Location,
 } from '@/lib/services/snapshot-store'
+import { dumpPattern, ownSchemasToDump } from '@/lib/services/own-roles'
 import { skipUnreachable } from '@/lib/autonomy/region-skip'
 import { libpqChildEnv } from '@/lib/services/libpq-env'
 import { CLOUD_REGIONS, HOME_REGION, type CloudRegionId } from '@/lib/regions'
@@ -88,6 +92,29 @@ const RETENTION_DAYS = 7
  * replace what it deletes; see pruneOldBackups for the incident.
  */
 const MIN_RETAINED_PER_PROJECT = 2
+
+/**
+ * How a row's schemaName begins when it is a snapshot of the schemas a project
+ * made itself, their names following as JSON; any other row's is the project's
+ * schema, workspace_<id>.
+ */
+const OWN_SCHEMAS = 'own: '
+
+/** The snapshots a restore replays, and what "the latest snapshot" means: the project's schema, never those. */
+const OF_PROJECT_SCHEMA = { NOT: { schemaName: { startsWith: OWN_SCHEMAS } } }
+
+/** The schemas a snapshot of a project's own holds; null for a snapshot of the project's schema. */
+function ownSchemasOf(schemaName: string): string[] | null {
+  if (!schemaName.startsWith(OWN_SCHEMAS)) return null
+  try {
+    return (JSON.parse(schemaName.slice(OWN_SCHEMAS.length)) as unknown[]).map(String)
+  } catch {
+    return []
+  }
+}
+
+const OWN_SNAPSHOT_NOT_RESTORED =
+  'That snapshot holds the schemas you made yourself. Download it and run it with psql over your read-write login.'
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -410,13 +437,14 @@ export async function requestRestore(
   const region = await projectRegion(projectId)
   if (region === serviceRegion()) return { kind: 'done', result: await restoreWorkspace(projectId, backupId, requestedBy) }
   const backup = backupId
-    ? await prisma.workspaceBackup.findFirst({ where: { id: backupId, projectId, status: 'completed' }, select: { id: true } })
+    ? await prisma.workspaceBackup.findFirst({ where: { id: backupId, projectId, status: 'completed' }, select: { id: true, schemaName: true } })
     : await prisma.workspaceBackup.findFirst({
-        where: { projectId, status: 'completed' },
+        where: { projectId, status: 'completed', ...OF_PROJECT_SCHEMA },
         orderBy: { createdAt: 'desc' },
-        select: { id: true },
+        select: { id: true, schemaName: true },
       })
   if (!backup) return { kind: 'done', result: { success: false, error: 'No completed backup found for this project' } }
+  if (ownSchemasOf(backup.schemaName)) return { kind: 'done', result: { success: false, error: OWN_SNAPSHOT_NOT_RESTORED } }
   const job = await enqueueRegionalJob(
     'workspace_restore',
     projectId,
@@ -430,10 +458,59 @@ export async function requestRestore(
 /**
  * Create a compressed SQL dump of workspace_{projectId} schema.
  * Runs pg_dump with --schema=workspace_{projectId} so only that tenant's
- * data is captured. Returns the file path of the created backup.
+ * data is captured. Returns the file path of the created backup. The schemas
+ * the project made itself follow, as a snapshot of their own.
  */
 export async function backupWorkspace(projectId: string): Promise<BackupResult> {
   const schemaName = `workspace_${projectId}`
+  // The schema is only in the database of the project's region, and its dump
+  // is taken and stored only there. A project with a database of its own is
+  // dumped from that database, schema for schema as any other: the dump moves
+  // between the two kinds of database unchanged.
+  const placement = await projectDatabase(projectId)
+  assertSnapshotsHere(projectId, placement.region)
+  // Data + structure, no roles.
+  const result = await takeSnapshot(projectId, placement, schemaName, ['--schema', schemaName, '--no-privileges', '--no-owner'])
+  if (result.success) await snapshotOwnSchemas(projectId, placement)
+  return result
+}
+
+/**
+ * A snapshot of the schemas a project made itself (lib/services/own-roles.ts),
+ * beside the one of its project schema: a row and a file of their own. So a
+ * table in one of them that cannot be read costs the project nothing, and
+ * because a restore replays the project's schema as Backenly's role, which
+ * cannot hand a table back to a role of the project's. This dump keeps owners
+ * and grants instead, and the project runs it with its read-write login, which
+ * is a member of every such role. Never throws: what it could not do is logged,
+ * and a dump that failed has its row.
+ */
+async function snapshotOwnSchemas(projectId: string, placement: ProjectDatabase): Promise<void> {
+  try {
+    const { args } = buildConnection('read', backupTargetOf(placement))
+    const { schemas, unreadable } = await ownSchemasToDump(projectId, args[args.indexOf('--username') + 1])
+    if (unreadable.length > 0) {
+      console.error(`[Backup] ${projectId}: ${unreadable.length} of its own schema(s) cannot be read for a snapshot: no backup role is set up here`)
+    }
+    if (schemas.length === 0) return
+    await takeSnapshot(
+      projectId,
+      placement,
+      `${OWN_SCHEMAS}${JSON.stringify(schemas)}`,
+      schemas.flatMap((schema) => ['--schema', dumpPattern(schema)]),
+    )
+  } catch (err: any) {
+    console.error(`[Backup] ${projectId}: its own schemas were not snapshotted:`, sanitizeError(err?.message ?? ''))
+  }
+}
+
+/** One pg_dump of a project's database, compressed, stored and recorded under `schemaName`. */
+async function takeSnapshot(
+  projectId: string,
+  placement: ProjectDatabase,
+  schemaName: string,
+  what: string[],
+): Promise<BackupResult> {
   const backupDir = getWorkDir(projectId)
   const filename = getBackupFilename()
   const sqlPath = path.join(/*turbopackIgnore: true*/ backupDir, filename.replace('.gz', ''))
@@ -442,14 +519,7 @@ export async function backupWorkspace(projectId: string): Promise<BackupResult> 
   // Set once an upload is attempted, so a failure after it can remove the object.
   const bucket = snapshotBucket()
   let uploadedTo: string | null = null
-  // The schema is only in the database of the project's region, and its dump
-  // is taken and stored only there. A project with a database of its own is
-  // dumped from that database, schema for schema as any other: the dump moves
-  // between the two kinds of database unchanged.
-  const placement = await projectDatabase(projectId)
-  const region = placement.region
   const target = backupTargetOf(placement)
-  assertSnapshotsHere(projectId, region)
 
   try {
     // Ensure backup directory exists
@@ -457,12 +527,12 @@ export async function backupWorkspace(projectId: string): Promise<BackupResult> 
 
     const conn = buildConnection('read', target)
 
-    // Dump only the workspace schema (data + structure, no roles).
+    // Dump only the schemas asked for.
     // execFile, not exec: no shell, no command string, nothing for an error to
     // quote back containing the credential.
     await execFileAsync(
       'pg_dump',
-      [...conn.args, '--schema', schemaName, '--no-privileges', '--no-owner', '--file', sqlPath],
+      [...conn.args, ...what, '--file', sqlPath],
       { timeout: 120_000, env: conn.env },
     )
 
@@ -597,13 +667,14 @@ export async function restoreWorkspace(
   const backup = backupId
     ? await prisma.workspaceBackup.findFirst({ where: { id: backupId, projectId, status: 'completed' } })
     : await prisma.workspaceBackup.findFirst({
-        where: { projectId, status: 'completed' },
+        where: { projectId, status: 'completed', ...OF_PROJECT_SCHEMA },
         orderBy: { createdAt: 'desc' },
       })
 
   if (!backup) {
     return { success: false, error: 'No completed backup found for this project' }
   }
+  if (ownSchemasOf(backup.schemaName)) return { success: false, error: OWN_SNAPSHOT_NOT_RESTORED }
 
   // An S3 snapshot is copied to scratch space first; a disk one is read in place.
   const fromS3 = isS3Location(backup.filePath)
@@ -904,7 +975,7 @@ export function snapshotForJson<T extends { sizeBytes?: bigint }>(row: T): Omit<
 }
 
 export async function listBackups(projectId: string) {
-  return prisma.workspaceBackup.findMany({
+  const rows = await prisma.workspaceBackup.findMany({
     where: { projectId },
     orderBy: { createdAt: 'desc' },
     take: 30,
@@ -915,7 +986,14 @@ export async function listBackups(projectId: string) {
       status: true,
       error: true,
       createdAt: true,
+      schemaName: true,
     },
+  })
+  // A snapshot of the schemas the project made itself says which; it is
+  // downloaded rather than restored here.
+  return rows.map(({ schemaName, ...row }) => {
+    const ownSchemas = ownSchemasOf(schemaName)
+    return ownSchemas ? { ...row, ownSchemas } : row
   })
 }
 
@@ -1056,6 +1134,11 @@ export async function regionalSnapshotLink(
  *   • the caller does not prune a project that has no fresh successful backup
  *
  * Failed/incomplete rows carry no restorable data and are always prunable.
+ *
+ * The snapshots of the schemas a project made itself are held back apart from
+ * those of its project schema, so neither counts as the other's replacement,
+ * and only while such snapshots are still being taken: once the project has no
+ * schema of its own left, the last of them go with age like anything else.
  */
 export async function pruneOldBackups(
   opts: { onlyProjectIds?: ReadonlySet<string> } = {},
@@ -1066,19 +1149,23 @@ export async function pruneOldBackups(
     where: opts.onlyProjectIds
       ? { projectId: { in: [...opts.onlyProjectIds] } }
       : {},
-    select: { id: true, projectId: true, filePath: true, status: true, createdAt: true },
+    select: { id: true, projectId: true, filePath: true, status: true, createdAt: true, schemaName: true },
     orderBy: { createdAt: 'desc' },
   })
+  const stillTakingOwn = new Set(all.filter((b) => ownSchemasOf(b.schemaName) && b.createdAt >= cutoff).map((b) => b.projectId))
 
   // Per project, hold back the newest completed backups from age-based pruning.
   const keptPerProject = new Map<string, number>()
   const protectedIds = new Set<string>()
   for (const b of all) {
     if (b.status !== 'completed') continue
-    const kept = keptPerProject.get(b.projectId) ?? 0
+    const own = ownSchemasOf(b.schemaName) !== null
+    if (own && !stillTakingOwn.has(b.projectId)) continue
+    const of = own ? `${b.projectId} own` : b.projectId
+    const kept = keptPerProject.get(of) ?? 0
     if (kept < MIN_RETAINED_PER_PROJECT) {
       protectedIds.add(b.id)
-      keptPerProject.set(b.projectId, kept + 1)
+      keptPerProject.set(of, kept + 1)
     }
   }
 
@@ -1166,7 +1253,7 @@ export async function runDailyBackups(): Promise<{ ran: number; succeeded: numbe
   for (const project of projects) {
     // Skip if already backed up today
     const existing = await prisma.workspaceBackup.findFirst({
-      where: { projectId: project.id, status: 'completed', createdAt: { gte: today } },
+      where: { projectId: project.id, status: 'completed', createdAt: { gte: today }, ...OF_PROJECT_SCHEMA },
     })
     if (existing) {
       // Already has today's backup — safe to prune this project's old ones.

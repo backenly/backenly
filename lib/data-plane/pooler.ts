@@ -23,6 +23,10 @@
  * given. A row is served only while its role can log in on the server, so a
  * login made NOLOGIN or dropped is refused even before its row changes.
  *
+ * Roles of a project's own (scripts/sql/own-roles.sql) have no row: the project
+ * makes them in its own database, which seals each one's verifier for the
+ * pooler under a key this module fetches for it (ownLoginKey).
+ *
  * Reached as the application role on the region's data instance, with its
  * database part replaced by backenly_pooler (poolerDatabaseUrl: withDatabase
  * deliberately takes only a project database's name). One short connection
@@ -232,6 +236,26 @@ export async function removePoolerLogins(region: CloudRegionId, rolnames: string
     const result = await client.query(`DELETE FROM backenly_pooler.logins WHERE rolname = ANY($1::text[])`, [rolnames])
     return result.rowCount ?? 0
   })
+}
+
+/**
+ * The key a project's database seals its own logins under, in hex
+ * (backenly_pooler.own_login_key). For lib/services/own-roles.ts to hand to
+ * that database, and for nothing else: it is never stored or logged.
+ */
+export async function ownLoginKey(region: CloudRegionId, database: string): Promise<string> {
+  if (!isProjectDatabaseName(database)) {
+    throw new PoolerLoginsError("The key was asked for a name that is not a project database's.", undefined)
+  }
+  return inPoolerDatabase(region, 'read for their key', async (client) => {
+    const { rows } = await client.query<{ key: string }>(`SELECT backenly_pooler.own_login_key($1) AS key`, [database])
+    return rows[0].key
+  })
+}
+
+/** The region's procedure has not added that key yet (undefined_function), or has not made the pooler's database. */
+export function isOwnLoginKeyMissing(err: unknown): boolean {
+  return err instanceof PoolerLoginsError && (err.code === '42883' || err.code === '3D000')
 }
 
 /**

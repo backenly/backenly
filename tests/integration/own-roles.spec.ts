@@ -1,0 +1,652 @@
+/**
+ * A PROJECT'S OWN SCHEMAS AND ROLES, THROUGH THE APPLICATION
+ * ==========================================================
+ * In its own database, a project's read-write login makes schemas and roles of
+ * the project's own once its admin allows schema changes over it
+ * (scripts/sql/own-roles.sql, lib/services/own-roles.ts). On a region built by
+ * the regional procedure, as an administrator that is not a superuser
+ * (tests/helpers/regional-cluster.ts), this takes a project through it as its
+ * application would, and pins:
+ *
+ *   made       nothing before the admin allows it; then CREATE SCHEMA in plain
+ *              SQL and a role in one call, which signs in with its password, and
+ *              which the pooler is served with exactly the server's verifier
+ *   kept apart a role reaches its own schema and nothing else, of this project
+ *              or another's, until it is granted more; the names Backenly uses
+ *              cannot be taken; two projects may use the same names
+ *   nobody     an open transaction of one project's holds up no other project,
+ *   else's     and a role is dropped or retired only from its own database
+ *   with the   a pause stops them, whatever they do to hold it off, and a resume
+ *   project    brings them back; revoking the read-write login leaves them; a
+ *              plan's limits reach them; a deletion takes them
+ *   counted    in the project's database size; never reported as drift
+ *   backed up  a snapshot of their own, which the project's login can run
+ *              again with owners and grants, and the export, which any
+ *              PostgreSQL takes; a restore of the project's schema keeps what
+ *              they were granted on it
+ *   refused    when the admin refuses schema changes again: the login reads and
+ *   again      writes rows everywhere and changes no schema, and the roles work
+ *
+ * The tests run in order and depend on each other: this is one project's life.
+ */
+
+// Who may export is the wrapper's to say (__tests__/auth/connect-credential-authorization.test.ts).
+let mockExportOf = ''
+jest.mock('@/lib/middleware/projectValidation', () => ({
+  withProjectValidation: (_req: unknown, handler: (v: { projectId: string; userId: string }) => unknown) =>
+    handler({ projectId: mockExportOf, userId: 'test-user' }),
+}))
+
+import '@/tests/helpers/real-web-standard'
+import { createHash, randomBytes, randomUUID } from 'crypto'
+import fs from 'fs'
+import os from 'os'
+import path from 'path'
+import zlib from 'zlib'
+import { NextRequest } from 'next/server'
+import { Client } from 'pg'
+
+import { GET as exportDatabase } from '@/app/api/projects/[id]/export/database/route'
+import { prisma } from '@/lib/db/prisma'
+import { databaseClient, disconnectRegionalClients, forgetProjectDatabase, projectDriftEvents } from '@/lib/data-plane/regional'
+import { createProjectDatabase } from '@/lib/data-plane/project-databases'
+import { scramSha256Verifier } from '@/lib/data-plane/scram'
+import { deleteProjectCompletely } from '@/lib/projects/delete'
+import { restoreDirectLogins, stopDirectLogins } from '@/lib/projects/paused-logins'
+import { directPostgresAllowanceFor, type DirectPostgresAllowance } from '@/lib/entitlements/direct-postgres'
+import { HOME_REGION } from '@/lib/regions'
+import {
+  applyPlanConnectionLimits,
+  directAccessRoleNames,
+  getDirectAccessStatus,
+  provisionDirectAccess,
+  revokeDirectAccess,
+  setSchemaChanges,
+  syncDirectAccessGrants,
+} from '@/lib/services/direct-access'
+import { EXPORT_COMPLETE_LINE } from '@/lib/services/export-completion'
+import { OWN_ROLE, ownRoleNames, ownRolePrefix, ownSchemasToDump, reconcileOwnRoles, removeOwnRole } from '@/lib/services/own-roles'
+import { backupWorkspace, listBackups, pruneOldBackups, requestRestore, resolveSnapshotFile, restoreWorkspace } from '@/lib/services/workspace-backup'
+import { measureProjectDbSize } from '@/lib/usage/db-storage'
+import { postgresBinaries, startRegionalCluster, type RegionalCluster } from '@/tests/helpers/regional-cluster'
+
+jest.setTimeout(300_000)
+
+const bin = postgresBinaries()
+// CI installs PostgreSQL 16 and runs every case; a machine without the binaries skips the suite.
+const suite = process.env.CI || bin ? describe : describe.skip
+
+const POOLER_HOST = 'ap-south-1.db.example.test'
+const ENV_NAMES = ['DATA_DATABASE_URL', 'DATA_DIRECT_URL', 'DATA_BACKUP_DATABASE_URL', 'DBCREATOR_DATABASE_URL', 'POOLER_HOST', 'BACKENLY_EDITION', 'BACKUP_S3_BUCKET', 'PATH'] as const
+const savedEnv = Object.fromEntries(ENV_NAMES.map((name) => [name, process.env[name]]))
+const password = () => randomBytes(18).toString('hex')
+
+interface TestProject {
+  id: string
+  database: string
+  schema: string
+  rw: string
+  /** The read-write login's password, as the one answer that shows it gave it. */
+  rwPassword: string
+}
+
+let cluster: RegionalCluster
+/** What this account's plan includes: the largest, where the edition has no plans. */
+let allowance: DirectPostgresAllowance
+let ownerId = ''
+const projects: TestProject[] = []
+const sessions: Client[] = []
+let A: TestProject
+let B: TestProject
+
+async function session(login: string, secret: string, database: string): Promise<Client> {
+  const client = new Client({ connectionString: cluster.urlFor(login, secret, database) })
+  client.on('error', () => {})
+  await client.connect()
+  sessions.push(client)
+  return client
+}
+const as = <T = Record<string, unknown>>(p: TestProject, login: string, secret: string, sql: string, params: unknown[] = []) =>
+  cluster.rows<T>(cluster.urlFor(login, secret, p.database), sql, params)
+/** As the project's read-write login: what the project's own application does. */
+const asRw = <T = Record<string, unknown>>(p: TestProject, sql: string, params: unknown[] = []) => as<T>(p, p.rw, p.rwPassword, sql, params)
+const asSuperuser = <T = Record<string, unknown>>(sql: string, params: unknown[] = [], database = 'postgres') => cluster.rows<T>(cluster.url('postgres', database), sql, params)
+
+async function refusal(run: () => Promise<unknown>): Promise<{ code?: string; message: string; hint?: string } | null> {
+  try {
+    await run()
+    return null
+  } catch (err) {
+    const e = err as { code?: string; message: string; hint?: string }
+    return { code: e.code, message: e.message, hint: e.hint }
+  }
+}
+const createRole = async (p: TestProject, name: string, secret: string | null, schema: string | null = null) =>
+  (await asRw<{ role: string }>(p, 'SELECT backenly.create_role($1, $2, $3) AS role', [name, secret, schema]))[0].role
+/** What the pooler is served for a login of a database, as the pooler asks. */
+const lookup = (login: string, database: string) =>
+  cluster.rows<{ usename: string; passwd: string }>(cluster.url('backenly_pooler_auth', 'backenly_pooler'), 'SELECT usename, passwd FROM backenly_pooler.lookup($1, $2)', [login, database])
+const onServer = async (login: string) =>
+  (await asSuperuser<{ rolpassword: string | null; rolcanlogin: boolean; rolconnlimit: number }>('SELECT rolpassword, rolcanlogin, rolconnlimit FROM pg_authid WHERE rolname = $1', [login]))[0]
+const signsIn = (p: TestProject, login: string, secret: string) => as(p, login, secret, 'SELECT 1').then(() => true, () => false)
+const within = <T>(ms: number, work: Promise<T>) =>
+  Promise.race([work.then(() => 'done', (err) => `failed: ${err.message}`), new Promise<string>((resolve) => setTimeout(() => resolve('blocked'), ms))])
+
+async function makeProject(label: string): Promise<TestProject> {
+  const id = randomUUID()
+  const { database } = await createProjectDatabase({ region: HOME_REGION, projectId: id })
+  await prisma.project.create({ data: { id, name: `own-roles-${label}-${id}`, userId: ownerId, databaseTenancy: 'dedicated', databaseName: database } as any })
+  const schema = `workspace_${id}`
+  const db = databaseClient(HOME_REGION, database, id)
+  await db.$executeRawUnsafe(`CREATE SCHEMA "${schema}"`)
+  await db.$executeRawUnsafe(`CREATE TABLE "${schema}".orders (id serial PRIMARY KEY, total int, note text)`)
+  await db.$executeRawUnsafe(`INSERT INTO "${schema}".orders (total, note) VALUES (10, 'first'), (20, 'second')`)
+  const login = await provisionDirectAccess(id, 'READ_WRITE')
+  const project = { id, database, schema, rw: login.roleName, rwPassword: login.password as string }
+  projects.push(project)
+  return project
+}
+
+suite('a project’s own schemas and roles', () => {
+  const slackPassword = password()
+  const jiraPassword = password()
+  let slack = ''
+  let jira = ''
+  let backupDir = ''
+
+  beforeAll(async () => {
+    if (process.env.NODE_ENV !== 'test') throw new Error('Refusing: NODE_ENV is not test')
+    cluster = await startRegionalCluster(bin)
+    process.env.DATA_DATABASE_URL = cluster.url('backenly_app')
+    delete process.env.DATA_DIRECT_URL
+    process.env.DATA_BACKUP_DATABASE_URL = cluster.url('backenly_backup')
+    process.env.DBCREATOR_DATABASE_URL = cluster.url('backenly_dbcreator')
+    process.env.POOLER_HOST = POOLER_HOST
+    delete process.env.BACKENLY_EDITION
+    delete process.env.BACKUP_S3_BUCKET
+    // pg_dump and psql, which snapshots and restores run by name.
+    process.env.PATH = `${cluster.bin}${path.delimiter}${savedEnv.PATH ?? ''}`
+    backupDir = path.join(process.env.BACKUP_DIR || path.join(process.cwd(), 'backups'))
+    ownerId = (await prisma.user.create({ data: { email: `own-roles-${randomUUID()}@example.test`, name: 'own roles' }, select: { id: true } })).id
+    A = await makeProject('a')
+    B = await makeProject('b')
+    allowance = await directPostgresAllowanceFor(A.id)
+  })
+
+  afterAll(async () => {
+    for (const client of sessions) await client.end().catch(() => {})
+    await disconnectRegionalClients().catch(() => {})
+    for (const p of projects) {
+      await prisma.workspaceBackup.deleteMany({ where: { projectId: p.id } }).catch(() => {})
+      await prisma.databaseCredential.deleteMany({ where: { projectId: p.id } }).catch(() => {})
+      await prisma.project.deleteMany({ where: { id: p.id } }).catch(() => {})
+      forgetProjectDatabase(p.id)
+      if (backupDir) fs.rmSync(path.join(backupDir, p.id), { recursive: true, force: true })
+    }
+    if (ownerId) await prisma.user.deleteMany({ where: { id: ownerId } }).catch(() => {})
+    for (const name of ENV_NAMES) {
+      if (savedEnv[name] === undefined) delete process.env[name]
+      else process.env[name] = savedEnv[name]
+    }
+    cluster?.stop()
+  })
+
+  // ── Made ──────────────────────────────────────────────────────────────────
+
+  it('makes neither until an admin allows schema changes over the login, and says how to', async () => {
+    expect(await refusal(() => asRw(A, 'CREATE SCHEMA reports'))).toMatchObject({ code: '42501' })
+    expect(await refusal(() => createRole(A, 'plugin_slack', slackPassword))).toMatchObject({
+      code: '42501',
+      message: expect.stringContaining('schema changes are not allowed over this login'),
+      hint: expect.stringContaining('Connect → Postgres'),
+    })
+    expect((await getDirectAccessStatus(A.id)).own).toMatchObject({ roles: [], schemas: [] })
+
+    await setSchemaChanges(A.id, true)
+    await setSchemaChanges(B.id, true)
+    await asRw(A, 'CREATE SCHEMA reports')
+    await asRw(A, 'CREATE TABLE reports.daily (day date PRIMARY KEY, total int)')
+  })
+
+  it('makes a role with a login and a schema in one call, and the pooler is served exactly the server’s verifier', async () => {
+    slack = await createRole(A, 'plugin_slack', slackPassword, 'plugin_slack')
+    jira = await createRole(A, 'plugin_jira', jiraPassword, 'plugin_jira')
+    // Every login on the instance can read it, so it says nothing of the project.
+    expect(slack).toMatch(OWN_ROLE)
+    expect(slack.startsWith(ownRolePrefix(A.database))).toBe(true)
+    expect(slack).not.toContain(createHash('sha256').update(A.id).digest('hex').slice(0, 12))
+
+    const server = await onServer(slack)
+    expect(server).toMatchObject({ rolcanlogin: true, rolconnlimit: allowance.connectionLimit })
+    expect(await lookup(slack, A.database)).toEqual([{ usename: slack, passwd: server.rolpassword }])
+    // The standard verifier for that password: lib/data-plane/scram.ts makes the same.
+    const salt = Buffer.from(/^SCRAM-SHA-256\$4096:([^$]+)\$/.exec(server.rolpassword as string)![1], 'base64')
+    expect(server.rolpassword).toBe(scramSha256Verifier(slackPassword, { salt }))
+
+    expect(await as(A, slack, slackPassword, 'SELECT current_user::text AS me, current_schema()::text AS schema')).toEqual([{ me: slack, schema: 'plugin_slack' }])
+    expect(await signsIn(A, slack, password())).toBe(false)
+    await as(A, slack, slackPassword, 'CREATE TABLE events (id serial PRIMARY KEY, body text)')
+    await as(A, slack, slackPassword, `INSERT INTO events (body) VALUES ('hello')`)
+    await as(A, jira, jiraPassword, 'CREATE TABLE issues (id int)')
+    expect(await asRw(A, 'SELECT body FROM plugin_slack.events')).toEqual([{ body: 'hello' }])
+  })
+
+  it('answers the same role when asked again, and changes its password only for another one', async () => {
+    const before = (await onServer(slack)).rolpassword
+    expect(await createRole(A, 'plugin_slack', slackPassword, 'plugin_slack')).toBe(slack)
+    expect((await onServer(slack)).rolpassword).toBe(before)
+
+    const other = password()
+    await createRole(A, 'plugin_slack', other)
+    expect(await signsIn(A, slack, slackPassword)).toBe(false)
+    expect(await signsIn(A, slack, other)).toBe(true)
+    expect((await lookup(slack, A.database))[0].passwd).toBe((await onServer(slack)).rolpassword)
+    await createRole(A, 'plugin_slack', slackPassword)
+    expect(await asRw(A, `SELECT backenly.role_name('plugin_slack') AS role, backenly.role_name('nobody') AS none`)).toEqual([{ role: slack, none: null }])
+  })
+
+  it('tells the console and an agent what there is', async () => {
+    const { own } = await getDirectAccessStatus(A.id)
+    expect(own).toMatchObject({ limit: allowance.ownRoles })
+    expect(own!.roles.map((r) => ({ name: r.name, role: r.role, canLogIn: r.canLogIn, schemas: r.schemas }))).toEqual([
+      { name: 'plugin_jira', role: jira, canLogIn: true, schemas: ['plugin_jira'] },
+      { name: 'plugin_slack', role: slack, canLogIn: true, schemas: ['plugin_slack'] },
+    ])
+    expect(own!.schemas.map((s) => [s.name, s.tables])).toEqual([['plugin_jira', 1], ['plugin_slack', 1], ['reports', 1]])
+  })
+
+  // ── Kept apart ────────────────────────────────────────────────────────────
+
+  it('lets a role reach its own schema and nothing else until it is granted more', async () => {
+    for (const sql of [
+      'SELECT * FROM plugin_jira.issues',
+      'CREATE TABLE plugin_jira.x (a int)',
+      `SELECT * FROM "${A.schema}".orders`,
+      `CREATE TABLE "${A.schema}".x (a int)`,
+      'CREATE TABLE public.x (a int)',
+      'CREATE SCHEMA mine',
+      `SET ROLE ${jira}`,
+      `SET ROLE ${A.rw}`,
+      'SET ROLE regional_admin',
+      `SELECT backenly.create_role('x')`,
+      'CREATE ROLE x',
+      'SELECT * FROM backenly_meta.own_roles',
+      `SELECT public.backenly_own_roles_configure(NULL, 100, 500)`,
+      `SELECT public.backenly_direct_set_password('${A.rw}', '${'x'.repeat(30)}')`,
+    ]) {
+      expect({ sql, refusal: await refusal(() => as(A, slack, slackPassword, sql)) }).toEqual({ sql, refusal: expect.objectContaining({ code: '42501' }) })
+    }
+    expect(await refusal(() => as(B, slack, slackPassword, 'SELECT 1'))).toMatchObject({ code: '42501' })
+    expect(await lookup(slack, B.database)).toEqual([])
+
+    await asRw(A, `GRANT USAGE ON SCHEMA "${A.schema}" TO ${slack}; GRANT SELECT ON "${A.schema}".orders TO ${slack}`)
+    expect(await as(A, slack, slackPassword, `SELECT total FROM "${A.schema}".orders ORDER BY 1`)).toEqual([{ total: 10 }, { total: 20 }])
+    expect(await refusal(() => as(A, slack, slackPassword, `DELETE FROM "${A.schema}".orders`))).toMatchObject({ code: '42501' })
+  })
+
+  it('gives the read-write login no way to hand a role to Backenly’s own, or to another project', async () => {
+    for (const sql of ['CREATE ROLE x LOGIN', `GRANT ${slack} TO backenly_app`, `GRANT ${slack} TO backenly_pooler_auth`, `GRANT ${slack} TO ${B.rw}`, `DROP ROLE ${slack}`]) {
+      expect({ sql, refusal: await refusal(() => asRw(A, sql)) }).toEqual({ sql, refusal: expect.objectContaining({ code: '42501' }) })
+    }
+    expect(await refusal(() => asRw(A, `SELECT backenly.grant_role('plugin_slack', 'backenly_app')`))).toMatchObject({ code: '42704' })
+    const readers = await createRole(A, 'readers', null)
+    expect((await onServer(readers)).rolcanlogin).toBe(false)
+    await asRw(A, `GRANT USAGE ON SCHEMA reports TO ${readers}; GRANT SELECT ON reports.daily TO ${readers}; SELECT backenly.grant_role('readers', 'plugin_slack')`)
+    expect(await as(A, slack, slackPassword, 'SELECT count(*)::int AS n FROM reports.daily')).toEqual([{ n: 0 }])
+    await asRw(A, `SELECT backenly.revoke_role('readers', 'plugin_slack')`)
+    expect(await refusal(() => as(A, slack, slackPassword, 'SELECT * FROM reports.daily'))).toMatchObject({ code: '42501' })
+  })
+
+  it('keeps the names Backenly uses, the project’s schema and extensions out of the login’s reach', async () => {
+    const reserved = ['auth', 'storage', 'backenly_x', 'bkn_x', 'postgrest2', 'pgrst_x', `workspace_${randomUUID()}`, `${A.schema}_br_copy`]
+    for (const name of reserved) {
+      expect(await refusal(() => asRw(A, `CREATE SCHEMA "${name}"`))).toMatchObject({ code: '42939' })
+      expect(await refusal(() => asRw(A, `ALTER SCHEMA reports RENAME TO "${name}"`))).toMatchObject({ code: '42939' })
+      expect(await refusal(() => createRole(A, 'taken', null, name))).toMatchObject({ code: '42939' })
+    }
+    expect(await refusal(() => asRw(A, `ALTER SCHEMA "${A.schema}" RENAME TO mine`))).toMatchObject({ code: '42501', message: expect.stringContaining('keeps its name') })
+    expect(await refusal(() => asRw(A, 'CREATE EXTENSION citext'))).toMatchObject({ code: '42501', hint: expect.stringContaining('apply_migration') })
+    // Through a function that runs as its owner, in a session of Backenly's own.
+    await asRw(A, `CREATE FUNCTION reports.mk(n text) RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $f$ BEGIN EXECUTE format('CREATE SCHEMA %I', n); END $f$; GRANT USAGE ON SCHEMA reports TO backenly_app`)
+    expect(await refusal(() => cluster.rows(cluster.url('backenly_app', A.database), 'SELECT reports.mk($1)', [`workspace_${randomUUID()}`]))).toMatchObject({ code: '42939' })
+    await asRw(A, 'DROP FUNCTION reports.mk(text)')
+    // The three places that hold the list agree (scripts/sql/own-roles.sql).
+    for (const name of [...reserved, 'public', 'information_schema', 'pg_x', 'reports', 'authors']) {
+      const [{ is }] = await cluster.rows<{ is: boolean }>(cluster.url('regional_admin', A.database), 'SELECT backenly_meta.reserved_schema_name($1) AS is', [name])
+      expect({ name, is }).toEqual({ name, is: !['reports', 'authors'].includes(name) })
+    }
+  })
+
+  it('lets two projects use the same names, each in its own database', async () => {
+    const secret = password()
+    const theirs = await createRole(B, 'plugin_slack', secret, 'plugin_slack')
+    expect(theirs).not.toBe(slack)
+    expect([(await lookup(theirs, B.database)).length, (await lookup(theirs, A.database)).length]).toEqual([1, 0])
+    // Nor by its name in Postgres, which A can read.
+    expect(await asRw(A, 'SELECT backenly.drop_role($1) AS dropped', [theirs])).toEqual([{ dropped: false }])
+    expect(await removeOwnRole(A.id, theirs)).toBe(false)
+    expect(await signsIn(B, theirs, secret)).toBe(true)
+  })
+
+  it('shows the instance’s other logins nothing of a role’s password, and opens nothing moved to another role', async () => {
+    const [{ seal }] = await asRw<{ seal: string }>(B, `SELECT shobj_description(oid, 'pg_authid') AS seal FROM pg_roles WHERE rolname = $1`, [slack])
+    const verifier = (await onServer(slack)).rolpassword as string
+    expect(seal).toMatch(/^backenly login v1 [0-9a-f]{32} [0-9a-f]{128} [0-9a-f]{64} [0-9a-f]+$/)
+    for (const key of verifier.split('$')[2].split(':')) expect(seal).not.toContain(Buffer.from(key, 'base64').toString('hex'))
+
+    await asSuperuser(`COMMENT ON ROLE ${jira} IS '${seal}'`)
+    expect(await lookup(jira, A.database)).toEqual([])
+    await asSuperuser(`COMMENT ON ROLE ${jira} IS NULL`)
+    // The scheduled pass seals it again from what the project's database keeps.
+    await reconcileOwnRoles()
+    expect((await lookup(jira, A.database))[0].passwd).toBe((await onServer(jira)).rolpassword)
+  })
+
+  // ── Nobody else's ─────────────────────────────────────────────────────────
+
+  it('holds up no other project while a transaction that made a role stays open', async () => {
+    const open = await session(A.rw, A.rwPassword, A.database)
+    await open.query('BEGIN')
+    await open.query(`SELECT backenly.create_role('left_open', $1, 'left_open')`, [password()])
+    expect(await within(10_000, provisionDirectAccess(B.id, 'READ_ONLY'))).toBe('done')
+    expect(await within(10_000, createRole(B, 'meanwhile', password()))).toBe('done')
+    await open.query('ROLLBACK')
+    expect(await asRw(A, `SELECT backenly.role_name('left_open') AS role, to_regnamespace('left_open') AS schema`)).toEqual([{ role: null, schema: null }])
+  })
+
+  it('drops or retires a role only from the database it was made in, and makes one only for the project’s login', async () => {
+    const [{ role: theirs }] = await asRw<{ role: string }>(B, `SELECT backenly.role_name('plugin_slack') AS role`)
+    const asApp = (sql: string) => refusal(() => cluster.rows(cluster.url('backenly_app', A.database), sql))
+    expect(await asApp(`SELECT public.backenly_direct_drop_role('${theirs}')`)).toMatchObject({ message: expect.stringContaining('belongs to another database') })
+    expect(await asApp(`SELECT public.backenly_direct_retire_role('${theirs}')`)).toMatchObject({ message: expect.stringContaining('belongs to another database') })
+    expect(await asApp(`SELECT backenly.create_role('x')`)).toMatchObject({ code: '42501' })
+    expect((await onServer(theirs)).rolcanlogin).toBe(true)
+  })
+
+  // ── Counted, and not drift ────────────────────────────────────────────────
+
+  it('counts them in the project’s database size', async () => {
+    const before = (await measureProjectDbSize(A.id)).onDiskBytes
+    await as(A, slack, slackPassword, `INSERT INTO events (body) SELECT repeat(md5(g::text), 30) FROM generate_series(1, 4000) g`)
+    const grown = (await measureProjectDbSize(A.id)).onDiskBytes - before
+    expect(grown).toBeGreaterThan(BigInt(1_000_000))
+  })
+
+  it('records nothing done in them as drift, and still everything done to the project’s schema', async () => {
+    const drift = await projectDriftEvents(A.id)
+    // Every row, those that name no project included.
+    await cluster.rows(cluster.url('backenly_app', A.database), 'DELETE FROM public.schema_drift_events')
+    const everyone = async () => (await cluster.rows<{ tag: string }>(cluster.url('backenly_app', A.database), `SELECT "commandTag" AS tag FROM public.schema_drift_events`)).map((r) => r.tag)
+
+    await asRw(A, `CREATE SCHEMA noise; CREATE TABLE noise.t (id int); CREATE POLICY p ON noise.t USING (true); GRANT USAGE ON SCHEMA noise TO ${slack}; GRANT SELECT (id) ON noise.t TO ${slack}`)
+    await asRw(A, `ALTER DEFAULT PRIVILEGES IN SCHEMA noise GRANT SELECT ON TABLES TO ${slack}`)
+    await createRole(A, 'noisy', password(), 'noisy')
+    await asRw(A, 'DROP POLICY p ON noise.t; DROP TABLE noise.t; DROP SCHEMA noise CASCADE; DROP SCHEMA noisy CASCADE')
+    expect(await asRw(A, `SELECT backenly.drop_role('noisy') AS dropped`)).toEqual([{ dropped: true }])
+    expect(await everyone()).toEqual([])
+
+    await asRw(A, `CREATE TABLE "${A.schema}".direct (id int)`)
+    await asRw(A, `GRANT SELECT ON "${A.schema}".direct TO ${slack}`)
+    await asRw(A, `DROP TABLE "${A.schema}".direct`)
+    const pending = await drift.pending(A.id)
+    expect(pending.map((e) => e.commandTag)).toEqual(expect.arrayContaining(['CREATE TABLE', 'GRANT', 'DROP TABLE']))
+    await drift.adopt(A.id, pending.map((e) => e.id))
+  })
+
+  // ── Removed ───────────────────────────────────────────────────────────────
+
+  it('removes a role as DROP ROLE does: not while it owns something, and a policy that names others stays', async () => {
+    await asRw(A, `CREATE POLICY shared_rule ON plugin_slack.events TO ${slack}, ${jira} USING (true)`)
+    expect(await refusal(() => asRw(A, `SELECT backenly.drop_role('plugin_jira')`))).toMatchObject({ code: '2BP01', hint: expect.stringContaining(`REASSIGN OWNED BY ${jira} TO CURRENT_USER`) })
+    expect(await signsIn(A, jira, jiraPassword)).toBe(true)
+    await asRw(A, 'DROP SCHEMA plugin_jira CASCADE')
+    expect(await asRw(A, `SELECT backenly.drop_role('plugin_jira') AS dropped, backenly.drop_role('plugin_jira') AS again`)).toEqual([{ dropped: true, again: false }])
+    expect([await onServer(jira), await lookup(jira, A.database)]).toEqual([undefined, []])
+    expect(await asRw(A, `SELECT roles::text[] AS roles FROM pg_policies WHERE policyname = 'shared_rule'`)).toEqual([{ roles: [slack] }])
+    await asRw(A, 'DROP POLICY shared_rule ON plugin_slack.events')
+  })
+
+  it('removes one for an admin even while it owns tables, which stay the project’s', async () => {
+    const secret = password()
+    const role = await createRole(A, 'leaver', secret, 'leaver')
+    await as(A, role, secret, 'CREATE TABLE kept (a int); INSERT INTO kept VALUES (1)')
+    const open = await session(role, secret, A.database)
+    expect(await removeOwnRole(A.id, role)).toBe(true)
+    expect(await open.query('SELECT 1').then(() => 'alive', () => 'ended')).toBe('ended')
+    expect([await onServer(role), await lookup(role, A.database)]).toEqual([undefined, []])
+    expect(await asRw(A, 'SELECT a FROM leaver.kept')).toEqual([{ a: 1 }])
+    expect(await removeOwnRole(A.id, role)).toBe(false)
+    await asRw(A, 'DROP SCHEMA leaver CASCADE')
+  })
+
+  // ── With the project ──────────────────────────────────────────────────────
+
+  it('stops them for a pause, whatever they do to hold it off, and brings them back for a resume', async () => {
+    const held = await session(slack, slackPassword, A.database)
+    await held.query('SET idle_in_transaction_session_timeout = 0')
+    await held.query(`SELECT pg_advisory_lock(hashtext('backenly'), hashtext('own_roles'))`)
+    const locked = await session(slack, slackPassword, A.database)
+    await locked.query('SET idle_in_transaction_session_timeout = 0')
+    await locked.query('BEGIN')
+    // A role may change its own password, and holds its own row until it commits.
+    await locked.query(`ALTER ROLE CURRENT_USER PASSWORD 'one-of-its-own-choosing'`)
+
+    await prisma.project.update({ where: { id: A.id }, data: { pausedAt: new Date() } })
+    expect(await within(20_000, stopDirectLogins(A.id, 'paused'))).toBe('done')
+    expect((await onServer(slack)).rolcanlogin).toBe(false)
+    expect(await lookup(slack, A.database)).toEqual([])
+    for (const client of [held, locked]) expect(await client.query('SELECT 1').then(() => 'alive', () => 'ended')).toBe('ended')
+    const connect = async () => (await asSuperuser<{ can: boolean }>(`SELECT has_database_privilege($1, $2, 'CONNECT') AS can`, [slack, A.database]))[0].can
+    expect(await connect()).toBe(false)
+
+    await prisma.project.update({ where: { id: A.id }, data: { pausedAt: null } })
+    await restoreDirectLogins(A.id, 'resumed')
+    expect(await connect()).toBe(true)
+    expect(await signsIn(A, slack, slackPassword)).toBe(true)
+    expect((await lookup(slack, A.database))[0].passwd).toBe((await onServer(slack)).rolpassword)
+    expect(await signsIn(A, A.rw, A.rwPassword)).toBe(true)
+    // A role that had no login through it all is given one now, and it connects.
+    expect((await onServer(await createRole(A, 'readers', null))).rolcanlogin).toBe(false)
+    const secret = password()
+    expect(await signsIn(A, await createRole(A, 'readers', secret), secret)).toBe(true)
+  })
+
+  it('gives them the plan’s limits', async () => {
+    const [{ n }] = await asRw<{ n: number }>(A, 'SELECT count(*)::int AS n FROM backenly.roles')
+    await cluster.rows(cluster.url('regional_admin', A.database), `SELECT public.backenly_own_roles_configure(encode(login_key, 'hex'), 7, ${n + 1}) FROM backenly_meta.own_roles_settings`)
+    expect((await onServer(slack)).rolconnlimit).toBe(7)
+    await createRole(A, 'one_more', null)
+    expect(await refusal(() => createRole(A, 'too_many', null))).toMatchObject({ code: '53400', message: expect.stringContaining(`all the roles its plan includes: ${n + 1}`) })
+    // One it has may still change.
+    expect(await createRole(A, 'plugin_slack', slackPassword)).toBe(slack)
+    await applyPlanConnectionLimits(A.id)
+    expect((await onServer(slack)).rolconnlimit).toBe(allowance.connectionLimit)
+    expect((await getDirectAccessStatus(A.id)).own?.limit).toBe(allowance.ownRoles)
+  })
+
+  it('reaches a login that was allowed schema changes before any of this, and drops what a deletion left', async () => {
+    const { rw } = directAccessRoleNames(A.id)
+    await cluster.rows(cluster.url('regional_admin', A.database), `REVOKE CREATE ON DATABASE "${A.database}" FROM ${rw}`)
+    await cluster.rows(cluster.url('regional_admin', A.database), 'DELETE FROM backenly_meta.own_roles_settings')
+    expect(await refusal(() => asRw(A, 'CREATE SCHEMA early'))).toMatchObject({ code: '42501' })
+    const stray = `${ownRolePrefix(`p_${'0'.repeat(32)}`)}${'0'.repeat(12)}`
+    await cluster.rows(cluster.url('regional_admin'), `CREATE ROLE ${stray} NOLOGIN`)
+
+    expect(await reconcileOwnRoles()).toMatchObject({ synced: 1, dropped: 1 })
+    await asRw(A, 'CREATE SCHEMA early; DROP SCHEMA early')
+    expect(await onServer(stray)).toBeUndefined()
+    expect(await reconcileOwnRoles()).toMatchObject({ synced: 0, dropped: 0 })
+  })
+
+  // ── Backed up ─────────────────────────────────────────────────────────────
+
+  it('snapshots them beside the project’s schema, as a file the project’s login can run again, owners and grants included', async () => {
+    await as(A, slack, slackPassword, `TRUNCATE events; INSERT INTO events (body) VALUES ('in the snapshot')`)
+    await asRw(A, 'CREATE SCHEMA "Odd ""name"""')
+    expect(await backupWorkspace(A.id)).toMatchObject({ success: true })
+    const listed = await listBackups(A.id)
+    const own = listed.find((b) => 'ownSchemas' in b) as { id: string; status: string; ownSchemas: string[] }
+    expect(own).toMatchObject({ status: 'completed', ownSchemas: ['Odd "name"', 'plugin_slack', 'reports'] })
+    expect(listed.filter((b) => !('ownSchemas' in b))).toHaveLength(1)
+
+    // It is run by the project, not restored over its schema here.
+    expect(await restoreWorkspace(A.id, own.id)).toMatchObject({ success: false, error: expect.stringContaining('Download it and run it with psql') })
+    expect(await requestRestore(A.id, own.id)).toMatchObject({ kind: 'done', result: { success: false } })
+
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'own-snapshot-')), 'own.sql')
+    const snapshot = await resolveSnapshotFile(A.id, own.id)
+    const chunks: Buffer[] = []
+    for await (const chunk of (await snapshot!.open()).pipe(zlib.createGunzip())) chunks.push(chunk as Buffer)
+    fs.writeFileSync(file, Buffer.concat(chunks))
+    await asRw(A, 'DROP SCHEMA plugin_slack CASCADE; DROP SCHEMA reports CASCADE; DROP SCHEMA "Odd ""name""" CASCADE')
+    const run = cluster.psqlFile(cluster.urlFor(A.rw, A.rwPassword, A.database), file)
+    expect(run).toMatchObject({ status: 0 })
+    expect(await as(A, slack, slackPassword, 'SELECT body FROM events')).toEqual([{ body: 'in the snapshot' }])
+    expect(await asRw(A, `SELECT pg_get_userbyid(relowner)::text AS owner FROM pg_class WHERE oid = 'plugin_slack.events'::regclass`)).toEqual([{ owner: slack }])
+    fs.rmSync(path.dirname(file), { recursive: true, force: true })
+  })
+
+  it('exports them with the project’s schema, as one file any PostgreSQL takes', async () => {
+    expect(await ownSchemasToDump(A.id, 'backenly_backup')).toEqual({ schemas: ['Odd "name"', 'plugin_slack', 'reports'], unreadable: [] })
+    mockExportOf = A.id
+    const res = (await exportDatabase(new NextRequest(`http://localhost/api/projects/${A.id}/export/database?mode=full`))) as Response
+    const text = await res.text()
+    expect({ status: res.status, said: res.status === 200 ? null : text }).toEqual({ status: 200, said: null })
+    expect(text).toContain('-- Your own schemas: "Odd \\"name\\"", "plugin_slack", "reports"\n')
+    expect(text).not.toContain('NOT in this file')
+    expect(text.trimEnd().endsWith(EXPORT_COMPLETE_LINE)).toBe(true)
+
+    // Somewhere with none of these roles' grants and nothing of Backenly's.
+    const elsewhere = 'exported_to'
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'own-export-')), 'export.sql')
+    fs.writeFileSync(file, text)
+    await asSuperuser(`CREATE DATABASE ${elsewhere}`)
+    expect(cluster.psqlFile(cluster.url('postgres', elsewhere), file)).toMatchObject({ status: 0 })
+    const rowsOf = (table: string, database: string) => asSuperuser<{ n: number }>(`SELECT count(*)::int AS n FROM ${table}`, [], database)
+    for (const table of ['plugin_slack.events', 'reports.daily', `"${A.schema}".orders`]) {
+      expect([table, await rowsOf(table, elsewhere)]).toEqual([table, await rowsOf(table, A.database)])
+    }
+    expect(await asSuperuser(`SELECT body FROM plugin_slack.events`, [], elsewhere)).toEqual([{ body: 'in the snapshot' }])
+    expect(await asSuperuser(`SELECT to_regnamespace('"Odd ""name"""') IS NOT NULL AS there`, [], elsewhere)).toEqual([{ there: true }])
+    fs.rmSync(path.dirname(file), { recursive: true, force: true })
+  })
+
+  it('keeps each project’s newest two of them, apart from the project schema’s, until none are taken any more', async () => {
+    const old = (days: number) => new Date(Date.now() - days * 86_400_000)
+    const row = (schemaName: string, createdAt: Date) =>
+      prisma.workspaceBackup.create({ data: { projectId: B.id, filename: 'x.sql.gz', filePath: '', sizeBytes: BigInt(1), schemaName, status: 'completed', createdAt } as any, select: { id: true } })
+    const left = async () => (await prisma.workspaceBackup.findMany({ where: { projectId: B.id }, select: { schemaName: true } })).map((r) => r.schemaName.slice(0, 4)).sort()
+    for (const days of [1, 9, 10]) await row(B.schema, old(days))
+    for (const days of [2, 9, 10]) await row('own: ["plugin_slack"]', old(days))
+    await pruneOldBackups({ onlyProjectIds: new Set([B.id]) })
+    expect(await left()).toEqual(['own:', 'own:', 'work', 'work'])
+    // No snapshot of them in the last week: the project has none left to take.
+    await prisma.workspaceBackup.updateMany({ where: { projectId: B.id, schemaName: { startsWith: 'own:' } }, data: { createdAt: old(12) } })
+    await pruneOldBackups({ onlyProjectIds: new Set([B.id]) })
+    expect(await left()).toEqual(['work', 'work'])
+    await prisma.workspaceBackup.deleteMany({ where: { projectId: B.id } })
+  })
+
+  it('keeps what a role was granted on the project’s schema when that schema is restored', async () => {
+    await asRw(A, `GRANT UPDATE (note) ON "${A.schema}".orders TO ${slack}; UPDATE "${A.schema}".orders SET note = 'after'`)
+    expect(await restoreWorkspace(A.id)).toMatchObject({ success: true })
+    expect(await as(A, slack, slackPassword, `SELECT note FROM "${A.schema}".orders WHERE total = 10`)).toEqual([{ note: 'first' }])
+    await as(A, slack, slackPassword, `UPDATE "${A.schema}".orders SET note = 'by the plugin' WHERE total = 10`)
+    expect(await refusal(() => as(A, slack, slackPassword, `UPDATE "${A.schema}".orders SET total = 0`))).toMatchObject({ code: '42501' })
+  })
+
+  // ── Refused again, revoked, deleted ───────────────────────────────────────
+
+  it('leaves the login rows only, everywhere, when schema changes are refused again, and the roles as they were', async () => {
+    await setSchemaChanges(A.id, false)
+    for (const sql of ['CREATE SCHEMA again', 'CREATE TABLE reports.more (a int)', `SET ROLE ${slack}`, `SELECT backenly.create_role('again')`]) {
+      expect({ sql, refusal: await refusal(() => asRw(A, sql)) }).toEqual({ sql, refusal: expect.objectContaining({ code: '42501' }) })
+    }
+    expect(await cluster.rows(cluster.url('regional_admin', A.database), 'SELECT public.backenly_direct_schema_change_holds($1) AS holds', [A.rw])).toEqual([{ holds: [] }])
+    await asRw(A, `INSERT INTO reports.daily VALUES ('2026-12-17', 5); INSERT INTO plugin_slack.events (body) VALUES ('by the login')`)
+    await as(A, slack, slackPassword, `INSERT INTO events (body) VALUES ('by the plugin')`)
+    expect(await asRw(A, 'SELECT count(*)::int AS n FROM plugin_slack.events')).toEqual([{ n: 3 }])
+    expect((await getDirectAccessStatus(A.id)).own?.roles.map((r) => r.name)).toContain('plugin_slack')
+    await setSchemaChanges(A.id, true)
+    await asRw(A, 'CREATE TABLE reports.more (a int); ALTER TABLE plugin_slack.events ADD COLUMN at timestamptz')
+  })
+
+  it('outlive the read-write login, and the next one manages them', async () => {
+    await revokeDirectAccess(A.id, 'READ_WRITE')
+    expect(await signsIn(A, slack, slackPassword)).toBe(true)
+    // With no login of Backenly's left, the database is still listed for the pooler.
+    expect(await cluster.rows(cluster.url('backenly_pooler_auth', 'backenly_pooler'), 'SELECT pool_size FROM backenly_pooler.databases() WHERE database = $1', [A.database])).toEqual([{ pool_size: allowance.connectionLimit }])
+    const again = await provisionDirectAccess(A.id, 'READ_WRITE')
+    A.rwPassword = again.password as string
+    await setSchemaChanges(A.id, true)
+    await asRw(A, `ALTER TABLE reports.daily ADD COLUMN note text; SET ROLE ${slack}; ALTER TABLE plugin_slack.events DROP COLUMN at; RESET ROLE`)
+    expect(await createRole(A, 'plugin_slack', slackPassword)).toBe(slack)
+  })
+
+  it('verifies as the procedure declares it', async () => {
+    for (const p of [A, B]) {
+      const run = cluster.psqlFile(cluster.url('regional_admin', p.database), 'tools/managed-db/regional/sql/verify-project-db.sql', { allow_missing_extensions: 'true' })
+      expect(run).toMatchObject({ status: 0 })
+    }
+    expect(cluster.psqlFile(cluster.url('regional_admin', 'backenly_pooler'), 'tools/managed-db/regional/sql/verify-pooler.sql')).toMatchObject({ status: 0 })
+  })
+
+  it('go with the project, however little of the deletion got done the first time', async () => {
+    const roles = await ownRoleNames(databaseClient(HOME_REGION, B.database, B.id), B.database)
+    expect(roles.length).toBeGreaterThan(1)
+    await deleteProjectCompletely(B.id)
+    expect(await asSuperuser('SELECT count(*)::int AS n FROM pg_roles WHERE rolname = ANY($1)', [[...roles, B.rw]])).toEqual([{ n: 0 }])
+    expect(await asSuperuser('SELECT count(*)::int AS n FROM pg_database WHERE datname = $1', [B.database])).toEqual([{ n: 0 }])
+    expect(await signsIn(A, slack, slackPassword)).toBe(true)
+  })
+
+  // ── A self-hosted deployment ──────────────────────────────────────────────
+
+  it('works on a self-hosted database: no pooler, its remote-access group joined without its read policy, and gone with the project', async () => {
+    const database = 'self_hosted'
+    const id = randomUUID()
+    const schema = `workspace_${id}`
+    const { rw, owner } = directAccessRoleNames(id)
+    const secret = password()
+    await asSuperuser(`CREATE DATABASE ${database}`)
+    const own = <T = Record<string, unknown>>(sql: string, params: unknown[] = []) => asSuperuser<T>(sql, params, database)
+    // The PostgREST install defines it, before any of these.
+    await own(`CREATE FUNCTION public.backenly_app_role() RETURNS text LANGUAGE sql AS $$ SELECT 'backenly_app'::text $$`)
+    for (const file of ['scripts/sql/schema-drift-events.sql', 'scripts/sql/dedicated-database.sql', 'scripts/setup-direct-access.sql', 'scripts/sql/own-roles.sql', 'scripts/sql/own-roles.sql']) {
+      expect({ file, ...cluster.psqlFile(cluster.url('postgres', database), file) }).toMatchObject({ file, status: 0 })
+    }
+    await own(`CREATE SCHEMA "${schema}"`)
+    await own(`CREATE TABLE "${schema}".secrets (body text); ALTER TABLE "${schema}".secrets ENABLE ROW LEVEL SECURITY; INSERT INTO "${schema}".secrets VALUES ('a row')`)
+    await own('SELECT public.backenly_direct_create_role($1, $2, $3, $4)', [rw, scramSha256Verifier(secret), schema, 'READ_WRITE'])
+    await own('SELECT public.backenly_own_roles_configure(NULL, 20, 500)')
+    await own('SELECT public.backenly_direct_set_schema_changes($1, true)', [rw])
+    await own('SELECT public.backenly_direct_sync_schema($1, NULL, $2, $3)', [schema, rw, owner])
+
+    const asLogin = <T = Record<string, unknown>>(login: string, pass: string, sql: string) => cluster.rows<T>(cluster.urlFor(login, pass, database), sql)
+    const pluginPassword = password()
+    const [{ role }] = await asLogin<{ role: string }>(rw, secret, `SELECT backenly.create_role('plugin', '${pluginPassword}', 'plugin') AS role`)
+    await asLogin(role, pluginPassword, 'CREATE TABLE t (a int)')
+    // pg_hba admits members of the group from outside; being one shows it no row.
+    expect(await own(`SELECT pg_has_role($1, 'backenly_external', 'MEMBER') AS member, pg_has_role($1, 'backenly_external', 'USAGE') AS inherits`, [role])).toEqual([{ member: true, inherits: false }])
+    await asLogin(rw, secret, `GRANT USAGE ON SCHEMA "${schema}" TO ${role}; GRANT SELECT ON "${schema}".secrets TO ${role}`)
+    expect(await asLogin(role, pluginPassword, `SELECT count(*)::int AS n FROM "${schema}".secrets`)).toEqual([{ n: 0 }])
+
+    expect(await own('SELECT public.backenly_own_remove_all() AS n')).toEqual([{ n: 1 }])
+    expect(await own(`SELECT to_regnamespace('plugin') AS schema, (SELECT count(*)::int FROM pg_roles WHERE rolname = $1) AS roles`, [role])).toEqual([{ schema: null, roles: 0 }])
+    // A project's own database is dropped whole, so there it refuses.
+    expect(await refusal(() => cluster.rows(cluster.url('backenly_app', A.database), 'SELECT public.backenly_own_remove_all()'))).toMatchObject({ message: expect.stringContaining('dropped whole') })
+  })
+
+  it('gives nothing on a database that has not been told of it, and leaves the rest of a sync as it was', async () => {
+    // As before this file was installed there: the sync finds no helper and goes on.
+    await cluster.rows(cluster.url('postgres', A.database), 'ALTER FUNCTION public.backenly_own_roles_sync(text) RENAME TO backenly_own_roles_sync_away')
+    try {
+      await syncDirectAccessGrants(A.id)
+      expect((await getDirectAccessStatus(A.id)).own).toBeNull()
+      expect((await measureProjectDbSize(A.id)).onDiskBytes).toBeGreaterThan(BigInt(0))
+      expect(await signsIn(A, A.rw, A.rwPassword)).toBe(true)
+    } finally {
+      await cluster.rows(cluster.url('postgres', A.database), 'ALTER FUNCTION public.backenly_own_roles_sync_away(text) RENAME TO backenly_own_roles_sync')
+    }
+  })
+})

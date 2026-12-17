@@ -12,7 +12,7 @@
  *   bkn_ro_edc2173ce55c   Created Nov 11       Copy psql command  Copy pg_dump command
  *   Read-write                                                    [Create login]
  *   Reads and writes rows. Schema changes are refused unless you allow them.
- *   Each login reaches only this project's schema, over TLS, with up to 2
+ *   Each login reaches only this project's database, over TLS, with up to 2
  *   connections at once: 1 on port 5432 and 1 on port 6543, so using one port
  *   never takes from the other. …
  *   Port 5432 is session pooling … Prisma: … (the pooler's guidance)
@@ -25,6 +25,16 @@
  *   password was shown once and that rotating gives a new one. A project on a
  *   database its operator gives a host for (a self-hosted deployment) keeps
  *   one string per login.
+ *
+ *   Your schemas and roles                  (once schema changes are allowed)
+ *   A role with its own login and schema is one call:
+ *   [SELECT backenly.create_role('plugin_slack', …)                       Copy]
+ *   plugin_slack                                                        Remove
+ *   bkn_role_3f9c2a71d0be_…   Owns plugin_slack   2 connections
+ *
+ *   What the project made itself over the read-write login
+ *   (lib/services/own-roles.ts): listed, so an admin sees every login there
+ *   is, with Remove for a role. They are made in SQL, not here.
  *
  *   Where nothing outside Backenly can reach the project's database
  *   (status.available false), the server's sentence says why, no login is
@@ -55,6 +65,7 @@ import { Panel, Row, RowList, RowSkeleton, ROW_TEXT, ROW_TITLE, Section } from '
 import { ErrorRow, RefusedLine } from '@/components/console/states'
 import { EDGE, FOCUS, R_CONTROL, WELL } from '@/components/console/tokens'
 import { formatTime } from '@/components/console/format'
+import { formatBytes } from '@/components/storage/format'
 import { useProjectRole } from '@/lib/hooks/useProjectRole'
 import { findRegion, HOME_REGION } from '@/lib/regions'
 import { EXPORT_COMPLETE_TAIL_BYTES, endsWithCompleteExport } from '@/lib/services/export-completion'
@@ -102,8 +113,28 @@ interface Status {
   connectionLimit?: number | null
   /** Through the pooler: how many of them each of its two ports gets. */
   connectionShares?: { session: number; transaction: number }
+  /** The schemas and roles the project made itself; null where its database can have none. */
+  own?: { roles: OwnRole[]; schemas: Array<{ name: string; tables: number; bytes: number }>; limit: number | null } | null
   pendingDriftEvents: number
 }
+
+interface OwnRole {
+  /** What the project calls it. */
+  name: string
+  /** Its name in Postgres. */
+  role: string
+  canLogIn: boolean
+  createdAt: string
+  connections: number
+  schemas: string[]
+}
+
+/**
+ * A role with a login and a schema of its own, as the read-write login makes
+ * one. The password is a placeholder too short to be taken: pasted as it is,
+ * the call says what a password must be instead of making a guessable login.
+ */
+const OWN_ROLE_SQL = "SELECT backenly.create_role('plugin_slack', '<password>', 'plugin_slack');"
 
 const LOGIN_NAME: Record<Mode, string> = { READ_ONLY: 'Read-only', READ_WRITE: 'Read-write' }
 const LOGIN_BODY: Record<Mode, string> = {
@@ -207,7 +238,7 @@ function CopyCommand({ value, label }: { value: string; label: string }) {
   )
 }
 
-type Confirm = { kind: 'revoke' | 'rotate'; mode: Mode } | { kind: 'allow' } | null
+type Confirm = { kind: 'revoke' | 'rotate'; mode: Mode } | { kind: 'allow' } | { kind: 'removeRole'; role: OwnRole } | null
 
 export function DirectDatabasePanel({ projectId, region }: { projectId: string; region?: string | null }) {
   const role = useProjectRole(projectId)
@@ -292,6 +323,13 @@ export function DirectDatabasePanel({ projectId, region }: { projectId: string; 
       () => fetch(`/api/projects/${projectId}/database-access?mode=${mode}`, { method: 'DELETE', credentials: 'include' }),
       `${LOGIN_NAME[mode]} login revoked.`,
       'forget',
+    )
+  const removeRole = (r: OwnRole) =>
+    act(
+      `remove_${r.role}`,
+      null,
+      () => fetch(`/api/projects/${projectId}/database-access/roles?role=${encodeURIComponent(r.role)}`, { method: 'DELETE', credentials: 'include' }),
+      `${r.name} removed.`,
     )
   const setSchemaChanges = (value: 'allowed' | 'refused') =>
     act(
@@ -462,7 +500,8 @@ export function DirectDatabasePanel({ projectId, region }: { projectId: string; 
             </div>
             {rw?.schemaChanges === 'allowed' ? (
               <p className="mt-[8px] text-[12.5px] leading-[18px] text-zinc-50">
-                Schema changes are allowed over this login. They skip approvals and History.
+                Schema changes are allowed over this login. They skip approvals and History. It can make schemas and roles of
+                your own too.
                 {rw.schemaChangesUnavailable &&
                   rw.schemaChangesUnavailable !== 'helpers_outdated' &&
                   ' They can’t be allowed on this project’s database, so Backenly takes them away at the login’s next sync.'}
@@ -498,6 +537,79 @@ export function DirectDatabasePanel({ projectId, region }: { projectId: string; 
       </Row>
     )
   }
+
+  const ownAllowed = byMode('READ_WRITE')?.schemaChanges === 'allowed'
+  const own = status?.available !== false && status?.own ? status.own : null
+  const ownRoleRow = (r: OwnRole) => (
+    <Row
+      key={r.role}
+      lead="none"
+      title={<p className={ROW_TITLE}>{r.name}</p>}
+      actions={
+        <KitButton
+          size="sm"
+          variant="ghost"
+          loading={busy === `remove_${r.role}`}
+          disabled={busy !== null}
+          onClick={() => setConfirm({ kind: 'removeRole', role: r })}
+        >
+          Remove
+        </KitButton>
+      }
+    >
+      <span className="!mt-[4px] flex flex-wrap items-center gap-x-[16px] gap-y-[4px] text-[12px] leading-[16px] text-faint">
+        <code className="font-mono text-[11.5px] text-zinc-400">{r.role}</code>
+        {r.schemas.length > 0 && <span>Owns {r.schemas.join(', ')}</span>}
+        <span>{r.canLogIn ? `${r.connections} ${r.connections === 1 ? 'connection' : 'connections'} open` : 'No login'}</span>
+        <span>Created {formatTime(r.createdAt, 'date')}</span>
+      </span>
+    </Row>
+  )
+  // Shown once there can be any, and for as long as there are some: a role made
+  // before schema changes were refused again still connects.
+  const ownSection = own && (ownAllowed || own.roles.length > 0 || own.schemas.length > 0) && (
+    <Section
+      id="postgres-own"
+      title="Your schemas and roles"
+      description={
+        ownAllowed
+          ? 'For plugins, tenants or services that must not see each other’s tables. Backenly backs them up and counts their size, and leaves the rest to you.'
+          : 'Made while schema changes were allowed over the read-write login. The roles keep connecting, with the access you gave them.'
+      }
+    >
+      <Panel>
+        <RowList>
+          {ownAllowed && (
+            <li className="px-[20px] py-[14px]">
+              <p className="text-[13px] leading-[20px] text-zinc-400">
+                CREATE SCHEMA makes a schema. A role with its own login and schema is one call over the read-write login:
+              </p>
+              <ConnectionString value={OWN_ROLE_SQL} password={null} copyLabel="Copy the SQL" />
+              <p className="mt-[8px] text-[12.5px] leading-[18px] text-faint">
+                It returns the role&apos;s name in Postgres. Connect as that role, on the host, ports and database above.
+              </p>
+            </li>
+          )}
+          {own.schemas.length > 0 && (
+            <li className="px-[20px] py-[14px] text-[13px] leading-[20px] text-zinc-400">
+              Schemas:{' '}
+              {own.schemas.map((s) => `${s.name} (${s.tables} ${s.tables === 1 ? 'table' : 'tables'}, ${formatBytes(s.bytes)})`).join(', ')}
+            </li>
+          )}
+          {own.roles.map(ownRoleRow)}
+        </RowList>
+      </Panel>
+      {note && note.mode === null && (
+        note.refused ? (
+          <RefusedLine className="mt-[10px]">{note.text}</RefusedLine>
+        ) : (
+          <p role="status" className="mt-[10px] text-[12.5px] leading-[18px] text-zinc-300">
+            {note.text}
+          </p>
+        )
+      )}
+    </Section>
+  )
 
   /**
    * Fetch the backup and save it only when the server finished it. A link with
@@ -583,7 +695,7 @@ export function DirectDatabasePanel({ projectId, region }: { projectId: string; 
         </Panel>
         {status?.available !== false && (
           <p className="mt-[10px] text-[12.5px] leading-[18px] text-faint">
-            Each login reaches only this project&apos;s schema, over TLS
+            Each login reaches only this project&apos;s {status?.tenancy === 'dedicated' ? 'database' : 'schema'}, over TLS
             {typeof status?.connectionLimit === 'number' &&
               `, with up to ${status.connectionLimit} ${status.connectionLimit === 1 ? 'connection' : 'connections'} at once`}
             {/* What the number covers: the pooler's two ports each have a
@@ -606,6 +718,8 @@ export function DirectDatabasePanel({ projectId, region }: { projectId: string; 
           </ul>
         )}
       </Section>
+
+      {ownSection}
 
       <Section id="postgres-backups" title="Backups">
         <Panel>
@@ -663,8 +777,21 @@ export function DirectDatabasePanel({ projectId, region }: { projectId: string; 
         }}
         danger
         title="Allow schema changes over this login?"
-        description="A table changed or dropped over it skips approvals and History, so Backenly can’t undo it. Autonomy asks you before it adopts the change into your APIs."
+        description="A table changed or dropped over it skips approvals and History, so Backenly can’t undo it. Autonomy asks you before it adopts the change into your APIs. It can make schemas and roles of your own too."
         confirmLabel="Allow schema changes"
+      />
+      <KitConfirmDialog
+        open={confirm?.kind === 'removeRole'}
+        onCancel={() => setConfirm(null)}
+        onConfirm={() => {
+          if (confirm?.kind === 'removeRole') void removeRole(confirm.role)
+          setConfirm(null)
+        }}
+        danger
+        title={`Remove ${confirm?.kind === 'removeRole' ? confirm.role.name : 'this role'}?`}
+        description="Anything connected with it is disconnected immediately. Its tables and their rows stay, and your read-write login can still use them."
+        undoable={false}
+        confirmLabel="Remove role"
       />
     </div>
   )

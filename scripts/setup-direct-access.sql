@@ -59,7 +59,14 @@
 --                                     statement executed BY a bkn_% role into
 --                                     public.schema_drift_events (the evidence
 --                                     the autonomy loop adopts or flags).
---                                     Platform DDL (backenly_user) is ignored.
+--                                     Platform DDL (backenly_user) is ignored,
+--                                     and so is what a project does in schemas
+--                                     of its own, which Backenly does not manage.
+--
+-- A project's own schemas and roles, bkn_role_<database>_<random>, are
+-- scripts/sql/own-roles.sql, installed after this file. Here 4 and 4b drop and
+-- retire such a role as they do a login, and 5 brings the read-write login in
+-- line with them.
 --
 -- Last, on a shared database every existing read-write login, and what every
 -- login holds at once, is stripped of any way to change the schema (section
@@ -231,8 +238,12 @@ BEGIN
   IF length(p_password) < 24 THEN
     RAISE EXCEPTION 'backenly_direct_set_password: password too short';
   END IF;
+  -- Kill live sessions so rotation actually revokes access now, not at next
+  -- reconnect. Before the change as well as after, for the reason given at
+  -- backenly_direct_retire_role.
+  PERFORM pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = p_role;
   EXECUTE format('ALTER ROLE %I WITH PASSWORD %L', p_role, p_password);
-  -- Kill live sessions so rotation actually revokes access now, not at next reconnect.
+  PERFORM pg_stat_clear_snapshot();
   PERFORM pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = p_role;
   RETURN true;
 END
@@ -308,6 +319,21 @@ REVOKE ALL ON FUNCTION public.backenly_direct_set_connection_limit(text, integer
 --
 -- Returns true when the role is gone (dropped now, or never existed), false
 -- when it was retired.
+--
+-- A role of a project's own (scripts/sql/own-roles.sql) carries the database it
+-- was made in. It is dropped and retired from there, and from another database
+-- only once that one is gone, which is how a deleted project's go.
+CREATE OR REPLACE FUNCTION public.backenly_direct_own_role_elsewhere(p_role text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path = pg_catalog
+AS $fn$
+  SELECT p_role ~ '^bkn_role_'
+     AND substring(p_role FROM 10 FOR 12) <> left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 12)
+     AND EXISTS (SELECT 1 FROM pg_database d
+                  WHERE left(encode(sha256(convert_to(d.datname::text, 'UTF8')), 'hex'), 12) = substring(p_role FROM 10 FOR 12))
+$fn$;
+
+REVOKE ALL ON FUNCTION public.backenly_direct_own_role_elsewhere(text) FROM PUBLIC;
+
 CREATE OR REPLACE FUNCTION public.backenly_direct_drop_role(
   p_role text
 ) RETURNS boolean
@@ -318,8 +344,13 @@ DECLARE
   granted  boolean := false;
   v_app    text := public.backenly_app_role();
   -- The project's owner role: bkn_own_ with the login's own 12 hex digits
-  -- (lib/services/direct-access.ts directAccessRoleNames).
-  v_owner  text := 'bkn_own_' || right(p_role, 12);
+  -- (lib/services/direct-access.ts directAccessRoleNames). A role of the
+  -- project's own (scripts/sql/own-roles.sql) names its database instead, so
+  -- its project is read from the one workspace there; null where there is none.
+  v_own    constant boolean := p_role ~ '^bkn_role_';
+  v_owner  text := 'bkn_own_' || CASE WHEN p_role ~ '^bkn_role_'
+                     THEN left(encode(sha256(convert_to(substring(public.backenly_capture_home_schema(p_role) FROM 11), 'UTF8')), 'hex'), 12)
+                     ELSE right(p_role, 12) END;
   v_owns   boolean;
   took_owner boolean := false;
   had_owner  boolean := false;
@@ -332,11 +363,14 @@ DECLARE
   login_i  boolean;
   login_s  boolean;
 BEGIN
-  IF p_role !~ '^bkn_(ro|rw)_[0-9a-f]{12}$' THEN
+  IF p_role !~ '^bkn_((ro|rw)_[0-9a-f]{12}|role_[0-9a-f]{12}_[0-9a-f]{12})$' THEN
     RAISE EXCEPTION 'backenly_direct_drop_role: invalid role name %', p_role;
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = p_role) THEN
     RETURN true; -- already gone — idempotent
+  END IF;
+  IF public.backenly_direct_own_role_elsewhere(p_role) THEN
+    RAISE EXCEPTION 'backenly_direct_drop_role: % belongs to another database', p_role;
   END IF;
 
   -- Before anything that needs them (see above). WITH INHERIT exists from
@@ -373,10 +407,13 @@ BEGIN
   PERFORM pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = p_role;
 
   -- Policies that name this role would block DROP ROLE — remove them explicitly.
+  -- Not for a role of the project's own: its policies are the project's, and one
+  -- may name other roles too. DROP OWNED below takes the role out of each, and
+  -- drops only a policy that named no other.
   FOR pol IN
     SELECT schemaname, tablename, policyname
     FROM pg_policies
-    WHERE p_role = ANY (roles)
+    WHERE p_role = ANY (roles) AND NOT v_own
   LOOP
     EXECUTE format('DROP POLICY IF EXISTS %I ON %I.%I', pol.policyname, pol.schemaname, pol.tablename);
   END LOOP;
@@ -402,6 +439,9 @@ BEGIN
        AND s.dbid = (SELECT oid FROM pg_database WHERE datname = current_database()));
 
   IF v_owns THEN
+    IF v_owner IS NULL THEN
+      RAISE EXCEPTION 'backenly_direct_drop_role: % owns objects here, and this database holds no one project''s workspace to say whose they are', p_role;
+    END IF;
     -- Made as backenly_direct_sync_schema makes it, when a project's login
     -- outlived it: NOLOGIN, and the application acts for it.
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_owner) THEN
@@ -504,6 +544,11 @@ REVOKE ALL ON FUNCTION public.backenly_direct_drop_role(text) FROM PUBLIC;
 -- this transaction commits outlives it, so the caller calls again after its
 -- commit.
 --
+-- They are ended before the role is changed as well as after. A login may change
+-- its own password, and one that keeps the transaction it did that in open
+-- holds the row ALTER ROLE must write: a project's pause would wait on it for as
+-- long as the login liked.
+--
 -- Returns true: the login cannot log in, or does not exist.
 CREATE OR REPLACE FUNCTION public.backenly_direct_retire_role(
   p_role text
@@ -519,14 +564,15 @@ DECLARE
   login_i    boolean;
   login_s    boolean;
 BEGIN
-  IF p_role !~ '^bkn_(ro|rw)_[0-9a-f]{12}$' THEN
+  IF p_role !~ '^bkn_((ro|rw)_[0-9a-f]{12}|role_[0-9a-f]{12}_[0-9a-f]{12})$' THEN
     RAISE EXCEPTION 'backenly_direct_retire_role: invalid role name %', p_role;
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = p_role) THEN
     RETURN true;
   END IF;
-
-  EXECUTE format('ALTER ROLE %I NOLOGIN PASSWORD NULL', p_role);
+  IF public.backenly_direct_own_role_elsewhere(p_role) THEN
+    RAISE EXCEPTION 'backenly_direct_retire_role: % belongs to another database', p_role;
+  END IF;
 
   IF NOT pg_has_role(current_user, p_role, 'USAGE') THEN
     SELECT coalesce(jsonb_object_agg(m.grantor::text, jsonb_build_array(to_jsonb(m) -> 'inherit_option', to_jsonb(m) -> 'set_option')), '{}'::jsonb)
@@ -554,6 +600,9 @@ BEGIN
     END IF;
   END IF;
 
+  PERFORM pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = p_role;
+  EXECUTE format('ALTER ROLE %I NOLOGIN PASSWORD NULL', p_role);
+  PERFORM pg_stat_clear_snapshot(); -- pg_stat_activity is read once per transaction otherwise
   PERFORM pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = p_role;
 
   IF granted THEN
@@ -691,6 +740,11 @@ BEGIN
     END IF;
     EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE, REFERENCES ON ALL TABLES IN SCHEMA %I TO %I', p_schema, p_rw);
     EXECUTE format('GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA %I TO %I', p_schema, p_rw);
+    -- Schemas and roles of the project's own (scripts/sql/own-roles.sql), where
+    -- that file is installed: a project's own database, and a self-hosted one.
+    IF to_regprocedure('public.backenly_own_roles_sync(text)') IS NOT NULL THEN
+      EXECUTE 'SELECT public.backenly_own_roles_sync($1)' USING p_rw;
+    END IF;
   END IF;
 
   -- ── The backup role: every workspace, with or without direct access ───────
@@ -1685,10 +1739,12 @@ REVOKE ALL ON FUNCTION public.backenly_direct_end_stripped_sessions(text) FROM P
 
 -- The workspace schema a capturing login belongs to, read from its NAME:
 -- bkn_ro_/bkn_rw_ + sha256(projectId) (lib/services/direct-access.ts) and
--- bkn_fn_ + sha256(schema) (scripts/sql/function-roles.sql), 12 hex each. The
--- name, not a setting such as its search_path, because a login may change its
--- own settings and could then point its events at another project. NULL when
--- no workspace matches, or more than one does.
+-- bkn_fn_ + sha256(schema) (scripts/sql/function-roles.sql), 12 hex each, and
+-- bkn_role_ + sha256(database) + random for a role of the project's own
+-- (scripts/sql/own-roles.sql), which belongs to the one workspace of the
+-- database it names. The name, not a setting such as its search_path, because
+-- a login may change its own settings and could then point its events at
+-- another project. NULL when no workspace matches, or more than one does.
 CREATE OR REPLACE FUNCTION public.backenly_capture_home_schema(p_role text) RETURNS text
 LANGUAGE plpgsql STABLE SET search_path = pg_catalog
 AS $fn$
@@ -1697,6 +1753,15 @@ DECLARE
   v_schema  text;
   v_matches int;
 BEGIN
+  IF p_role ~ '^bkn_role_[0-9a-f]{12}_[0-9a-f]{12}$' THEN
+    IF substring(p_role FROM 10 FOR 12) <> left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 12) THEN
+      RETURN NULL;
+    END IF;
+    SELECT min(n.nspname), count(*) INTO v_schema, v_matches
+      FROM pg_namespace n
+     WHERE n.nspname ~ '^workspace_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$';
+    RETURN CASE WHEN v_matches = 1 THEN v_schema END;
+  END IF;
   IF v_kind IS NULL THEN RETURN NULL; END IF;
   SELECT min(n.nspname), count(*) INTO v_schema, v_matches
     FROM pg_namespace n
@@ -1709,6 +1774,44 @@ END
 $fn$;
 
 REVOKE ALL ON FUNCTION public.backenly_capture_home_schema(text) FROM PUBLIC;
+
+-- Whether what a statement touched lies outside every workspace: in a schema
+-- of the project's own (scripts/sql/own-roles.sql). Backenly keeps no contract
+-- for those, so nothing would ever adopt such an event, and a plugin removing
+-- its own table must not read as the project losing one.
+--
+-- An object names its schema, or, for one that has none, such as a policy or a
+-- trigger, the table it is on ("p on schema.t"). A GRANT, a REVOKE and ALTER
+-- DEFAULT PRIVILEGES name nothing, so for them it is read from the catalog:
+-- outside, unless this transaction wrote a row of a workspace's. age() of a
+-- row's xmin is zero or less when this transaction, or a subtransaction of it,
+-- wrote the row. So it is for one that started later and has committed, which
+-- records an event too many, never one too few.
+CREATE OR REPLACE FUNCTION public.backenly_capture_outside(p_schema text, p_identity text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path = pg_catalog
+AS $fn$
+  SELECT CASE
+    WHEN p_schema IS NOT NULL THEN p_schema !~ '^workspace_'
+    WHEN p_identity IS NOT NULL THEN p_identity !~ '(^|[ "])workspace_'
+    ELSE NOT EXISTS (
+      SELECT 1 FROM pg_namespace n
+       WHERE n.nspname LIKE 'workspace\_%'
+         AND (age(n.xmin) <= 0
+              OR EXISTS (SELECT 1 FROM pg_class c WHERE c.relnamespace = n.oid
+                            AND (age(c.xmin) <= 0
+                                 OR EXISTS (SELECT 1 FROM pg_attribute a
+                                             WHERE a.attrelid = c.oid AND a.attacl IS NOT NULL AND age(a.xmin) <= 0)))
+              OR EXISTS (SELECT 1 FROM pg_proc p WHERE p.pronamespace = n.oid AND age(p.xmin) <= 0)
+              OR EXISTS (SELECT 1 FROM pg_type t WHERE t.typnamespace = n.oid AND age(t.xmin) <= 0)))
+      AND NOT EXISTS (
+      SELECT 1 FROM pg_default_acl d
+       WHERE age(d.xmin) <= 0
+         AND (d.defaclnamespace = 0
+              OR d.defaclnamespace IN (SELECT n.oid FROM pg_namespace n WHERE n.nspname LIKE 'workspace\_%')))
+  END
+$fn$;
+
+REVOKE ALL ON FUNCTION public.backenly_capture_outside(text, text) FROM PUBLIC;
 
 CREATE OR REPLACE FUNCTION public.backenly_capture_ddl() RETURNS event_trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public
@@ -1723,6 +1826,7 @@ BEGIN
   FOR r IN SELECT command_tag, object_type, object_identity, schema_name
            FROM pg_event_trigger_ddl_commands()
   LOOP
+    CONTINUE WHEN public.backenly_capture_outside(r.schema_name, r.object_identity);
     v_schema := COALESCE(r.schema_name, split_part(r.object_identity, '.', 1), v_home);
     INSERT INTO public.schema_drift_events
       ("id", "projectId", "roleName", "commandTag", "objectType", "objectIdentity", "schemaName", "capturedAt", "status")
@@ -1759,6 +1863,7 @@ BEGIN
            FROM pg_event_trigger_dropped_objects()
            WHERE original AND NOT is_temporary
   LOOP
+    CONTINUE WHEN public.backenly_capture_outside(r.schema_name, r.object_identity);
     -- sql_drop runs after the catalog rows are gone, so a dropped schema is
     -- named by its identity rather than looked up.
     v_schema := COALESCE(r.schema_name,
