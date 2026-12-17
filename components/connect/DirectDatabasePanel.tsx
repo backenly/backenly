@@ -586,7 +586,7 @@ export function DirectDatabasePanel({ projectId, region }: { projectId: string; 
       title="Your schemas and roles"
       description={
         ownAllowed
-          ? 'For plugins, tenants or services that must not see each other’s tables. Backenly backs them up and counts their size, and leaves the rest to you.'
+          ? 'For plugins, tenants or services that must not see each other’s tables. Backenly backs them up and counts their size, and leaves the rest to you. The read-only login doesn’t see them.'
           : 'Made while schema changes were allowed over the read-write login. The roles keep connecting, with the access you gave them.'
       }
     >

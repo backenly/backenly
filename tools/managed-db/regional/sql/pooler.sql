@@ -278,7 +278,8 @@ BEGIN
   FOR i IN 0 .. 63 LOOP
     keys := set_byte(keys, i, get_byte(keys, i) # get_byte(stream, i));
   END LOOP;
-  RETURN 'SCRAM-SHA-256$4096:' || encode(salt, 'base64')
+  -- encode() breaks a line after 76 characters, and a salt of 64 bytes takes 88.
+  RETURN 'SCRAM-SHA-256$4096:' || translate(encode(salt, 'base64'), E'\n', '')
       || '$' || encode(substring(keys FROM 1 FOR 32), 'base64') || ':' || encode(substring(keys FROM 33 FOR 32), 'base64');
 END
 $opened$;

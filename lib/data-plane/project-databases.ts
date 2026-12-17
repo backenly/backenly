@@ -643,6 +643,8 @@ async function loginsWithConnect(instance: WorkspaceRawClient, database: string)
  * that are answered in `left` and said; NOLOGIN still keeps them out.
  *
  * Giving it back: to each of the project's logins that can log in and lacks it.
+ * Not to the roles it made itself: public.backenly_own_roles_set_active gives
+ * them theirs, as the role that can take it again when one of them is dropped.
  */
 export async function setProjectDatabaseConnect(
   projectId: string,
@@ -687,16 +689,12 @@ export async function setProjectDatabaseConnect(
     return { changed: holding.filter((login) => !left.includes(login)), left }
   }
 
-  const [{ projectLoginNames }, { ownRoleNames }, credentials, schemas] = await Promise.all([
+  const [{ projectLoginNames }, credentials, schemas] = await Promise.all([
     import('@/lib/projects/logins'),
-    import('@/lib/services/own-roles'),
     prisma.databaseCredential.findMany({ where: { projectId }, select: { roleName: true } }),
     projectSchemasIn(databaseClient(region, database, projectId), projectId),
   ])
-  const names = [
-    ...projectLoginNames(projectId, credentials.map((c) => c.roleName), schemas),
-    ...(await ownRoleNames(instance, database)),
-  ]
+  const names = projectLoginNames(projectId, credentials.map((c) => c.roleName), schemas)
   if (names.length === 0) return { changed: [], left: [] }
   const canLogIn = (
     await instance.$queryRaw<Array<{ rolname: string }>>`

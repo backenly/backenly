@@ -93,10 +93,16 @@ function once(key: string, message: string): void {
 
 const reason = (err: unknown): string => (err instanceof Error ? err.name : 'Error')
 
-/** Whether this database has scripts/sql/own-roles.sql: asked, because a failed query is logged before its caller sees it. */
+/**
+ * Whether this database has scripts/sql/own-roles.sql: asked, because a failed
+ * query is logged before its caller sees it. Its table as well as its functions,
+ * which alone come back from a dump of schema public.
+ */
 async function installedIn(db: Pick<RawClient, '$queryRaw'>): Promise<boolean> {
   const [probe] = await db.$queryRaw<Array<{ present: boolean }>>`
-    SELECT to_regprocedure('public.backenly_own_roles_sync(text)') IS NOT NULL AS present`
+    SELECT to_regprocedure('public.backenly_own_roles_sync(text)') IS NOT NULL
+       AND EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'backenly_meta' AND c.relname = 'own_roles') AS present`
   return probe?.present === true
 }
 
@@ -111,8 +117,8 @@ export async function ownSchemaNames(db: Pick<RawClient, '$queryRaw'>): Promise<
  * The project's own schemas a dump can hold, and those it cannot: `login`, the
  * role pg_dump connects as, must be able to read every table in one, because
  * pg_dump stops at the first it may not lock. The backup role is given read on
- * all of them first. `held`: it could not be given one yet, because a session is
- * changing a table there, so a dump now would lack it. `unreadable`: an
+ * all of them first. `held`: a session is changing a table there, or keeps one
+ * locked, so a dump now would lack it or stop at it. `unreadable`: an
  * installation without that role, where no later dump would have it either.
  */
 export async function ownSchemasToDump(projectId: string, login: string): Promise<{ schemas: string[]; held: string[]; unreadable: string[] }> {
@@ -129,8 +135,43 @@ export async function ownSchemasToDump(projectId: string, login: string): Promis
       FROM public.backenly_own_schemas() s
       JOIN pg_namespace n ON n.nspname = s.name
      ORDER BY s.name`
-  const not = rows.filter((r) => !r.readable).map((r) => r.name)
-  return { schemas: rows.filter((r) => r.readable).map((r) => r.name), held: not.filter((name) => left.has(name)), unreadable: not.filter((name) => !left.has(name)) }
+  const names = (wanted: (row: { name: string; readable: boolean }) => boolean) => rows.filter(wanted).map((r) => r.name)
+  return {
+    schemas: names((r) => r.readable && !left.has(r.name)),
+    held: names((r) => left.has(r.name)),
+    unreadable: names((r) => !r.readable && !left.has(r.name)),
+  }
+}
+
+/** A role let into a schema while a dump of it is run again (guestMakers). */
+export interface GuestMaker {
+  /** The line of the dump after which the schema is its owner's. */
+  after: string
+  grant: string
+  /** For the end of the dump, where the role may no longer create there. */
+  revoke: string | null
+}
+
+/**
+ * The roles that own something in a schema that is not their own. pg_dump sets
+ * an owner right after it makes the object, PostgreSQL gives one only to a role
+ * that may create in the schema, and the dump's grants come last: run again, the
+ * file stopped there. So each is let in as soon as the schema has its owner.
+ */
+export async function guestMakers(projectId: string, schemas: string[]): Promise<GuestMaker[]> {
+  const db = await workspaceRawClient(projectId)
+  return db.$queryRaw<GuestMaker[]>`
+    SELECT DISTINCT
+           format('ALTER SCHEMA %I OWNER TO %I;', n.nspname, pg_get_userbyid(n.nspowner)) AS after,
+           format('GRANT CREATE ON SCHEMA %I TO %I;', n.nspname, pg_get_userbyid(o.maker)) AS grant,
+           CASE WHEN NOT EXISTS (SELECT 1 FROM aclexplode(n.nspacl) x WHERE x.grantee = o.maker AND x.privilege_type = 'CREATE')
+                THEN format('REVOKE CREATE ON SCHEMA %I FROM %I;', n.nspname, pg_get_userbyid(o.maker)) END AS revoke
+      FROM pg_namespace n
+      JOIN (SELECT relnamespace AS schema, relowner AS maker FROM pg_class
+            UNION SELECT pronamespace, proowner FROM pg_proc
+            UNION SELECT typnamespace, typowner FROM pg_type) o ON o.schema = n.oid AND o.maker <> n.nspowner
+     WHERE n.nspname = ANY(${schemas}::text[])
+     ORDER BY 2`
 }
 
 /**
@@ -151,9 +192,10 @@ export async function ownReadersInTheWay(db: Pick<RawClient, '$queryRaw' | '$que
 
 /**
  * What the project's own schemas built on one column of its tables: a view, a
- * policy, a foreign key, as PostgreSQL describes them. Backenly drops a column
- * with CASCADE, which would take these too, unasked, and History could not put
- * them back (lib/ai/minimal-executor.ts).
+ * policy, a foreign key, as PostgreSQL describes them, on the column itself or
+ * on a view of the project's that reads it. Backenly drops a column with
+ * CASCADE, which would take these too, unasked, and History could not put them
+ * back (lib/ai/minimal-executor.ts).
  */
 export async function ownReadersOfColumn(
   db: Pick<RawClient, '$queryRaw' | '$queryRawUnsafe'>,
@@ -164,18 +206,30 @@ export async function ownReadersOfColumn(
   const own = await ownSchemaNames(db)
   if (own.length === 0) return []
   const rows = await db.$queryRawUnsafe<Array<{ what: string }>>(
-    `SELECT DISTINCT regexp_replace(pg_describe_object(d.classid, d.objid, d.objsubid), '^rule "?_RETURN"? on ', '') AS what
-       FROM pg_class t
-       JOIN pg_namespace n ON n.oid = t.relnamespace
-       JOIN pg_attribute a ON a.attrelid = t.oid
-       JOIN pg_depend d ON d.refclassid = 'pg_class'::regclass AND d.refobjid = t.oid AND d.refobjsubid = a.attnum AND d.deptype = 'n'
+    `WITH RECURSIVE gone(classid, objid, objsubid) AS (
+       SELECT 'pg_class'::regclass::oid, t.oid, a.attnum::int
+         FROM pg_class t JOIN pg_namespace n ON n.oid = t.relnamespace JOIN pg_attribute a ON a.attrelid = t.oid
+        WHERE n.nspname = $1 AND t.relname = $2 AND a.attname = $3
+       UNION
+       -- What depends on it goes with it; a view goes with its rule.
+       SELECT x.classid, x.objid, x.objsubid
+         FROM gone g CROSS JOIN LATERAL (
+           SELECT d.classid, d.objid, d.objsubid FROM pg_depend d
+            WHERE d.refclassid = g.classid AND d.refobjid = g.objid AND (g.objsubid = 0 OR d.refobjsubid = g.objsubid)
+           UNION ALL
+           SELECT d.refclassid, d.refobjid, d.refobjsubid FROM pg_depend d
+            WHERE d.classid = g.classid AND d.objid = g.objid AND d.deptype = 'i' AND g.classid = 'pg_rewrite'::regclass
+         ) x
+     )
+     SELECT DISTINCT regexp_replace(pg_describe_object(d.classid, d.objid, d.objsubid), '^rule "?_RETURN"? on ', '') AS what
+       FROM gone d
        LEFT JOIN pg_rewrite w ON d.classid = 'pg_rewrite'::regclass AND w.oid = d.objid
        LEFT JOIN pg_policy p ON d.classid = 'pg_policy'::regclass AND p.oid = d.objid
        LEFT JOIN pg_constraint k ON d.classid = 'pg_constraint'::regclass AND k.oid = d.objid
        LEFT JOIN pg_proc f ON d.classid = 'pg_proc'::regclass AND f.oid = d.objid
        LEFT JOIN pg_class o ON o.oid = coalesce(w.ev_class, p.polrelid)
        JOIN pg_namespace i ON i.oid = coalesce(o.relnamespace, k.connamespace, f.pronamespace)
-      WHERE n.nspname = $1 AND t.relname = $2 AND a.attname = $3 AND i.nspname = ANY($4::text[])
+      WHERE i.nspname = ANY($4::text[])
       ORDER BY 1`,
     schema, table, column, own,
   )

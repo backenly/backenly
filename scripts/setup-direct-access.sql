@@ -1932,7 +1932,8 @@ BEGIN
   LOOP
     v_schema := COALESCE(r.schema_name, split_part(r.object_identity, '.', 1), v_home);
     IF public.backenly_capture_outside(r.schema_name, r.object_identity) THEN
-      CONTINUE WHEN NOT public.backenly_capture_moved(r.classid, r.objid);
+      -- ALTER only: CREATE OR REPLACE FUNCTION rewrites the same dependency.
+      CONTINUE WHEN r.command_tag NOT LIKE 'ALTER %' OR NOT public.backenly_capture_moved(r.classid, r.objid);
       v_schema := v_home; -- the schema it left
     END IF;
     INSERT INTO public.schema_drift_events

@@ -178,7 +178,8 @@ BEGIN
          || int8send(substring(acc FROM 65 FOR 64)::bit(64)::bigint)
          || int8send(substring(acc FROM 129 FOR 64)::bit(64)::bigint)
          || int8send(substring(acc FROM 193 FOR 64)::bit(64)::bigint);
-  RETURN 'SCRAM-SHA-256$4096:' || encode(p_salt, 'base64')
+  -- encode() breaks a line after 76 characters, and a salt of 64 bytes takes 88.
+  RETURN 'SCRAM-SHA-256$4096:' || translate(encode(p_salt, 'base64'), E'\n', '')
       || '$' || encode(sha256(backenly_meta.hmac_sha256(salted, convert_to('Client Key', 'UTF8'))), 'base64')
       || ':' || encode(backenly_meta.hmac_sha256(salted, convert_to('Server Key', 'UTF8')), 'base64');
 END
@@ -549,9 +550,12 @@ BEGIN
             HINT = format('Drop them first, or keep them as yours: REASSIGN OWNED BY %I TO CURRENT_USER', v_role);
   END IF;
 
-  -- Ends its sessions, takes what it was granted, and drops it; or, where
-  -- something outside this database names it, leaves it unable to log in.
-  PERFORM public.backenly_direct_drop_role(v_role);
+  -- Ends its sessions, takes what it was granted, and drops it. Not where
+  -- something this cannot take back still names it.
+  IF NOT public.backenly_direct_drop_role(v_role) THEN
+    RAISE EXCEPTION 'role "%" cannot be dropped because something outside this database still names it', drop_role.name
+      USING ERRCODE = 'dependent_objects_still_exist', HINT = 'An admin of the project can stop it for good in Connect → Postgres.';
+  END IF;
   DELETE FROM backenly_meta.own_roles r WHERE r.role_name = v_role;
   RETURN true;
 END
@@ -823,6 +827,13 @@ BEGIN
       EXECUTE format('ALTER ROLE %I %s', r.role_name, CASE WHEN p_active THEN 'LOGIN' ELSE 'NOLOGIN' END);
       v_changed := v_changed + 1;
     END IF;
+    -- A pause takes CONNECT from every login (lib/data-plane/project-databases.ts).
+    -- Given back here, by the role that can take it again: the database's creator
+    -- gives it to the other logins, and what it gave one of these kept the role
+    -- from being dropped.
+    IF p_active AND NOT has_database_privilege(r.role_name, current_database(), 'CONNECT') THEN
+      EXECUTE format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), r.role_name);
+    END IF;
   END LOOP;
   IF NOT p_active THEN
     PERFORM pg_stat_clear_snapshot(); -- pg_stat_activity is read once per transaction otherwise
@@ -861,15 +872,14 @@ AS $fn$
 BEGIN
   LOCK TABLE backenly_meta.own_roles IN SHARE ROW EXCLUSIVE MODE;
   IF NOT EXISTS (SELECT 1 FROM backenly_meta.own_roles o WHERE o.role_name = p_role) THEN RETURN NULL; END IF;
-  IF cardinality(backenly_meta.owned_by(p_role)) > 0 THEN
-    PERFORM public.backenly_direct_retire_role(p_role);
-    EXECUTE format('COMMENT ON ROLE %I IS NULL', p_role);
-    UPDATE backenly_meta.own_roles o SET logs_in = false, verifier = NULL, password_set_at = NULL WHERE o.role_name = p_role;
-    RETURN 'stopped';
+  IF cardinality(backenly_meta.owned_by(p_role)) = 0 AND public.backenly_direct_drop_role(p_role) THEN
+    DELETE FROM backenly_meta.own_roles o WHERE o.role_name = p_role;
+    RETURN 'removed';
   END IF;
-  PERFORM public.backenly_direct_drop_role(p_role);
-  DELETE FROM backenly_meta.own_roles o WHERE o.role_name = p_role;
-  RETURN 'removed';
+  PERFORM public.backenly_direct_retire_role(p_role);
+  EXECUTE format('COMMENT ON ROLE %I IS NULL', p_role);
+  UPDATE backenly_meta.own_roles o SET logs_in = false, verifier = NULL, password_set_at = NULL WHERE o.role_name = p_role;
+  RETURN 'stopped';
 END
 $fn$;
 
@@ -904,23 +914,38 @@ END
 $fn$;
 
 -- Give the backup role read on every schema of the project's own, and answer
--- those it still cannot read whole: one of their tables is being changed in a
--- transaction that stays open. Called before each export and snapshot of them:
--- pg_dump stops at the first table it may not lock, and here the tables are the
--- project's, made by its own roles at any time.
+-- those a dump still cannot take whole: one of their tables is being changed, or
+-- kept locked, in a transaction that stays open. Called before each export and
+-- snapshot of them: pg_dump stops at the first table it may not lock, which
+-- would cost every other schema the dump, and here the tables are the project's,
+-- made by its own roles at any time. Ten seconds is how long a lock must last
+-- to count, asked before anything is granted, so this waits holding nothing.
 CREATE OR REPLACE FUNCTION public.backenly_own_schemas_readable() RETURNS text[]
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp SET lock_timeout = '10s'
 AS $fn$
 DECLARE
   v_backup constant text := coalesce(nullif(current_setting('backenly.backup_role', true), ''), 'backenly_backup');
+  v_held   text[];
   v_left   text[];
 BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = v_backup) THEN RETURN '{}'; END IF;
+  FOR i IN 0 .. 20 LOOP
+    SELECT coalesce(array_agg(DISTINCT n.nspname::text), '{}') INTO v_held
+      FROM pg_catalog.pg_locks l
+      JOIN pg_catalog.pg_class c ON c.oid = l.relation AND c.relkind IN ('r', 'p')
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+     WHERE l.locktype = 'relation' AND l.mode = 'AccessExclusiveLock' AND l.pid <> pg_backend_pid()
+       AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname = current_database())
+       AND n.nspname IN (SELECT s.name FROM public.backenly_own_schemas() s)
+       AND (v_held IS NULL OR n.nspname = ANY (v_held));
+    EXIT WHEN v_held = '{}' OR i = 20;
+    PERFORM pg_sleep(0.5);
+  END LOOP;
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = v_backup) THEN RETURN v_held; END IF;
   PERFORM backenly_meta.give_own(v_backup, ARRAY['SELECT'], ARRAY['SELECT']);
   SELECT coalesce(array_agg(s.name ORDER BY s.name), '{}') INTO v_left
     FROM public.backenly_own_schemas() s
     JOIN pg_catalog.pg_namespace n ON n.nspname = s.name
-   WHERE NOT has_schema_privilege(v_backup, n.oid, 'USAGE')
+   WHERE s.name = ANY (v_held) OR NOT has_schema_privilege(v_backup, n.oid, 'USAGE')
       OR EXISTS (SELECT 1 FROM pg_catalog.pg_class c
                   WHERE c.relnamespace = n.oid AND c.relkind IN ('r', 'p', 'S', 'm', 'v', 'f') AND NOT has_table_privilege(v_backup, c.oid, 'SELECT'));
   RETURN v_left;
@@ -937,12 +962,14 @@ $fn$;
 -- nothing. Only foreign keys, whose definition is names and nothing else: to
 -- read back the text of a view or a policy can run code of the project's, here
 -- as this function's owner, so those stop a restore before it begins
--- (lib/services/own-roles.ts ownReadersInTheWay). Answers how many followed.
+-- (lib/services/own-roles.ts ownReadersInTheWay), and one made since then stops
+-- it here. Answers how many followed.
 CREATE OR REPLACE FUNCTION public.backenly_own_follow_restore(p_schema text, p_replaced text) RETURNS integer
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp SET lock_timeout = '10s'
 AS $fn$
 DECLARE
   v_count integer := 0;
+  v_old   oid;
   v_back  text;
   r       record;
 BEGIN
@@ -950,6 +977,7 @@ BEGIN
      OR p_replaced IS NULL OR p_replaced !~ '_pre[0-9a-f]{6}$' OR left(p_replaced, -10) <> p_schema THEN
     RAISE EXCEPTION 'backenly_own_follow_restore: % is not what a restore of % sets aside', p_replaced, p_schema;
   END IF;
+  SELECT o.oid INTO v_old FROM pg_catalog.pg_namespace o WHERE o.nspname = p_replaced;
   FOR r IN
     SELECT k.conname, n.nspname, c.relname, pg_get_userbyid(c.relowner)::text AS owner,
            -- The name of the copy ends in digits drawn for this restore, so it is found nowhere else in the text.
@@ -960,7 +988,7 @@ BEGIN
       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
       JOIN pg_catalog.pg_class t ON t.oid = k.confrelid
      WHERE k.contype = 'f' AND k.conparentid = 0
-       AND t.relnamespace = (SELECT o.oid FROM pg_catalog.pg_namespace o WHERE o.nspname = p_replaced)
+       AND t.relnamespace = v_old
        AND n.nspname IN (SELECT s.name FROM public.backenly_own_schemas() s)
      ORDER BY n.nspname, c.relname, k.conname
   LOOP
@@ -974,6 +1002,28 @@ BEGIN
     IF v_back IS NOT NULL THEN EXECUTE v_back; END IF;
     v_count := v_count + 1;
   END LOOP;
+
+  SELECT regexp_replace(pg_describe_object(d.classid, d.objid, d.objsubid), '^rule "?_RETURN"? on ', '') INTO v_back
+    FROM pg_catalog.pg_depend d
+    LEFT JOIN pg_catalog.pg_rewrite w ON d.classid = 'pg_catalog.pg_rewrite'::regclass AND w.oid = d.objid
+    LEFT JOIN pg_catalog.pg_policy p ON d.classid = 'pg_catalog.pg_policy'::regclass AND p.oid = d.objid
+    LEFT JOIN pg_catalog.pg_attrdef a ON d.classid = 'pg_catalog.pg_attrdef'::regclass AND a.oid = d.objid
+    LEFT JOIN pg_catalog.pg_trigger g ON d.classid = 'pg_catalog.pg_trigger'::regclass AND g.oid = d.objid
+    LEFT JOIN pg_catalog.pg_constraint k ON d.classid = 'pg_catalog.pg_constraint'::regclass AND k.oid = d.objid
+    LEFT JOIN pg_catalog.pg_proc f ON d.classid = 'pg_catalog.pg_proc'::regclass AND f.oid = d.objid
+    LEFT JOIN pg_catalog.pg_type y ON d.classid = 'pg_catalog.pg_type'::regclass AND y.oid = d.objid
+    LEFT JOIN pg_catalog.pg_class c ON c.oid = coalesce(w.ev_class, p.polrelid, a.adrelid, g.tgrelid,
+                                                        CASE WHEN d.classid = 'pg_catalog.pg_class'::regclass THEN d.objid END)
+    JOIN pg_catalog.pg_namespace n ON n.oid = coalesce(c.relnamespace, k.connamespace, f.pronamespace, y.typnamespace)
+   WHERE n.nspname IN (SELECT s.name FROM public.backenly_own_schemas() s)
+     AND ((d.refclassid = 'pg_catalog.pg_class'::regclass AND d.refobjid IN (SELECT x.oid FROM pg_catalog.pg_class x WHERE x.relnamespace = v_old))
+       OR (d.refclassid = 'pg_catalog.pg_type'::regclass AND d.refobjid IN (SELECT x.oid FROM pg_catalog.pg_type x WHERE x.typnamespace = v_old))
+       OR (d.refclassid = 'pg_catalog.pg_proc'::regclass AND d.refobjid IN (SELECT x.oid FROM pg_catalog.pg_proc x WHERE x.pronamespace = v_old)))
+   LIMIT 1;
+  IF FOUND THEN
+    RAISE EXCEPTION 'the restored tables cannot take over from those that % uses', v_back
+      USING HINT = 'Drop it, restore, and make it again.';
+  END IF;
   RETURN v_count;
 END
 $fn$;

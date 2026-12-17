@@ -61,7 +61,7 @@ import {
   s3Location,
 } from '@/lib/services/snapshot-store'
 import { portablePolicies } from '@/lib/services/export-policies'
-import { dumpPattern, ownReadersInTheWay, ownSchemasToDump } from '@/lib/services/own-roles'
+import { dumpPattern, guestMakers, ownReadersInTheWay, ownSchemaNames, ownSchemasToDump, type GuestMaker } from '@/lib/services/own-roles'
 import { skipUnreachable } from '@/lib/autonomy/region-skip'
 import { libpqChildEnv } from '@/lib/services/libpq-env'
 import { CLOUD_REGIONS, HOME_REGION, type CloudRegionId } from '@/lib/regions'
@@ -492,7 +492,9 @@ export async function backupWorkspace(projectId: string): Promise<BackupResult> 
   const placement = await projectDatabase(projectId)
   assertSnapshotsHere(projectId, placement.region)
   // Data + structure, no roles.
-  const result = await takeSnapshot(projectId, placement, schemaName, ['--schema', schemaName, '--no-privileges', '--no-owner'])
+  const result = await takeSnapshot(projectId, placement, schemaName, ['--schema', schemaName, '--no-privileges', '--no-owner'], {
+    before: () => namesForRestore(projectId, schemaName),
+  })
   if (result.success) await snapshotOwnSchemas(projectId, placement)
   return result
 }
@@ -504,41 +506,89 @@ export async function backupWorkspace(projectId: string): Promise<BackupResult> 
  * because a restore replays the project's schema as Backenly's role, which
  * cannot hand a table back to a role of the project's. This dump keeps owners
  * and grants instead, and the project runs it with its read-write login, which
- * is a member of every such role. Never throws: what it could not do is logged,
- * and a dump that failed has its row.
+ * is a member of every such role. Never throws, and leaves none out in silence:
+ * each it could not save has a failed row, which says why.
  */
 async function snapshotOwnSchemas(projectId: string, placement: ProjectDatabase): Promise<void> {
+  const notSaved = (names: string[], error: string) =>
+    prisma.workspaceBackup
+      .create({ data: { projectId, filename: getBackupFilename(), filePath: '', sizeBytes: BigInt(0), schemaName: `${OWN_SCHEMAS}${JSON.stringify(names)}`, status: 'failed', error } })
+      .catch((err: any) => console.error(`[Backup] ${projectId}: not recorded that its own schemas were not saved:`, sanitizeError(err?.message ?? '')))
   try {
     const { args } = buildConnection('read', backupTargetOf(placement))
     const { schemas, held, unreadable } = await ownSchemasToDump(projectId, args[args.indexOf('--username') + 1])
     if (held.length > 0) {
-      const error = `Not in today's snapshot, because a database session kept a table there locked: ${held.join(', ')}.`
       console.error(`[Backup] ${projectId}: ${held.length} of its own schema(s) held by a session, so not snapshotted`)
-      await prisma.workspaceBackup.create({
-        data: { projectId, filename: getBackupFilename(), filePath: '', sizeBytes: BigInt(0), schemaName: `${OWN_SCHEMAS}${JSON.stringify(held)}`, status: 'failed', error },
-      })
+      await notSaved(held, `Not in today's snapshot, because a database session kept a table there locked: ${held.join(', ')}.`)
     }
     if (unreadable.length > 0) {
       console.error(`[Backup] ${projectId}: ${unreadable.length} of its own schema(s) cannot be read for a snapshot: no backup role is set up here`)
+      await notSaved(unreadable, `Not in any snapshot, because this server has no backup role that can read them (scripts/setup-backup-role.ts makes one): ${unreadable.join(', ')}.`)
     }
     if (schemas.length === 0) return
     await takeSnapshot(
       projectId,
       placement,
       `${OWN_SCHEMAS}${JSON.stringify(schemas)}`,
-      schemas.flatMap((schema) => ['--schema', dumpPattern(schema)]),
+      // A lock taken since they were asked for ends the dump, which then says so.
+      [...schemas.flatMap((schema) => ['--schema', dumpPattern(schema)]), '--lock-wait-timeout=30000'],
+      { guests: () => guestMakers(projectId, schemas) },
     )
   } catch (err: any) {
     console.error(`[Backup] ${projectId}: its own schemas were not snapshotted:`, sanitizeError(err?.message ?? ''))
+    const names = await ownSchemasLastKnown(projectId)
+    if (names.length > 0) await notSaved(names, `Not in today's snapshot, because the database could not be asked for them just then: ${names.join(', ')}.`)
   }
 }
 
-/** One pg_dump of a project's database, compressed, stored and recorded under `schemaName`. */
+/** The project's own schemas, asked again, or as the last snapshot of them names them. */
+async function ownSchemasLastKnown(projectId: string): Promise<string[]> {
+  try {
+    return await ownSchemaNames(await workspaceRawClient(projectId))
+  } catch {
+    const last = await prisma.workspaceBackup
+      .findFirst({ where: { projectId, schemaName: { startsWith: OWN_SCHEMAS } }, orderBy: { createdAt: 'desc' }, select: { schemaName: true } })
+      .catch(() => null)
+    return (last && ownSchemasOf(last.schemaName)) ?? []
+  }
+}
+
+/**
+ * A dump with its guests let in, each right after the line that gives its schema
+ * an owner. A dump begins with its schemas, so only its beginning is searched,
+ * byte for byte: what follows is passed on as it is.
+ */
+async function* withGuests(dump: AsyncIterable<Buffer>, guests: GuestMaker[]): AsyncGenerator<Buffer> {
+  const bytes = (text: string) => Buffer.from(text, 'utf8').toString('latin1')
+  let head: string | null = ''
+  const opened = (text: string) =>
+    guests.reduce((sql, g) => sql.replace(`\n${bytes(g.after)}\n`, (line) => `${line}${bytes(g.grant)}\n`), text)
+  for await (const chunk of dump) {
+    if (head === null) {
+      yield chunk
+      continue
+    }
+    head += chunk.toString('latin1')
+    if (head.length < 4 * 1024 * 1024 && !guests.every((g) => head!.includes(`\n${bytes(g.after)}\n`))) continue
+    yield Buffer.from(opened(head), 'latin1')
+    head = null
+  }
+  if (head) yield Buffer.from(opened(head), 'latin1')
+  const revokes = guests.flatMap((g) => g.revoke ?? [])
+  if (revokes.length > 0) yield Buffer.from(`\n${revokes.join('\n')}\n`, 'utf8')
+}
+
+/**
+ * One pg_dump of a project's database, compressed, stored and recorded under
+ * `schemaName`, with what its file needs besides: `before` it, and the
+ * `guests` let in.
+ */
 async function takeSnapshot(
   projectId: string,
   placement: ProjectDatabase,
   schemaName: string,
   what: string[],
+  besides: { before?: () => Promise<string>; guests?: () => Promise<GuestMaker[]> },
 ): Promise<BackupResult> {
   const backupDir = getWorkDir(projectId)
   const filename = getBackupFilename()
@@ -566,11 +616,13 @@ async function takeSnapshot(
     )
 
     // Compress the dump, with what it needs first on another server
-    const before = await namesForRestore(projectId, schemaName)
+    const before = await besides.before?.()
+    const guests = (await besides.guests?.()) ?? []
     await pipeline(
       async function* () {
         if (before) yield Buffer.from(before, 'utf8')
-        yield* fs.createReadStream(/*turbopackIgnore: true*/ sqlPath)
+        const dump = fs.createReadStream(/*turbopackIgnore: true*/ sqlPath)
+        yield* guests.length > 0 ? withGuests(dump, guests) : dump
       },
       zlib.createGzip({ level: 6 }),
       fs.createWriteStream(/*turbopackIgnore: true*/ gzPath)
@@ -1011,9 +1063,9 @@ export async function restoreWorkspace(
     await fs.promises.unlink(/*turbopackIgnore: true*/ sqlPath).catch(() => {})
     if (fromS3) await fs.promises.unlink(/*turbopackIgnore: true*/ gzPath).catch(() => {})
     // The one refusal the project can act on, without psql's command around it.
-    const key = /ERROR:\s+the (foreign key .+ cannot follow to the restored tables: .+)/.exec(message)?.[1]
-    const then = /lock timeout/.test(key ?? '') ? 'Its table was in use: try again.' : 'Drop it, restore, then add it again.'
-    return { success: false, error: key ? `The ${key}. ${then} Nothing was changed.` : message }
+    const own = /ERROR:\s+the (foreign key .+ cannot follow to the restored tables: .+|restored tables cannot take over from those that .+ uses)/.exec(message)?.[1]
+    const then = /lock timeout/.test(own ?? '') ? 'Its table was in use: try again.' : 'Drop it, restore, then make it again.'
+    return { success: false, error: own ? `The ${own}. ${then} Nothing was changed.` : message }
   }
 }
 

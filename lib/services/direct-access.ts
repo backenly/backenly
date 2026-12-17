@@ -90,7 +90,7 @@ import { assertValidProjectId, quoteIdent } from '@/lib/security/workspace-schem
 import { decryptValue, derivedKey, encryptValue } from '@/lib/security/projectEnvCrypto'
 import { rotateProjectChannel } from '@/lib/realtime/channels'
 import { directPostgresAllowanceFor } from '@/lib/entitlements/direct-postgres'
-import { ownRolesStatus, prepareOwnRoles, type OwnRolesStatus } from '@/lib/services/own-roles'
+import { dumpPattern, ownRolesStatus, ownSchemaNames, prepareOwnRoles, type OwnRolesStatus } from '@/lib/services/own-roles'
 
 export type DirectAccessMode = 'READ_ONLY' | 'READ_WRITE'
 
@@ -439,6 +439,7 @@ export function credentialStrings(
   password: string | null,
   schema: string,
   names: readonly string[] = [],
+  own: readonly string[] = [],
 ): Pick<
   DirectAccessCredential,
   'host' | 'port' | 'database' | 'connectionString' | 'transactionConnectionString' | 'transactionPort' | 'psqlCommand' | 'pgDumpCommand'
@@ -481,7 +482,8 @@ export function credentialStrings(
     //
     // With the schemas of Backenly's SQL names the database has, which the
     // project's policies may call (nameSchemasIn, lib/postgrest/auth-schema.ts).
-    pgDumpCommand: `pg_dump "${libpq}" ${[schema, ...names].map((s) => `--schema="${s}"`).join(' ')} --enable-row-security --no-owner --no-privileges > backup.sql`,
+    // And with those the project made itself, over the login that reads them.
+    pgDumpCommand: `pg_dump "${libpq}" ${[...[schema, ...names].map((s) => `--schema="${s}"`), ...own.map(dumpOption)].join(' ')} --enable-row-security --no-owner --no-privileges > backup.sql`,
   }
 }
 
@@ -494,7 +496,7 @@ function buildCredential(
   row: CredentialRow,
   schema: string,
   target: ConnectionTarget,
-  names: readonly string[],
+  names: ToDump,
   made?: { password: string },
 ): DirectAccessCredential {
   const stored = storedSecret(row)
@@ -529,20 +531,32 @@ function buildCredential(
     roleName: row.roleName,
     password,
     passwordShown,
-    ...credentialStrings(target, row.roleName, password, schema, names),
+    ...credentialStrings(target, row.roleName, password, schema, names.both, row.mode === 'READ_WRITE' ? names.own : []),
     createdAt: row.createdAt.toISOString(),
     rotatedAt: row.rotatedAt ? row.rotatedAt.toISOString() : null,
   }
 }
 
-/** What a dump of the project takes beside its own schema; none when it cannot be read, never a reason to show no command. */
-async function namesToDump(projectId: string): Promise<string[]> {
+/** What a dump of the project takes beside its main schema: over either login, and over the read-write one alone. */
+interface ToDump {
+  both: string[]
+  own: string[]
+}
+
+/** What a dump of the project takes beside its main schema; none when it cannot be read, never a reason to show no command. */
+async function namesToDump(projectId: string): Promise<ToDump> {
   try {
-    return await nameSchemasIn(await workspaceRawClient(projectId))
+    const db = await workspaceRawClient(projectId)
+    return { both: await nameSchemasIn(db), own: await ownSchemaNames(db) }
   } catch (err) {
     console.warn(`[DirectAccess] project=${projectId}: what a dump of it needs beside its schema could not be read: ${err instanceof Error ? err.message : String(err)}`)
-    return []
+    return { both: [], own: [] }
   }
+}
+
+/** A schema of the project's own as an option of the command: its name may hold anything, so one that is more than plain letters is quoted for pg_dump and for the shell. */
+function dumpOption(schema: string): string {
+  return /^[a-z_][a-z0-9_]*$/.test(schema) ? `--schema="${schema}"` : `--schema='${dumpPattern(schema).replace(/'/g, "'\\''")}'`
 }
 
 // ── The pooler's rows ─────────────────────────────────────────────────────────

@@ -46,6 +46,7 @@ import * as fs from 'fs'
 import * as path from 'path'
 import archiver from 'archiver'
 import { prisma } from '@/lib/db/prisma'
+import { ownSchemaNames } from '@/lib/services/own-roles'
 import { buildConnection, sanitizeError } from '@/lib/services/workspace-backup'
 import {
   BUNDLE_FORMAT_VERSION,
@@ -143,6 +144,12 @@ export interface ExportResult {
    * nothing in the bundle or the database can recover it.
    */
   credential: string
+  /**
+   * Schemas the project made itself (lib/services/own-roles.ts), which are not
+   * in it: their roles belong to the server, and no dump carries those. Named to
+   * whoever takes the bundle, with what does save them.
+   */
+  notIncluded: string[]
 }
 
 interface CollectedComponent {
@@ -207,7 +214,7 @@ export async function exportDeploymentBundle(options: ExportOptions): Promise<Ex
     JSON.stringify(manifest, null, 2),
   )
 
-  return { bundleDir, manifest, credential }
+  return { bundleDir, manifest, credential, notIncluded: metadata.notIncluded }
 }
 
 // ─── Component collection ────────────────────────────────────────────────────
@@ -228,6 +235,8 @@ export interface DeploymentMetadata {
    * restore that will one day drop the wrong thing.
    */
   schemas: string[]
+  /** Schemas of the source that are in no component (ExportResult.notIncluded). */
+  notIncluded: string[]
 }
 
 async function collectDeploymentMetadata(): Promise<DeploymentMetadata> {
@@ -276,6 +285,7 @@ async function collectDeploymentMetadata(): Promise<DeploymentMetadata> {
     requiredExtensions: extensions.map(e => e.extname),
     edition: process.env.BACKENLY_EDITION ?? 'single-tenant',
     schemas: ['public', ...(await workspaceSchemaNames())],
+    notIncluded: await ownSchemaNames(prisma),
   }
 }
 
