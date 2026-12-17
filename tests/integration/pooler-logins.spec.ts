@@ -304,12 +304,12 @@ suite('a project database’s logins, through the application', () => {
     expect(result.rows).toEqual([{ body: 'hello' }])
   })
 
-  it('gives a dump command that takes the auth schema when it is Backenly’s, and never somebody else’s', async () => {
+  it('gives a dump command that takes the auth and storage schemas when they are Backenly’s, and never somebody else’s', async () => {
     const command = async () => (await getDirectAccessStatus(projectId)).credentials.find((c) => c.mode === 'READ_ONLY')!.pgDumpCommand
-    expect(await command()).toContain(`--schema="${schema}" --schema="auth" --enable-row-security`)
+    expect(await command()).toContain(`--schema="${schema}" --schema="auth" --schema="storage" --enable-row-security`)
     // An auth schema of the operator's own, whose tables the login cannot read: the dump would fail on the first.
     await rows(superUrl(PROJECT_DB), `COMMENT ON SCHEMA auth IS 'theirs'`)
-    expect(await command()).toContain(`--schema="${schema}" --enable-row-security`)
+    expect(await command()).toContain(`--schema="${schema}" --schema="storage" --enable-row-security`)
     await rows(superUrl(PROJECT_DB), `COMMENT ON SCHEMA auth IS 'backenly:auth'`)
   })
 
