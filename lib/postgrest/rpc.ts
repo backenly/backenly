@@ -19,7 +19,8 @@
  * name Backenly's own helpers use (backenly_, bkn_, pgrst_, or a leading
  * underscore) is refused before anything is sent: they live in the same
  * schema. Beyond that, EXECUTE decides, as on Supabase: revoke it from PUBLIC
- * and grant it to `authenticated`, and anonymous callers are refused.
+ * and grant it to `authenticated`, and anonymous callers are refused. Asked of
+ * the catalog before every call (executeRefused), and by PostgreSQL after it.
  *
  * ── Never sent twice ─────────────────────────────────────────────────────────
  *
@@ -31,6 +32,8 @@
  */
 
 import { prisma } from '@/lib/db/prisma'
+import type { WorkspaceRawClient } from '@/lib/data-plane/regional'
+import type { InternalRole } from './gateway'
 
 /** A function name as it can appear in the path: an unquoted PostgreSQL identifier. */
 export const RPC_FUNCTION_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/
@@ -99,6 +102,53 @@ export async function rpcAllowed(projectId: string): Promise<boolean> {
 export function clearRpcAllowedCache(projectId?: string): void {
   if (projectId) allowedCache.delete(projectId)
   else allowedCache.clear()
+}
+
+/**
+ * Whether the role may not run the function it is calling, asked of the
+ * catalog before the call is sent.
+ *
+ * PostgreSQL asks too, but for a simple SQL function only when it plans the
+ * call: such a function is written into the plan in its own place (inlined),
+ * and PostgREST keeps one plan per connection for every caller. What the
+ * function reads is still checked against whoever calls it. Asking here holds
+ * for every function, whatever has been planned before.
+ *
+ * `given` is the arguments the call names. Where a name has several functions,
+ * the ones those arguments could mean decide, as PostgREST chooses among them
+ * by name; when they could mean none, all of them do. A name with no function
+ * is not refused here: PostgREST says it is not there.
+ */
+export async function executeRefused(
+  db: Pick<WorkspaceRawClient, '$queryRawUnsafe'>,
+  schema: string,
+  fn: string,
+  role: InternalRole,
+  given: readonly string[],
+): Promise<boolean> {
+  const rows = await db.$queryRawUnsafe<Array<{ names: string[] | null; modes: string[] | null; nargs: number; defaults: number; allowed: boolean }>>(
+    `SELECT p.proargnames AS names, p.proargmodes::text[] AS modes, p.pronargs::int AS nargs, p.pronargdefaults::int AS defaults,
+            has_function_privilege(r.oid, p.oid, 'EXECUTE') AS allowed
+       FROM pg_proc p
+       JOIN pg_namespace n ON n.oid = p.pronamespace
+       JOIN pg_roles r ON r.rolname = $3
+      WHERE n.nspname = $1 AND p.proname = $2`,
+    schema,
+    fn,
+    role,
+  )
+  if (rows.length === 0 || rows.every((r) => r.allowed)) return false
+  // The names of the arguments a call passes in: every one, or with OUT
+  // arguments and returned columns beside them, those marked i, b or v.
+  const inputs = rows.map((r) => (r.names ?? []).filter((_, i) => (r.modes ? 'ibv'.includes(r.modes[i]) : i < r.nargs)))
+  const known = new Set(inputs.flat())
+  const named = given.filter((g) => known.has(g))
+  const meant = rows.filter((r, i) => {
+    // One argument with no name takes the request's whole body.
+    if (r.nargs === 1 && !inputs[i][0]) return true
+    return named.every((g) => inputs[i].includes(g)) && inputs[i].slice(0, r.nargs - r.defaults).every((need) => named.includes(need))
+  })
+  return (meant.length > 0 ? meant : rows).every((r) => !r.allowed)
 }
 
 /** PostgREST's URL for the function, the caller's query string kept (a GET call's arguments). */
