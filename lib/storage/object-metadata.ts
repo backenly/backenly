@@ -82,23 +82,23 @@ export interface StorageObjectRecord {
 const modeCache = new Map<string, { keeps: boolean; at: number }>()
 const MODE_CACHE_MS = 10_000
 
+/** Whether the project is customer-managed, so keeps storage_objects. Throws when that cannot be read. */
+async function readKeeps(projectId: string): Promise<boolean> {
+  const hit = modeCache.get(projectId)
+  if (hit && Date.now() - hit.at < MODE_CACHE_MS) return hit.keeps
+  const row = await prisma.project.findUnique({ where: { id: projectId }, select: { securityMode: true } })
+  const keeps = row?.securityMode === 'customer'
+  modeCache.set(projectId, { keeps, at: Date.now() })
+  return keeps
+}
+
 /**
  * Whether the project keeps storage_objects: customer-managed. A read that
  * fails is no, so a passing fault never adds a table to a project that did not
- * ask for one; the reconciliation fills in anything missed.
+ * ask for one, and is not remembered.
  */
 export async function keepsStorageObjects(projectId: string): Promise<boolean> {
-  const hit = modeCache.get(projectId)
-  if (hit && Date.now() - hit.at < MODE_CACHE_MS) return hit.keeps
-  let keeps = false
-  try {
-    const row = await prisma.project.findUnique({ where: { id: projectId }, select: { securityMode: true } })
-    keeps = row?.securityMode === 'customer'
-  } catch {
-    keeps = false
-  }
-  modeCache.set(projectId, { keeps, at: Date.now() })
-  return keeps
+  return readKeeps(projectId).catch(() => false)
 }
 
 /** Forget the cached answers and the tables seen: for tests and tools. */
@@ -156,7 +156,7 @@ export async function ensureStorageObjectsTable(db: WorkspaceRawClient, projectI
             EXISTS (SELECT 1 FROM pg_class i WHERE i.relnamespace = c.relnamespace AND i.relname = 'backenly_storage_objects_by_path') AS indexed,
             c.relrowsecurity AS secured,
             EXISTS (SELECT 1 FROM aclexplode(c.relacl) a WHERE a.grantee = 0) AS open,
-            (SELECT p.polroles @> ARRAY[current_user::regrole::oid] FROM pg_policy p
+            (SELECT p.polroles @> ARRAY[(SELECT r.oid FROM pg_roles r WHERE r.rolname = current_user)] FROM pg_policy p
               WHERE p.polrelid = c.oid AND p.polname = 'storage_objects_backenly_writes') AS admits
        FROM pg_class c WHERE c.oid = to_regclass($1)`,
     table,
@@ -226,7 +226,9 @@ export async function makeStorageObjectsTable(projectId: string): Promise<void> 
 
 async function run(projectId: string, what: string, work: (db: WorkspaceRawClient, schema: string) => Promise<unknown>): Promise<void> {
   try {
-    if (!(await keepsStorageObjects(projectId))) return
+    // Not knowing is a write that failed, repaired like any other: a file with no
+    // record is one its own project's policies cannot find.
+    if (!(await readKeeps(projectId))) return
     const db = await workspaceRawClient(projectId)
     const schema = `workspace_${projectId}`
     try {
@@ -250,18 +252,28 @@ async function run(projectId: string, what: string, work: (db: WorkspaceRawClien
 }
 
 const REPAIR_AFTER_MS = 60_000
+const REPAIR_AT_MOST_MS = 60 * 60_000
 const toRepair = new Set<string>()
+/** How long the next repair of a project waits: longer each time one fails, as where the project's own constraint refuses the record. */
+const repairWaits = new Map<string, number>()
 
-/** Reconcile the project in a minute: once, however many of its writes failed until then. A pass that fails too is left to the daily one. */
+/** Reconcile the project in a minute: once, however many of its writes failed until then. A pass that fails too is left to the next failed write, or the daily one. */
 function repairSoon(projectId: string): void {
   if (toRepair.has(projectId)) return
   toRepair.add(projectId)
+  const wait = repairWaits.get(projectId) ?? REPAIR_AFTER_MS
   // Its own work, whatever request it was scheduled from (lib/changes/context.ts).
   const timer = outsideAnyChange(() =>
     setTimeout(() => {
       toRepair.delete(projectId)
-      void reconcileStorageObjects(projectId).catch((e: any) => console.error('[StorageObjects] The repair failed', { projectId, error: e?.message ?? String(e) }))
-    }, REPAIR_AFTER_MS),
+      reconcileStorageObjects(projectId).then(
+        () => repairWaits.delete(projectId),
+        (e: any) => {
+          repairWaits.set(projectId, Math.min(wait * 2, REPAIR_AT_MOST_MS))
+          console.error('[StorageObjects] The repair failed', { projectId, error: e?.message ?? String(e) })
+        },
+      )
+    }, wait),
   )
   timer.unref?.()
 }

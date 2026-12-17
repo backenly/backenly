@@ -88,7 +88,7 @@ How it behaves:
 - An upload's answer has a link to the file (`url`) only when the uploader's `SELECT` policy shows it to them, and null otherwise, so a bucket can take files its users do not see again.
 - A signed link was the question when it was made. Whoever holds it reads the file until it ends.
 - Uploads and deletes still take a signed-in user. A policy for `anon` opens reads to visitors.
-- Setting a bucket to `policies` grants `storage_objects` to `authenticated`, and `SELECT` on it to `anon`, once: revoke what your policies do not need. Neither may change its rows directly, since storing and deleting files does that, and the REST API does not serve it, by its name or through a table that references it. Your own functions read it as their caller may. A deleted file's row stays, with `deleted_at` set, until the file is removed for good.
+- Setting a bucket to `policies` grants `storage_objects` to `authenticated`, and `SELECT` on it to `anon`, once: revoke what your policies do not need. Neither may change its rows directly, since storing and deleting files does that, and the REST API does not serve it, by its name or through a table that references it. A policy on another table, a view or a function of yours reads it as its caller may. A deleted file's row stays, with `deleted_at` set, until the file is removed for good.
 - The policies are the project's own, from its own migrations. They are not in History, so restoring the state before a change leaves them as they are.
 
 ## Links, names and records from the app's server

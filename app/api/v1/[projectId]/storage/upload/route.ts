@@ -2,7 +2,7 @@ export const dynamic = 'force-dynamic'
 
 import { NextRequest } from 'next/server'
 import { clampIsPublic } from '@/lib/storage/access-policy'
-import { v1ApiMiddleware, requirePermission, requireCapability, requireStorageWriter, requireUploadRule, type UploadingFile } from '@/lib/api/v1/middleware'
+import { v1ApiMiddleware, requirePermission, requireCapability, requireStorageWriter, requireUploadRule } from '@/lib/api/v1/middleware'
 import { uploadsForCreatedBucket, decidedByPolicies } from '@/lib/storage/upload-access'
 import { createErrorResponse, createSuccessResponse, ErrorCodes } from '@/lib/api/v1/errors'
 import { storageService } from '@/lib/services/storage'
@@ -191,33 +191,23 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     // The bucket says who may upload into it: a signed-in end user only where
     // its uploads are signed_in, a service-role key anywhere. Asked before the
     // file is read, so a refused upload reads and stores nothing. Where the
-    // project's own policies decide, they are asked about the row the file would
-    // have, its SHA-256 included, and about the file it would replace.
+    // project's own policies decide, they are asked below, about the file as it
+    // is stored.
     const byPolicies = decidedByPolicies(bucketRecord.uploadPolicy)
-    const bucket = bucketRecord
-    const mayReplace = byPolicies && !context.apiKey.serviceRole && bucket.overwriteStrategy === 'replace' && !exact
-    const read = async () => Buffer.from(new Uint8Array(await file.arrayBuffer()))
-    const asStored = async (name: string, bytes: Buffer, type: string): Promise<UploadingFile> => ({
-      name,
-      size: bytes.length,
-      mimeType: type,
-      checksumSha256: checksumOf(bytes),
-      ...(mayReplace ? { replaces: await replacedFileId(context.projectId, bucket.id, name) } : {}),
-    })
-    let buffer: Buffer | null = byPolicies ? await read() : null
-    let uploading: UploadingFile = buffer ? await asStored(filePath, buffer, mimeType) : { name: filePath, size: file.size, mimeType }
-    const uploadRuleCheck = await requireUploadRule(context, bucket, uploading)
-    if (uploadRuleCheck) return uploadRuleCheck
+    if (!byPolicies) {
+      const uploadRuleCheck = await requireUploadRule(context, bucketRecord, { name: filePath, size: file.size, mimeType })
+      if (uploadRuleCheck) return uploadRuleCheck
+    }
 
     // ── Read file into buffer ─────────────────────────────────────────────
-    buffer ??= await read()
+    const arrayBuffer = await file.arrayBuffer()
+    let buffer: Buffer = Buffer.from(new Uint8Array(arrayBuffer))
     let finalMimeType = mimeType
     let finalPath = filePath
 
     // ── Optional image processing ─────────────────────────────────────────
     const qs = request.nextUrl.searchParams
     const hasProcessingParams = qs.has('width') || qs.has('height') || qs.has('format') || qs.has('quality')
-    let processed = false
 
     if (hasProcessingParams) {
       const result = await processImage(buffer, mimeType, {
@@ -228,7 +218,6 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       })
 
       if (result.processed) {
-        processed = true
         buffer = result.buffer
         finalMimeType = result.mimeType
 
@@ -250,12 +239,22 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       }
     }
 
-    // Processing made another file of it, often a larger one: the policies are
-    // asked about the one that will be stored.
-    if (byPolicies && processed) {
-      uploading = await asStored(finalPath, buffer, finalMimeType)
-      const changed = await requireUploadRule(context, bucket, uploading)
-      if (changed) return changed
+    // The project's own policies are asked about the row the file will have: the
+    // name, size, type and SHA-256 it is stored with, whatever processing made of
+    // the one that was sent, and the file it would replace.
+    let replaces: string | null | undefined
+    if (byPolicies) {
+      if (!context.apiKey.serviceRole && bucketRecord.overwriteStrategy === 'replace' && !exact) {
+        replaces = await replacedFileId(context.projectId, bucketRecord.id, finalPath)
+      }
+      const refused = await requireUploadRule(context, bucketRecord, {
+        name: finalPath,
+        size: buffer.length,
+        mimeType: finalMimeType,
+        checksumSha256: checksumOf(buffer),
+        replaces,
+      })
+      if (refused) return refused
     }
 
     // ── Upload to storage service ─────────────────────────────────────────
@@ -277,7 +276,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
         exact,
         checksumSha256: declaredChecksum,
         // The file the policies were asked about, or none: never another that took the name since.
-        ...(mayReplace ? { replaces: uploading.replaces ?? null } : {}),
+        ...(replaces !== undefined ? { replaces } : {}),
       }
     )
 

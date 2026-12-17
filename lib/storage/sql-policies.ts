@@ -43,13 +43,17 @@
  *                                   makes outside the question above: a row says a
  *                                   file is stored, so nobody writes one by hand.
  *   storage_objects_not_over_rest   a restrictive policy that shows an API role no
- *                                   row in a REST request for a table, this one or
- *                                   another that embeds it. The project's own
- *                                   functions still read it as their caller may.
+ *                                   row of it in a REST request that selects from
+ *                                   it, by its name or through a table that
+ *                                   references it. A rule on another table, a
+ *                                   view or a function of the project's still
+ *                                   reads it as the caller may.
  *
- * All of it once. A privilege the project's migrations take away after that
- * stays away, and its holder is refused. The schema itself is never granted: a
- * project that closed it to visitors keeps it closed.
+ * The grants are made once, and a privilege the project's migrations take away
+ * after that stays away, its holder refused. The trigger and the policy are put
+ * back whenever one is gone, a migration that drops every policy on the table
+ * included. The schema itself is never granted: a project that closed it to
+ * visitors keeps it closed.
  *
  * ── When there is no yes or no ───────────────────────────────────────────────
  *
@@ -181,9 +185,10 @@ const qi = (name: string) => `"${name.replace(/"/g, '""')}"`
  */
 function functionsFor(schema: string): Array<{ name: string; head: string; body: string }> {
   const t = `${qi(schema)}.${qi(STORAGE_OBJECTS_TABLE)}`
-  // Not on a table made again since, or put back by a restore: it has neither
-  // the guard nor the grants.
-  const guarded = `IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger g WHERE g.tgrelid = '${t.replace(/'/g, "''")}'::regclass AND g.tgname = '${GUARD}') THEN
+  // Not on a table made again since, put back by a restore, or cleared of its policies.
+  const tableOid = `'${t.replace(/'/g, "''")}'::regclass`
+  const guarded = `IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger g WHERE g.tgrelid = ${tableOid} AND g.tgname = '${GUARD}')
+     OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_policy p WHERE p.polrelid = ${tableOid} AND p.polname = '${STORAGE_NOT_OVER_REST}') THEN
     RAISE EXCEPTION '${GUARD} is not on ${STORAGE_OBJECTS_TABLE}' USING ERRCODE = 'undefined_object';
   END IF;`
   // About this table: a policy's no, or a privilege the project took away.
@@ -284,14 +289,26 @@ const installed = new Set<string>()
 const lookingAgain = new Map<string, Promise<boolean>>()
 
 /**
- * The functions, where one is missing or out of date, and the guard with the
- * policy and the API roles' grants on storage_objects, where the guard is not
- * there. Those go only with it: with the guard in place they were made, and any
- * the table lacks since is one the project's migrations took away. Looked at once
- * per schema in each process, and again (lookAgain) when a question found one
- * missing. Answers whether it made anything.
+ * When the API roles' grants go on a table that has no guard. `make`: a bucket is
+ * being given to the policies. `if_none`: a question found the guard gone; a table
+ * made again has no grants, and one that has any has the project's. `leave`: a
+ * restore has just put back the ones the replaced table had.
  */
-async function installQuestion(db: WorkspaceRawClient, projectId: string, schema: string, again = false): Promise<boolean> {
+type GrantsOn = 'make' | 'if_none' | 'leave'
+
+/**
+ * The functions, where one is missing or out of date, the guard and the policy,
+ * where either is, and with the guard the API roles' grants on storage_objects.
+ * With the guard in place those were made, and any the table lacks since is one
+ * the project's migrations took away. Looked at once per schema in each process,
+ * and `again` when a question found one missing. Answers whether it made anything.
+ */
+async function installQuestion(
+  db: WorkspaceRawClient,
+  projectId: string,
+  schema: string,
+  { again = false, grants = 'if_none' as GrantsOn } = {},
+): Promise<boolean> {
   if (again) installed.delete(schema)
   if (installed.has(schema)) return false
   await ensureStorageObjectsTable(db, projectId, schema, again)
@@ -314,25 +331,37 @@ async function installQuestion(db: WorkspaceRawClient, projectId: string, schema
         await tx.$executeRawUnsafe(`GRANT EXECUTE ON FUNCTION ${qi(schema)}.${qi(f.name)} TO PUBLIC`)
         made = true
       }
-      const [state] = await tx.$queryRawUnsafe<Array<{ guarded: boolean }>>(
-        `SELECT EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid = to_regclass($1) AND t.tgname = '${GUARD}') AS guarded`,
+      const [state] = await tx.$queryRawUnsafe<Array<{ guarded: boolean; kept: boolean; held: boolean | null }>>(
+        `SELECT EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid = to_regclass($1) AND t.tgname = '${GUARD}') AS guarded,
+                EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = to_regclass($1) AND p.polname = '${STORAGE_NOT_OVER_REST}') AS kept,
+                (SELECT bool_or(has_table_privilege(r.oid, to_regclass($1), p.name))
+                   FROM pg_roles r CROSS JOIN unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE']) AS p(name)
+                  WHERE r.rolname IN ('anon', 'authenticated')) AS held`,
         table,
       )
+      // The guard and the policy before the grants: no role ever holds the table without them.
       if (!state?.guarded) {
-        // The guard and the policy before the grants: no role ever holds the table without them.
         await tx.$executeRawUnsafe(
           `CREATE TRIGGER ${GUARD} BEFORE INSERT OR UPDATE OR DELETE ON ${table} FOR EACH ROW EXECUTE FUNCTION ${qi(schema)}.${qi(GUARD)}()`,
         )
-        await tx.$executeRawUnsafe(`DROP POLICY IF EXISTS ${STORAGE_NOT_OVER_REST} ON ${table}`)
-        // request.path is PostgREST's: '/rpc/<function>' for a call, '/<table>' for anything else, unset outside a request.
+        made = true
+      }
+      if (!state?.kept) {
+        // PostgREST sets request.path for every request, and names a table it
+        // selects from in quotes in the statement it sends, however the request
+        // named it. A rule on another table reads this one too, and its text is in
+        // no statement. Asked once a query, not once a row.
         await tx.$executeRawUnsafe(
           `CREATE POLICY ${STORAGE_NOT_OVER_REST} ON ${table} AS RESTRICTIVE FOR SELECT TO ${API_ROLES.join(', ')}
-             USING (coalesce(current_setting('backenly.storage_question', true), '') = 'on'
-                    OR coalesce(nullif(current_setting('request.path', true), ''), '/rpc/') LIKE '/rpc/%')`,
+             USING ((SELECT coalesce(current_setting('backenly.storage_question', true), '') = 'on'
+                         OR coalesce(current_setting('request.path', true), '') = ''
+                         OR position('${qi(STORAGE_OBJECTS_TABLE)}' IN current_query()) = 0))`,
         )
+        made = true
+      }
+      if (!state?.guarded && (grants === 'make' || (grants === 'if_none' && !state?.held))) {
         await tx.$executeRawUnsafe(`GRANT SELECT ON ${table} TO anon`)
         await tx.$executeRawUnsafe(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${table} TO authenticated`)
-        made = true
       }
       // A project database's event trigger says this for the functions; a
       // database without it would leave PostgREST not knowing them.
@@ -349,7 +378,7 @@ async function installQuestion(db: WorkspaceRawClient, projectId: string, schema
 function lookAgain(db: WorkspaceRawClient, projectId: string, schema: string): Promise<boolean> {
   const running = lookingAgain.get(schema)
   if (running) return running
-  const look = installQuestion(db, projectId, schema, true).finally(() => lookingAgain.delete(schema))
+  const look = installQuestion(db, projectId, schema, { again: true }).finally(() => lookingAgain.delete(schema))
   lookingAgain.set(schema, look)
   return look
 }
@@ -364,7 +393,7 @@ function lookAgain(db: WorkspaceRawClient, projectId: string, schema: string): P
  */
 export async function enableStoragePolicies(projectId: string): Promise<void> {
   if (!(await keepsStorageObjects(projectId))) throw new StoragePoliciesNotOffered()
-  await installQuestion(await workspaceRawClient(projectId), projectId, `workspace_${projectId}`, true)
+  await installQuestion(await workspaceRawClient(projectId), projectId, `workspace_${projectId}`, { again: true, grants: 'make' })
   await syncDirectAccessGrants(projectId)
   await reconcileStorageObjects(projectId)
 }
@@ -374,12 +403,14 @@ export async function enableStoragePolicies(projectId: string): Promise<void> {
  * storage_objects in place: the guard is back on it before anyone can write to
  * it, where a bucket of the project uses policies, and the record is level with
  * the files, which a restore of the database does not touch. Until then every
- * file stored since the snapshot was refused to its users.
+ * file stored since the snapshot was refused to its users. The restore has put
+ * back the grants the replaced table had (lib/security/restore-access.ts), and
+ * those the project had taken away stay away.
  */
 export async function storagePoliciesAfterRestore(projectId: string): Promise<void> {
   if (!(await keepsStorageObjects(projectId))) return
   const using = await prisma.storageBucket.count({ where: { projectId, OR: [{ accessPolicy: 'policies' }, { uploadPolicy: 'policies' }] } })
-  if (using > 0) await lookAgain(await workspaceRawClient(projectId), projectId, `workspace_${projectId}`)
+  if (using > 0) await installQuestion(await workspaceRawClient(projectId), projectId, `workspace_${projectId}`, { again: true, grants: 'leave' })
   await reconcileStorageObjects(projectId)
 }
 
@@ -415,8 +446,9 @@ const missesOurs = (code: string, message: string) =>
   (['42501', '42883', '42704'].includes(code) && message.includes('backenly_storage_')) ||
   (code === '42P01' && message.includes(STORAGE_OBJECTS_TABLE))
 
-/** The project closed its schema to this caller's role, which closes its files to them too. */
-const closedToTheRole = (code: string, message: string) => code === '42501' && /^permission denied for schema /i.test(message)
+/** The project closed its own schema to this caller's role, which closes its files to them too. Another schema is one a policy reads. */
+const closedToTheRole = (code: string, message: string, schema: string) =>
+  code === '42501' && /^permission denied for schema /i.test(message) && message.includes(schema)
 
 /**
  * What PostgreSQL said, without the schema's name and, where a value broke the
@@ -496,7 +528,7 @@ async function ask<T>(projectId: string, caller: StorageCaller, fn: string, args
   if (reply.upstream.ok) return { answer: JSON.parse(reply.text) as T }
 
   const { code, message } = codeOf(reply.text)
-  if (closedToTheRole(code, message)) return { said: '' }
+  if (closedToTheRole(code, message, schema)) return { said: '' }
   if (missesOurs(code, message) || COULD_NOT_ASK.test(code)) {
     console.error('[storage policies] %s: %s answered %d %s: %s', projectId, fn, reply.upstream.status, code, message.slice(0, 300))
     throw new StoragePolicyUnavailable(code || `status ${reply.upstream.status}`)

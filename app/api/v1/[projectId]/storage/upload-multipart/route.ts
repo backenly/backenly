@@ -159,12 +159,73 @@ async function uploadingOf(projectId: string, row: { id: string; name: string; s
  */
 const isStored = (row: { metadata: unknown }) => (row.metadata as { status?: unknown } | null)?.status === 'complete'
 
-/** The tracking row of an upload that is over, and its name: never the file another call has finished storing meanwhile. */
-async function forgetUpload(projectId: string, fileId: string): Promise<void> {
-  const { count } = await prisma.storageFile
-    .deleteMany({ where: { id: fileId, NOT: { metadata: { path: ['status'], equals: 'complete' } } } })
-    .catch(() => ({ count: 0 }))
-  if (count > 0) await forgetFileNames(projectId, [fileId]).catch(() => {})
+/** How long the call completing an upload keeps the others away. S3 can need minutes for a large file; a server that stopped midway lets go after this. */
+const COMPLETING_MS = 10 * 60 * 1000
+const BEING_COMPLETED = `coalesce(("metadata"->>'completingAt')::bigint, 0) >= $2::bigint`
+
+/**
+ * One call completes an upload. A client that asks again while S3 is still at it
+ * would otherwise have two do it: the second is told the upload is gone, or is
+ * refused what the first was allowed, and removes the file the first is storing.
+ * False when another call has it.
+ */
+async function takeCompletion(fileId: string): Promise<boolean> {
+  const now = Date.now()
+  const taken = await prisma.$executeRawUnsafe(
+    `UPDATE "storage_files" SET "metadata" = jsonb_set("metadata"::jsonb, '{completingAt}', to_jsonb($3::bigint))
+      WHERE "id" = $1 AND "metadata"->>'status' = 'uploading' AND NOT (${BEING_COMPLETED})`,
+    fileId,
+    now - COMPLETING_MS,
+    now,
+  )
+  return taken === 1
+}
+
+/** The completion given back, where it ended with neither a stored file nor an upload that is over: the client may ask again at once. */
+async function giveBackCompletion(fileId: string): Promise<void> {
+  await prisma
+    .$executeRawUnsafe(`UPDATE "storage_files" SET "metadata" = "metadata"::jsonb - 'completingAt' WHERE "id" = $1 AND "metadata"->>'status' = 'uploading'`, fileId)
+    .catch((err: any) => console.warn('[Multipart] The completion was not given back', { fileId, error: err?.message }))
+}
+
+/**
+ * The tracking row of an upload that is over, and its name. Never a stored file,
+ * nor one another call is completing: `completing` is the call that has it.
+ * Answers whether it was there to forget.
+ */
+async function forgetUpload(projectId: string, fileId: string, { completing = false } = {}): Promise<boolean> {
+  const gone = await prisma
+    .$executeRawUnsafe(
+      `DELETE FROM "storage_files" WHERE "id" = $1 AND coalesce("metadata"->>'status', '') <> 'complete' AND ($3::boolean OR NOT (${BEING_COMPLETED}))`,
+      fileId,
+      Date.now() - COMPLETING_MS,
+      completing,
+    )
+    .catch(() => 0)
+  if (gone > 0) await forgetFileNames(projectId, [fileId]).catch(() => {})
+  return gone > 0
+}
+
+/** The upload with this id in this project, and its bucket: binds the two, so a caller with a valid key cannot reach another project's. */
+const findUpload = (projectId: string, uploadId: string) =>
+  prisma.storageFile
+    .findFirst({
+      where: { projectId, metadata: { path: ['uploadId'], equals: uploadId } },
+      include: { bucket: { select: { id: true, name: true, accessPolicy: true, uploadPolicy: true, overwriteStrategy: true } } },
+    })
+    .catch(() => null)
+type Upload = NonNullable<Awaited<ReturnType<typeof findUpload>>>
+
+/** What completing an upload that was completed before answers, its first answer lost: the same, as confirm-upload gives. */
+async function storedAnswer(upload: Upload, caller: Caller) {
+  const { storageService } = await import('@/lib/services/storage')
+  const url = await storageService.getFileUrl(upload.id, caller.projectId).catch(() => null)
+  return createSuccessResponse({
+    id: upload.id,
+    name: (await withFileName(caller.projectId, upload)).name,
+    url: await linkAfterUpload(caller.projectId, upload.bucket, caller, upload.id, url),
+    path: upload.path,
+  })
 }
 
 /**
@@ -442,10 +503,7 @@ async function handleUploadChunk(request: NextRequest, uploadId: string, partNum
 
   // The fileRecord lookup binds uploadId ↔ projectId, so a caller with a
   // valid API key can't write into another tenant's session.
-  const fileRecord = await prisma.storageFile.findFirst({
-    where: { projectId, metadata: { path: ['uploadId'], equals: uploadId } },
-    include: { bucket: { select: { id: true, name: true, accessPolicy: true, uploadPolicy: true, overwriteStrategy: true } } },
-  }).catch(() => null)
+  const fileRecord = await findUpload(projectId, uploadId)
   if (!fileRecord) {
     return createErrorResponse(ErrorCodes.NOT_FOUND, 'Upload session not found', 404)
   }
@@ -454,7 +512,11 @@ async function handleUploadChunk(request: NextRequest, uploadId: string, partNum
   if (isStored(fileRecord)) return createErrorResponse(ErrorCodes.CONFLICT, 'This upload is complete, so it takes no more parts.', 409)
   // The bucket's rule as it is now: one changed to server_only since the
   // upload started takes no more parts from an end user.
-  const uploadRuleCheck = await requireUploadRule(caller, fileRecord.bucket, await uploadingOf(projectId, fileRecord))
+  const uploadRuleCheck = await requireUploadRule(
+    caller,
+    fileRecord.bucket,
+    decidedByPolicies(fileRecord.bucket.uploadPolicy) ? await uploadingOf(projectId, fileRecord) : null,
+  )
   if (uploadRuleCheck) return uploadRuleCheck
 
   const chunkBuffer = Buffer.from(await request.arrayBuffer())
@@ -523,33 +585,42 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
     return createErrorResponse(ErrorCodes.BAD_REQUEST, 'totalParts out of range', 400)
   }
 
-  const fileRecord = await prisma.storageFile.findFirst({
-    where: { projectId, metadata: { path: ['uploadId'], equals: uploadId } },
-    include: { bucket: { select: { id: true, name: true, accessPolicy: true, uploadPolicy: true, overwriteStrategy: true } } },
-  }).catch(() => null)
+  const fileRecord = await findUpload(projectId, uploadId)
 
   if (!fileRecord) {
     return createErrorResponse(ErrorCodes.NOT_FOUND, 'Upload session not found', 404)
   }
   const notYours = notTheUploader(fileRecord, caller, 'complete')
   if (notYours) return notYours
-  // Completed before, and the answer lost: the same answer, as confirm-upload gives.
-  if (isStored(fileRecord)) {
-    const { storageService } = await import('@/lib/services/storage')
-    const url = await storageService.getFileUrl(fileRecord.id, projectId).catch(() => null)
-    return createSuccessResponse({
-      id: fileRecord.id,
-      name: (await withFileName(projectId, fileRecord)).name,
-      url: await linkAfterUpload(projectId, fileRecord.bucket, caller, fileRecord.id, url),
-      path: fileRecord.path,
-    })
-  }
+  if (isStored(fileRecord)) return storedAnswer(fileRecord, caller)
   // Completing puts the file in its bucket, so the bucket's rule as it is now
   // decides, as it did for each part.
-  const uploading = await uploadingOf(projectId, fileRecord)
+  const uploading = decidedByPolicies(fileRecord.bucket.uploadPolicy) ? await uploadingOf(projectId, fileRecord) : null
   const uploadRuleCheck = await requireUploadRule(caller, fileRecord.bucket, uploading)
   if (uploadRuleCheck) return uploadRuleCheck
 
+  if (!(await takeCompletion(fileRecord.id))) {
+    const now = await findUpload(projectId, uploadId)
+    if (now && isStored(now)) return storedAnswer(now, caller)
+    return createErrorResponse(ErrorCodes.CONFLICT, 'This upload is already being completed. Ask again in a moment.', 409)
+  }
+  try {
+    return await finishUpload(request, uploadId, totalParts, caller, fileRecord, uploading)
+  } finally {
+    await giveBackCompletion(fileRecord.id)
+  }
+}
+
+/** The rest of completing an upload, for the one call that has it (takeCompletion). `uploading`: the file as policies are asked about it, where they decide. */
+async function finishUpload(
+  request: NextRequest,
+  uploadId: string,
+  totalParts: number,
+  caller: Caller,
+  fileRecord: Upload,
+  uploading: Awaited<ReturnType<typeof uploadingOf>> | null,
+) {
+  const { projectId } = caller
   const meta: any = fileRecord.metadata || {}
 
   // S3: complete multipart upload
@@ -584,7 +655,7 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
       // to drop the parts, the tracking row and its name gone.
       if (refusal.over) {
         await s3.send(new AbortMultipartUploadCommand({ Bucket: s3Bucket, Key: meta.s3Key, UploadId: meta.s3UploadId })).catch(() => null)
-        await forgetUpload(projectId, fileRecord.id)
+        await forgetUpload(projectId, fileRecord.id, { completing: true })
       }
       return createErrorResponse(refusal.code, refusal.message, refusal.status, { reason: refusal.reason })
     }
@@ -593,7 +664,7 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
     // is only what the client said. They are asked about the file S3 put
     // together, which is nobody's to read until its row says it is stored.
     let size = fileRecord.size
-    if (decidedByPolicies(fileRecord.bucket.uploadPolicy) && !caller.apiKey.serviceRole) {
+    if (uploading && !caller.apiKey.serviceRole) {
       const { DeleteObjectCommand, HeadObjectCommand } = await import('@aws-sdk/client-s3')
       let refused: Awaited<ReturnType<typeof requireUploadRule>>
       try {
@@ -607,7 +678,7 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
       }
       if (refused) {
         await s3.send(new DeleteObjectCommand({ Bucket: s3Bucket, Key: meta.s3Key })).catch(() => null)
-        await forgetUpload(projectId, fileRecord.id)
+        await forgetUpload(projectId, fileRecord.id, { completing: true })
         return refused
       }
     }
@@ -713,7 +784,7 @@ async function handleComplete(request: NextRequest, uploadId: string, totalParts
 
   // The project's policies were asked about the size given at initiate: where
   // the parts add up to another, they are asked about that one.
-  if (realTotalBytes !== fileRecord.size) {
+  if (uploading && realTotalBytes !== fileRecord.size) {
     const refused = await requireUploadRule(caller, fileRecord.bucket, { ...uploading, size: realTotalBytes })
     if (refused) {
       await cleanupRefusal()
@@ -888,8 +959,10 @@ async function handleDELETE(request: NextRequest, props: { params: Promise<{ pro
   }
 
   if (fileRecord) {
-    await prisma.storageFile.delete({ where: { id: fileRecord.id } }).catch(() => null)
-    await forgetFileNames(context.projectId, [fileRecord.id]).catch(() => {})
+    // Not one another call has stored, or is storing, since it was read above.
+    if (!(await forgetUpload(context.projectId, fileRecord.id)) && (await prisma.storageFile.count({ where: { id: fileRecord.id } })) > 0) {
+      return createErrorResponse(ErrorCodes.CONFLICT, 'This upload is being completed, so it was not aborted. To remove the file, delete it.', 409)
+    }
     const meta: any = fileRecord.metadata || {}
     // Abort S3 multipart upload if applicable.
     // Previously this built `new S3Client({ region })` with NO endpoint and NO
