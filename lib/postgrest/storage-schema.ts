@@ -20,6 +20,7 @@
  */
 
 import type { WorkspaceRawClient } from '@/lib/data-plane/regional'
+import { outsideSqlCapture } from '@/lib/execution/sql-recorder'
 
 export const STORAGE_SCHEMA = 'storage'
 
@@ -69,22 +70,25 @@ const STORAGE_SCHEMA_LOCK = 0x73746f72
 
 /**
  * Make the schema where it is missing or out of date, in one transaction under
- * a lock; one read where it is in place. The caller has settled that the
- * database is one project's own (ensureAuthSchema). Answers whether the schema
- * is Backenly's now.
+ * a lock; one read where it is in place. Outside the record of a change that
+ * happens to be open, which is of what the project did. The caller has settled
+ * that the database is one project's own (ensureAuthSchema). Answers whether the
+ * schema is Backenly's now.
  */
 export async function ensureStorageSchema(db: WorkspaceRawClient): Promise<boolean> {
   const before = await standing(db)
   if (before !== 'missing') return before === 'ours'
-  return db.$transaction(
-    async (tx) => {
-      await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock($1::bigint)`, STORAGE_SCHEMA_LOCK)
-      const now = await standing(tx)
-      if (now !== 'missing') return now === 'ours'
-      for (const statement of storageSchemaStatements()) await tx.$executeRawUnsafe(statement)
-      return true
-    },
-    { maxWait: 10_000, timeout: 30_000 },
+  return outsideSqlCapture(() =>
+    db.$transaction(
+      async (tx) => {
+        await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock($1::bigint)`, STORAGE_SCHEMA_LOCK)
+        const now = await standing(tx)
+        if (now !== 'missing') return now === 'ours'
+        for (const statement of storageSchemaStatements()) await tx.$executeRawUnsafe(statement)
+        return true
+      },
+      { maxWait: 10_000, timeout: 30_000 },
+    ),
   )
 }
 

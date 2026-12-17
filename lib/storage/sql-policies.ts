@@ -85,17 +85,19 @@ import { projectPostgrest, workspaceRawClient, type WorkspaceRawClient } from '@
 import { buildUpstreamHeaders, internalClaimsFor, mintInternalToken } from '@/lib/postgrest/gateway'
 import { rpcUpstreamUrl } from '@/lib/postgrest/rpc'
 import { retrySchemaCacheRefusals } from '@/lib/postgrest/schema-cache-retry'
-import { refreshLoginAccess } from '@/lib/services/direct-access'
+import { directAccessRoleNames, syncDirectAccessGrants } from '@/lib/services/direct-access'
 import type { EndUserSqlClaims } from '@/lib/services/rls-session'
 import { mayRead, normalisePolicy, type AccessDecision, type Reader, type StoredObject } from '@/lib/storage/access-policy'
 import { STORED_FILES } from '@/lib/storage/file-listing'
 import { storedFileName } from '@/lib/storage/file-names'
 import {
   ensureStorageObjectsTable,
+  heldByAnotherSession,
   keepsStorageObjects,
   reconcileStorageObjects,
   STORAGE_OBJECTS_TABLE,
   StorageObjectsTableTaken,
+  TABLE_LOCK_WAIT,
 } from '@/lib/storage/object-metadata'
 
 export type StorageOperation = 'read' | 'create' | 'replace' | 'delete'
@@ -153,9 +155,23 @@ export class StoragePoliciesNotOffered extends Error {
   }
 }
 
+/** Another session has storage_objects, or a table handed over before it, so it could not be made ready for policies. */
+export class StorageObjectsInUse extends Error {
+  readonly code = 'STORAGE_OBJECTS_IN_USE'
+  readonly status = 409
+  constructor() {
+    super(
+      `Another session is using this project's tables, a dump or a long query say, so ${STORAGE_OBJECTS_TABLE} could not be made ready for your policies. Try again in a minute.`,
+    )
+    this.name = 'StorageObjectsInUse'
+  }
+}
+
 /** Why a bucket could not be given to policies, where the project can do something about it; null for any other error. */
 export function storagePoliciesRefusal(err: unknown): { status: number; code: string; message: string } | null {
-  if (err instanceof StoragePoliciesNotOffered) return { status: err.status, code: err.code, message: err.message }
+  if (err instanceof StoragePoliciesNotOffered || err instanceof StorageObjectsInUse) {
+    return { status: err.status, code: err.code, message: err.message }
+  }
   if (err instanceof StorageObjectsTableTaken) {
     return {
       status: 409,
@@ -318,6 +334,7 @@ async function installQuestion(
     async (tx) => {
       let made = false
       await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock($1::int4, hashtext($2))`, INSTALL_LOCK, schema)
+      await tx.$executeRawUnsafe(TABLE_LOCK_WAIT)
       const have = await tx.$queryRawUnsafe<Array<{ name: string; body: string; open: boolean }>>(
         `SELECT p.proname AS name, p.prosrc AS body, has_function_privilege('public', p.oid, 'EXECUTE') AS open
            FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
@@ -384,17 +401,62 @@ function lookAgain(db: WorkspaceRawClient, projectId: string, schema: string): P
 }
 
 /**
+ * `work`, which needs storage_objects to itself for a moment: tried again for a
+ * few seconds while another session has it, uploads going through in between,
+ * and refused then (StorageObjectsInUse).
+ */
+async function onceItIsFree(work: () => Promise<unknown>): Promise<void> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await work()
+      return
+    } catch (err) {
+      if (!heldByAnotherSession(err)) throw err
+      if (attempt === 5) throw new StorageObjectsInUse()
+      await new Promise((resolve) => setTimeout(resolve, 600))
+    }
+  }
+}
+
+/**
+ * Hand storage_objects to the project's owner role, as the grants sync hands it
+ * every table, so the project's next migration can write policies on it. Throws
+ * where that could not be done: a bucket whose project cannot write its policies
+ * is closed to everyone. Another table the sync could not have is the next
+ * pass's (refreshLoginAccess). Nothing to do without a read-write login:
+ * Backenly runs such a project's migrations, as the role that has the table.
+ */
+async function handOver(db: WorkspaceRawClient, projectId: string, schema: string): Promise<void> {
+  if ((await prisma.databaseCredential.count({ where: { projectId, mode: 'READ_WRITE' } })) === 0) return
+  try {
+    await syncDirectAccessGrants(projectId, { brief: true })
+  } catch (err) {
+    const [table] = await db.$queryRawUnsafe<Array<{ theirs: boolean }>>(
+      `SELECT pg_get_userbyid(c.relowner) = $2 AS theirs FROM pg_class c WHERE c.oid = to_regclass($1)`,
+      `${qi(schema)}.${qi(STORAGE_OBJECTS_TABLE)}`,
+      directAccessRoleNames(projectId).owner,
+    )
+    if (!table?.theirs) throw err
+  }
+}
+
+/**
  * Make ready for a bucket to be decided by the project's policies: called
- * before one is set to `policies`. Refuses on a project Backenly manages. The
- * table is handed to the project's owner role, as every table is where the
- * project has a read-write login (refreshLoginAccess), so its next migration
- * can write policies on it; and the record is brought level with what is
- * stored, so a file from before is one the policies can see.
+ * before one is set to `policies`. Refuses on a project Backenly manages, and
+ * while another session keeps the table from being made ready. The record is
+ * brought level with what is stored, so a file from before is one the policies
+ * can see.
  */
 export async function enableStoragePolicies(projectId: string): Promise<void> {
   if (!(await keepsStorageObjects(projectId))) throw new StoragePoliciesNotOffered()
-  await installQuestion(await workspaceRawClient(projectId), projectId, `workspace_${projectId}`, { again: true, grants: 'make' })
-  await refreshLoginAccess(projectId)
+  const db = await workspaceRawClient(projectId)
+  const schema = `workspace_${projectId}`
+  await onceItIsFree(async () => {
+    // Handed over first: where that is refused, the table has no guard and no grants it did not have.
+    await ensureStorageObjectsTable(db, projectId, schema, true)
+    await handOver(db, projectId, schema)
+    await installQuestion(db, projectId, schema, { again: true, grants: 'make' })
+  })
   await reconcileStorageObjects(projectId)
 }
 
@@ -410,7 +472,10 @@ export async function enableStoragePolicies(projectId: string): Promise<void> {
 export async function storagePoliciesAfterRestore(projectId: string): Promise<void> {
   if (!(await keepsStorageObjects(projectId))) return
   const using = await prisma.storageBucket.count({ where: { projectId, OR: [{ accessPolicy: 'policies' }, { uploadPolicy: 'policies' }] } })
-  if (using > 0) await installQuestion(await workspaceRawClient(projectId), projectId, `workspace_${projectId}`, { again: true, grants: 'leave' })
+  if (using > 0) {
+    const db = await workspaceRawClient(projectId)
+    await onceItIsFree(() => installQuestion(db, projectId, `workspace_${projectId}`, { again: true, grants: 'leave' }))
+  }
   await reconcileStorageObjects(projectId)
 }
 
@@ -479,14 +544,17 @@ async function ask<T>(projectId: string, caller: StorageCaller, fn: string, args
   const db = await workspaceRawClient(projectId)
   const postgrest = await projectPostgrest(projectId)
   if (!postgrest) throw new StoragePolicyUnavailable('its data plane is not configured')
-  try {
-    await installQuestion(db, projectId, schema)
-  } catch (err) {
+  const notInPlace = (err: unknown): never => {
     console.error('[storage policies] The question could not be put in place', { projectId, error: err instanceof Error ? err.message : String(err) })
     throw new StoragePolicyUnavailable(
-      err instanceof StorageObjectsTableTaken ? `the project has a ${STORAGE_OBJECTS_TABLE} table of its own` : 'its database did not answer',
+      err instanceof StorageObjectsTableTaken
+        ? `the project has a ${STORAGE_OBJECTS_TABLE} table of its own`
+        : heldByAnotherSession(err)
+          ? `its ${STORAGE_OBJECTS_TABLE} table is in use by another session`
+          : 'its database did not answer',
     )
   }
+  await installQuestion(db, projectId, schema).catch(notInPlace)
 
   const claims = internalClaimsFor({
     projectId,
@@ -518,12 +586,12 @@ async function ask<T>(projectId: string, caller: StorageCaller, fn: string, args
       if (reply.upstream.ok || !missesOurs(code, message)) break
       // Nothing was missing: PostgREST has still to learn of it (PGRST202), or
       // the refusal is the project's own, a privilege its migrations took away.
-      if (!(await lookAgain(db, projectId, schema)) && code !== 'PGRST202') break
+      if (!(await lookAgain(db, projectId, schema).catch(notInPlace)) && code !== 'PGRST202') break
       await new Promise((resolve) => setTimeout(resolve, wait))
       reply = await call()
     }
   } catch (err) {
-    throw new StoragePolicyUnavailable(err instanceof Error ? err.name : 'no answer')
+    throw err instanceof StoragePolicyUnavailable ? err : new StoragePolicyUnavailable(err instanceof Error ? err.name : 'no answer')
   }
   if (reply.upstream.ok) return { answer: JSON.parse(reply.text) as T }
 

@@ -149,6 +149,24 @@ async function asSignedIn(who: Person, sql: string): Promise<{ code: string; mes
   }
 }
 
+/** Runs `work` while another session has these tables open in a transaction, as a dump has every table until it ends. */
+async function whileRead<T>(tables: string[], work: () => Promise<T>): Promise<T> {
+  const dump = new Client({ connectionString: url(DATABASE) })
+  dump.on('error', () => {}) // ended by the server, below
+  await dump.connect()
+  try {
+    // Let go of after 20 s whatever happens: something that waits for it, and
+    // should not, then fails its own test instead of holding up every one after.
+    await dump.query(`SET idle_in_transaction_session_timeout = '20s'`)
+    await dump.query('BEGIN')
+    for (const table of tables) await dump.query(`LOCK TABLE "${schema}".${table} IN ACCESS SHARE MODE`)
+    return await work()
+  } finally {
+    await dump.query('ROLLBACK').catch(() => {})
+    await dump.end()
+  }
+}
+
 const recorded = () =>
   asSuper<{ id: string; path: string; bucket_name: string; uploaded_by: string | null; size: string }>(
     `SELECT id::text AS id, path, bucket_name, uploaded_by, size::text AS size FROM "${schema}".storage_objects WHERE deleted_at IS NULL ORDER BY created_at, path`,
@@ -407,12 +425,86 @@ suite('storage policies', () => {
       await migrate(`DROP POLICY "Mine" ON storage_objects`, `REVOKE SELECT ON storage_objects FROM authenticated`)
     })
 
+    it('holds no upload up while another session has the table, and changes nothing if it keeps it', async () => {
+      expect((await act('CREATE_BUCKET', { bucketName: 'during-a-dump' })).success).toBe(true)
+      const bucket = () => prisma.storageBucket.findFirstOrThrow({ where: { projectId, name: 'during-a-dump' } })
+      const put = async (name: string) => {
+        const stored = await upload('server', name, { bucket: 'during-a-dump' })
+        expect(stored.status).toBe(200)
+        return stored.body.data.id as string
+      }
+      const files = [await put('before.txt')] // and the route is loaded, so the times below are the upload's own
+      const before = await bucket()
+      const took: number[] = []
+      const refused = await whileRead(['storage_objects'], async () => {
+        let enabling = true
+        const answer = act('SET_BUCKET_POLICY', { bucketName: 'during-a-dump', policy: 'policies' }).finally(() => (enabling = false))
+        while (enabling) {
+          const start = Date.now()
+          files.push(await put(`${files.length}.txt`))
+          took.push(Date.now() - start)
+        }
+        return answer
+      })
+      expect(refused).toMatchObject({ success: false, error: 'STORAGE_OBJECTS_IN_USE' })
+      expect(refused.message).toContain('Another session is using this project')
+      expect(await bucket()).toEqual(before)
+      expect(took.length).toBeGreaterThan(2)
+      expect(Math.max(...took)).toBeLessThan(1_500)
+      // And each has its row: none was left to a repair.
+      expect((await recorded()).filter((r) => r.bucket_name === 'during-a-dump').map((r) => r.id).sort()).toEqual([...files].sort())
+      for (const id of files) expect((await remove('server', id)).status).toBe(200)
+      await prisma.storageFile.deleteMany({ where: { bucketId: before.id } })
+      await prisma.storageBucket.delete({ where: { id: before.id } })
+    })
+
+    it('leaves the table as it was where it is refused because the table cannot be made the project’s own', async () => {
+      const made = await act('CREATE_BUCKET', { bucketName: 'not-yet' })
+      const table = () =>
+        asSuper(
+          `SELECT (SELECT count(*)::int FROM pg_trigger WHERE tgrelid = c.oid AND NOT tgisinternal) AS triggers,
+                  (SELECT count(*)::int FROM pg_policy WHERE polrelid = c.oid) AS policies, c.relacl::text AS grants, pg_get_userbyid(c.relowner)::text AS owner
+             FROM pg_class c WHERE c.oid = '"${schema}".storage_objects'::regclass`,
+        )
+      await asSuper(`ALTER TABLE "${schema}".storage_objects OWNER TO ${APP}`, `CREATE TABLE "${schema}".aaa_busy (id int)`, `ALTER TABLE "${schema}".aaa_busy OWNER TO ${APP}`)
+      await reconcileStorageObjects(projectId) // what the project's functions may do with a table that is not theirs yet
+      const before = await table()
+      const refused = await whileRead(['aaa_busy'], () => act('SET_BUCKET_POLICY', { bucketName: 'not-yet', policy: 'policies' }))
+      expect(refused).toMatchObject({ success: false, error: 'STORAGE_OBJECTS_IN_USE' })
+      expect(await table()).toEqual(before)
+      await asSuper(`DROP TABLE "${schema}".aaa_busy`)
+      await syncDirectAccessGrants(projectId)
+      await prisma.storageBucket.delete({ where: { id: made.data.bucketId } })
+    })
+
     it('is taken on a customer-managed project, for uploads as the bucket is made and for reads after', async () => {
       const made = await act('CREATE_BUCKET', { bucketName: 'photos', uploads: 'policies' })
       expect(made).toMatchObject({ success: true, data: { bucketName: 'photos', uploads: 'policies' } })
       const set = await act('SET_BUCKET_POLICY', { bucketName: 'photos', policy: 'policies' })
       expect(set.success).toBe(true)
       expect(await prisma.storageBucket.findFirstOrThrow({ where: { projectId, name: 'photos' } })).toMatchObject({ accessPolicy: 'policies', uploadPolicy: 'policies', isPublic: false })
+    })
+
+    it('is refused while the table cannot be made the project’s own, and not for another table', async () => {
+      const set = () => act('SET_BUCKET_POLICY', { bucketName: 'photos', policy: 'policies' })
+      const ownerOf = async (table: string) =>
+        (await asSuper<{ o: string }>(`SELECT pg_get_userbyid(relowner)::text AS o FROM pg_class WHERE oid = '"${schema}".${table}'::regclass`))[0].o
+      await asSuper(`ALTER TABLE "${schema}".storage_objects OWNER TO ${APP}`)
+      expect(await whileRead(['storage_objects'], set)).toMatchObject({ success: false, error: 'STORAGE_OBJECTS_IN_USE' })
+      expect(await ownerOf('storage_objects')).toBe(APP)
+      // One that lets go of it within a few seconds is waited for.
+      const { setting } = await whileRead(['storage_objects'], async () => {
+        const setting = set()
+        await new Promise((resolve) => setTimeout(resolve, 1_000))
+        return { setting }
+      })
+      expect((await setting).success).toBe(true)
+      expect(await ownerOf('storage_objects')).toBe(owner)
+
+      await asSuper(`CREATE TABLE "${schema}".aaa_busy (id int)`, `ALTER TABLE "${schema}".aaa_busy OWNER TO ${APP}`)
+      expect((await whileRead(['aaa_busy'], set)).success).toBe(true)
+      expect(await ownerOf('aaa_busy')).toBe(APP)
+      await asSuper(`DROP TABLE "${schema}".aaa_busy`)
     })
 
     it('adds nothing to the project’s own schema as History reads it', async () => {
@@ -1220,6 +1312,22 @@ suite('storage policies', () => {
       expect((await info(ana, late)).status).toBe(200)
     })
 
+    it('keeps a file stored while a migration that has changed the table’s grants is still open', async () => {
+      const migration = new Client({ connectionString: url(DATABASE, rw) })
+      await migration.connect()
+      try {
+        await migration.query('BEGIN')
+        await migration.query(`GRANT SELECT ON storage_objects TO authenticated`)
+        clearStorageObjectsCache() // as in a server that has just started
+        const stored = await upload('server', 'public/during-a-migration.txt')
+        expect(stored.status).toBe(200)
+        expect((await recorded()).map((r) => r.id)).toContain(stored.body.data.id)
+      } finally {
+        await migration.query('ROLLBACK').catch(() => {})
+        await migration.end()
+      }
+    })
+
     it('is put right a minute after a write to it fails, not at the daily pass', async () => {
       // A constraint of the project's that Backenly's own write does not meet.
       await migrate(`ALTER TABLE storage_objects ADD CONSTRAINT short CHECK (length(path) < 20) NOT VALID`)
@@ -1298,6 +1406,20 @@ suite('storage policies', () => {
       await asSuper(`DROP FUNCTION "${schema}".backenly_storage_may(text, jsonb)`, `DROP FUNCTION "${schema}".backenly_storage_list(text, text, int, int)`)
       expect((await upload(ana, `${ana.id}/after-a-restore.txt`)).status).toBe(200)
       expect((await list(ana)).names).toContain(`${ana.id}/after-a-restore.txt`)
+    })
+
+    it('answers 503 at once where another session has the table, and puts the guard back after', async () => {
+      await asSuper(`DROP TRIGGER backenly_storage_guard ON "${schema}".storage_objects`, `DROP POLICY storage_objects_not_over_rest ON "${schema}".storage_objects`)
+      const start = Date.now()
+      const during = await whileRead(['storage_objects'], () => upload(ana, `${ana.id}/guard-gone.txt`))
+      expect({ status: during.status, code: codeOf(during) }).toEqual({ status: 503, code: 'STORAGE_POLICY_UNAVAILABLE' })
+      expect(wordsOf(during)).toContain('in use by another session')
+      expect(Date.now() - start).toBeLessThan(5_000)
+      expect((await upload(ana, `${ana.id}/guard-gone.txt`)).status).toBe(200)
+      expect(
+        await asSuper(`SELECT (SELECT count(*)::int FROM pg_trigger WHERE tgrelid = '"${schema}".storage_objects'::regclass AND tgname = 'backenly_storage_guard') AS guard,
+                              (SELECT count(*)::int FROM pg_policy WHERE polrelid = '"${schema}".storage_objects'::regclass AND polname = 'storage_objects_not_over_rest') AS policy`),
+      ).toEqual([{ guard: 1, policy: 1 }])
     })
 
     it('takes up again on a table the project dropped, once its policies are written on the new one', async () => {
@@ -1383,6 +1505,23 @@ suite('storage policies', () => {
       expect(await storageSchemaIsOurs(await workspaceRawClient(projectId))).toBe(true)
       const changed = await migrate(`CREATE OR REPLACE FUNCTION storage.filename(name text) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT '' $$`).then(() => 'ok', (e: any) => e.code)
       expect(changed).toBe('42501')
+    })
+  })
+
+  // Last: it takes the project's read-write login away.
+  describe('a project with no read-write login', () => {
+    it('has nothing handed over, and is not refused for a table its read-only login has still to reach', async () => {
+      const db = await workspaceRawClient(projectId)
+      await prisma.databaseCredential.updateMany({ where: { projectId, mode: 'READ_WRITE' }, data: { mode: 'NONE' } })
+      await db.$queryRawUnsafe(`SELECT public.backenly_direct_create_role($1, $2, $3, 'READ_ONLY')`, ro, PASSWORD, schema)
+      await prisma.databaseCredential.create({ data: { projectId, mode: 'READ_ONLY', roleName: ro, passwordCipher: 'x', passwordIv: 'x', passwordTag: 'x' } })
+      await asSuper(
+        `ALTER TABLE "${schema}".storage_objects OWNER TO ${APP}`,
+        `CREATE TABLE "${schema}".aaa_busy (id int)`,
+        `ALTER TABLE "${schema}".aaa_busy ENABLE ROW LEVEL SECURITY`,
+        `ALTER TABLE "${schema}".aaa_busy OWNER TO ${APP}`,
+      )
+      expect((await whileRead(['aaa_busy'], () => act('SET_BUCKET_POLICY', { bucketName: 'photos', policy: 'policies' }))).success).toBe(true)
     })
   })
 })

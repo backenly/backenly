@@ -426,17 +426,20 @@ const AUTH_SCHEMA_LOCK = 0x61757468
  * project's database, and auth.users there stays production's people.
  *
  * The functions a Supabase storage policy calls go in after it, in their own
- * `storage` schema (storage-schema.ts). The answer is about `auth`; a failure
- * of theirs is logged, and the next call tries again.
+ * `storage` schema (storage-schema.ts), and also where `auth` could not be made.
+ * The answer is about `auth`; a failure of theirs is logged, and the next call
+ * tries again.
  */
 export async function ensureAuthSchema(db: WorkspaceRawClient, schemaName: string): Promise<AuthSchemaOutcome> {
   if (!MAIN_SCHEMA.test(schemaName)) return 'shared_database'
   if (!(await ownDatabase(db))) return 'shared_database'
-  const outcome = await installAuthSchema(db, schemaName)
-  await ensureStorageSchema(db).catch((err) =>
-    console.warn('[storage schema] not installed', { schema: schemaName, error: err instanceof Error ? err.message : String(err) }),
-  )
-  return outcome
+  try {
+    return await installAuthSchema(db, schemaName)
+  } finally {
+    await ensureStorageSchema(db).catch((err) =>
+      console.warn('[storage schema] not installed', { schema: schemaName, error: err instanceof Error ? err.message : String(err) }),
+    )
+  }
 }
 
 async function installAuthSchema(db: WorkspaceRawClient, schemaName: string): Promise<AuthSchemaOutcome> {

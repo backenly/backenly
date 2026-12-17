@@ -111,6 +111,26 @@ const ensured = new Set<string>()
 const quote = (name: string) => `"${name.replace(/"/g, '""')}"`
 
 /**
+ * How long a statement that changes storage_objects waits for another session to
+ * let go of it: a dump, say. Every upload and read of the table waits behind one
+ * that waits, so it gives up, and what needed it tries again later.
+ */
+export const TABLE_LOCK_WAIT = `SET LOCAL lock_timeout = 250`
+
+/** One statement that changes the table, waiting for it no longer than that. */
+async function alterBriefly(db: WorkspaceRawClient, statement: string): Promise<void> {
+  await db.$transaction(async (tx) => {
+    await tx.$executeRawUnsafe(TABLE_LOCK_WAIT)
+    await tx.$executeRawUnsafe(statement)
+  })
+}
+
+/** Another session has the table, or changed it at the same moment: the same statement may go through a moment later. */
+export function heldByAnotherSession(err: unknown): boolean {
+  return ['55P03', '40P01'].includes(sqlStateOf(err) ?? '') || /tuple concurrently (?:updated|deleted)/.test(err instanceof Error ? err.message : '')
+}
+
+/**
  * The table, its index, row-level security on, and the owner role's
  * read-and-lock grant, where missing. Looked at once per schema in each process,
  * and `again` when the caller has reason to think it has gone since.
@@ -150,24 +170,31 @@ export async function ensureStorageObjectsTable(db: WorkspaceRawClient, projectI
   }
   // Looked at before it is changed. Creating the index and turning row-level
   // security on lock the table against every upload, also where there is nothing
-  // to do, and this runs again whenever a question finds something missing.
-  const [has] = await db.$queryRawUnsafe<Array<{ note: string | null; indexed: boolean; secured: boolean; open: boolean; admits: boolean | null }>>(
+  // to do, and a grant waits for whoever is changing the table; this runs again
+  // whenever a question finds something missing.
+  const owner = directAccessRoleNames(projectId).owner
+  const [has] = await db.$queryRawUnsafe<
+    Array<{ note: string | null; indexed: boolean; secured: boolean; open: boolean; admits: boolean | null; lent: boolean }>
+  >(
     `SELECT obj_description(c.oid, 'pg_class') AS note,
             EXISTS (SELECT 1 FROM pg_class i WHERE i.relnamespace = c.relnamespace AND i.relname = 'backenly_storage_objects_by_path') AS indexed,
             c.relrowsecurity AS secured,
             EXISTS (SELECT 1 FROM aclexplode(c.relacl) a WHERE a.grantee = 0) AS open,
             (SELECT p.polroles @> ARRAY[(SELECT r.oid FROM pg_roles r WHERE r.rolname = current_user)] FROM pg_policy p
-              WHERE p.polrelid = c.oid AND p.polname = 'storage_objects_backenly_writes') AS admits
+              WHERE p.polrelid = c.oid AND p.polname = 'storage_objects_backenly_writes') AS admits,
+            NOT EXISTS (SELECT 1 FROM pg_roles o WHERE o.rolname = $2 AND NOT (
+              has_table_privilege(o.oid, c.oid, 'SELECT') AND has_any_column_privilege(o.oid, c.oid, 'UPDATE')
+              AND 2 = (SELECT count(*) FROM pg_policy p WHERE p.polrelid = c.oid
+                        AND p.polname IN ('storage_objects_owner_reads', 'storage_objects_owner_updates')))) AS lent
        FROM pg_class c WHERE c.oid = to_regclass($1)`,
     table,
+    owner,
   )
   if (has?.note !== STORAGE_OBJECTS_MARKER) throw new StorageObjectsTableTaken(schema)
   if (!has.indexed) {
-    await db.$executeRawUnsafe(
-      `CREATE INDEX IF NOT EXISTS "backenly_storage_objects_by_path" ON ${table} (bucket_id, path) WHERE deleted_at IS NULL`,
-    )
+    await alterBriefly(db, `CREATE INDEX IF NOT EXISTS "backenly_storage_objects_by_path" ON ${table} (bucket_id, path) WHERE deleted_at IS NULL`)
   }
-  if (!has.secured) await db.$executeRawUnsafe(`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`)
+  if (!has.secured) await alterBriefly(db, `ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`)
   if (has.open) await db.$executeRawUnsafe(`REVOKE ALL ON ${table} FROM PUBLIC`)
   // Backenly writes the record as a member of the role that owns the table,
   // which row-level security does not hold to its policies until the table
@@ -175,17 +202,17 @@ export async function ensureStorageObjectsTable(db: WorkspaceRawClient, projectI
   // each upload stored, and no row for the project's own SQL to find. This
   // admits Backenly's role, and only it, either way.
   if (!has.admits) {
-    await db
-      .$executeRawUnsafe(
-        // There, and for another role: this database came from one where Backenly connects as that one.
-        has.admits === false
-          ? `ALTER POLICY storage_objects_backenly_writes ON ${table} TO CURRENT_USER`
-          : `CREATE POLICY storage_objects_backenly_writes ON ${table} FOR ALL TO CURRENT_USER USING (true) WITH CHECK (true)`,
-      )
-      .catch((e: any) => {
-        // Made at the same moment by another server: it is there.
-        if (sqlStateOf(e) !== '42710') console.warn('[StorageObjects] Backenly\'s own policy was not made', { projectId, error: e?.message ?? String(e) })
-      })
+    await alterBriefly(
+      db,
+      // There, and for another role: this database came from one where Backenly connects as that one.
+      has.admits === false
+        ? `ALTER POLICY storage_objects_backenly_writes ON ${table} TO CURRENT_USER`
+        : `CREATE POLICY storage_objects_backenly_writes ON ${table} FOR ALL TO CURRENT_USER USING (true) WITH CHECK (true)`,
+    ).catch((e: any) => {
+      if (heldByAnotherSession(e)) throw e
+      // Made at the same moment by another server: it is there.
+      if (sqlStateOf(e) !== '42710') console.warn('[StorageObjects] Backenly\'s own policy was not made', { projectId, error: e?.message ?? String(e) })
+    })
   }
   // The project's own functions read it and lock its rows as the owner role.
   // Row-level security is on, so the grant alone is not enough: the owner role
@@ -194,11 +221,12 @@ export async function ensureStorageObjectsTable(db: WorkspaceRawClient, projectI
   // (the first upload after the read-write login was armed) belongs to the
   // platform until the next one, and showed the owner role no rows. The two
   // policies admit that role, and only it: the API roles have no grant.
-  const owner = directAccessRoleNames(projectId).owner
-  const tableLiteral = table.replace(/'/g, "''")
-  const schemaLiteral = schema.replace(/'/g, "''")
-  await db
-    .$executeRawUnsafe(
+  // Looked at before PUBLIC lost what it had, which may be all this role had.
+  if (!has.lent || has.open) {
+    const tableLiteral = table.replace(/'/g, "''")
+    const schemaLiteral = schema.replace(/'/g, "''")
+    await alterBriefly(
+      db,
       `DO $$ BEGIN
          IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${owner}') THEN
            EXECUTE format('GRANT SELECT, UPDATE (metadata) ON %s TO %I', '${tableLiteral}', '${owner}');
@@ -212,8 +240,11 @@ export async function ensureStorageObjectsTable(db: WorkspaceRawClient, projectI
            END IF;
          END IF;
        END $$`,
-    )
-    .catch((e: any) => console.warn(`[StorageObjects] ${projectId}: the owner role's grant was not made:`, e?.message ?? e))
+    ).catch((e: any) => {
+      if (heldByAnotherSession(e)) throw e
+      console.warn(`[StorageObjects] ${projectId}: the owner role's grant was not made:`, e?.message ?? e)
+    })
+  }
   ensured.add(schema)
 }
 

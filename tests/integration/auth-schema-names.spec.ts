@@ -32,6 +32,7 @@ import { productionRulesSha } from '@/lib/branches/staged-steps'
 import { isDirectAccessPolicy } from '@/lib/changes/catalog'
 import { refreshSchemaViews } from '@/lib/changes/freshness'
 import { withChangeLock } from '@/lib/changes/lock'
+import { withSqlCapture } from '@/lib/execution/sql-recorder'
 import { withAuthSchema } from '@/lib/recovery/restore'
 import { HOME_REGION } from '@/lib/regions'
 import { revokeUserSessions, startEndUserSession } from '@/lib/auth/end-user-sessions'
@@ -198,6 +199,29 @@ describe('before anyone has signed up', () => {
 
   it('writes nothing the second time', async () => {
     expect(await ensureAuthSchema(await workspaceRawClient(projectId), schema)).toBe('present')
+  })
+
+  it('puts back what is out of date, the storage names also where auth’s cannot be, and no change records it', async () => {
+    const db = await workspaceRawClient(projectId)
+    const bodies = () => asSuper<{ f: string; b: string }>(`SELECT p.oid::regprocedure::text AS f, md5(p.prosrc) AS b FROM pg_proc p WHERE p.pronamespace IN ('auth'::regnamespace, 'storage'::regnamespace) ORDER BY 1`)
+    const right = await bodies()
+    const spoil = [
+      `CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT NULL::uuid $$`,
+      `CREATE OR REPLACE FUNCTION storage.extension(name text) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT 'wrong'::text $$`,
+    ]
+    await asSuper(spoil)
+    const { result, statements } = await withSqlCapture(() => ensureAuthSchema(db, schema))
+    expect(result).toBe('installed')
+    expect(statements).toEqual([])
+    expect(await bodies()).toEqual(right)
+
+    // auth.uid() is somebody else's to change now, so installing auth fails.
+    await asSuper([...spoil, `ALTER FUNCTION auth.uid() OWNER TO CURRENT_USER`])
+    await expect(ensureAuthSchema(db, schema)).rejects.toThrow(/must be owner/)
+    expect((await asSuper(`SELECT storage.extension('a/b.png') AS e`))[0].e).toBe('png')
+    await asSuper(`ALTER FUNCTION auth.uid() OWNER TO ${APP}`)
+    expect(await ensureAuthSchema(db, schema)).toBe('installed')
+    expect(await bodies()).toEqual(right)
   })
 
   it('has nobody in auth.users and no session, as a new project has on Supabase, not an error', async () => {

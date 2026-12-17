@@ -463,6 +463,16 @@ describe('storage_objects, for a customer-managed project', () => {
       { policyname: 'storage_objects_owner_reads', roles: [owner] },
       { policyname: 'storage_objects_owner_updates', roles: [owner] },
     ])
+
+    // Where the role had it only because everybody did, which Backenly takes away, it keeps it as its own.
+    await prisma.$executeRawUnsafe(`REVOKE ALL ON "${schema}".storage_objects FROM "${owner}"`)
+    await prisma.$executeRawUnsafe(`GRANT SELECT, UPDATE ON "${schema}".storage_objects TO PUBLIC`)
+    clearStorageObjectsCache()
+    const next = await upload({ project: customerProjectId, key: customerServiceKey, path: `lock-${randomBytes(4).toString('hex')}.txt` })
+    const [everybody] = await prisma.$queryRawUnsafe<Array<{ reads: boolean }>>(`SELECT has_table_privilege('public', to_regclass($1), 'SELECT') AS reads`, `"${schema}".storage_objects`)
+    expect(everybody.reads).toBe(false)
+    const [again] = await prisma.$queryRawUnsafe<Array<{ path: string }>>(`SELECT "${schema}".publish_object($1::uuid) AS path`, next.body.data.id)
+    expect(again.path).toMatch(new RegExp(`^lock-.* as ${owner}$`))
   })
 
   it("leaves a storage_objects table the project made itself alone, and captures it like any of the project's tables", async () => {
