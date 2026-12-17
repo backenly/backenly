@@ -38,7 +38,7 @@ import { flushRecordedRequests } from '@/lib/traffic/request-recorder'
 import { ensureAuthUsersTable } from '@/lib/services/end-user-auth-table'
 import { startSessionFor } from '@/lib/auth/end-user-session'
 import { mainAuthEnvironment } from '@/lib/branches/auth-environment'
-import { clearSessionCache, ensureSessionHelpers } from '@/lib/auth/end-user-sessions'
+import { forgetSessionsTables, ensureSessionHelpers } from '@/lib/auth/end-user-sessions'
 import { internalClaimsFor } from '@/lib/postgrest/gateway'
 import { resolveJwtSecret } from '@/lib/services/jwtSecretManager'
 
@@ -182,7 +182,7 @@ afterAll(async () => {
     if (value === undefined) delete process.env[key]
     else process.env[key] = value
   }
-  clearSessionCache()
+  forgetSessionsTables()
   await flushRecordedRequests().catch(() => {})
   await prisma.$executeRawUnsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {})
   await prisma.apiKey.deleteMany({ where: { projectId } }).catch(() => {})
@@ -272,6 +272,82 @@ describe('the gateway', () => {
       replies = [{ status: 200, body: 'ok' }]
       expect((await rpc('publish_backup', { body: {}, key: serviceKey })).status).toBe(200)
       expect(claimsOf(seen[0])).toMatchObject({ role: 'service_role' })
+    })
+
+    describe('EXECUTE is asked for before a call is sent', () => {
+      // PostgREST keeps one plan per connection for every caller, and a simple
+      // SQL function's privilege is checked only as it is planned
+      // (lib/postgrest/rpc.ts rpcPermission).
+      const q = (statement: string) => prisma.$executeRawUnsafe(statement)
+      const f = (signature: string) => `"${schema}".${signature}`
+
+      beforeAll(async () => {
+        for (const role of ['anon', 'authenticated', 'service_role']) {
+          await q(`DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${role}') THEN CREATE ROLE ${role} NOLOGIN; END IF; END $$`)
+        }
+        await q(`CREATE FUNCTION ${f('members_only()')} RETURNS text LANGUAGE sql STABLE AS $$ SELECT 'pong'::text $$`)
+        await q(`CREATE FUNCTION ${f('server_only()')} RETURNS text LANGUAGE sql STABLE AS $$ SELECT 'pong'::text $$`)
+        // Two functions of one name: a public one by slug, a members' one by id with an optional flag.
+        await q(`CREATE FUNCTION ${f('lookup(slug text)')} RETURNS text LANGUAGE sql STABLE AS $$ SELECT slug $$`)
+        await q(`CREATE FUNCTION ${f('lookup(id int, full_row boolean DEFAULT false, OUT label text)')} LANGUAGE sql STABLE AS $$ SELECT id::text $$`)
+        for (const signature of ['members_only()', 'server_only()', 'lookup(text)', 'lookup(int, boolean)']) {
+          await q(`REVOKE EXECUTE ON FUNCTION ${f(signature)} FROM PUBLIC`)
+        }
+        await q(`GRANT EXECUTE ON FUNCTION ${f('members_only()')} TO authenticated, service_role`)
+        await q(`GRANT EXECUTE ON FUNCTION ${f('server_only()')} TO service_role`)
+        await q(`GRANT EXECUTE ON FUNCTION ${f('lookup(text)')} TO anon, authenticated`)
+        await q(`GRANT EXECUTE ON FUNCTION ${f('lookup(int, boolean)')} TO authenticated`)
+      })
+
+      const refused = async (call: Promise<{ status: number; body: any }>, status: number) => {
+        const r = await call
+        expect({ status: r.status, code: r.body?.code, sent: seen.length }).toEqual({ status, code: '42501', sent: 0 })
+      }
+      const runs = async (call: Promise<{ status: number; body: any }>) => {
+        expect((await call).status).toBe(200)
+        expect(seen).toHaveLength(1)
+        seen.length = 0
+      }
+
+      it('of each role, and a refusal reaches neither PostgREST nor the function', async () => {
+        replies = [1, 2, 3].map(() => ({ status: 200, body: 'pong' }))
+        await refused(rpc('members_only', { body: {} }), 401)
+        await refused(rpc('server_only', { body: {} }), 401)
+        await refused(rpc('server_only', { body: {}, userToken }), 403)
+        await runs(rpc('members_only', { body: {}, userToken }))
+        await runs(rpc('members_only', { body: {}, key: serviceKey }))
+        await runs(rpc('server_only', { body: {}, key: serviceKey }))
+      })
+
+      it('of the one function the arguments mean, where a name has several', async () => {
+        replies = [1, 2, 3, 4].map(() => ({ status: 200, body: 'row' }))
+        await runs(rpc('lookup', { body: { slug: 'a' } }))
+        await refused(rpc('lookup', { body: { id: 1 } }), 401)
+        await refused(rpc('lookup', { body: { id: 1, full_row: true } }), 401)
+        await runs(rpc('lookup', { method: 'GET', query: 'slug=a&select=*' }))
+        await refused(rpc('lookup', { method: 'GET', query: 'id=1&select=*' }), 401)
+        await runs(rpc('lookup', { body: { id: 1, full_row: true }, userToken }))
+      })
+
+      it('read as PostgREST reads them: `columns`, an array\'s first element, and never a filter', async () => {
+        // Which of the body's keys are arguments is `columns`' to say.
+        await refused(rpc('lookup', { query: 'columns=id', body: { slug: 'a', id: 1 } }), 401)
+        await refused(rpc('lookup', { body: [{ id: 1 }] }), 401)
+        replies = [1, 2, 3].map(() => ({ status: 200, body: 'row' }))
+        await runs(rpc('lookup', { query: 'columns=slug', body: { slug: 'a', id: 1 } }))
+        await runs(rpc('lookup', { body: [{ slug: 'a' }] }))
+        // id=eq.1 filters what comes back; the argument is slug.
+        await runs(rpc('lookup', { method: 'GET', query: 'slug=a&id=eq.1' }))
+      })
+
+      it('and a call that is none of them is answered here, as PostgREST would, with nothing sent', async () => {
+        for (const call of [{ body: { nothing: 1 } }, { method: 'GET', query: 'x.id=1' }]) {
+          const r = await rpc('lookup', call)
+          expect({ status: r.status, code: r.body?.code, sent: seen.length }).toEqual({ status: 404, code: 'PGRST202', sent: 0 })
+        }
+        // From someone who may run every function of the name, it is PostgREST's to answer.
+        await runs(rpc('lookup', { body: { nothing: 1 }, userToken }))
+      })
     })
 
     it('sends a GET call\'s arguments in the query, never a key sent there', async () => {

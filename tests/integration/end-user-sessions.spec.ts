@@ -41,8 +41,9 @@ import { createProvisionedProject } from '@/lib/projects/provision'
 import { resolveJwtSecret } from '@/lib/services/jwtSecretManager'
 import { resolveEndUserFromToken } from '@/server/lib/end-user-identity'
 import { issueEndUserSession } from '@/lib/auth/end-user-session'
-import { ACCESS_TOKEN_LIFETIME_SECONDS, clearSessionCache, REFRESH_REUSE_GRACE_SECONDS } from '@/lib/auth/end-user-sessions'
+import { ACCESS_TOKEN_LIFETIME_SECONDS, forgetSessionsTables, REFRESH_REUSE_GRACE_SECONDS } from '@/lib/auth/end-user-sessions'
 import { clearRequestModeCache } from '@/lib/security/security-mode'
+import { realtimeRefusal } from '@/lib/realtime/visibility'
 import { executeAction } from '@/lib/ai/minimal-executor'
 import { POST as signupRoute } from '@/app/api/v1/[projectId]/auth/signup/route'
 import { POST as signinRoute } from '@/app/api/v1/[projectId]/auth/signin/route'
@@ -132,7 +133,7 @@ beforeAll(async () => {
 }, 120_000)
 
 afterEach(() => {
-  clearSessionCache()
+  forgetSessionsTables()
   clearRequestModeCache()
 })
 
@@ -194,7 +195,7 @@ describe('a refresh', () => {
       first.session_id,
       REFRESH_REUSE_GRACE_SECONDS + 1,
     )
-    clearSessionCache()
+    forgetSessionsTables()
     expect(await userOf(user.token)).toBeNull()
     expect(await userOf(r.body.data.token)).toBe(user.id)
     // The replaced token cannot be refreshed into a live one either.
@@ -216,7 +217,7 @@ describe('a refresh', () => {
       `UPDATE "${schema}"."_sessions" SET not_after = now() - interval '1 second' WHERE id = $1::uuid`,
       claims(user.token).session_id,
     )
-    clearSessionCache()
+    forgetSessionsTables()
     expect(await userOf(user.token)).toBeNull()
     expect((await refresh(user.token)).status).toBe(401)
   })
@@ -280,6 +281,51 @@ describe('a token fresh from a refresh on another process', () => {
   })
 })
 
+describe('a session ended somewhere else', () => {
+  // Another process ends it, so nothing in this one is told: what
+  // forgetSessionsTables() used to stand in for. Each process kept a session's
+  // row for five seconds, and went on answering from it.
+  const endedElsewhere = (token: string) =>
+    prisma.$executeRawUnsafe(`UPDATE "${schema}"."_sessions" SET revoked_at = now() WHERE id = $1::uuid`, claims(token).session_id)
+
+  it('is refused on the very next request, though this process served it a moment ago', async () => {
+    const user = await newUser()
+    for (let i = 0; i < 3; i++) expect(await userOf(user.token)).toBe(user.id)
+    await endedElsewhere(user.token)
+    expect(await userOf(user.token)).toBeNull()
+  })
+
+  it('is refused at once for a token from before sessions too', async () => {
+    const user = await newUser()
+    const old = await legacyToken(user, Math.floor(Date.now() / 1000) - 60)
+    expect(await userOf(old)).toBe(user.id)
+    await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS "${schema}"."_session_cutoffs" (user_id text PRIMARY KEY, not_before timestamptz NOT NULL)`)
+    await prisma.$executeRawUnsafe(
+      `INSERT INTO "${schema}"."_session_cutoffs" VALUES ($1, now() + interval '1 second') ON CONFLICT (user_id) DO UPDATE SET not_before = EXCLUDED.not_before`,
+      user.id,
+    )
+    expect(await userOf(old)).toBeNull()
+  })
+
+  it('ends a realtime stream at its next check, and a refresh on the same device does not', async () => {
+    const user = await newUser()
+    const { session_id, auth_time, amr, aal } = claims(user.token)
+    const stream = {
+      projectId, endUserId: user.id, endUserRole: 'user', serviceRole: false,
+      endUserClaims: { email: null, session: { session_id, auth_time, amr, aal }, iat: null, exp: null },
+    }
+    expect(await realtimeRefusal(stream)).toBeNull()
+    const refreshed = await refresh(user.token)
+    expect(refreshed.status).toBe(200)
+    expect(await realtimeRefusal(stream)).toBeNull()
+    await endedElsewhere(user.token)
+    expect(await realtimeRefusal(stream)).toEqual({ type: 'error', code: 'SESSION_NOT_VALID', message: expect.stringContaining('signed out') })
+    // Nobody signed in, or a server's key: no session to end.
+    expect(await realtimeRefusal({ ...stream, endUserId: null, endUserClaims: null })).toBeNull()
+    expect(await realtimeRefusal({ ...stream, serviceRole: true })).toBeNull()
+  })
+})
+
 describe('signing out', () => {
   it("one session leaves another device's working", async () => {
     const user = await newUser()
@@ -327,7 +373,7 @@ describe('signing out', () => {
       claims(user.token).session_id,
       REFRESH_REUSE_GRACE_SECONDS + 1,
     )
-    clearSessionCache()
+    forgetSessionsTables()
     expect((await logout(user.token, 'global')).status).toBe(401)
     expect(await userOf(phone)).toBe(user.id)
 
@@ -558,7 +604,7 @@ describe('blocking a user', () => {
     expect(r.success).toBe(true)
     for (const t of [user.token, phone]) expect((await rowOf(claims(t).session_id)).revoked_reason).toBe('blocked')
     await prisma.$executeRawUnsafe(`UPDATE "${schema}"."users" SET is_blocked = FALSE WHERE id::text = $1`, user.id)
-    clearSessionCache()
+    forgetSessionsTables()
     expect(await userOf(user.token)).toBeNull()
     expect(await userOf(phone)).toBeNull()
   })

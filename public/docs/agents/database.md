@@ -61,10 +61,32 @@ A project can let its own SQL migrations write its grants, policies and column d
 - RPC is always on.
 - The table routes under `/api/v1/{projectId}/database/*` (the native SDK's table calls) and the store routes run as the tables' owner, which your policies do not filter, so they serve service-role keys only, from a server: any other key gets 403 `USE_REST_API`. A Function's `ctx.db`, when an end user calls the Function, throws an error naming `USE_REST_API` instead of running; a Function run by a schedule, a trigger or a server's key is not affected. Use the REST API, `/api/v2/{projectId}/{table}` (what `@backenly/sdk/supabase` calls), which runs as the caller's own role. Realtime streams carry changes to service-role keys only (403 `REALTIME_NOT_AVAILABLE` otherwise).
 
-Backenly's own tables, `users` and the ones starting with `_`, stay closed to the REST API either way. Turning the setting on changes nothing that exists.
+Backenly's own tables, `users` and the ones starting with `_`, stay closed to the REST API either way. Turning the setting on changes nothing that exists, and makes the tables such a project's SQL names before they are first used: `users`, once its sign-in is set up (end-user auth built, sign-up closed, email codes or verified addresses turned on), and `storage_objects`.
 
 In either mode, a table whose row-level security is on but not forced is served by those owner-run paths to service-role keys only (403 `ROW_SECURITY_NOT_FORCED`), because PostgreSQL does not apply a table's policies to its owner unless the table forces them. Every rule Backenly installs forces it; for a table of your own, run `ALTER TABLE ... FORCE ROW LEVEL SECURITY` or use the REST API.
 
+## The `auth` schema
+
+In a database of the project's own (every new Cloud project, and a self-hosted install), the SQL of an app written with supabase-js keeps the names it uses:
+
+| Name | What it is |
+| --- | --- |
+| `auth.uid()` | the signed-in user's id, a `uuid`; null for anyone else |
+| `auth.role()` | `authenticated`, `anon` or `service_role` |
+| `auth.email()` | the signed-in user's address |
+| `auth.jwt()` | every claim, as `jsonb` (`session_id`, `amr`, `aal`, `auth_time`, `user_role` …); null outside a request |
+| `auth.users` | the project's end users, read only. `role` is always `authenticated`; the app's own role is `raw_app_meta_data ->> 'role'`. Never the password hash |
+| `auth.sessions` | their sessions that were not signed out, read only |
+
+So `CREATE POLICY … USING (auth.uid() = user_id)` runs as written. The views are for the project's database logins and its `SECURITY DEFINER` functions: `anon`, `authenticated` and `service_role` are refused. Both are empty until somebody signs up and signs in. `auth.users` needs a `users` table whose ids are `uuid`, as the one sign-up makes is; a column that table lacks is null. What to change in a migration:
+
+- `REFERENCES auth.users(id)` becomes `REFERENCES users(id)`. PostgreSQL lets no foreign key point at a view. `ON DELETE CASCADE` and `RESTRICT` work: deleting a user is a real `DELETE`.
+- A trigger `ON auth.users` goes on `users`, whose columns are `id`, `email`, `name`, `role`, `metadata`.
+
+`backenly_jwt()`, `backenly_jwt_claim()` and `backenly_session_is_live()` stay, and read the same claims.
+
 ## Direct access
 
-`connect { action: "database_credentials" }` issues a read-only Postgres role on demand, and a read-write role only after a human arms it in the dashboard. `pg_dump` of the workspace schema works when run with `--enable-row-security` (the copied command includes it; without the flag, pg_dump refuses every RLS table the read-only role is subject to). A read-write role changes rows only: Postgres refuses it any schema change unless a human allows schema changes over it in the dashboard, which is possible only on a database that holds one project (a self-hosted deployment), never on one other projects share (Backenly Cloud's). Allowed, DDL run over it bypasses the kernel; reconcile it afterwards with `adopt_external_schema`, which updates Backenly's metadata and never emits DDL itself.
+`connect { action: "database_credentials" }` issues a read-only Postgres role on demand, and a read-write role only after a human arms it in the dashboard. `pg_dump` of the workspace schema works when run with `--enable-row-security` (the copied command includes it; without the flag, pg_dump refuses every RLS table the read-only role is subject to). A read-write role changes rows only: Postgres refuses it any schema change unless a human allows schema changes over it in the dashboard, which is possible only on a database that holds one project: every new Cloud project's, and a self-hosted deployment's. Allowed, DDL run over it bypasses the kernel; reconcile it afterwards with `adopt_external_schema`, which updates Backenly's metadata and never emits DDL itself. A table made over the read-write role reaches the read-only one about two minutes after the last schema change over it, whatever the autonomy level, or at once when the connection details are read.
+
+A copied dump command and a downloaded database snapshot both bring the `auth` schema the project's policies call. To restore one on another PostgreSQL 16: create the roles the policies name (`CREATE ROLE anon NOLOGIN`, and `authenticated` and `service_role`), create the extensions the project uses, then `psql -f backup.sql`. The copied command leaves the grants out; take `--no-privileges` off it to bring them too. `psql` then reports an error for each grant and policy of Backenly's own database roles (`bkn_…`, `backenly_…`), which the copy has no use for, and carries on.

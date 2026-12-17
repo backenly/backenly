@@ -168,6 +168,7 @@ import { DROP_AFTER_MS, scheduleSchemaDrop } from '@/lib/postgrest/retire-schema
 import { registerSchemaOn, servedAmong, unregisterSchemaOn } from '@/lib/postgrest/registration'
 import { regionPostgrestHostUrl } from '@/lib/postgrest/host'
 import { internalClaimsFor, mintInternalToken } from '@/lib/postgrest/gateway'
+import { ensureAuthSchemaOrWarn } from '@/lib/postgrest/auth-schema'
 import { CHANNEL_TABLE_EXISTS_SQL, DELETE_CHANNELS_SQL, READ_CHANNELS_SQL, isChannelName } from '@/lib/realtime/channel-sql'
 import { bringFunctionsCurrent, installRealtimePlatform, realtimeDatabasePool } from '@/lib/realtime/channels'
 import { isAllowedExtension } from '@/lib/services/extension-allowlist'
@@ -923,6 +924,10 @@ async function replay(run: Run, ctx: MoveContext, file: string): Promise<void> {
   // made TO CURRENT_USER names in this database from now on.
   const px = databaseClient(ctx.region, database, projectId)
   const [{ app }] = await px.$queryRawUnsafe<Array<{ app: string }>>(`SELECT current_user::text AS app`)
+  // A policy or view of the project's may name auth.uid() or auth.users
+  // (lib/postgrest/auth-schema.ts), which the copy does not carry: they are in a
+  // schema beside it, so they are made there first.
+  await ensureAuthSchemaOrWarn(px, ctx.canonical, `move of ${projectId}`)
   const { script, made, mapped } = await replayScript(file, ctx.schemas, { from: ctx.sourceApp, to: app }, ctx.customerManaged ? ctx.canonical : null)
   if (mapped > 0) log(run, 'replay', `${mapped} policy(ies) for the application name its role here, ${app}, not ${ctx.sourceApp}`)
   try {

@@ -2914,6 +2914,11 @@ tests/integration/email-codes.spec.ts
 # narrow EXECUTE, rollback, compare-and-set under FOR UPDATE). Needs a real
 # Postgres for the roles, policies, locks and the project's rows.
 tests/integration/rpc-endpoint.spec.ts
+# Which of several functions of one name a call means, as the gateway decides
+# it before sending the call and as a real PostgREST does (the binary the
+# PostgREST host suite runs). They must agree: wrong one way, a caller runs a
+# function it was refused; wrong the other way, an allowed call is refused.
+tests/integration/rpc-overloads-match-postgrest.spec.ts
 # Storage from the app's server: link lifetimes (60 s works at 59 s, not at
 # 61 s; longer only for a server key or the uploader), batch signing for
 # service-role keys only, no file written over a name another holds on the
@@ -3172,3 +3177,13 @@ tests/integration/branch-copies-every-row.spec.ts
 # main's ids, and the branch's identity counters start level with main's, so
 # the first insert on the branch does not take a copied row's id.
 tests/integration/branch-copies-generated-columns.spec.ts
+# Supabase's SQL names in a project's own database: auth.uid(), auth.jwt(),
+# auth.users and auth.sessions run a migration written for Supabase over the
+# project's own read-write login, no API role reads the views, one person is
+# found through the table's index, and another users table can take its place.
+# A login reaches a table Backenly makes after it, with no sync in between, and
+# a function made over a login keeps reading everyone once the login is gone.
+# Roles, default privileges and row-level security are the property, so it
+# needs a real Postgres, in a database of its own, with an application role
+# that is not a superuser.
+tests/integration/auth-schema-names.spec.ts

@@ -194,7 +194,8 @@ await backend.tasks.create({ title: 'Ship onboarding', status: 'todo' })`,
       'Every table Backenly creates gets `id`, `"createdAt"`, `"updatedAt"` and `deleted_at`. The SDK’s `delete()` sets `deleted_at` instead of removing the row. App users never see a row with a `deleted_at` time, through any API. With a server key, `/db` leaves those rows out unless the request asks for `include_deleted=true`, the SDK leaves them out unless its `where` names `deleted_at`, and `/api/v2` returns them: add `deleted_at=is.null` to leave them out.',
       'Dropping a table or a column never runs straight from your agent. It waits in the [Autonomy](/docs/autonomy) review queue until a person approves it.',
       'To write the access rules yourself, as on Supabase, choose "Security managed by your migrations" in [Settings](/docs/settings). Your SQL migrations, run over the project’s read-write database connection, then write the grants, policies and column defaults, and Backenly changes none of them: a new table gets no grants of Backenly’s, no policy comes from a template, no owner column gets a default, and its checks report what they find instead of repairing it. `apply_migration` does not run on such a project, because it adds Backenly’s own columns to every table it creates. Turning it on changes nothing that exists; Backenly’s own tables, `users` and the ones starting with `_`, stay closed to the REST API either way.',
-      'Your own PostgreSQL functions can be called at `/rpc/{function}` (`backend.rpc()` in the SDK) once RPC is turned on in [Settings](/docs/settings), under Security. It is off by default. A function runs as the signed-in user who calls it, in one transaction, and its `EXECUTE` grants decide who may call it. Server-side logic that is not SQL runs as a [Function](/docs/functions).',
+      'SQL written for Supabase keeps its names. `auth.uid()`, `auth.jwt()`, `auth.role()` and `auth.email()` read the signed-in user in policies and functions, and `auth.users` and `auth.sessions` are read-only views of your app’s users and their live sessions, for your own database logins and your `SECURITY DEFINER` functions. Two lines change: a foreign key cannot point at a view, so write `REFERENCES users(id)` for `REFERENCES auth.users(id)`, and put a trigger on new sign-ups on `users`. A project has these names when its database is its own, as every new project’s on Backenly Cloud is, and so does a self-hosted install.',
+      'Your own PostgreSQL functions can be called at `/rpc/{function}` (`backend.rpc()` in the SDK) once RPC is turned on in [Settings](/docs/settings), under Security. It is off by default. A function runs as the signed-in user who calls it, in one transaction, and its `EXECUTE` grants decide who may call it: PostgreSQL lets everyone run a new function, so revoke that from `PUBLIC` first where it matters. Server-side logic that is not SQL runs as a [Function](/docs/functions).',
     ],
   },
   {
@@ -253,7 +254,8 @@ await backend.auth.signIn({ email, password })
       'For an app people use on their phones, turn on email codes: the email carries a six-digit code to type into the app (`/auth/otp`, then `/auth/otp/verify`), so signing in never leaves it.',
       'For an app whose team creates the accounts, turn off “Allow new sign-ups” in the console. Sign-up is then refused for everyone, and your server creates, changes, blocks and deletes accounts at `/auth/admin/users` with a service-role key.',
       'Each sign-in is a session your app can list and end: `backend.auth.listSessions()` shows the user’s devices, `revokeSession(id)` signs one out, and `logout({ scope: "others" })` signs out every other device. Blocking a user ends all of theirs. A session has no time limit unless you set one in the console (1 to 365 days); each token lasts 7 days, and refreshing renews it.',
-      'In SQL, `backenly_jwt_claim(\'sub\')` is the signed-in user, and `backenly_session_is_live()` is true only while that user’s session is still signed in, so a policy or a function can refuse a write from a device that has signed out.',
+      'In SQL, `backenly_jwt_claim(\'sub\')` is the signed-in user, and `backenly_session_is_live()` is true only while that user’s session is still signed in, so a policy or a function can refuse a write from a device that has signed out. Supabase’s names, `auth.uid()` and `auth.jwt()`, say the same; see [Database](/docs/database).',
+      'Signing a session out takes effect on its next request, whichever device or server ended it. A realtime stream that was already open ends within 25 seconds.',
       'The `users` table is managed here and is never served at `/db/users`, because it holds password hashes.',
     ],
   },
@@ -359,7 +361,8 @@ await backend.auth.signIn({ email, password })
     notes: [
       'Runs are counted per month, and the allowance depends on your plan. See [Pricing](/pricing).',
       'Turning a function off stops its trigger without deleting it. Deleting one from your agent waits for a person to approve it.',
-      'There are no SQL functions (`rpc()`). Logic that would live in a stored procedure runs here instead.',
+      'PostgreSQL functions of your own are separate: your app calls them with `rpc()`, and they run in the database as the signed-in user. See [Database](/docs/database). Write a Function here for what is not SQL.',
+      'A Function’s own SQL connects as your project’s function login, not as `authenticated`, so a policy or a grant written `TO authenticated` does not apply to it. To run SQL as the signed-in user, put it in a PostgreSQL function and call it with `rpc()`.',
     ],
   },
   {
@@ -497,7 +500,7 @@ await backend.auth.signIn({ email, password })
       },
       {
         title: 'You choose the mode',
-        body: 'Review-only holds every visible change for your one-click approval; silent additive repairs (indexes, API definitions) still apply. Autopilot applies safe fixes on its own and still holds the rest.',
+        body: 'Review-only holds every visible change for your one-click approval; silent additive repairs (indexes, API definitions) still apply. Autopilot applies safe fixes on its own and still holds the rest. Off repairs nothing on its own, indexes included: Backenly keeps checking and records what it would fix. PostgreSQL still runs its own autovacuum in every mode.',
       },
       {
         title: 'Everything leaves a record',
@@ -700,7 +703,8 @@ await backend.auth.signIn({ email, password })
       'Destructive operations, such as dropping a table, never run straight from an agent. They wait for a person in the [Autonomy](/docs/autonomy) review queue.',
       'After approval, the exact parked call runs without being reinterpreted. Poll `check_approval` until its status is final. If it fails, read `resultSummary` and check the current state before asking again, because a call can stop after applying part of its work.',
       'A key is a credential. Keep it out of your repository. Revoke agent keys you stop using, and disconnect agents you signed in from the browser, on the Agents tab; your app’s keys are revoked in [Settings](/docs/settings).',
-      '`pg_dump` exports (full, schema only, or data only) restore on any PostgreSQL, so your data is never locked in.',
+      '`pg_dump` exports (full, schema only, or data only) restore on any PostgreSQL, so your data is never locked in. Before restoring, create the roles your policies name (`anon`, `authenticated` and `service_role`) and the extensions you use.',
+      'The dump command under Connect → Postgres takes everything your project’s SQL needs with it, and so does a database snapshot you download. A table your migrations just made reaches the read-only login within about two minutes of the last one, or at once when you open that page; the read-write login can dump it straight away.',
       'A project with a database of its own is reached through Backenly’s connection pooler at `<region>.db.backenly.com` with `sslmode=verify-full`: port 5432 (session pooling) for migrations, psql and pg_dump, and port 6543 (transaction pooling) for application traffic and serverless functions. With Prisma, put the 6543 string in `url` and the 5432 string in `directUrl`. A read-write login’s password is shown once, when the login is made or rotated; a lost one is rotated.',
       'A project still in its region’s shared database has no direct connection string: read with `run_query`, change rows through the REST API, change the schema with `apply_migration`, and take a `pg_dump` export from Connect → Postgres → Backups.',
       'An app that gives each plugin, tenant or service a schema and a role of its own can do that in one project. Allow schema changes over the read-write login (Connect → Postgres), then run `CREATE SCHEMA` as on any PostgreSQL server. Make each role with `SELECT backenly.create_role(\'plugin_slack\', \'<password>\', \'plugin_slack\')` in place of `CREATE ROLE`: it returns the role’s name in PostgreSQL, and that role logs in with its password on the same host, ports and database. It sees only its own schema until you `GRANT` it more. Leave the password out for a role that only holds grants.',

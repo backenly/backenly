@@ -68,6 +68,7 @@ import {
   type ProjectDatabase,
 } from '@/lib/data-plane/regional'
 import { ensureSessionHelpers, ensureSessionHelpersOrWarn } from '@/lib/auth/end-user-sessions'
+import { AUTH_SCHEMA, AUTH_SCHEMA_MARKER, ensureAuthSchema, ensureAuthSchemaOrWarn, grantAuthSchema, nameSchemasIn, ownDatabase } from '@/lib/postgrest/auth-schema'
 import {
   ensurePoolerLogins,
   isPoolerDatabaseMissing,
@@ -81,6 +82,7 @@ import {
 } from '@/lib/data-plane/pooler'
 import { isScramVerifier, SCRAM_SALT_BYTES, scramSha256Verifier } from '@/lib/data-plane/scram'
 import { poolerPortShares, type PoolerPortShares } from '@/lib/data-plane/pooler-shares'
+import { heldInRegionWhere } from '@/lib/data-plane/serving'
 import { CLOUD_REGIONS, HOME_REGION, type CloudRegionId } from '@/lib/regions'
 import { DELETED_PAUSE_REASON } from '@/lib/projects/serving-state'
 import { resolveWorkspaceSchema } from '@/lib/services/workspace-pool'
@@ -278,6 +280,7 @@ export const POOLER_GUIDANCE: string[] = [
   'Port 6543 is transaction pooling: use it for application traffic and serverless functions.',
   'Prisma: the application on 6543 (url) and Prisma Migrate on 5432 (directUrl).',
   "sslmode=verify-full checks the pooler's publicly trusted certificate. psql and pg_dump 16 or later take sslrootcert=system as your system's trusted roots, which the commands given here add.",
+  'Where psql cannot use sslrootcert=system (its Windows builds), save https://www.amazontrust.com/repository/AmazonRootCA1.pem and give its path instead: sslrootcert=C:/path/to/AmazonRootCA1.pem.',
 ]
 
 // ── Naming ────────────────────────────────────────────────────────────────────
@@ -435,6 +438,7 @@ export function credentialStrings(
   roleName: string,
   password: string | null,
   schema: string,
+  names: readonly string[] = [],
 ): Pick<
   DirectAccessCredential,
   'host' | 'port' | 'database' | 'connectionString' | 'transactionConnectionString' | 'transactionPort' | 'psqlCommand' | 'pgDumpCommand'
@@ -474,7 +478,10 @@ export function credentialStrings(
     // bkn_ro_ role is subject to ("query would be affected by row-level
     // security policy"). With the flag on, the role reads through its
     // pass-through SELECT policy and the dump completes. On the session port.
-    pgDumpCommand: `pg_dump "${libpq}" --schema="${schema}" --enable-row-security --no-owner --no-privileges > backup.sql`,
+    //
+    // With the schemas of Backenly's SQL names the database has, which the
+    // project's policies may call (nameSchemasIn, lib/postgrest/auth-schema.ts).
+    pgDumpCommand: `pg_dump "${libpq}" ${[schema, ...names].map((s) => `--schema="${s}"`).join(' ')} --enable-row-security --no-owner --no-privileges > backup.sql`,
   }
 }
 
@@ -483,7 +490,13 @@ export function credentialStrings(
  * it (provision, rotate): the only time a read-write login's password on a
  * project's own database is shown.
  */
-function buildCredential(row: CredentialRow, schema: string, target: ConnectionTarget, made?: { password: string }): DirectAccessCredential {
+function buildCredential(
+  row: CredentialRow,
+  schema: string,
+  target: ConnectionTarget,
+  names: readonly string[],
+  made?: { password: string },
+): DirectAccessCredential {
   const stored = storedSecret(row)
   const verifierKept = isScramVerifier(stored)
   let password: string | null
@@ -516,9 +529,19 @@ function buildCredential(row: CredentialRow, schema: string, target: ConnectionT
     roleName: row.roleName,
     password,
     passwordShown,
-    ...credentialStrings(target, row.roleName, password, schema),
+    ...credentialStrings(target, row.roleName, password, schema, names),
     createdAt: row.createdAt.toISOString(),
     rotatedAt: row.rotatedAt ? row.rotatedAt.toISOString() : null,
+  }
+}
+
+/** What a dump of the project takes beside its own schema; none when it cannot be read, never a reason to show no command. */
+async function namesToDump(projectId: string): Promise<string[]> {
+  try {
+    return await nameSchemasIn(await workspaceRawClient(projectId))
+  } catch (err) {
+    console.warn(`[DirectAccess] project=${projectId}: what a dump of it needs beside its schema could not be read: ${err instanceof Error ? err.message : String(err)}`)
+    return []
   }
 }
 
@@ -690,7 +713,7 @@ export async function provisionDirectAccess(projectId: string, mode: DirectAcces
   const target = directConnectionTarget(placement)
   const schema = await resolveWorkspaceSchema(projectId)
   const { row, password } = await provisionRole(projectId, mode, schema, placement)
-  return withSchemaChanges(projectId, buildCredential(row, schema, target, { password }))
+  return withSchemaChanges(projectId, buildCredential(row, schema, target, await namesToDump(projectId), { password }))
 }
 
 /**
@@ -801,7 +824,7 @@ export async function setSchemaChanges(projectId: string, allowed: boolean): Pro
     },
   }).catch(() => {})
   const schema = await resolveWorkspaceSchema(projectId)
-  return withSchemaChanges(projectId, buildCredential(existing, schema, target))
+  return withSchemaChanges(projectId, buildCredential(existing, schema, target, await namesToDump(projectId)))
 }
 
 /**
@@ -1056,7 +1079,7 @@ export async function rotateDirectAccess(projectId: string, mode: DirectAccessMo
     },
   }).catch(() => {})
 
-  return withSchemaChanges(projectId, buildCredential(row, schema, target, { password }))
+  return withSchemaChanges(projectId, buildCredential(row, schema, target, await namesToDump(projectId), { password }))
 }
 
 export async function revokeDirectAccess(projectId: string, mode: DirectAccessMode): Promise<void> {
@@ -1065,6 +1088,7 @@ export async function revokeDirectAccess(projectId: string, mode: DirectAccessMo
     where: { projectId_mode: { projectId, mode } },
   })
   if (!existing) return
+  const schema = await resolveWorkspaceSchema(projectId)
   // A login a pause stopped is brought back on resume only while its row
   // carries the pause's mark (lib/projects/paused-logins.ts). Cleared first,
   // so a revocation that stops part-way, its row kept to be retried, leaves
@@ -1116,6 +1140,19 @@ export async function revokeDirectAccess(projectId: string, mode: DirectAccessMo
   // role cannot log in) and the scheduled pass removes it once the role is gone.
   if (dedicated) await quietly('pooler login removed', placement.region, () => removePoolerLogins(placement.region, [existing.roleName]))
   await prisma.databaseCredential.delete({ where: { id: existing.id } })
+
+  // A function it made is the project's owner role's now, and reads a table that
+  // forces row-level security through that role's policy. A table made moments
+  // ago may have none yet, and the function would then answer with no rows and
+  // no error (completeLoginAccess). Done here, because once the last login is
+  // gone no later pass comes back to it.
+  if (mode === 'READ_WRITE') {
+    const { owner } = directAccessRoleNames(projectId)
+    await completeLoginAccess(db, schema, { ro: null, rw: null, owner }, PATIENT_LOCK_MS)
+    // And the read-only login reads what it made, which the every-minute pass
+    // no longer comes by for. Never throws.
+    await refreshLoginAccess(projectId)
+  }
 
   await prisma.auditLog.create({
     data: {
@@ -1192,8 +1229,9 @@ export async function getDirectAccessStatus(projectId: string): Promise<DirectAc
       pendingDriftEvents,
     }
   }
+  const names = await namesToDump(projectId)
   const [credentials, own, connectionLimit] = await Promise.all([
-    Promise.all(rows.map((r) => withSchemaChanges(projectId, buildCredential(r, schema, target)))),
+    Promise.all(rows.map((r) => withSchemaChanges(projectId, buildCredential(r, schema, target, names)))),
     ownRolesStatus(projectId),
     // Every read of the credentials applies the plan's limit, so a plan
     // change reaches the logins at the next one (applyConnectionLimit).
@@ -1201,6 +1239,9 @@ export async function getDirectAccessStatus(projectId: string): Promise<DirectAc
     // And puts back a row the pooler is missing (a login made before the
     // pooler was offered here, or a write a failure left). Never throws.
     ensureProjectPoolerLogins(projectId, placement, rows),
+    // And gives the logins any table made since their grants were last
+    // synced, so what is copied from here works on all of them. Never throws.
+    refreshLoginAccess(projectId),
   ])
   return {
     schema,
@@ -1319,10 +1360,14 @@ export async function reconcileDirectConnectionLimits(): Promise<{ projects: num
  * a developer runs their own SQL, and the helpers used to arrive only with the
  * project's first sign-in, so this installs them in a project that had its
  * login before they were installed earlier, and in a schema that lost them (a
- * restore from before them). Projects in a region this process cannot reach
- * are left to the next pass, and said once per pass, not per project. One
- * project at a time; one that fails is counted and named in one line, and the
- * next pass tries again. Says how many it installed, and only when it did.
+ * restore from before them). It installs Supabase's names for them likewise
+ * (lib/postgrest/auth-schema.ts), and brings the logins up to the project's
+ * tables (refreshLoginAccess): for a project with no read-write login, which
+ * the every-minute pass does not visit. Projects in a region this process
+ * cannot reach are left to the next pass, and said once per pass, not per
+ * project. One project at a time; one that fails is counted and named in one
+ * line, and the next pass tries again. Says how many it installed, and only
+ * when it did.
  */
 export async function ensureSessionHelpersForLogins(): Promise<{ projects: number; installed: number; failed: number }> {
   const rows = await prisma.databaseCredential.findMany({ select: { projectId: true } }).catch(() => [])
@@ -1339,7 +1384,12 @@ export async function ensureSessionHelpersForLogins(): Promise<{ projects: numbe
   for (const { id } of reachable) {
     try {
       const db = await workspaceRawClient(id)
-      if (await ensureSessionHelpers(db, await resolveWorkspaceSchema(id))) installed += 1
+      const schema = await resolveWorkspaceSchema(id)
+      if (await ensureSessionHelpers(db, schema)) installed += 1
+      // Supabase's names for them, in a database of the project's own; then
+      // whatever the logins cannot reach yet, those included.
+      await ensureAuthSchema(db, schema)
+      await refreshLoginAccess(id, { background: true })
     } catch (err) {
       failed.push(`${id} (${err instanceof Error ? err.name : 'Error'})`)
     }
@@ -1361,7 +1411,34 @@ export async function ensureSessionHelpersForLogins(): Promise<{ projects: numbe
 // side (platform or external) created it. Without them it grants the backup
 // role only, and nothing at all on a database without the helpers.
 
-export async function syncDirectAccessGrants(projectId: string): Promise<void> {
+/**
+ * How a sync that nobody should have to wait for goes about it. The helper
+ * takes the strongest lock on each table it hands over, so behind a pg_dump or a
+ * migration of the project's own it would wait, and every query on the tables it
+ * already has would wait behind it. So it gives up on a table after `lockMs`,
+ * and works in slices of `sliceMs`, each a transaction of its own: no table is
+ * held for longer than one, and however many there are, each slice leaves fewer.
+ */
+const BRIEF = { lockMs: 250, sliceMs: 300, slices: 200 } as const
+
+/**
+ * The most one slice may take in a pass in the background. An install of the
+ * helper from before 2026-12-17 works in no slices and hands every table over
+ * again each time; where that takes longer than this, a pass stands back and the
+ * project is left to the callers a person waits for. It is also under the second
+ * after which PostgreSQL looks for a deadlock, so a pass is never the reason a
+ * developer's migration fails with one.
+ */
+const BACKGROUND_MS = 900
+
+/** How long what a person did ask for (a login issued or revoked) waits for one table. */
+const PATIENT_LOCK_MS = 3_000
+
+/**
+ * `brief`: never holds the project's queries up (BRIEF), and throws what
+ * stopped it, having kept what it did. `atMostMs`: for a pass in the background.
+ */
+export async function syncDirectAccessGrants(projectId: string, opts: { brief?: boolean; atMostMs?: number } = {}): Promise<void> {
   try {
     assertValidProjectId(projectId)
   } catch {
@@ -1393,12 +1470,35 @@ export async function syncDirectAccessGrants(projectId: string): Promise<void> {
   // Issuing a login and allowing schema changes both sync here, and so does
   // every DDL after; never at the cost of the sync (lib/auth/end-user-sessions.ts).
   await ensureSessionHelpersOrWarn(db, schema, `grants sync for project ${projectId}`)
+  // And Supabase's names for the same answers, auth.uid() and auth.users among
+  // them, in a database of the project's own (lib/postgrest/auth-schema.ts).
+  await ensureAuthSchemaOrWarn(db, schema, `grants sync for project ${projectId}`)
 
   // What its own database needs before the login can make schemas and roles of
   // the project's own; the sync below gives the login the rest. Never throws.
   if (rw) await prepareOwnRoles(projectId, db)
 
-  await db.$queryRaw`SELECT public.backenly_direct_sync_schema(${schema}, ${ro}, ${rw}, ${owner})`
+  const sync = async (on: Pick<typeof db, '$queryRaw'>) => {
+    const [row] = await on.$queryRaw<Array<{ done: boolean }>>`SELECT public.backenly_direct_sync_schema(${schema}, ${ro}, ${rw}, ${owner}) AS done`
+    return row?.done !== false
+  }
+  if (opts.brief) {
+    for (let slice = 0; slice < BRIEF.slices; slice += 1) {
+      const done = await db.$transaction(
+        async (tx) => {
+          await tx.$executeRawUnsafe(`SET LOCAL lock_timeout = ${BRIEF.lockMs}`)
+          await tx.$executeRawUnsafe(`SET LOCAL backenly.sync_budget_ms = '${BRIEF.sliceMs}'`)
+          if (opts.atMostMs) await tx.$executeRawUnsafe(`SET LOCAL statement_timeout = ${opts.atMostMs}`)
+          return sync(tx)
+        },
+        { maxWait: 5_000, timeout: 60_000 },
+      )
+      if (done) break
+    }
+  } else {
+    await sync(db)
+  }
+  await completeLoginAccess(db, schema, { ro, rw, owner: names.owner }, opts.brief ? BRIEF.lockMs : PATIENT_LOCK_MS)
 
   // A sync that took schema changes from the read-write login ended its
   // sessions as it ran, but one that logged in before the sync committed saw
@@ -1411,6 +1511,387 @@ export async function syncDirectAccessGrants(projectId: string): Promise<void> {
       SELECT to_regprocedure('public.backenly_direct_end_stripped_sessions(text)') IS NOT NULL AS present`
     if (probe?.present) await db.$queryRaw`SELECT public.backenly_direct_end_stripped_sessions(${rw})`
   }
+}
+
+/**
+ * A brief sync for something a person is waiting on, which is no use to them
+ * half done: tried again for a few seconds while another session holds a table,
+ * and then it throws what stopped it. The project's queries go through in
+ * between.
+ */
+export async function syncDirectAccessGrantsOrThrow(projectId: string): Promise<void> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await syncDirectAccessGrants(projectId, { brief: true })
+    } catch (err) {
+      if (attempt === 5) throw err
+      await new Promise((resolve) => setTimeout(resolve, 600))
+    }
+  }
+}
+
+/**
+ * The rest of what a project's logins need, after the database's own helper
+ * (backenly_direct_sync_schema) has granted them what exists:
+ *
+ *   tables still to come   Backenly makes some of its tables when they are first
+ *                          needed (`users` at the first sign-up, `_sessions` at
+ *                          the first sign-in, `_token_blacklist` at the first
+ *                          sign-out). Each one a login could not read failed the
+ *                          next pg_dump, and a foreign key to a `users` table
+ *                          made after the login, until it was issued again
+ *                          (production, 2026-12-14). Default privileges give a
+ *                          login each new table the moment it is made. The
+ *                          read-write login's only while it may change the
+ *                          schema: the helper takes any default privilege from
+ *                          one that may not (scripts/setup-direct-access.sql, 5c).
+ *   the owner role's own   A function made over the read-write login belongs to
+ *                          the project's owner role once that login is revoked.
+ *                          On a table that forces row-level security on its owner
+ *                          (`users`, and every table Backenly's templates
+ *                          protect) it then read no rows, without an error. The
+ *                          policy admits code running AS that role: the
+ *                          application, which only inherits it, is never
+ *                          `current_user` there. Only in a database of the
+ *                          project's own, where a login can make a function.
+ *   auth.users, auth.sessions   readable (lib/postgrest/auth-schema.ts).
+ *
+ * Each is asked for before it is written, so a sync that has nothing to add
+ * writes nothing. Only a policy takes a table's lock: one table at a time, for
+ * at most `lockMs`. A failure is logged and left to the next sync: the logins
+ * keep everything the helper gave them.
+ */
+async function completeLoginAccess(
+  db: Awaited<ReturnType<typeof workspaceRawClient>>,
+  schema: string,
+  logins: { ro: string | null; rw: string | null; owner: string },
+  lockMs: number,
+): Promise<void> {
+  const problems: string[] = []
+  const step = async (work: () => Promise<unknown>) => {
+    try {
+      await work()
+    } catch (err) {
+      problems.push(err instanceof Error ? err.message : String(err))
+    }
+  }
+  await step(() => grantTablesToCome(db, schema, logins))
+  await step(async () => {
+    const own = quoteIdent(logins.owner)
+    const admits = `(current_user = '${logins.owner}')`
+    for (const table of await tablesWithoutOwnerPolicy(db, schema, logins.owner)) {
+      await step(() =>
+        db.$transaction([
+          db.$executeRawUnsafe(`SET LOCAL lock_timeout = ${lockMs}`),
+          db.$executeRawUnsafe(
+            `CREATE POLICY ${DIRECT_OWNER_POLICY} ON ${quoteIdent(schema)}.${quoteIdent(table)} FOR ALL TO ${own} USING ${admits} WITH CHECK ${admits}`,
+          ),
+        ]),
+      )
+    }
+  })
+  await step(() => grantAuthSchema(db, [logins.ro, logins.rw, logins.owner].filter((r): r is string => r !== null)))
+  if (problems.length > 0) {
+    console.warn(`[DirectAccess] ${schema}: its logins' access to new tables was not completed: ${problems.slice(0, 3).join('; ')}`)
+  }
+}
+
+/** Default privileges on the application's own tables to come, where a login has none (completeLoginAccess). */
+async function grantTablesToCome(
+  db: Awaited<ReturnType<typeof workspaceRawClient>>,
+  schema: string,
+  logins: { ro: string | null; rw: string | null },
+): Promise<void> {
+  const lit = (value: string) => `'${value.replace(/'/g, "''")}'`
+  await db.$executeRawUnsafe(`DO $access$
+DECLARE
+  s     text := ${lit(schema)};
+  ro    text := ${logins.ro ? lit(logins.ro) : 'NULL'};
+  rw    text := ${logins.rw ? lit(logins.rw) : 'NULL'};
+  login record;
+  owndb boolean := false;
+BEGIN
+  -- Two steps, not one expression: PL/pgSQL plans an expression whole, so a
+  -- helper that is not there fails even behind a test that says so.
+  IF to_regprocedure('public.backenly_direct_shared_database()') IS NOT NULL THEN
+    owndb := NOT public.backenly_direct_shared_database();
+  END IF;
+  IF NOT owndb OR EXISTS (
+    SELECT 1 FROM pg_auth_members m
+     WHERE m.roleid = (SELECT oid FROM pg_roles WHERE rolname = 'backenly_no_schema_changes')
+       AND m.member = (SELECT oid FROM pg_roles WHERE rolname = rw)) THEN
+    rw := NULL;
+  END IF;
+  FOR login IN
+    SELECT w.role, w.word, w.privs, w.kind
+      FROM (VALUES (ro, 'TABLES', 'SELECT', 'r'), (ro, 'SEQUENCES', 'SELECT', 'S'),
+                   (rw, 'TABLES', 'SELECT, INSERT, UPDATE, DELETE, REFERENCES', 'r'),
+                   (rw, 'SEQUENCES', 'USAGE, SELECT, UPDATE', 'S')) AS w(role, word, privs, kind)
+      JOIN pg_roles r ON r.rolname = w.role
+     WHERE NOT EXISTS (
+       SELECT 1 FROM pg_default_acl da CROSS JOIN LATERAL aclexplode(da.defaclacl) g
+        WHERE da.defaclrole = (SELECT me.oid FROM pg_roles me WHERE me.rolname = current_user) AND da.defaclnamespace = to_regnamespace(quote_ident(s))
+          AND da.defaclobjtype = w.kind::"char" AND g.grantee = r.oid)
+  LOOP
+    EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA %I GRANT %s ON %s TO %I', s, login.privs, login.word, login.role);
+  END LOOP;
+END $access$`)
+}
+
+/**
+ * The tables that force row-level security on their owner and do not admit the
+ * project's own functions (DIRECT_OWNER_POLICY), in a database of the project's
+ * own. Only the ones the application may alter: one a login has just made is
+ * handed over by the helper first.
+ */
+async function tablesWithoutOwnerPolicy(
+  db: Awaited<ReturnType<typeof workspaceRawClient>>,
+  schema: string,
+  owner: string,
+): Promise<string[]> {
+  if (!(await ownDatabase(db))) return []
+  const rows = await db.$queryRawUnsafe<Array<{ name: string }>>(
+    `SELECT c.relname::text AS name
+       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = $1 AND c.relkind IN ('r', 'p') AND c.relrowsecurity AND c.relforcerowsecurity
+        AND pg_has_role(current_user, c.relowner, 'USAGE')
+        AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $2)
+        AND NOT EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = c.oid AND p.polname = $3)
+      ORDER BY 1`,
+    schema,
+    owner,
+    DIRECT_OWNER_POLICY,
+  )
+  return rows.map((r) => r.name)
+}
+
+/** The policy that keeps a project's own functions reading its forced tables (completeLoginAccess). */
+export const DIRECT_OWNER_POLICY = 'bkn_direct_owner'
+
+/**
+ * Whether the logins are missing something the sync would give them:
+ *
+ *   the schema, or a table, view or sequence in it, that one cannot read: a
+ *   table made over the read-write login is the other's, until the sync runs,
+ *   because no default privilege of the application's covers it. What PUBLIC may
+ *   do does not count, since it can be taken away. The same for the backup role,
+ *   whose snapshots fail at the first table it cannot read;
+ *   a table with row-level security and no pass-through for it;
+ *   with a read-write login, anything the project's owner role does not own:
+ *   the login reads and writes a table Backenly made after it, and is refused
+ *   a trigger, a policy or a column on it ("must be owner of table");
+ *   the default privileges that give a login the application's tables to come
+ *   (grantTablesToCome), which one issued before there were any has not;
+ *   on a database of the project's own, a table that forces row-level security
+ *   without admitting the project's own functions (completeLoginAccess), and
+ *   auth.users and auth.sessions.
+ */
+async function loginsBehind(
+  db: Awaited<ReturnType<typeof workspaceRawClient>>,
+  schema: string,
+  logins: Array<{ mode: string; roleName: string }>,
+  owner: string,
+): Promise<boolean> {
+  const own = await ownDatabase(db)
+  // Whether a reader holds a privilege itself, or through a role it is in.
+  const holds = (privilege: string, kind: string, acl: string, ownedBy: string) =>
+    `EXISTS (SELECT 1 FROM aclexplode(coalesce(${acl}, acldefault(${kind}, ${ownedBy}))) a
+              WHERE a.privilege_type = '${privilege}' AND a.grantee = ANY (reader.counts_as))`
+  const [row] = await db.$queryRawUnsafe<Array<{ behind: boolean }>>(
+    `WITH login AS (
+       SELECT r.oid, l.policy
+         FROM unnest($2::text[], $3::text[]) AS l(role, policy) JOIN pg_roles r ON r.rolname = l.role
+     ), reader AS MATERIALIZED (
+       SELECT ARRAY(SELECT r.oid FROM pg_roles r WHERE pg_has_role(who.oid, r.oid, 'USAGE')) AS counts_as
+         FROM (SELECT oid FROM login
+               UNION ALL
+               SELECT b.oid FROM pg_roles b WHERE b.rolname = coalesce(nullif(current_setting('backenly.backup_role', true), ''), 'backenly_backup')) who
+     ), it AS (
+       SELECT c.oid, c.relkind, c.relowner, c.relacl, c.relrowsecurity, c.relforcerowsecurity
+         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'v', 'm', 'S')
+     ), promised AS (
+       SELECT a.grantee, count(DISTINCT d.defaclobjtype) AS kinds
+         FROM pg_default_acl d JOIN pg_namespace n ON n.oid = d.defaclnamespace CROSS JOIN LATERAL aclexplode(d.defaclacl) a
+        WHERE n.nspname = $1 AND d.defaclobjtype IN ('r', 'S') AND pg_get_userbyid(d.defaclrole) = current_user
+        GROUP BY 1
+     )
+     SELECT EXISTS (
+              SELECT 1 FROM reader JOIN pg_namespace n ON n.nspname = $1
+               WHERE NOT ${holds('USAGE', `'n'`, 'n.nspacl', 'n.nspowner')})
+         OR EXISTS (
+              SELECT 1 FROM it CROSS JOIN reader
+               WHERE NOT ${holds('SELECT', `(CASE WHEN it.relkind = 'S' THEN 's' ELSE 'r' END)::"char"`, 'it.relacl', 'it.relowner')})
+         OR EXISTS (
+              SELECT 1 FROM login
+               WHERE coalesce((SELECT p.kinds FROM promised p WHERE p.grantee = login.oid), 0) < 2
+                 AND (login.policy = 'bkn_direct_read'
+                      OR ($5::boolean AND NOT EXISTS (
+                        SELECT 1 FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid
+                         WHERE m.member = login.oid AND g.rolname = 'backenly_no_schema_changes'))))
+         OR EXISTS (
+              SELECT 1 FROM it CROSS JOIN login
+               WHERE (it.relkind IN ('r', 'p') AND it.relrowsecurity
+                      AND NOT EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = it.oid AND p.polname = login.policy))
+                  OR (login.policy = 'bkn_direct_write'
+                      AND it.relowner IS DISTINCT FROM (SELECT o.oid FROM pg_roles o WHERE o.rolname = $4)
+                      -- A serial or identity column's sequence follows its table.
+                      AND NOT (it.relkind = 'S' AND EXISTS (
+                        SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = it.oid
+                           AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a', 'i')))))
+         OR ($5::boolean AND (
+              EXISTS (SELECT 1 FROM it JOIN pg_roles o ON o.rolname = $4
+                       WHERE it.relkind IN ('r', 'p') AND it.relrowsecurity AND it.relforcerowsecurity
+                         AND pg_has_role(current_user, it.relowner, 'USAGE')
+                         AND NOT EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = it.oid AND p.polname = $6))
+              OR EXISTS (SELECT 1 FROM pg_class v JOIN pg_namespace a ON a.oid = v.relnamespace CROSS JOIN login
+                          WHERE a.nspname = $7 AND obj_description(a.oid, 'pg_namespace') = $8 AND v.relkind = 'v'
+                            AND NOT has_table_privilege(login.oid, v.oid, 'SELECT')))) AS behind`,
+    schema,
+    logins.map((l) => l.roleName),
+    logins.map((l) => (l.mode === 'READ_ONLY' ? 'bkn_direct_read' : 'bkn_direct_write')),
+    owner,
+    own,
+    DIRECT_OWNER_POLICY,
+    AUTH_SCHEMA,
+    AUTH_SCHEMA_MARKER,
+  )
+  return row?.behind === true
+}
+
+/**
+ * How long the project's own schema changes must have stopped before a pass in
+ * the background hands over what they made. Handing a table over writes its
+ * catalog row, and a GRANT on the same table that a migration still running
+ * sends at that moment fails ("tuple concurrently updated"): it takes no lock
+ * that could make it wait.
+ */
+const QUIET_SECONDS = 60
+
+/** The longest it waits for that, for an application that never stops changing its schema. */
+const WAIT_FOR_QUIET_MS = 10 * 60_000
+
+/** When a pass first found each project behind. */
+const behindSince = new Map<string, number>()
+
+/**
+ * Whether the project's schema is probably still being changed: by a change of
+ * Backenly's own, a migration an agent applies say, which holds the project's
+ * change lock until it has settled; or over one of the logins, as the DDL
+ * capture recorded it.
+ */
+async function stillChanging(projectId: string, roleNames: string[]): Promise<boolean> {
+  const { changeLockHeld } = await import('@/lib/changes/lock')
+  if (await changeLockHeld(projectId).catch(() => true)) return true
+  const since = behindSince.get(projectId) ?? Date.now()
+  behindSince.set(projectId, since)
+  if (Date.now() - since > WAIT_FOR_QUIET_MS) return false
+  // A database that captures nothing cannot say, and is not waited for.
+  return projectDriftEvents(projectId)
+    .then((events) => events.ranWithin(roleNames, QUIET_SECONDS))
+    .catch(() => false)
+}
+
+/**
+ * Projects whose logins could not be brought up, and when a pass tries each
+ * again: a minute later, then two, four, up to an hour. A table a long
+ * transaction holds is tried again soon; something this can never fix does not
+ * cost the project a refused lock every minute.
+ */
+const heldOff = new Map<string, { tries: number; until: number }>()
+const LONGEST_WAIT_MIN = 60
+
+function holdOff(projectId: string): number {
+  const tries = (heldOff.get(projectId)?.tries ?? 0) + 1
+  const minutes = Math.min(LONGEST_WAIT_MIN, 2 ** (tries - 1))
+  // Five seconds short, so the pass that many minutes on is never just too early.
+  heldOff.set(projectId, { tries, until: Date.now() + minutes * 60_000 - 5_000 })
+  return minutes
+}
+
+/**
+ * Bring a project's logins up to its tables as they are now, where they are
+ * behind (loginsBehind): by the passes (instrumentation.ts), after a change or
+ * its rollback, when Backenly makes a table they need, and when their
+ * connection details are read, so a dump command copied from the console works
+ * on every table. Answers whether it had to.
+ *
+ * Never throws, and never holds the project up (BRIEF): what it could not do
+ * now is the next one's. `background`, for a pass: also leaves a migration of
+ * the project's own to finish first (QUIET_SECONDS), and waits longer after
+ * each failure.
+ */
+export async function refreshLoginAccess(projectId: string, opts: { background?: boolean } = {}): Promise<boolean> {
+  if (opts.background && Date.now() < (heldOff.get(projectId)?.until ?? 0)) return false
+  try {
+    assertValidProjectId(projectId)
+    const logins = await prisma.databaseCredential.findMany({ where: { projectId }, select: { mode: true, roleName: true } })
+    if (logins.length === 0) return false
+    const db = await workspaceRawClient(projectId)
+    const schema = await resolveWorkspaceSchema(projectId)
+    const { owner } = directAccessRoleNames(projectId)
+    const behind = () => loginsBehind(db, schema, logins, owner)
+    if (!(await behind())) {
+      heldOff.delete(projectId)
+      behindSince.delete(projectId)
+      return false
+    }
+    if (opts.background && (await stillChanging(projectId, logins.map((l) => l.roleName)))) return false
+    // What needs no table handed over first: it may be all there is.
+    const named = (mode: string) => logins.find((l) => l.mode === mode)?.roleName ?? null
+    await completeLoginAccess(db, schema, { ro: named('READ_ONLY'), rw: named('READ_WRITE'), owner }, BRIEF.lockMs)
+    if (await behind()) {
+      await syncDirectAccessGrants(projectId, { brief: true, ...(opts.background ? { atMostMs: BACKGROUND_MS } : {}) })
+      if (await behind()) throw new Error('the grants were synced, and something in its schema is still out of their reach')
+    }
+    heldOff.delete(projectId)
+    behindSince.delete(projectId)
+    return true
+  } catch (err) {
+    // Only a pass waits longer after each failure: ten people opening the
+    // console during a dump must not put its next try off by an hour.
+    const next = opts.background ? `next try in ${holdOff(projectId)} min` : 'the next pass tries again'
+    console.warn(
+      `[DirectAccess] project=${projectId}: its logins were not brought up to its tables, ${next}: ${err instanceof Error ? err.message : String(err)}`,
+    )
+    return false
+  }
+}
+
+/**
+ * The projects of `region` the every-minute pass visits: every one whose
+ * read-write login can sign in, whatever its autonomy is set to and whether or
+ * not Backenly made any of its tables. Tables made over that login are the ones
+ * Backenly is not told of. Not every project with a login: an agent's first
+ * read-only query gives a project its read-only one (readOnlyLogin), so that
+ * would open most projects' databases every minute to find nothing.
+ */
+export async function projectsWithReadWriteLogins(region: CloudRegionId): Promise<Array<{ id: string }>> {
+  const rows = await prisma.databaseCredential.findMany({ where: { mode: 'READ_WRITE' }, select: { projectId: true } })
+  if (rows.length === 0) return []
+  return prisma.project.findMany({
+    where: { id: { in: rows.map((r) => r.projectId) }, deletedAt: null, pausedAt: null, lockedDownAt: null, AND: heldInRegionWhere(region) },
+    select: { id: true },
+  })
+}
+
+/**
+ * After a project's tables changed, whoever changed them: auth.users follows
+ * its `users` table (lib/postgrest/auth-schema.ts), and its logins reach what
+ * is new. A login used to have no access to a `users` table made after it, so a
+ * foreign key to it was refused until the login was issued again (production,
+ * 2026-12-14). Awaited by what made the table, because the developer's next
+ * step may be that foreign key; never a reason for it to fail.
+ */
+export async function followTables(projectId: string, tables: readonly string[]): Promise<void> {
+  if (tables.includes('users')) {
+    try {
+      await ensureAuthSchemaOrWarn(await workspaceRawClient(projectId), await resolveWorkspaceSchema(projectId), `project ${projectId}: users changed`)
+    } catch (err) {
+      console.warn(`[DirectAccess] project=${projectId}: auth.users was not brought up to its users table: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+  await refreshLoginAccess(projectId)
 }
 
 /**

@@ -74,6 +74,8 @@ describe('a project with a database of its own', () => {
     expect(s.psqlCommand).toBe(`psql "${s.connectionString}&sslrootcert=system"`)
     expect(s.pgDumpCommand.startsWith(`pg_dump "${s.connectionString}&sslrootcert=system" --schema="workspace_p1" --enable-row-security`)).toBe(true)
     expect(s.connectionString).not.toContain('sslrootcert')
+    // With what a policy calling auth.uid() needs, where the database has it.
+    expect(credentialStrings(target, 'bkn_ro_0123456789ab', PW, 'workspace_p1', ['auth']).pgDumpCommand).toContain(' --schema="workspace_p1" --schema="auth" --enable-row-security ')
   })
 
   it('reads the setting of the project’s own region, never the home one', () => {
