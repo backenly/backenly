@@ -82,18 +82,25 @@ interface TrustReport {
   }
 }
 
-// TWO modes, not three (founder, 2026-07-18: "the off also not needed — just
-// review only and auto pilot"). The dial is one decision: does Backenly apply
-// safe fixes itself, or hold everything for you? Persisted values
-// (OFF/CONSERVATIVE/BALANCED/AGGRESSIVE) stay valid across the DB, billing
-// caps, and breaker logic in lib/autonomy/autonomy-level.ts — legacy BALANCED
-// rows render as Autopilot; a legacy OFF row lights neither option and says
-// "Off" in the header until the owner picks a mode.
+// Three modes. The dial is one decision: how much does Backenly do by itself?
+// Off was left out from 2026-07-18 and is back since 2026-12-14: a team that
+// runs its own migrations needs index creation and rebuilding to stop as well,
+// and Review-only still does both, so the only way to stop them was a request
+// to the API. Persisted values
+// (OFF/CONSERVATIVE/BALANCED/AGGRESSIVE) are unchanged across the DB, billing
+// caps, and breaker logic in lib/autonomy/autonomy-level.ts; legacy BALANCED
+// rows render as Autopilot.
 //
 // `sentence` is the mode's meaning under the title; `blurb` is the option's
 // tooltip. Review-only never promises that every change waits: silent
 // additive repairs still apply (maxAutoTier(CONSERVATIVE) is 0).
 const LEVELS: { id: Level; label: string; sentence: string; blurb: string }[] = [
+  {
+    id: 'OFF',
+    label: 'Off',
+    sentence: 'Backenly records what it would fix and repairs nothing, indexes included.',
+    blurb: 'Backenly keeps checking and records what it would fix. It repairs nothing on its own: no index is added or rebuilt.',
+  },
   {
     id: 'CONSERVATIVE',
     label: 'Review-only',
@@ -108,8 +115,6 @@ const LEVELS: { id: Level; label: string; sentence: string; blurb: string }[] = 
   },
 ]
 
-const OFF_SENTENCE = 'Off. Backenly finds problems but fixes nothing until you pick a mode.'
-
 const LEVEL_RANK: Record<Level, number> = { OFF: 0, CONSERVATIVE: 1, BALANCED: 2, AGGRESSIVE: 3 }
 
 /** Legacy BALANCED renders as (and clicks through to) Autopilot. */
@@ -119,7 +124,6 @@ function displayLevel(level: Level): Level {
 
 function labelFor(level: Level): string {
   const norm = displayLevel(level)
-  if (norm === 'OFF') return 'Off' // legacy rows only — no longer offered on the dial
   return LEVELS.find((l) => l.id === norm)?.label ?? level
 }
 
@@ -181,13 +185,13 @@ function useHealthPulse(projectId: string, tick: number): [HealthPulse | null, (
 }
 
 /** The header's one fact: when Backenly last checked, or why it is not repairing. */
-function Heartbeat({ shadow, level, pulse }: { shadow: boolean; level: Level | null; pulse: HealthPulse | null }) {
+function Heartbeat({ watching, level, pulse }: { watching: boolean; level: Level | null; pulse: HealthPulse | null }) {
   const now = useNow()
-  // Shadow wins over the dial. The dial is what the owner ASKED for; the mode
-  // is what the deployment is doing, and rendering the ask as though it were
-  // the outcome is what let a backend read "Autopilot" while the loop could
-  // not apply a single fix.
-  const badge = shadow
+  // The deployment wins over the dial. The dial is what the owner ASKED for; a
+  // deployment that applies nothing does not do it, and rendering the ask as
+  // though it were the outcome is what let a backend read "Autopilot" while
+  // the loop could not apply a single fix.
+  const badge = watching
     ? { label: 'Watching only', glyph: 'paused' as const }
     : level === 'OFF'
       ? { label: 'Off', glyph: 'paused' as const }
@@ -281,9 +285,11 @@ export function AutonomyGuardrailsSettings({ projectId }: { projectId: string })
     }
   }
 
-  const shadow = data?.executionMode?.mode === 'shadow'
+  // Nothing is applied here whatever the owner picks. Off is the owner's own
+  // pick, and says what it does in its sentence.
+  const watching = data?.executionMode?.repairsAreApplied === false && data.executionMode.reason !== 'project_dial_off'
   const current = data ? displayLevel(data.level) : null
-  const sentence = current === 'OFF' ? OFF_SENTENCE : LEVELS.find((l) => l.id === current)?.sentence
+  const sentence = LEVELS.find((l) => l.id === current)?.sentence
 
   const modeControl = data ? (
     role.canWrite ? (
@@ -316,7 +322,7 @@ export function AutonomyGuardrailsSettings({ projectId }: { projectId: string })
     <PageHeader
       flush
       title="Autonomy"
-      meta={data || pulse ? <Heartbeat shadow={shadow} level={data?.level ?? null} pulse={pulse} /> : undefined}
+      meta={data || pulse ? <Heartbeat watching={watching} level={data?.level ?? null} pulse={pulse} /> : undefined}
       description={
         sentence ? (
           <span aria-live="polite">{sentence}</span>
@@ -390,8 +396,9 @@ export function AutonomyGuardrailsSettings({ projectId }: { projectId: string })
              decides what it would repair, writes an audit row that looks like
              work, and applies nothing. Placed above the queues deliberately:
              everything below it is a list of things that are NOT being acted
-             on, and reading those first gives exactly the wrong impression. ── */}
-        {data.executionMode && !data.executionMode.repairsAreApplied && (
+             on, and reading those first gives exactly the wrong impression.
+             Not for Off: that is the owner's choice, said under the title. ── */}
+        {watching && data.executionMode && (
           <KitNote tone="warn" icon={AlertTriangle} title="Watching, not repairing">
             {data.executionMode.explanation}
           </KitNote>

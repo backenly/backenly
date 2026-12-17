@@ -3717,9 +3717,9 @@ export async function dispatchTool(
 
       const tail =
         level === 'OFF'
-          ? 'The loop will observe and report but will not auto-apply anything.'
+          ? 'The loop observes and records what it would fix, and repairs nothing on its own: no index is added or rebuilt.'
           : level === 'CONSERVATIVE'
-            ? 'Every prepared fix waits for one-click approval — nothing applies on its own.'
+            ? 'Every visible fix waits for one-click approval. Silent additive upkeep (indexes, API definitions) still applies; Off stops that too.'
             : 'The loop heals everything safe on its own. Auth, external-credential and destructive changes still require explicit approval.'
       return finalize({
         ok: true,
