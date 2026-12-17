@@ -211,6 +211,7 @@ BEGIN
       ('public.backenly_own_role_remove(text)',                         true),
       ('public.backenly_own_remove_all()',                              true),
       ('public.backenly_own_schemas_readable()',                        true),
+      ('public.backenly_own_follow_restore(text,text)',                 true),
       ('public.backenly_guard_own_schemas()',                           false),
       ('backenly.create_role(text,text,text)',                          false),
       ('backenly.drop_role(text)',                                      false),
@@ -218,7 +219,9 @@ BEGIN
       ('backenly.grant_role(text,text)',                                false),
       ('backenly.revoke_role(text,text)',                               false),
       ('backenly_meta.sealed_login(bytea,text,text,text)',              false),
-      ('backenly_meta.take_role(text)',                                 false)
+      ('backenly_meta.take_role(text)',                                 false),
+      ('backenly_meta.owned_by(text)',                                  false),
+      ('backenly_meta.give_own(text,text[],text[])',                    false)
     ) AS f(signature, app_calls)
   LOOP
     IF to_regprocedure(r.signature) IS NULL THEN

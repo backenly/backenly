@@ -29,6 +29,13 @@ export interface VaultReader {
   owner: string | null
 }
 
+export interface SchemaReader extends VaultReader {
+  /** The schema the dependent is in. */
+  schema: string
+  /** A foreign key, which a restore makes again on the restored table (lib/services/own-roles.ts). */
+  foreignKey: boolean
+}
+
 /** Runs one parameterised query and returns its rows. */
 export type DependentsQuery = <R>(sql: string, params: unknown[]) => Promise<R[]>
 
@@ -73,7 +80,9 @@ deps AS (
 SELECT DISTINCT
   pg_describe_object(deps.classid, deps.objid, deps.objsubid) AS dependent,
   pg_describe_object(deps.refclassid, deps.refobjid, 0) AS reads,
-  deps.owner
+  deps.owner,
+  (SELECT n.nspname::text FROM pg_namespace n WHERE n.oid = deps.ns) AS schema,
+  EXISTS (SELECT 1 FROM pg_constraint k WHERE deps.classid = 'pg_constraint'::regclass AND k.oid = deps.objid AND k.contype = 'f') AS "foreignKey"
 FROM deps JOIN v ON deps.ns IS NOT NULL AND deps.ns <> v.oid
 ORDER BY 1, 2
 `
@@ -87,7 +96,7 @@ function plain(text: string): string {
 
 export async function vaultReaders(query: DependentsQuery, vault: string): Promise<VaultReader[]> {
   if (!isChangeVaultSchema(vault)) throw new Error(`Not a change vault: ${vault}`)
-  return schemaReaders(query, vault)
+  return (await schemaReaders(query, vault)).map(({ dependent, reads, owner }) => ({ dependent, reads, owner }))
 }
 
 /**
@@ -95,9 +104,9 @@ export async function vaultReaders(query: DependentsQuery, vault: string): Promi
  * restore's copy of the schema it replaced (lib/services/workspace-backup.ts),
  * whose types a vault's kept columns can still use.
  */
-export async function schemaReaders(query: DependentsQuery, schema: string): Promise<VaultReader[]> {
-  const rows = await query<{ dependent: string; reads: string; owner: string | null }>(READERS_SQL, [schema])
-  return rows.map((r) => ({ dependent: plain(r.dependent), reads: plain(r.reads), owner: r.owner }))
+export async function schemaReaders(query: DependentsQuery, schema: string): Promise<SchemaReader[]> {
+  const rows = await query<SchemaReader>(READERS_SQL, [schema])
+  return rows.map((r) => ({ ...r, dependent: plain(r.dependent), reads: plain(r.reads) }))
 }
 
 /** One sentence per reader: "view order_totals reads table orders". */

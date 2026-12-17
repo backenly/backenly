@@ -2,8 +2,9 @@
  * DELETE /api/projects/[id]/database-access/roles?role=bkn_role_… — remove a
  * role the project made itself (lib/services/own-roles.ts).
  *
- * Its sessions end and it can no longer log in; what it owned stays, the
- * project's. There is no POST: a project makes its roles in SQL, over its
+ * Its sessions end and it can no longer log in. One that owns something stays
+ * listed, stopped, as the owner of it ({ removed: false, stopped: true }).
+ * There is no POST: a project makes its roles in SQL, over its
  * read-write login (backenly.create_role), and the console's status lists them
  * (GET .../database-access). This is for an admin who sees one that should not
  * be there, whether or not that login still exists.
@@ -24,10 +25,11 @@ export async function DELETE(request: NextRequest) {
       return NextResponse.json({ error: 'role must be the name in Postgres of a role this project made.' }, { status: 400 })
     }
     try {
-      if (!(await removeOwnRole(validated.projectId, role))) {
+      const outcome = await removeOwnRole(validated.projectId, role)
+      if (!outcome) {
         return NextResponse.json({ error: 'This project has no such role. It may have been removed already.' }, { status: 404 })
       }
-      return NextResponse.json({ removed: true })
+      return NextResponse.json({ removed: outcome === 'removed', stopped: outcome === 'stopped' })
     } catch (err: any) {
       const message: string = err?.message ?? ''
       // A transaction of the project's that is making or removing a role waits to commit.

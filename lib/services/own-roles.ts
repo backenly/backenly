@@ -15,6 +15,9 @@
  *             logins (lib/projects/paused-logins.ts)
  *   count     the schemas are part of the project's database size
  *             (ownSchemaNames, read by lib/usage/db-storage.ts)
+ *   restore   a snapshot of the project's schema is put back under them: their
+ *             foreign keys follow, and what cannot stops the restore before it
+ *             begins (ownReadersInTheWay)
  *   show      the console lists them, and an admin can remove a role
  *             (ownRolesStatus, removeOwnRole)
  *   sweep     an hourly pass brings a new plan's limits to them and drops the
@@ -39,6 +42,7 @@ import {
   type ProjectDatabase,
 } from '@/lib/data-plane/regional'
 import { isOwnLoginKeyMissing, ownLoginKey, poolerEndpoint } from '@/lib/data-plane/pooler'
+import { describeReaders, schemaReaders } from '@/lib/changes/dependents'
 import { directPostgresAllowanceFor } from '@/lib/entitlements/direct-postgres'
 import { CLOUD_REGIONS, type CloudRegionId } from '@/lib/regions'
 
@@ -123,6 +127,53 @@ export async function ownSchemasToDump(projectId: string, login: string): Promis
       JOIN pg_namespace n ON n.nspname = s.name
      ORDER BY s.name`
   return { schemas: rows.filter((r) => r.readable).map((r) => r.name), unreadable: rows.filter((r) => !r.readable).map((r) => r.name) }
+}
+
+/**
+ * What the project's own schemas have on its tables that a restore of them
+ * cannot carry over, one sentence each. A restore replaces every table. A
+ * foreign key is made again on the restored one (backenly_own_follow_restore,
+ * scripts/sql/own-roles.sql); a view, a policy or a column of one of its types
+ * would go on using the old one, in a copy nobody sees and the project pays for.
+ */
+export async function ownReadersInTheWay(db: Pick<RawClient, '$queryRaw' | '$queryRawUnsafe'>, schema: string): Promise<string[]> {
+  const own = new Set(await ownSchemaNames(db))
+  if (own.size === 0) return []
+  const readers = await schemaReaders(<R>(sql: string, params: unknown[]) => db.$queryRawUnsafe<R[]>(sql, ...params), schema)
+  return [...new Set(readers.filter((r) => own.has(r.schema) && !r.foreignKey).map((r) => describeReaders([r])))]
+}
+
+/**
+ * What the project's own schemas built on one column of its tables: a view, a
+ * policy, a foreign key, as PostgreSQL describes them. Backenly drops a column
+ * with CASCADE, which would take these too, unasked, and History could not put
+ * them back (lib/ai/minimal-executor.ts).
+ */
+export async function ownReadersOfColumn(
+  db: Pick<RawClient, '$queryRaw' | '$queryRawUnsafe'>,
+  schema: string,
+  table: string,
+  column: string,
+): Promise<string[]> {
+  const own = await ownSchemaNames(db)
+  if (own.length === 0) return []
+  const rows = await db.$queryRawUnsafe<Array<{ what: string }>>(
+    `SELECT DISTINCT regexp_replace(pg_describe_object(d.classid, d.objid, d.objsubid), '^rule "?_RETURN"? on ', '') AS what
+       FROM pg_class t
+       JOIN pg_namespace n ON n.oid = t.relnamespace
+       JOIN pg_attribute a ON a.attrelid = t.oid
+       JOIN pg_depend d ON d.refclassid = 'pg_class'::regclass AND d.refobjid = t.oid AND d.refobjsubid = a.attnum AND d.deptype = 'n'
+       LEFT JOIN pg_rewrite w ON d.classid = 'pg_rewrite'::regclass AND w.oid = d.objid
+       LEFT JOIN pg_policy p ON d.classid = 'pg_policy'::regclass AND p.oid = d.objid
+       LEFT JOIN pg_constraint k ON d.classid = 'pg_constraint'::regclass AND k.oid = d.objid
+       LEFT JOIN pg_proc f ON d.classid = 'pg_proc'::regclass AND f.oid = d.objid
+       LEFT JOIN pg_class o ON o.oid = coalesce(w.ev_class, p.polrelid)
+       JOIN pg_namespace i ON i.oid = coalesce(o.relnamespace, k.connamespace, f.pronamespace)
+      WHERE n.nspname = $1 AND t.relname = $2 AND a.attname = $3 AND i.nspname = ANY($4::text[])
+      ORDER BY 1`,
+    schema, table, column, own,
+  )
+  return rows.map((r) => r.what)
 }
 
 /** A schema's name as pg_dump's --schema takes it: a pattern, so quoted to mean that name and no other. */
@@ -265,28 +316,34 @@ export async function ownRolesStatus(projectId: string): Promise<OwnRolesStatus 
 }
 
 /**
- * Remove one of a project's own roles for its admin: its sessions end, it can
- * no longer log in, and what it owned passes to the project's owner role, so no
- * table is lost. Answers false when the project has no such role.
+ * Remove one of a project's own roles for its admin: its sessions end and it can
+ * no longer log in. One that owns something stays, stopped, as the owner of it
+ * (backenly_own_role_remove says why), and is removed once it owns nothing.
+ * Null when the project has no such role.
  */
-export async function removeOwnRole(projectId: string, role: string): Promise<boolean> {
-  if (!OWN_ROLE.test(role)) return false
+export async function removeOwnRole(projectId: string, role: string): Promise<'removed' | 'stopped' | null> {
+  if (!OWN_ROLE.test(role)) return null
   const db = await workspaceRawClient(projectId)
-  if (!(await installedIn(db))) return false
-  const [row] = await db.$queryRaw<Array<{ removed: boolean }>>`SELECT public.backenly_own_role_remove(${role}) AS removed`
-  if (!row?.removed) return false
+  if (!(await installedIn(db))) return null
+  const ask = async () =>
+    (await db.$queryRaw<Array<{ outcome: 'removed' | 'stopped' | null }>>`SELECT public.backenly_own_role_remove(${role}) AS outcome`)[0]?.outcome ?? null
+  let outcome = await ask()
+  if (!outcome) return null
+  // A session that logged in while the first call ran outlived it: ended by
+  // another, now that NOLOGIN has committed.
+  if (outcome === 'stopped') outcome = (await ask()) ?? 'removed'
   await prisma.auditLog
     .create({
       data: {
         projectId,
         action: 'OWN_DATABASE_ROLE_REMOVED',
         type: 'security',
-        details: JSON.stringify({ roleName: role }),
+        details: JSON.stringify({ roleName: role, outcome }),
         timestamp: new Date(),
       },
     })
     .catch(() => {})
-  return true
+  return outcome
 }
 
 /**

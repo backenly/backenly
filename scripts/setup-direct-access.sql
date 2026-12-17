@@ -344,13 +344,11 @@ DECLARE
   granted  boolean := false;
   v_app    text := public.backenly_app_role();
   -- The project's owner role: bkn_own_ with the login's own 12 hex digits
-  -- (lib/services/direct-access.ts directAccessRoleNames). A role of the
-  -- project's own (scripts/sql/own-roles.sql) names its database instead, so
-  -- its project is read from the one workspace there; null where there is none.
+  -- (lib/services/direct-access.ts directAccessRoleNames). Not for a role of the
+  -- project's own (scripts/sql/own-roles.sql): what one made is never handed to
+  -- a role with more access than it had.
   v_own    constant boolean := p_role ~ '^bkn_role_';
-  v_owner  text := 'bkn_own_' || CASE WHEN p_role ~ '^bkn_role_'
-                     THEN left(encode(sha256(convert_to(substring(public.backenly_capture_home_schema(p_role) FROM 11), 'UTF8')), 'hex'), 12)
-                     ELSE right(p_role, 12) END;
+  v_owner  text := 'bkn_own_' || right(p_role, 12);
   v_owns   boolean;
   took_owner boolean := false;
   had_owner  boolean := false;
@@ -436,11 +434,13 @@ BEGIN
      WHERE s.refclassid = 'pg_authid'::regclass
        AND s.refobjid = (SELECT oid FROM pg_roles WHERE rolname = p_role)
        AND s.deptype = 'o'
+       AND NOT (v_own AND s.classid = 'pg_default_acl'::regclass)
        AND s.dbid = (SELECT oid FROM pg_database WHERE datname = current_database()));
 
   IF v_owns THEN
-    IF v_owner IS NULL THEN
-      RAISE EXCEPTION 'backenly_direct_drop_role: % owns objects here, and this database holds no one project''s workspace to say whose they are', p_role;
+    IF v_own THEN
+      RAISE EXCEPTION 'backenly_direct_drop_role: % still owns something in this database', p_role
+        USING ERRCODE = 'dependent_objects_still_exist';
     END IF;
     -- Made as backenly_direct_sync_schema makes it, when a project's login
     -- outlived it: NOLOGIN, and the application acts for it.

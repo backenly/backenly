@@ -279,7 +279,7 @@ export function DatabaseSnapshots({ projectId, canWrite = false, canAdminister =
         title="Restore to this snapshot?"
         description={
           confirmRestore
-            ? `Every table in this project is replaced by the snapshot from ${formatTime(confirmRestore.createdAt, 'dateTime')}. Rows written since then are not kept. The live schema is set aside first, so a restore that fails leaves today's data in place.`
+            ? `Every table in this project is replaced by the snapshot from ${formatTime(confirmRestore.createdAt, 'dateTime')}. Rows written since then are not kept. The live schema is set aside first, so a restore that fails leaves today's data in place.${snapshots.some((s) => s.ownSchemas) ? ' Schemas you made yourself are not changed.' : ''}`
             : undefined
         }
         confirmLabel="Restore"

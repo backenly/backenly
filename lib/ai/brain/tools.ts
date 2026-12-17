@@ -4345,7 +4345,7 @@ export async function dispatchTool(
             ? {
                 ownSchemasAndRoles: {
                   howTo:
-                    "For a plugin, tenant or service that needs a schema and a role of its own: CREATE SCHEMA works as usual; instead of CREATE ROLE run SELECT backenly.create_role('<name>', '<password>', '<schema>') over this login. It returns the role's name in Postgres, to connect with and to GRANT to.",
+                    "For a plugin, tenant or service that needs a schema and a role of its own: CREATE SCHEMA works as usual; instead of CREATE ROLE run SELECT backenly.create_role('<name>', '<password>', '<schema>') over this login. It returns the role's name in Postgres, to connect with and to GRANT to. These schemas can use the project's tables; nothing in the project's own schema can use them.",
                   schemas: status.own.schemas.map((s) => s.name),
                   roles: status.own.roles.map((r) => ({ name: r.name, role: r.role, canLogIn: r.canLogIn })),
                 },

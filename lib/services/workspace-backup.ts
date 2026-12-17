@@ -60,7 +60,7 @@ import {
   snapshotKey,
   s3Location,
 } from '@/lib/services/snapshot-store'
-import { dumpPattern, ownSchemasToDump } from '@/lib/services/own-roles'
+import { dumpPattern, ownReadersInTheWay, ownSchemasToDump } from '@/lib/services/own-roles'
 import { skipUnreachable } from '@/lib/autonomy/region-skip'
 import { libpqChildEnv } from '@/lib/services/libpq-env'
 import { CLOUD_REGIONS, HOME_REGION, type CloudRegionId } from '@/lib/regions'
@@ -687,6 +687,14 @@ export async function restoreWorkspace(
   const workDir = path.join(/*turbopackIgnore: true*/ os.tmpdir(), 'backenly-restore', projectId)
   const gzPath = fromS3 ? path.join(workDir, backup.filename) : backup.filePath
 
+  // The project's own schemas stay as they are, so what they have on the tables
+  // about to be replaced is settled before anything is touched.
+  const inTheWay = await ownReadersInTheWay(db, schemaName)
+  if (inTheWay.length > 0) {
+    const named = inTheWay.slice(0, 5).join('; ') + (inTheWay.length > 5 ? `; and ${inTheWay.length - 5} more` : '')
+    return { success: false, error: `Schemas you made use this project's tables in ways a restore cannot carry over: ${named}. Drop these, restore, then make them again. Nothing was changed.` }
+  }
+
   // Short enough to stay inside Postgres's 63-byte identifier limit:
   // workspace_<uuid> is already 46 characters.
   const asideName = `${schemaName}_pre${randomBytes(3).toString('hex')}`
@@ -747,6 +755,12 @@ export async function restoreWorkspace(
       `WHERE n.nspname = '${schemaName}' AND c.relkind IN ('r', 'v', 'm', 'p')) THEN ` +
       `RAISE EXCEPTION 'restore produced an empty schema: psql reported success but ${schemaName} holds no relations'; ` +
       `END IF; END $restore$`
+    // Foreign keys of the project's own schemas, made again on the restored
+    // tables before anyone sees them (scripts/sql/own-roles.sql, where installed).
+    const followOwn =
+      `DO $restore$ BEGIN IF to_regprocedure('public.backenly_own_follow_restore(text, text)') IS NOT NULL ` +
+      `AND EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = '${asideName}') THEN ` +
+      `PERFORM public.backenly_own_follow_restore('${schemaName}', '${asideName}'); END IF; END $restore$`
     // One entry in the project's history, under its change lock, so no
     // governed change applies, verifies or is restored while the schema is
     // replaced under it (lib/changes/ledger.ts). Its own check is the one that
@@ -761,7 +775,7 @@ export async function restoreWorkspace(
         async () => {
           await execFileAsync(
             'psql',
-            [...conn.args, '--single-transaction', '-v', 'ON_ERROR_STOP=1', '-c', moveAside, '--file', sqlPath, '-c', holdsRelations],
+            [...conn.args, '--single-transaction', '-v', 'ON_ERROR_STOP=1', '-c', moveAside, '--file', sqlPath, '-c', holdsRelations, '-c', followOwn],
             { timeout: 300_000, env: conn.env },
           )
           const open = currentChange(projectId)
@@ -957,7 +971,10 @@ export async function restoreWorkspace(
 
     await fs.promises.unlink(/*turbopackIgnore: true*/ sqlPath).catch(() => {})
     if (fromS3) await fs.promises.unlink(/*turbopackIgnore: true*/ gzPath).catch(() => {})
-    return { success: false, error: message }
+    // The one refusal the project can act on, without psql's command around it.
+    const key = /ERROR:\s+the (foreign key .+ cannot follow to the restored tables: .+)/.exec(message)?.[1]
+    const then = /lock timeout/.test(key ?? '') ? 'Its table was in use: try again.' : 'Drop it, restore, then add it again.'
+    return { success: false, error: key ? `The ${key}. ${then} Nothing was changed.` : message }
   }
 }
 

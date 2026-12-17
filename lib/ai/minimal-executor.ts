@@ -6816,6 +6816,25 @@ async function executeDropColumn(params: any, projectId: string, target: SchemaT
       ? `ALTER TABLE ${table} DROP COLUMN ${quoteIdent(columnName)}`
       : `ALTER TABLE ${table} DROP COLUMN IF EXISTS ${quoteIdent(columnName)} CASCADE`
 
+    const hasDependents = (dependents: string[]): ExecutionResult => ({
+      success: false,
+      message:
+        `Column \`${columnName}\` was not dropped from \`${tableName}\`: ` +
+        (dependents.length
+          ? `${dependents.join(', ')} ${dependents.length === 1 ? 'depends' : 'depend'} on it. `
+          : `other objects depend on it. `) +
+        `Remove or change ${dependents.length === 1 ? 'that' : 'those'} first, then drop the column.`,
+      error: 'Column has dependents',
+      code: 'COLUMN_HAS_DEPENDENTS',
+    } as ExecutionResult)
+    // But never what the project built on it in a schema of its own, which is
+    // not Backenly's to drop and not in History to bring back.
+    if (!asWritten && !onBranch) {
+      const { ownReadersOfColumn } = await import('@/lib/services/own-roles')
+      const own = await ownReadersOfColumn(db, postgresSchema, tableName, columnName)
+      if (own.length > 0) return hasDependents(own)
+    }
+
     let kept: Awaited<ReturnType<typeof import('@/lib/changes/preserve').keepColumnValues>> = { handled: false }
     try {
       if (onBranch) {
@@ -6831,18 +6850,7 @@ async function executeDropColumn(params: any, projectId: string, target: SchemaT
     } catch (err: any) {
       const text = `${err?.code ?? ''} ${err?.message ?? ''}`
       if (!asWritten || !/2BP01|other objects depend on it/i.test(text)) throw err
-      const dependents = await columnDependents(db, postgresSchema, tableName, columnName).catch(() => [] as string[])
-      return {
-        success: false,
-        message:
-          `Column \`${columnName}\` was not dropped from \`${tableName}\`: ` +
-          (dependents.length
-            ? `${dependents.join(', ')} ${dependents.length === 1 ? 'depends' : 'depend'} on it. `
-            : `other objects depend on it. `) +
-          `Remove or change ${dependents.length === 1 ? 'that' : 'those'} first, then drop the column.`,
-        error: 'Column has dependents',
-        code: 'COLUMN_HAS_DEPENDENTS',
-      } as ExecutionResult
+      return hasDependents(await columnDependents(db, postgresSchema, tableName, columnName).catch(() => [] as string[]))
     }
 
     if (onBranch) {

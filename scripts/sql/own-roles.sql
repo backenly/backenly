@@ -18,6 +18,11 @@
 -- count towards the project's database size, and the roles stop, start and go
 -- with the project.
 --
+-- workspace_<id> stays Backenly's to manage, so what is in it is the project's
+-- and stands on its own (section 6): the roles may be granted its use and make
+-- nothing there, and nothing there may use a schema of the project's own. Those
+-- may use the project's tables as they like.
+--
 -- ── Why making a role is a function call ────────────────────────────────────
 -- The rest is plain SQL, and CREATE ROLE would be too if a project had a
 -- server to itself. Its database is one of many on an instance, and roles
@@ -310,6 +315,58 @@ BEGIN
 END
 $fn$;
 
+-- What a role owns in this database, described. Its default privileges are not
+-- counted: they go with it.
+CREATE OR REPLACE FUNCTION backenly_meta.owned_by(p_role text) RETURNS text[]
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp
+AS $fn$
+  SELECT coalesce(array_agg(pg_describe_object(d.classid, d.objid, d.objsubid) ORDER BY d.classid, d.objid), '{}')
+    FROM pg_catalog.pg_shdepend d
+   WHERE d.refclassid = 'pg_catalog.pg_authid'::regclass AND d.deptype = 'o'
+     AND d.refobjid = (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = p_role)
+     AND d.dbid = (SELECT b.oid FROM pg_catalog.pg_database b WHERE b.datname = current_database())
+     AND d.classid <> 'pg_catalog.pg_default_acl'::regclass
+$fn$;
+
+-- Give a role the use of every schema of the project's own and of what is in
+-- each, acting as the roles that own them. Only what it lacks: a GRANT writes a
+-- table's row in the catalog even when it changes nothing, a migration that
+-- alters that table meanwhile then fails ("tuple concurrently updated"), and
+-- there may be thousands of them.
+CREATE OR REPLACE FUNCTION backenly_meta.give_own(p_role text, p_on_tables text[], p_on_sequences text[]) RETURNS void
+LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp
+AS $fn$
+DECLARE
+  v_back  text[] := '{}';
+  v_owner text;
+  v_stmt  text;
+  r       record;
+BEGIN
+  FOR r IN
+    SELECT s.name, array_append(array_agg(DISTINCT pg_get_userbyid(c.relowner)::text) FILTER (WHERE c.oid IS NOT NULL), s.owner) AS owners,
+           NOT has_schema_privilege(p_role, n.oid, 'USAGE') AS usage,
+           coalesce(bool_or(CASE WHEN c.relkind <> 'S' THEN (SELECT bool_or(NOT has_table_privilege(p_role, c.oid, p)) FROM unnest(p_on_tables) p) END), false) AS tables,
+           coalesce(bool_or(CASE WHEN c.relkind = 'S' THEN (SELECT bool_or(NOT has_sequence_privilege(p_role, c.oid, p)) FROM unnest(p_on_sequences) p) END), false) AS sequences
+      FROM public.backenly_own_schemas() s
+      JOIN pg_catalog.pg_namespace n ON n.nspname = s.name
+      LEFT JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+     GROUP BY s.name, s.owner, n.oid
+  LOOP
+    CONTINUE WHEN NOT (r.usage OR r.tables OR r.sequences);
+    FOREACH v_owner IN ARRAY r.owners LOOP
+      v_stmt := backenly_meta.take_role(v_owner);
+      IF v_stmt IS NOT NULL THEN v_back := v_back || v_stmt; END IF;
+    END LOOP;
+    IF r.usage THEN EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', r.name, p_role); END IF;
+    IF r.tables THEN EXECUTE format('GRANT %s ON ALL TABLES IN SCHEMA %I TO %I', array_to_string(p_on_tables, ', '), r.name, p_role); END IF;
+    IF r.sequences THEN EXECUTE format('GRANT %s ON ALL SEQUENCES IN SCHEMA %I TO %I', array_to_string(p_on_sequences, ', '), r.name, p_role); END IF;
+  END LOOP;
+  FOREACH v_stmt IN ARRAY v_back LOOP
+    EXECUTE v_stmt;
+  END LOOP;
+END
+$fn$;
+
 -- ── 4. What the read-write login calls ──────────────────────────────────────
 
 -- Make a role, or change one that exists, and answer its name in PostgreSQL,
@@ -474,12 +531,7 @@ BEGIN
   v_role := backenly_meta.own_role(drop_role.name);
   IF v_role IS NULL THEN RETURN false; END IF;
 
-  SELECT array_agg(pg_describe_object(d.classid, d.objid, d.objsubid) ORDER BY d.classid, d.objid) INTO v_owned
-    FROM pg_catalog.pg_shdepend d
-   WHERE d.refclassid = 'pg_catalog.pg_authid'::regclass AND d.deptype = 'o'
-     AND d.refobjid = (SELECT r.oid FROM pg_catalog.pg_roles r WHERE r.rolname = v_role)
-     AND d.dbid = (SELECT b.oid FROM pg_catalog.pg_database b WHERE b.datname = current_database())
-     AND d.classid <> 'pg_catalog.pg_default_acl'::regclass;
+  v_owned := backenly_meta.owned_by(v_role);
   IF cardinality(v_owned) > 0 THEN
     RAISE EXCEPTION 'role "%" cannot be dropped because it still owns % object(s)', drop_role.name, cardinality(v_owned)
       USING ERRCODE = 'dependent_objects_still_exist',
@@ -674,8 +726,6 @@ AS $fn$
 DECLARE
   v_pg16    constant boolean := current_setting('server_version_num')::int >= 160000;
   v_allowed boolean;
-  v_back    text[] := '{}';
-  v_stmt    text;
   r         record;
 BEGIN
   IF p_rw IS NULL OR p_rw !~ '^bkn_rw_[0-9a-f]{12}$' THEN
@@ -715,27 +765,8 @@ BEGIN
     RETURN true;
   END IF;
 
-  -- Refused: rows only. As the roles that own the schemas and what is in them.
-  FOR r IN
-    SELECT DISTINCT x.owner
-      FROM public.backenly_own_schemas() s
-      JOIN pg_catalog.pg_namespace n ON n.nspname = s.name
-     CROSS JOIN LATERAL (SELECT s.owner UNION
-                         SELECT pg_get_userbyid(c.relowner)::text FROM pg_catalog.pg_class c
-                          WHERE c.relnamespace = n.oid AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')) x(owner)
-     WHERE x.owner <> p_rw
-  LOOP
-    v_stmt := backenly_meta.take_role(r.owner);
-    IF v_stmt IS NOT NULL THEN v_back := v_back || v_stmt; END IF;
-  END LOOP;
-  FOR r IN SELECT s.name FROM public.backenly_own_schemas() s LOOP
-    EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', r.name, p_rw);
-    EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE, REFERENCES ON ALL TABLES IN SCHEMA %I TO %I', r.name, p_rw);
-    EXECUTE format('GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA %I TO %I', r.name, p_rw);
-  END LOOP;
-  FOREACH v_stmt IN ARRAY v_back LOOP
-    EXECUTE v_stmt;
-  END LOOP;
+  -- Refused: rows only.
+  PERFORM backenly_meta.give_own(p_rw, ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'REFERENCES'], ARRAY['USAGE', 'SELECT', 'UPDATE']);
   RETURN false;
 END
 $fn$;
@@ -794,18 +825,28 @@ AS $fn$
 $fn$;
 
 -- Remove one of the project's roles for its admin, from the console. Unlike
--- backenly.drop_role it never refuses: a login that must go, goes, and what it
--- owned passes to the project's owner role, so no table is lost. False when
--- there is no such role.
-CREATE OR REPLACE FUNCTION public.backenly_own_role_remove(p_role text) RETURNS boolean
+-- backenly.drop_role it never refuses: a login that must go, goes. One that owns
+-- something is stopped for good and stays, without a password or a login, as
+-- the owner of what it made, which the read-write login can use or drop. Passed
+-- to the project's owner role instead, a view or an index expression that role
+-- wrote would run with the owner role's access from then on. Stopping is asked
+-- for twice, as backenly_own_roles_set_active explains. Answers removed or
+-- stopped, and null when there is no such role.
+CREATE OR REPLACE FUNCTION public.backenly_own_role_remove(p_role text) RETURNS text
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp SET lock_timeout = '10s'
 AS $fn$
 BEGIN
   LOCK TABLE backenly_meta.own_roles IN SHARE ROW EXCLUSIVE MODE;
-  IF NOT EXISTS (SELECT 1 FROM backenly_meta.own_roles o WHERE o.role_name = p_role) THEN RETURN false; END IF;
+  IF NOT EXISTS (SELECT 1 FROM backenly_meta.own_roles o WHERE o.role_name = p_role) THEN RETURN NULL; END IF;
+  IF cardinality(backenly_meta.owned_by(p_role)) > 0 THEN
+    PERFORM public.backenly_direct_retire_role(p_role);
+    EXECUTE format('COMMENT ON ROLE %I IS NULL', p_role);
+    UPDATE backenly_meta.own_roles o SET logs_in = false, verifier = NULL, password_set_at = NULL WHERE o.role_name = p_role;
+    RETURN 'stopped';
+  END IF;
   PERFORM public.backenly_direct_drop_role(p_role);
   DELETE FROM backenly_meta.own_roles o WHERE o.role_name = p_role;
-  RETURN true;
+  RETURN 'removed';
 END
 $fn$;
 
@@ -848,31 +889,10 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp SET lock
 AS $fn$
 DECLARE
   v_backup constant text := coalesce(nullif(current_setting('backenly.backup_role', true), ''), 'backenly_backup');
-  v_back   text[] := '{}';
-  v_stmt   text;
   v_left   text[];
-  r        record;
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = v_backup) THEN RETURN '{}'; END IF;
-  FOR r IN
-    SELECT DISTINCT x.owner
-      FROM public.backenly_own_schemas() s
-      JOIN pg_catalog.pg_namespace n ON n.nspname = s.name
-     CROSS JOIN LATERAL (SELECT s.owner UNION
-                         SELECT pg_get_userbyid(c.relowner)::text FROM pg_catalog.pg_class c
-                          WHERE c.relnamespace = n.oid AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')) x(owner)
-  LOOP
-    v_stmt := backenly_meta.take_role(r.owner);
-    IF v_stmt IS NOT NULL THEN v_back := v_back || v_stmt; END IF;
-  END LOOP;
-  FOR r IN SELECT s.name FROM public.backenly_own_schemas() s LOOP
-    EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', r.name, v_backup);
-    EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO %I', r.name, v_backup);
-    EXECUTE format('GRANT SELECT ON ALL SEQUENCES IN SCHEMA %I TO %I', r.name, v_backup);
-  END LOOP;
-  FOREACH v_stmt IN ARRAY v_back LOOP
-    EXECUTE v_stmt;
-  END LOOP;
+  PERFORM backenly_meta.give_own(v_backup, ARRAY['SELECT'], ARRAY['SELECT']);
   SELECT coalesce(array_agg(format('%I.%I', n.nspname, c.relname) ORDER BY 1), '{}') INTO v_left
     FROM public.backenly_own_schemas() s
     JOIN pg_catalog.pg_namespace n ON n.nspname = s.name
@@ -882,11 +902,62 @@ BEGIN
 END
 $fn$;
 
+-- A restore makes the project's schema anew and sets the old one aside
+-- (lib/services/workspace-backup.ts). A foreign key of the project's own schemas
+-- stays with the table it names, so it would go on checking rows against the old
+-- one, in a copy nobody sees. The restore calls this in its own transaction, and
+-- each is made again on the restored table. NOT VALID: it holds for every row
+-- written from here on, and the rows there are may name one the snapshot does
+-- not have. One that cannot be made again fails the restore, which then changes
+-- nothing. Only foreign keys, whose definition is names and nothing else: to
+-- read back the text of a view or a policy can run code of the project's, here
+-- as this function's owner, so those stop a restore before it begins
+-- (lib/services/own-roles.ts ownReadersInTheWay). Answers how many followed.
+CREATE OR REPLACE FUNCTION public.backenly_own_follow_restore(p_schema text, p_replaced text) RETURNS integer
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp SET lock_timeout = '10s'
+AS $fn$
+DECLARE
+  v_count integer := 0;
+  v_back  text;
+  r       record;
+BEGIN
+  IF p_schema IS NULL OR p_schema !~ '^workspace_[0-9a-fA-F-]{36}$'
+     OR p_replaced IS NULL OR p_replaced !~ '_pre[0-9a-f]{6}$' OR left(p_replaced, -10) <> p_schema THEN
+    RAISE EXCEPTION 'backenly_own_follow_restore: % is not what a restore of % sets aside', p_replaced, p_schema;
+  END IF;
+  FOR r IN
+    SELECT k.conname, n.nspname, c.relname, pg_get_userbyid(c.relowner)::text AS owner,
+           -- The name of the copy ends in digits drawn for this restore, so it is found nowhere else in the text.
+           replace(pg_get_constraintdef(k.oid), quote_ident(p_replaced) || '.', quote_ident(p_schema) || '.')
+             || CASE WHEN k.convalidated THEN ' NOT VALID' ELSE '' END AS definition
+      FROM pg_catalog.pg_constraint k
+      JOIN pg_catalog.pg_class c ON c.oid = k.conrelid
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+      JOIN pg_catalog.pg_class t ON t.oid = k.confrelid
+     WHERE k.contype = 'f' AND k.conparentid = 0
+       AND t.relnamespace = (SELECT o.oid FROM pg_catalog.pg_namespace o WHERE o.nspname = p_replaced)
+       AND n.nspname IN (SELECT s.name FROM public.backenly_own_schemas() s)
+     ORDER BY n.nspname, c.relname, k.conname
+  LOOP
+    v_back := backenly_meta.take_role(r.owner);
+    BEGIN
+      EXECUTE format('ALTER TABLE %I.%I DROP CONSTRAINT %I, ADD CONSTRAINT %I %s', r.nspname, r.relname, r.conname, r.conname, r.definition);
+    EXCEPTION WHEN OTHERS THEN
+      RAISE EXCEPTION 'the foreign key % on %.% cannot follow to the restored tables: %', r.conname, r.nspname, r.relname, SQLERRM
+        USING HINT = 'Drop it, restore, and add it again.';
+    END;
+    IF v_back IS NOT NULL THEN EXECUTE v_back; END IF;
+    v_count := v_count + 1;
+  END LOOP;
+  RETURN v_count;
+END
+$fn$;
+
 -- ── 6. What a project's logins may not do with CREATE on the database ───────
 --
--- It is what CREATE SCHEMA needs, and it carries three things with it that a
--- project's login must not do. Each is refused as it happens, with the reason,
--- for customer logins only: Backenly makes and moves such schemas itself.
+-- It is what CREATE SCHEMA needs, and it carries things with it that a project's
+-- login must not do. Each is refused as it happens, with the reason, for customer
+-- logins only: Backenly makes and moves such schemas itself.
 --
 --   a schema under a reserved name   workspace_<uuid> would be served by the
 --                                    REST API as it appeared, and would make
@@ -899,6 +970,18 @@ $fn$;
 --                                    that works here and put it in public,
 --                                    where every schema can use it. One that is
 --                                    there already passes IF NOT EXISTS.
+--   anything in the project's        Backenly hands what is there to the project's
+--   schema made or changed by a      owner role (backenly_direct_sync_schema), and
+--   role of the project's own, or    what that role wrote, a view or a rule, would
+--   that belongs to one              then run with access it was never given. It
+--                                    would also lose its own table. So it may be
+--                                    granted CREATE there, as installers do, and
+--                                    still makes nothing
+--   anything in the project's        a snapshot of that schema is restored on its
+--   schema that uses a schema of     own, by a role that sees no other: one view
+--   the project's own                over another schema would fail every restore.
+--                                    And what runs when Backenly writes a row
+--                                    there would be a plugin's to replace
 --
 -- Read from the role running the statement as well as the one that logged in:
 -- a SECURITY DEFINER function of the project's runs as its owner in whichever
@@ -908,8 +991,13 @@ CREATE OR REPLACE FUNCTION public.backenly_guard_own_schemas() RETURNS event_tri
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp
 AS $fn$
 DECLARE
-  r      record;
-  v_name text;
+  c_reserved constant text   := '^(pg_|workspace_|backenly|bkn_|postgrest|pgrst)';
+  c_taken    constant text[] := ARRAY['public', 'information_schema', 'auth', 'storage'];
+  r       record;
+  v_name  text;
+  v_own   text[];
+  v_item  text;
+  v_other text;
 BEGIN
   IF session_user NOT LIKE 'bkn\_%' AND current_user NOT LIKE 'bkn\_%' THEN RETURN; END IF;
   FOR r IN SELECT c.command_tag, c.object_type, c.objid, c.object_identity FROM pg_event_trigger_ddl_commands() c LOOP
@@ -925,8 +1013,7 @@ BEGIN
         RAISE EXCEPTION 'the project''s own schema keeps its name and its owner'
           USING ERRCODE = 'insufficient_privilege', HINT = 'Create a schema of your own instead: CREATE SCHEMA <name>.';
       END IF;
-      IF v_name ~ '^(pg_|workspace_|backenly|bkn_|postgrest|pgrst)'
-         OR v_name = ANY (ARRAY['public', 'information_schema', 'auth', 'storage']) THEN
+      IF v_name ~ c_reserved OR v_name = ANY (c_taken) THEN
         RAISE EXCEPTION 'schema name "%" is reserved for Backenly', v_name
           USING ERRCODE = 'reserved_name', HINT = 'Choose another name.';
       END IF;
@@ -936,12 +1023,68 @@ BEGIN
               HINT = 'Install it from the Database page or with apply_migration (CREATE EXTENSION), then run this again.';
     END IF;
   END LOOP;
+
+  -- What is in the project's schema is the project's: made and changed by its
+  -- read-write login, and its owner role's once it is handed over. Read from who
+  -- runs the statement, and from who owns what it leaves there, which is another
+  -- role's when the login moves that role's table in.
+  SELECT c.object_type || ' ' || c.object_identity, coalesce(o.rolname, current_user)::text INTO v_item, v_other
+    FROM pg_event_trigger_ddl_commands() c
+    LEFT JOIN pg_catalog.pg_shdepend s ON s.classid = c.classid AND s.objid = c.objid AND s.objsubid = 0 AND s.deptype = 'o'
+     AND s.dbid = (SELECT b.oid FROM pg_catalog.pg_database b WHERE b.datname = current_database())
+    LEFT JOIN pg_catalog.pg_roles o ON o.oid = s.refobjid AND o.rolname ~ '^bkn_(?!rw_|own_)'
+   WHERE (c.schema_name ~ '^workspace_' OR (c.schema_name IS NULL AND c.object_identity ~ '[ "]workspace_'))
+     AND (o.oid IS NOT NULL OR current_user ~ '^bkn_(?!rw_|own_)')
+   LIMIT 1;
+  IF FOUND THEN
+    RAISE EXCEPTION 'the project''s schema is its read-write login''s to change: % cannot be made, changed or owned there by %', v_item, v_other
+      USING ERRCODE = 'insufficient_privilege',
+            HINT = 'Make it in a schema of that role''s own, or as the read-write login.';
+  END IF;
+
+  -- And it stands on its own. Read from what the statement touched and the parts
+  -- of it: a table's defaults, constraints, triggers and policies, a view's rule.
+  -- The other way round when a table the project's schema uses is moved out of it.
+  SELECT coalesce(array_agg(n.nspname::text), '{}') INTO v_own
+    FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_roles o ON o.oid = n.nspowner
+   WHERE o.rolname ~ '^bkn_(rw|own|role)_' AND n.nspname !~ c_reserved AND n.nspname <> ALL (c_taken);
+  IF v_own = '{}' THEN RETURN; END IF;
+  WITH part AS (
+    SELECT c.object_type || ' ' || c.object_identity AS item, c.schema_name, p.classid, p.objid,
+           c.schema_name ~ '^workspace_' OR (c.schema_name IS NULL AND c.object_identity ~ '[ "]workspace_') AS inside
+      FROM pg_event_trigger_ddl_commands() c
+     CROSS JOIN LATERAL (
+       SELECT c.classid, c.objid
+       UNION ALL
+       SELECT d.classid, d.objid FROM pg_catalog.pg_depend d
+        WHERE d.refclassid = c.classid AND d.refobjid = c.objid AND d.deptype IN ('a', 'i')
+       UNION ALL
+       SELECT d.refclassid, d.refobjid FROM pg_catalog.pg_depend d
+        WHERE d.classid = c.classid AND d.objid = c.objid AND d.deptype = 'i') p(classid, objid))
+  SELECT x.item, x.other INTO v_item, v_other
+    FROM (SELECT part.item, pg_describe_object(d.refclassid, d.refobjid, 0) AS other
+            FROM part
+            JOIN pg_catalog.pg_depend d ON d.classid = part.classid AND d.objid = part.objid AND d.deptype IN ('n', 'a')
+           CROSS JOIN LATERAL pg_identify_object(d.refclassid, d.refobjid, 0) i
+           WHERE part.inside AND i.schema = ANY (v_own)
+          UNION ALL
+          SELECT regexp_replace(pg_describe_object(d.classid, d.objid, d.objsubid), '^rule "?_RETURN"? on ', ''), part.item
+            FROM part
+            JOIN pg_catalog.pg_depend d ON d.refclassid = part.classid AND d.refobjid = part.objid AND d.deptype IN ('n', 'a')
+           CROSS JOIN LATERAL pg_identify_object(d.classid, d.objid, d.objsubid) i
+           WHERE part.schema_name = ANY (v_own)
+             AND (i.schema ~ '^workspace_' OR (i.schema IS NULL AND i.identity ~ '[ "]workspace_'))) x
+   LIMIT 1;
+  IF FOUND THEN
+    RAISE EXCEPTION 'nothing in the project''s schema can use a schema you made: % uses %', v_item, v_other
+      USING ERRCODE = 'feature_not_supported',
+            HINT = 'Backenly snapshots and restores the project''s schema on its own. Keep this in a schema you made: those can use the project''s tables.';
+  END IF;
 END
 $fn$;
 
 DROP EVENT TRIGGER IF EXISTS backenly_own_schema_guard;
 CREATE EVENT TRIGGER backenly_own_schema_guard ON ddl_command_end
-  WHEN TAG IN ('CREATE SCHEMA', 'ALTER SCHEMA', 'CREATE EXTENSION')
   EXECUTE FUNCTION public.backenly_guard_own_schemas();
 
 -- ── 7. Who may call what ────────────────────────────────────────────────────
@@ -953,6 +1096,7 @@ REVOKE ALL ON FUNCTION public.backenly_own_roles_set_active(boolean) FROM PUBLIC
 REVOKE ALL ON FUNCTION public.backenly_own_roles_list() FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.backenly_own_role_remove(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.backenly_own_remove_all() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.backenly_own_follow_restore(text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.backenly_own_schemas_readable() FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.backenly_guard_own_schemas() FROM PUBLIC;
 
@@ -964,7 +1108,7 @@ BEGIN
     EXECUTE format('GRANT EXECUTE ON FUNCTION public.backenly_own_schemas(), public.backenly_own_roles_configure(text, integer, integer), '
                    'public.backenly_own_roles_state(text), public.backenly_own_roles_sync(text), public.backenly_own_roles_set_active(boolean), '
                    'public.backenly_own_roles_list(), public.backenly_own_role_remove(text), public.backenly_own_remove_all(), '
-                   'public.backenly_own_schemas_readable() TO %I', r);
+                   'public.backenly_own_schemas_readable(), public.backenly_own_follow_restore(text, text) TO %I', r);
   END IF;
 END $grant$;
 

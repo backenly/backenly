@@ -238,6 +238,9 @@ function CopyCommand({ value, label }: { value: string; label: string }) {
   )
 }
 
+/** "schema plugin_slack", since a role and its schema often share a name. */
+const schemasNamed = (names: string[]) => `${names.length === 1 ? 'schema' : 'schemas'} ${names.join(', ')}`
+
 type Confirm = { kind: 'revoke' | 'rotate'; mode: Mode } | { kind: 'allow' } | { kind: 'removeRole'; role: OwnRole } | null
 
 export function DirectDatabasePanel({ projectId, region }: { projectId: string; region?: string | null }) {
@@ -276,7 +279,13 @@ export function DirectDatabasePanel({ projectId, region }: { projectId: string; 
   }, [canSee, read])
 
   /** One call to database-access, its outcome said on the login's row. */
-  async function act(key: string, mode: Mode | null, run: () => Promise<Response>, done: string, keep: 'credential' | 'forget' | 'none' = 'none') {
+  async function act(
+    key: string,
+    mode: Mode | null,
+    run: () => Promise<Response>,
+    done: string | ((data: any) => string),
+    keep: 'credential' | 'forget' | 'none' = 'none',
+  ) {
     setBusy(key)
     setNote(null)
     try {
@@ -285,7 +294,7 @@ export function DirectDatabasePanel({ projectId, region }: { projectId: string; 
       if (!res.ok) throw new Error(data.error || 'That did not work. Try again.')
       if (mode && keep === 'credential' && data.credential) setFresh((f) => ({ ...f, [mode]: data.credential as Credential }))
       if (mode && keep === 'forget') setFresh((f) => ({ ...f, [mode]: undefined }))
-      setNote({ mode, text: done, refused: false })
+      setNote({ mode, text: typeof done === 'string' ? done : done(data), refused: false })
       await read()
     } catch (err) {
       setNote({ mode, text: err instanceof Error ? err.message : 'That did not work. Try again.', refused: true })
@@ -329,7 +338,10 @@ export function DirectDatabasePanel({ projectId, region }: { projectId: string; 
       `remove_${r.role}`,
       null,
       () => fetch(`/api/projects/${projectId}/database-access/roles?role=${encodeURIComponent(r.role)}`, { method: 'DELETE', credentials: 'include' }),
-      `${r.name} removed.`,
+      (data) =>
+        data.stopped
+          ? `${r.name} can no longer connect. It stays listed while it owns ${r.schemas.length > 0 ? `the ${schemasNamed(r.schemas)}` : 'tables'}.`
+          : `${r.name} removed.`,
     )
   const setSchemaChanges = (value: 'allowed' | 'refused') =>
     act(
@@ -789,7 +801,12 @@ export function DirectDatabasePanel({ projectId, region }: { projectId: string; 
         }}
         danger
         title={`Remove ${confirm?.kind === 'removeRole' ? confirm.role.name : 'this role'}?`}
-        description="Anything connected with it is disconnected immediately. Its tables and their rows stay, and your read-write login can still use them."
+        description={
+          'Anything connected with it is disconnected immediately. Its tables and their rows stay, and your read-write login can still use them.' +
+          (confirm?.kind === 'removeRole' && confirm.role.schemas.length > 0
+            ? ` It stays in this list, unable to connect, until you drop its ${schemasNamed(confirm.role.schemas)}.`
+            : '')
+        }
         undoable={false}
         confirmLabel="Remove role"
       />

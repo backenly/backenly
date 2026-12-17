@@ -619,7 +619,6 @@ describe('held by a definer that is not a superuser, as on Amazon RDS', () => {
         'backenly_direct_create_role(text, text, text, text)',
         'backenly_direct_drop_role(text)',
         'backenly_direct_own_role_elsewhere(text)',
-        'backenly_capture_home_schema(text)',
       ]) {
         await q(`ALTER FUNCTION public.${fn} OWNER TO ${definer}`)
       }

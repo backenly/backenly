@@ -9,11 +9,13 @@
  *     read-write login, with the one call that makes a role with a login and a
  *     schema. Before that it says nothing of them;
  *   - an admin removes a role there, told first what it does and to whom: its
- *     connections end and its tables stay;
+ *     connections end and its tables stay, and so does a role that owns any,
+ *     listed and unable to connect;
  *   - refused again, the roles made meanwhile are still listed, because they
  *     still connect, and the call that would now be refused is not shown;
  *   - Database → Snapshots offers a snapshot of those schemas as a download,
- *     never as a restore: a restore replays the project's own schema only;
+ *     never as a restore: a restore replays the project's own schema only, and
+ *     says that these are not changed;
  *   - the console, the docs and what an agent is told name only functions that
  *     scripts/sql/own-roles.sql makes.
  */
@@ -81,7 +83,7 @@ beforeEach(() => {
   clearProjectRoleCache()
   calls.length = 0
   snapshots = []
-  removal = { ok: true, status: 200, body: { success: true } }
+  removal = { ok: true, status: 200, body: { removed: true, stopped: false } }
   global.fetch = jest.fn((input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
     const method = init?.method ?? 'GET'
@@ -150,17 +152,33 @@ it('still lists the roles made before schema changes were refused, without the c
 it('removes a role once the admin has read what that does, and says so', async () => {
   current = status('allowed', OWN)
   await renderPanel()
-  fireEvent.click(within(section()!).getAllByRole('button', { name: 'Remove' })[0])
+  fireEvent.click(within(section()!).getAllByRole('button', { name: 'Remove' })[1])
   expect(calls).toEqual([])
-  expect(pageText()).toContain('Remove plugin_slack?')
+  expect(pageText()).toContain('Remove readers?')
   expect(pageText()).toContain('Anything connected with it is disconnected immediately. Its tables and their rows stay, and your read-write login can still use them.')
+  expect(pageText()).not.toContain('It stays in this list')
 
-  current = status('allowed', { ...OWN, roles: [READERS] })
+  current = status('allowed', { ...OWN, roles: [SLACK] })
   fireEvent.click(screen.getByRole('button', { name: 'Remove role' }))
   await settle()
-  expect(calls).toEqual([{ method: 'DELETE', url: `/api/projects/p1/database-access/roles?role=${SLACK.role}` }])
-  expect(screen.getByRole('status').textContent).toBe('plugin_slack removed.')
-  expect(section()!.textContent).not.toContain(SLACK.role)
+  expect(calls).toEqual([{ method: 'DELETE', url: `/api/projects/p1/database-access/roles?role=${READERS.role}` }])
+  expect(screen.getByRole('status').textContent).toBe('readers removed.')
+  expect(section()!.textContent).not.toContain(READERS.role)
+})
+
+it('says that a role which owns a schema stays, unable to connect, before and after', async () => {
+  current = status('allowed', OWN)
+  removal = { ok: true, status: 200, body: { removed: false, stopped: true } }
+  await renderPanel()
+  fireEvent.click(within(section()!).getAllByRole('button', { name: 'Remove' })[0])
+  expect(pageText()).toContain('It stays in this list, unable to connect, until you drop its schema plugin_slack.')
+
+  current = status('allowed', { ...OWN, roles: [{ ...SLACK, canLogIn: false, connections: 0 }, READERS] })
+  fireEvent.click(screen.getByRole('button', { name: 'Remove role' }))
+  await settle()
+  expect(screen.getByRole('status').textContent).toBe('plugin_slack can no longer connect. It stays listed while it owns the schema plugin_slack.')
+  expect(section()!.textContent).toContain(SLACK.role)
+  expect(section()!.textContent).not.toContain('connection open')
 })
 
 it('says why a role was not removed, and keeps listing it', async () => {
@@ -193,6 +211,8 @@ describe('Database → Snapshots', () => {
     expect(pageText()).toContain('Your own schemas: plugin_slack, reports')
     expect(screen.getAllByRole('button', { name: /Restore/ })).toHaveLength(1)
     expect(screen.getByRole('link', { name: /Download/ }).getAttribute('href')).toBe('/api/projects/p1/backup/s2/download')
+    fireEvent.click(screen.getByRole('button', { name: /Restore/ }))
+    expect(pageText()).toContain('leaves today\'s data in place. Schemas you made yourself are not changed.')
   })
 
   it('offers neither to a member who does not administer the project, nor a file that was not made', async () => {
