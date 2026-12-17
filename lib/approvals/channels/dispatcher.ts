@@ -1,7 +1,8 @@
 /**
  * Unified Out-of-Band Approval Dispatcher & Decision Executor.
- * Sends interactive approval cards to configured Slack/Discord channels and
- * executes verified human decisions across MCP, HealthFinding, and Evolution queues.
+ * Sends interactive approval cards to configured Slack/Discord channels (with
+ * risk/type routing) and executes verified human decisions across MCP,
+ * HealthFinding, and Evolution queues.
  */
 
 import { prisma } from '@/lib/db/prisma'
@@ -9,11 +10,24 @@ import { decrypt } from '@/lib/services/encryption'
 import { canAdministerProject, canWriteProject } from '@/lib/edition/guard'
 import { postSlackApprovalCard } from './slack'
 import { postDiscordApprovalCard } from './discord'
-import type { ApprovalDecision, ApprovalKind, ApprovalNotificationPayload } from './types'
+import type { ApprovalKind, ApprovalNotificationPayload } from './types'
 
 function isMissingTable(err: unknown): boolean {
   const e = err as { code?: string; meta?: { code?: string } } | null
   return e?.code === 'P2021' || e?.meta?.code === '42P01'
+}
+
+export function pickTargetChannel(
+  defaultId: string | null,
+  highRiskId: string | null,
+  autonomyId: string | null,
+  payload: Pick<ApprovalNotificationPayload, 'riskLevel' | 'kind'>,
+): string | null {
+  if (payload.riskLevel === 'high' && highRiskId) return highRiskId
+  if ((payload.kind === 'health_finding' || payload.kind === 'architecture') && autonomyId) {
+    return autonomyId
+  }
+  return defaultId
 }
 
 export async function notifyApprovalChannels(payload: ApprovalNotificationPayload): Promise<void> {
@@ -24,13 +38,26 @@ export async function notifyApprovalChannels(payload: ApprovalNotificationPayloa
     if (!channel) return
 
     const tasks: Array<Promise<unknown>> = []
-    if (channel.slackEnabled && channel.slackChannelId && channel.slackBotTokenEnc) {
+    const slackTarget = pickTargetChannel(
+      channel.slackChannelId,
+      channel.slackHighRiskChannelId,
+      channel.slackAutonomyChannelId,
+      payload,
+    )
+    if (channel.slackEnabled && slackTarget && channel.slackBotTokenEnc) {
       const token = decrypt(channel.slackBotTokenEnc)
-      tasks.push(postSlackApprovalCard(token, channel.slackChannelId, payload))
+      tasks.push(postSlackApprovalCard(token, slackTarget, payload))
     }
-    if (channel.discordEnabled && channel.discordChannelId && channel.discordBotTokenEnc) {
+
+    const discordTarget = pickTargetChannel(
+      channel.discordChannelId,
+      channel.discordHighRiskChannelId,
+      channel.discordAutonomyChannelId,
+      payload,
+    )
+    if (channel.discordEnabled && discordTarget && channel.discordBotTokenEnc) {
       const token = decrypt(channel.discordBotTokenEnc)
-      tasks.push(postDiscordApprovalCard(token, channel.discordChannelId, payload))
+      tasks.push(postDiscordApprovalCard(token, discordTarget, payload))
     }
 
     if (tasks.length > 0) {
@@ -50,7 +77,9 @@ export async function executeChannelDecision(input: {
   decision: 'approve' | 'reject'
   approverUserId: string
   digestOrVersion?: string
-}): Promise<{ ok: boolean; message: string }> {
+  via?: 'slack' | 'discord'
+}): Promise<{ ok: boolean; message: string; durationMs?: number }> {
+  const startedAt = Date.now()
   if (input.kind === 'mcp' || input.kind === 'architecture') {
     if (!(await canAdministerProject(input.approverUserId, input.projectId))) {
       return { ok: false, message: 'Only project admins can approve or dismiss this change.' }
@@ -64,6 +93,7 @@ export async function executeChannelDecision(input: {
   if (input.approvalId === 'test-card') {
     return {
       ok: true,
+      durationMs: Date.now() - startedAt,
       message:
         input.decision === 'approve'
           ? 'Test card "Approve & Run" callback verified.'
@@ -79,12 +109,15 @@ export async function executeChannelDecision(input: {
       approverUserId: input.approverUserId,
       decision: input.decision,
       shownDigest: input.digestOrVersion,
+      via: input.via,
     })
+    const durationMs = Date.now() - startedAt
     if (!res.ok) {
-      return { ok: false, message: res.error || `Approval failed (${res.status})` }
+      return { ok: false, durationMs, message: res.error || `Approval failed (${res.status})` }
     }
     return {
       ok: true,
+      durationMs,
       message: input.decision === 'approve' ? res.resultSummary || 'Executed successfully.' : 'Dismissed.',
     }
   }
@@ -101,20 +134,22 @@ export async function executeChannelDecision(input: {
         planVersion: input.digestOrVersion,
         userId: input.approverUserId,
       })
+      const durationMs = Date.now() - startedAt
       if (res.ok) {
-        return { ok: true, message: 'Architecture change approved and started.' }
+        return { ok: true, durationMs, message: 'Architecture change approved and started.' }
       }
-      return { ok: false, message: ('error' in res ? res.error : undefined) || 'Approval refused.' }
+      return { ok: false, durationMs, message: ('error' in res ? res.error : undefined) || 'Approval refused.' }
     }
     const res = await dismissRequest({
       projectId: input.projectId,
       findingId: input.approvalId,
       userId: input.approverUserId,
     })
+    const durationMs = Date.now() - startedAt
     if (res.ok) {
-      return { ok: true, message: 'Architecture proposal dismissed.' }
+      return { ok: true, durationMs, message: 'Architecture proposal dismissed.' }
     }
-    return { ok: false, message: ('error' in res ? res.error : undefined) || 'Dismiss refused.' }
+    return { ok: false, durationMs, message: ('error' in res ? res.error : undefined) || 'Dismiss refused.' }
   }
 
   // health_finding
@@ -131,13 +166,69 @@ export async function executeChannelDecision(input: {
       where: { id: finding.id },
       data: { status: 'dismissed' },
     })
-    return { ok: true, message: 'Health finding dismissed.' }
+    return { ok: true, durationMs: Date.now() - startedAt, message: 'Health finding dismissed.' }
   }
 
   const { executeApprovedFix } = await import('@/lib/core/auto-fix-engine')
   const outcome = await executeApprovedFix(finding.id, input.approverUserId)
   return {
     ok: outcome.success,
+    durationMs: Date.now() - startedAt,
     message: outcome.success ? 'Autonomy repair executed and verified.' : outcome.message || 'Repair failed.',
+  }
+}
+
+export interface PendingSlashItem {
+  id: string
+  kind: ApprovalKind
+  title: string
+  target: string
+  createdAt: string
+}
+
+export async function getChannelSlashSummary(projectId: string): Promise<{
+  projectName: string
+  pending: PendingSlashItem[]
+}> {
+  const [project, mcpPending, healthPending] = await Promise.all([
+    prisma.project.findUnique({ where: { id: projectId }, select: { name: true } }),
+    prisma.agentApprovalRequest.findMany({
+      where: { projectId, status: 'pending', expiresAt: { gt: new Date() } },
+      orderBy: { createdAt: 'desc' },
+      take: 5,
+      select: { id: true, tool: true, target: true, createdAt: true },
+    }),
+    prisma.healthFinding.findMany({
+      where: { projectId, status: 'pending_approval' },
+      orderBy: { detectedAt: 'desc' },
+      take: 5,
+      select: { id: true, type: true, details: true, detectedAt: true },
+    }),
+  ])
+
+  const pending: PendingSlashItem[] = [
+    ...mcpPending.map((r) => ({
+      id: r.id,
+      kind: 'mcp' as const,
+      title: `${r.tool}: ${r.target}`,
+      target: r.target,
+      createdAt: r.createdAt.toISOString(),
+    })),
+    ...healthPending.map((h) => {
+      const d = (h.details as Record<string, unknown> | null) ?? {}
+      const title = typeof d.title === 'string' ? d.title : h.type
+      return {
+        id: h.id,
+        kind: (h.type === 'architecture_evolution' ? 'architecture' : 'health_finding') as ApprovalKind,
+        title,
+        target: h.type,
+        createdAt: h.detectedAt.toISOString(),
+      }
+    }),
+  ].slice(0, 5)
+
+  return {
+    projectName: project?.name || projectId,
+    pending,
   }
 }

@@ -2,10 +2,16 @@ export const dynamic = 'force-dynamic'
 
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db/prisma'
-import { executeChannelDecision } from '@/lib/approvals/channels/dispatcher'
+import { decrypt } from '@/lib/services/encryption'
+import { executeChannelDecision, getChannelSlashSummary } from '@/lib/approvals/channels/dispatcher'
 import { buildAgentHandoverPrompt } from '@/lib/approvals/channels/types'
 import { recordTestChannelAction } from '@/lib/approvals/channels/test-events'
-import { decodeDiscordCustomId, verifyDiscordSignature } from '@/lib/approvals/channels/discord'
+import {
+  buildDiscordSlashResponse,
+  decodeDiscordCustomId,
+  postDiscordThreadReply,
+  verifyDiscordSignature,
+} from '@/lib/approvals/channels/discord'
 
 /**
  * POST /api/integrations/approvals/discord
@@ -18,7 +24,9 @@ export async function POST(req: NextRequest) {
 
   let interaction: {
     type?: number
-    data?: { custom_id?: string }
+    channel_id?: string
+    message?: { id?: string }
+    data?: { name?: string; options?: Array<{ name?: string }>; custom_id?: string }
     member?: { user?: { id?: string; username?: string } }
     user?: { id?: string; username?: string }
   }
@@ -42,6 +50,29 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Invalid Discord signature' }, { status: 401 })
     }
     return NextResponse.json({ type: 1 })
+  }
+
+  // Discord Slash Command (type === 2, /backenly pending | /backenly status)
+  if (interaction.type === 2) {
+    const channelId = interaction.channel_id || ''
+    const channel = await prisma.projectApprovalChannel.findFirst({
+      where: {
+        discordEnabled: true,
+        OR: [
+          { discordChannelId: channelId },
+          { discordHighRiskChannelId: channelId },
+          { discordAutonomyChannelId: channelId },
+        ],
+      },
+    })
+    if (!channel?.discordPublicKey || !verifySignature(channel.discordPublicKey, timestamp, rawBody, signature)) {
+      return NextResponse.json({ error: 'Invalid Discord signature' }, { status: 401 })
+    }
+    const subcommand = interaction.data?.options?.[0]?.name || 'pending'
+    const summary = await getChannelSlashSummary(channel.projectId)
+    return NextResponse.json(
+      buildDiscordSlashResponse(subcommand, summary.projectName, channel.projectId, summary.pending),
+    )
   }
 
   // Message Component click (type === 3)
@@ -118,6 +149,7 @@ export async function POST(req: NextRequest) {
     decision: button.decision,
     approverUserId: backenlyUser.id,
     digestOrVersion: button.digestOrVersion,
+    via: 'discord',
   })
 
   if (!result.ok) {
@@ -137,13 +169,29 @@ export async function POST(req: NextRequest) {
     })
   }
   const verb = button.decision === 'approve' ? 'Approved & Executed' : 'Dismissed'
+  const durationNote = typeof result.durationMs === 'number' ? ` (${(result.durationMs / 1000).toFixed(2)}s)` : ''
+
+  if (
+    button.approvalId !== 'test-card' &&
+    channel.discordBotTokenEnc &&
+    interaction.channel_id &&
+    interaction.message?.id
+  ) {
+    void postDiscordThreadReply(
+      decrypt(channel.discordBotTokenEnc),
+      interaction.channel_id,
+      interaction.message.id,
+      `${verb} by **${actor}**${durationNote}: ${result.message}`,
+    )
+  }
+
   return NextResponse.json({
     type: 7, // UPDATE_MESSAGE
     data: {
       embeds: [
         {
           title: `Backenly Approval — ${verb}`,
-          description: `${verb} by **${actor}**\n${result.message}`,
+          description: `${verb} by **${actor}**${durationNote}\n${result.message}`,
           color: button.decision === 'approve' ? 0x10b981 : 0x71717a,
         },
       ],

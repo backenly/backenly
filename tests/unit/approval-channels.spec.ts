@@ -5,13 +5,15 @@
  */
 
 import { createHmac, generateKeyPairSync, sign } from 'crypto'
-import { buildSlackApprovalBlocks, verifySlackSignature } from '@/lib/approvals/channels/slack'
+import { buildSlackApprovalBlocks, buildSlackSlashResponse, verifySlackSignature } from '@/lib/approvals/channels/slack'
 import {
   buildDiscordApprovalMessage,
+  buildDiscordSlashResponse,
   decodeDiscordCustomId,
   encodeDiscordCustomId,
   verifyDiscordSignature,
 } from '@/lib/approvals/channels/discord'
+import { pickTargetChannel } from '@/lib/approvals/channels/dispatcher'
 import type { ApprovalNotificationPayload } from '@/lib/approvals/channels/types'
 
 const SAMPLE_PAYLOAD: ApprovalNotificationPayload = {
@@ -99,5 +101,33 @@ describe('Discord approval adapter', () => {
     const msg = buildDiscordApprovalMessage(SAMPLE_PAYLOAD)
     expect(msg.embeds[0].title).toContain('merge_branch: add-payments')
     expect(msg.components[0].components).toHaveLength(4)
+  })
+})
+
+describe('Channel routing and slash commands', () => {
+  it('routes high-risk and autonomy notifications to dedicated channels with fallback', () => {
+    expect(
+      pickTargetChannel('C_DEFAULT', 'C_PROD', 'C_DEV', { riskLevel: 'high', kind: 'mcp' }),
+    ).toBe('C_PROD')
+    expect(
+      pickTargetChannel('C_DEFAULT', 'C_PROD', 'C_DEV', { riskLevel: 'medium', kind: 'health_finding' }),
+    ).toBe('C_DEV')
+    expect(
+      pickTargetChannel('C_DEFAULT', null, null, { riskLevel: 'high', kind: 'mcp' }),
+    ).toBe('C_DEFAULT')
+  })
+
+  it('builds /backenly status and pending responses for Slack and Discord', () => {
+    const items = [
+      { id: 'app-1', kind: 'mcp' as const, title: 'drop_table: temp', target: 'temp', createdAt: new Date().toISOString() },
+    ]
+    const slackStatus = buildSlackSlashResponse('status', 'shop-prod', 'proj-1', items)
+    expect(slackStatus.text).toContain('1 pending')
+
+    const slackPending = buildSlackSlashResponse('pending', 'shop-prod', 'proj-1', items)
+    expect(slackPending.blocks).toHaveLength(2)
+
+    const discordPending = buildDiscordSlashResponse('pending', 'shop-prod', 'proj-1', items)
+    expect(discordPending.data.embeds?.[0].title).toContain('Pending Approvals (1)')
   })
 })

@@ -4454,19 +4454,23 @@ model MaintenanceStepExecution {
 }
 
 model ProjectApprovalChannel {
-  id                    String   @id @default(uuid())
-  projectId             String   @unique
-  slackEnabled          Boolean  @default(false)
-  slackChannelId        String?
-  slackBotTokenEnc      String?
-  slackSigningSecretEnc String?
-  discordEnabled        Boolean  @default(false)
-  discordChannelId      String?
-  discordBotTokenEnc    String?
-  discordPublicKey      String?
-  discordUserMap        Json?
-  createdAt             DateTime @default(now())
-  updatedAt             DateTime @updatedAt
+  id                       String   @id @default(uuid())
+  projectId                String   @unique
+  slackEnabled             Boolean  @default(false)
+  slackChannelId           String?
+  slackHighRiskChannelId   String?
+  slackAutonomyChannelId   String?
+  slackBotTokenEnc         String?
+  slackSigningSecretEnc    String?
+  discordEnabled           Boolean  @default(false)
+  discordChannelId         String?
+  discordHighRiskChannelId String?
+  discordAutonomyChannelId String?
+  discordBotTokenEnc       String?
+  discordPublicKey         String?
+  discordUserMap           Json?
+  createdAt                DateTime @default(now())
+  updatedAt                DateTime @updatedAt
 
   project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
 

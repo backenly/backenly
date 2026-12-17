@@ -6,6 +6,7 @@
 import { createPublicKey, verify } from 'crypto'
 import { safeFetch } from '@/lib/security/outbound-guard'
 import type { ApprovalDecision, ApprovalKind, ApprovalNotificationPayload, ChannelButtonPayload } from './types'
+import type { PendingSlashItem } from './dispatcher'
 
 const DISCORD_API_BASE = 'https://discord.com/api/v10'
 
@@ -159,4 +160,90 @@ export async function postDiscordApprovalCard(
     return { ok: false, error: body.message || `Discord HTTP ${res.status}` }
   }
   return { ok: true }
+}
+
+export async function postDiscordThreadReply(
+  botToken: string,
+  channelId: string,
+  messageId: string,
+  content: string,
+): Promise<void> {
+  await safeFetch(`${DISCORD_API_BASE}/channels/${encodeURIComponent(channelId)}/messages`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bot ${botToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      content,
+      message_reference: { message_id: messageId },
+    }),
+  }).catch(() => {})
+}
+
+export function buildDiscordSlashResponse(
+  subcommand: string,
+  projectName: string,
+  projectId: string,
+  pending: PendingSlashItem[],
+) {
+  if (subcommand === 'status') {
+    return {
+      type: 4,
+      data: {
+        flags: 64,
+        embeds: [
+          {
+            title: `Backenly Status — ${projectName}`,
+            description: `${pending.length} pending approval(s) waiting in queue.`,
+            color: pending.length > 0 ? 0xf59e0b : 0x10b981,
+          },
+        ],
+      },
+    }
+  }
+
+  if (pending.length === 0) {
+    return {
+      type: 4,
+      data: {
+        flags: 64,
+        content: `**${projectName}**: No pending approvals right now.`,
+      },
+    }
+  }
+
+  const lines = pending.map((p, i) => `${i + 1}. **${p.title}** (\`${p.kind}\`)`).join('\n')
+  const first = pending[0]
+  return {
+    type: 4,
+    data: {
+      flags: 64,
+      embeds: [
+        {
+          title: `${projectName} — Pending Approvals (${pending.length})`,
+          description: lines,
+          color: 0x8b5cf6,
+        },
+      ],
+      components: [
+        {
+          type: 1,
+          components: [
+            {
+              type: 2,
+              style: 2,
+              label: 'Handover Latest to Agent',
+              custom_id: encodeDiscordCustomId({
+                projectId,
+                kind: first.kind,
+                approvalId: first.id,
+                decision: 'handover',
+              }),
+            },
+          ],
+        },
+      ],
+    },
+  }
 }

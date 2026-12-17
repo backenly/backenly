@@ -798,6 +798,7 @@ export async function decideApproval(input: {
    * card is read from its region; checked for any request whenever it is given.
    */
   shownDigest?: string
+  via?: 'slack' | 'discord' | 'console'
 }): Promise<{
   ok: boolean
   status: string
@@ -994,7 +995,7 @@ type ApprovalAuditAction =
   | 'AGENT_APPROVAL_UNREADABLE_REFUSED'
 
 async function auditDecision(
-  input: { projectId: string; approverUserId: string; approvalId: string },
+  input: { projectId: string; approverUserId: string; approvalId: string; via?: 'slack' | 'discord' | 'console' },
   tool: string,
   target: string,
   action: ApprovalAuditAction,
@@ -1008,7 +1009,13 @@ async function auditDecision(
       userId: input.approverUserId,
       action,
       type: 'mcp',
-      details: JSON.stringify({ approvalId: input.approvalId, tool, ...(quote ? { target } : {}), at: new Date().toISOString() }),
+      details: JSON.stringify({
+        approvalId: input.approvalId,
+        tool,
+        ...(quote ? { target } : {}),
+        ...(input.via ? { via: input.via } : {}),
+        at: new Date().toISOString(),
+      }),
       timestamp: new Date(),
     },
   }).catch(() => {})

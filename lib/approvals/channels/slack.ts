@@ -6,6 +6,7 @@
 import { createHmac, timingSafeEqual } from 'crypto'
 import { safeFetch } from '@/lib/security/outbound-guard'
 import type { ApprovalNotificationPayload, ChannelButtonPayload } from './types'
+import type { PendingSlashItem } from './dispatcher'
 
 const SLACK_API_BASE = 'https://slack.com/api'
 const MAX_SIGNATURE_AGE_SEC = 300
@@ -190,4 +191,81 @@ export async function updateSlackApprovalMessage(
       ],
     }),
   }).catch(() => {})
+}
+
+export async function postSlackThreadReply(
+  botToken: string,
+  channelId: string,
+  threadTs: string,
+  text: string,
+): Promise<void> {
+  await safeFetch(`${SLACK_API_BASE}/chat.postMessage`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${botToken}`,
+      'Content-Type': 'application/json; charset=utf-8',
+    },
+    body: JSON.stringify({
+      channel: channelId,
+      thread_ts: threadTs,
+      text,
+    }),
+  }).catch(() => {})
+}
+
+export function buildSlackSlashResponse(
+  subcommand: string,
+  projectName: string,
+  projectId: string,
+  pending: PendingSlashItem[],
+) {
+  if (subcommand === 'status') {
+    return {
+      response_type: 'ephemeral',
+      text: `*${projectName}*: ${pending.length} pending approval(s).`,
+    }
+  }
+
+  if (pending.length === 0) {
+    return {
+      response_type: 'ephemeral',
+      text: `*${projectName}*: No pending approvals right now.`,
+    }
+  }
+
+  const blocks: Array<Record<string, unknown>> = [
+    {
+      type: 'section',
+      text: {
+        type: 'mrkdwn',
+        text: `*${projectName}* — ${pending.length} pending approval(s):`,
+      },
+    },
+  ]
+
+  for (const item of pending) {
+    blocks.push({
+      type: 'section',
+      text: {
+        type: 'mrkdwn',
+        text: `• *${item.title}* (\`${item.kind}\`)`,
+      },
+      accessory: {
+        type: 'button',
+        text: { type: 'plain_text', text: 'Handover to Agent' },
+        action_id: 'backenly_handover',
+        value: JSON.stringify({
+          projectId,
+          kind: item.kind,
+          approvalId: item.id,
+          decision: 'handover',
+        } satisfies ChannelButtonPayload),
+      },
+    })
+  }
+
+  return {
+    response_type: 'ephemeral',
+    blocks,
+  }
 }

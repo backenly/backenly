@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useState } from 'react'
-import { Check, ChevronDown, ChevronRight, Copy, HelpCircle, Send } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, Copy, HelpCircle, Plus, Send, Trash2 } from 'lucide-react'
 import { KitButton, KitInput, KitSwitch } from '@/components/inspector/kit'
 import { Panel, Section } from '@/components/autonomy/rows'
 import { RefusedLine } from '@/components/console/states'
@@ -16,12 +16,17 @@ interface TestChannelAction {
 interface ChannelConfig {
   slackEnabled: boolean
   slackChannelId: string
+  slackHighRiskChannelId: string
+  slackAutonomyChannelId: string
   hasSlackBotToken: boolean
   hasSlackSigningSecret: boolean
   discordEnabled: boolean
   discordChannelId: string
+  discordHighRiskChannelId: string
+  discordAutonomyChannelId: string
   discordPublicKey: string
   hasDiscordBotToken: boolean
+  discordUserMap: Record<string, string>
   lastTestAction?: TestChannelAction | null
 }
 
@@ -43,6 +48,8 @@ export function ApprovalChannelsSection({
   const [copied, setCopied] = useState<'slack' | 'discord' | null>(null)
   const [slackHelpOpen, setSlackHelpOpen] = useState(false)
   const [discordHelpOpen, setDiscordHelpOpen] = useState(false)
+  const [newDiscordId, setNewDiscordId] = useState('')
+  const [newDiscordEmail, setNewDiscordEmail] = useState('')
   const [pollingUntil, setPollingUntil] = useState<number>(0)
 
   useEffect(() => {
@@ -101,11 +108,16 @@ export function ApprovalChannelsSection({
         body: JSON.stringify({
           slackEnabled: cfg.slackEnabled,
           slackChannelId: cfg.slackChannelId,
+          slackHighRiskChannelId: cfg.slackHighRiskChannelId,
+          slackAutonomyChannelId: cfg.slackAutonomyChannelId,
           ...(slackBotToken.trim() ? { slackBotToken } : {}),
           ...(slackSigningSecret.trim() ? { slackSigningSecret } : {}),
           discordEnabled: cfg.discordEnabled,
           discordChannelId: cfg.discordChannelId,
+          discordHighRiskChannelId: cfg.discordHighRiskChannelId,
+          discordAutonomyChannelId: cfg.discordAutonomyChannelId,
           discordPublicKey: cfg.discordPublicKey,
+          discordUserMap: cfg.discordUserMap,
           ...(discordBotToken.trim() ? { discordBotToken } : {}),
         }),
       })
@@ -209,6 +221,31 @@ export function ApprovalChannelsSection({
                   value={slackSigningSecret}
                   onChange={(e) => setSlackSigningSecret(e.target.value)}
                   placeholder={cfg.hasSlackSigningSecret ? '••••••••' : 'Slack signing secret'}
+                  disabled={!canAdminister || saving}
+                />
+              </div>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-[12px] text-zinc-400">
+                  High-Risk / Destructive Channel ID <span className="text-zinc-500">(optional)</span>
+                </label>
+                <KitInput
+                  value={cfg.slackHighRiskChannelId}
+                  onChange={(e) => setCfg((c) => (c ? { ...c, slackHighRiskChannelId: e.target.value } : c))}
+                  placeholder="e.g. C0PROD123 (defaults to main channel)"
+                  disabled={!canAdminister || saving}
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[12px] text-zinc-400">
+                  Autonomy / Health Channel ID <span className="text-zinc-500">(optional)</span>
+                </label>
+                <KitInput
+                  value={cfg.slackAutonomyChannelId}
+                  onChange={(e) => setCfg((c) => (c ? { ...c, slackAutonomyChannelId: e.target.value } : c))}
+                  placeholder="e.g. C0ALERTS456 (defaults to main channel)"
                   disabled={!canAdminister || saving}
                 />
               </div>
@@ -332,6 +369,107 @@ export function ApprovalChannelsSection({
                   disabled={!canAdminister || saving}
                 />
               </div>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-[12px] text-zinc-400">
+                  High-Risk / Destructive Channel ID <span className="text-zinc-500">(optional)</span>
+                </label>
+                <KitInput
+                  value={cfg.discordHighRiskChannelId}
+                  onChange={(e) => setCfg((c) => (c ? { ...c, discordHighRiskChannelId: e.target.value } : c))}
+                  placeholder="Defaults to main channel"
+                  disabled={!canAdminister || saving}
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[12px] text-zinc-400">
+                  Autonomy / Health Channel ID <span className="text-zinc-500">(optional)</span>
+                </label>
+                <KitInput
+                  value={cfg.discordAutonomyChannelId}
+                  onChange={(e) => setCfg((c) => (c ? { ...c, discordAutonomyChannelId: e.target.value } : c))}
+                  placeholder="Defaults to main channel"
+                  disabled={!canAdminister || saving}
+                />
+              </div>
+            </div>
+
+            {/* Discord User ID -> Backenly Email Mapping */}
+            <div className="rounded-[7px] border border-white/[0.06] bg-[#08090a] p-3">
+              <div className="mb-2 flex items-center justify-between">
+                <span className="text-[12px] font-medium text-zinc-300">
+                  Discord User Mapping <span className="font-normal text-zinc-500">(Discord User ID → Backenly Email)</span>
+                </span>
+              </div>
+              {Object.entries(cfg.discordUserMap || {}).length > 0 && (
+                <div className="mb-2.5 space-y-1.5">
+                  {Object.entries(cfg.discordUserMap).map(([discordId, email]) => (
+                    <div key={discordId} className="flex items-center justify-between gap-2 text-[12px]">
+                      <div className="flex items-center gap-2 font-mono text-zinc-300">
+                        <span>{discordId}</span>
+                        <span className="text-zinc-500">→</span>
+                        <span>{email}</span>
+                      </div>
+                      {canAdminister && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCfg((c) => {
+                              if (!c) return c
+                              const next = { ...c.discordUserMap }
+                              delete next[discordId]
+                              return { ...c, discordUserMap: next }
+                            })
+                          }
+                          className="text-zinc-500 hover:text-rose-400"
+                          aria-label={`Remove ${discordId}`}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {canAdminister && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="w-[180px]">
+                    <KitInput
+                      value={newDiscordId}
+                      onChange={(e) => setNewDiscordId(e.target.value)}
+                      placeholder="Discord User ID"
+                      disabled={saving}
+                    />
+                  </div>
+                  <div className="min-w-[200px] flex-1">
+                    <KitInput
+                      value={newDiscordEmail}
+                      onChange={(e) => setNewDiscordEmail(e.target.value)}
+                      placeholder="Backenly admin email"
+                      disabled={saving}
+                    />
+                  </div>
+                  <KitButton
+                    size="sm"
+                    icon={Plus}
+                    disabled={!newDiscordId.trim() || !newDiscordEmail.trim() || saving}
+                    onClick={() => {
+                      const id = newDiscordId.trim()
+                      const mail = newDiscordEmail.trim().toLowerCase()
+                      if (!id || !mail) return
+                      setCfg((c) =>
+                        c ? { ...c, discordUserMap: { ...(c.discordUserMap || {}), [id]: mail } } : c,
+                      )
+                      setNewDiscordId('')
+                      setNewDiscordEmail('')
+                    }}
+                  >
+                    Add
+                  </KitButton>
+                </div>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[12px] text-zinc-400">

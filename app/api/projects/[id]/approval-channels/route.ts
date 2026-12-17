@@ -32,12 +32,17 @@ export const GET = withProjectAccess(async (_req: NextRequest, { projectId }) =>
   return NextResponse.json({
     slackEnabled: row?.slackEnabled ?? false,
     slackChannelId: row?.slackChannelId ?? '',
+    slackHighRiskChannelId: row?.slackHighRiskChannelId ?? '',
+    slackAutonomyChannelId: row?.slackAutonomyChannelId ?? '',
     hasSlackBotToken: !!row?.slackBotTokenEnc,
     hasSlackSigningSecret: !!row?.slackSigningSecretEnc,
     discordEnabled: row?.discordEnabled ?? false,
     discordChannelId: row?.discordChannelId ?? '',
+    discordHighRiskChannelId: row?.discordHighRiskChannelId ?? '',
+    discordAutonomyChannelId: row?.discordAutonomyChannelId ?? '',
     discordPublicKey: row?.discordPublicKey ?? '',
     hasDiscordBotToken: !!row?.discordBotTokenEnc,
+    discordUserMap: (row?.discordUserMap as Record<string, string> | null) ?? {},
     lastTestAction: getLastTestChannelAction(projectId),
   })
 })
@@ -50,12 +55,17 @@ export const PUT = withProjectAccess(async (req: NextRequest, { user, projectId 
   let body: {
     slackEnabled?: boolean
     slackChannelId?: string
+    slackHighRiskChannelId?: string
+    slackAutonomyChannelId?: string
     slackBotToken?: string
     slackSigningSecret?: string
     discordEnabled?: boolean
     discordChannelId?: string
+    discordHighRiskChannelId?: string
+    discordAutonomyChannelId?: string
     discordBotToken?: string
     discordPublicKey?: string
+    discordUserMap?: Record<string, string>
   }
   try {
     body = await req.json()
@@ -69,6 +79,14 @@ export const PUT = withProjectAccess(async (req: NextRequest, { user, projectId 
     slackEnabled: typeof body.slackEnabled === 'boolean' ? body.slackEnabled : (existing?.slackEnabled ?? false),
     slackChannelId:
       typeof body.slackChannelId === 'string' ? body.slackChannelId.trim() || null : existing?.slackChannelId ?? null,
+    slackHighRiskChannelId:
+      typeof body.slackHighRiskChannelId === 'string'
+        ? body.slackHighRiskChannelId.trim() || null
+        : existing?.slackHighRiskChannelId ?? null,
+    slackAutonomyChannelId:
+      typeof body.slackAutonomyChannelId === 'string'
+        ? body.slackAutonomyChannelId.trim() || null
+        : existing?.slackAutonomyChannelId ?? null,
     slackBotTokenEnc:
       typeof body.slackBotToken === 'string' && body.slackBotToken.trim()
         ? encrypt(body.slackBotToken.trim())
@@ -83,6 +101,14 @@ export const PUT = withProjectAccess(async (req: NextRequest, { user, projectId 
       typeof body.discordChannelId === 'string'
         ? body.discordChannelId.trim() || null
         : existing?.discordChannelId ?? null,
+    discordHighRiskChannelId:
+      typeof body.discordHighRiskChannelId === 'string'
+        ? body.discordHighRiskChannelId.trim() || null
+        : existing?.discordHighRiskChannelId ?? null,
+    discordAutonomyChannelId:
+      typeof body.discordAutonomyChannelId === 'string'
+        ? body.discordAutonomyChannelId.trim() || null
+        : existing?.discordAutonomyChannelId ?? null,
     discordBotTokenEnc:
       typeof body.discordBotToken === 'string' && body.discordBotToken.trim()
         ? encrypt(body.discordBotToken.trim())
@@ -91,6 +117,9 @@ export const PUT = withProjectAccess(async (req: NextRequest, { user, projectId 
       typeof body.discordPublicKey === 'string'
         ? body.discordPublicKey.trim() || null
         : existing?.discordPublicKey ?? null,
+    ...(body.discordUserMap && typeof body.discordUserMap === 'object'
+      ? { discordUserMap: body.discordUserMap }
+      : {}),
   }
 
   const saved = await prisma.projectApprovalChannel.upsert({
@@ -103,12 +132,17 @@ export const PUT = withProjectAccess(async (req: NextRequest, { user, projectId 
     success: true,
     slackEnabled: saved.slackEnabled,
     slackChannelId: saved.slackChannelId ?? '',
+    slackHighRiskChannelId: saved.slackHighRiskChannelId ?? '',
+    slackAutonomyChannelId: saved.slackAutonomyChannelId ?? '',
     hasSlackBotToken: !!saved.slackBotTokenEnc,
     hasSlackSigningSecret: !!saved.slackSigningSecretEnc,
     discordEnabled: saved.discordEnabled,
     discordChannelId: saved.discordChannelId ?? '',
+    discordHighRiskChannelId: saved.discordHighRiskChannelId ?? '',
+    discordAutonomyChannelId: saved.discordAutonomyChannelId ?? '',
     discordPublicKey: saved.discordPublicKey ?? '',
     hasDiscordBotToken: !!saved.discordBotTokenEnc,
+    discordUserMap: (saved.discordUserMap as Record<string, string> | null) ?? {},
   })
 })
 
