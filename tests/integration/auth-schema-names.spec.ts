@@ -20,16 +20,23 @@
 import { execFileSync } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
+import { gunzipSync } from 'node:zlib'
 import { Client } from 'pg'
 import { PrismaClient } from '@prisma/client'
 import { prisma } from '@/lib/db/prisma'
 import { disconnectRegionalClients, forgetProjectDatabase, workspaceRawClient } from '@/lib/data-plane/regional'
-import { ensureAuthSchema } from '@/lib/postgrest/auth-schema'
+import { authSchemaForSnapshot, ensureAuthSchema } from '@/lib/postgrest/auth-schema'
+import { productionRulesSha } from '@/lib/branches/staged-steps'
 import { isDirectAccessPolicy } from '@/lib/changes/catalog'
+import { refreshSchemaViews } from '@/lib/changes/freshness'
+import { withAuthSchema } from '@/lib/recovery/restore'
+import { HOME_REGION } from '@/lib/regions'
 import { revokeUserSessions, startEndUserSession } from '@/lib/auth/end-user-sessions'
-import { directAccessRoleNames, refreshLoginAccess, syncDirectAccessGrants } from '@/lib/services/direct-access'
+import { directAccessRoleNames, projectsWithLogins, refreshLoginAccess, revokeDirectAccess, syncDirectAccessGrants } from '@/lib/services/direct-access'
 import { ensureAuthUsersTable } from '@/lib/services/end-user-auth-table'
+import { backupWorkspace, restoreWorkspace } from '@/lib/services/workspace-backup'
 
 const ADMIN_URL = process.env.TEST_DATABASE_URL || ''
 const hex = randomBytes(4).toString('hex')
@@ -40,7 +47,8 @@ const PASSWORD = `pw-${randomBytes(18).toString('hex')}`
 const projectId = randomUUID()
 const schema = `workspace_${projectId}`
 const { ro, rw, owner } = directAccessRoleNames(projectId)
-const ORIGINAL_DATA_URL = process.env.DATA_DATABASE_URL
+const saved = new Map(['DATA_DATABASE_URL', 'DATA_BACKUP_DATABASE_URL', 'BACKUP_DIR'].map((name) => [name, process.env[name]]))
+const snapshots = fs.mkdtempSync(path.join(os.tmpdir(), 'auth-names-'))
 
 const url = (database: string, user?: string) => {
   const u = new URL(ADMIN_URL)
@@ -118,6 +126,8 @@ beforeAll(async () => {
   })
   await prisma.workspace.create({ data: { name: 'auth names', projectId, postgresSchema: schema, userId: ownerId } as any })
   process.env.DATA_DATABASE_URL = url('postgres', APP)
+  process.env.DATA_BACKUP_DATABASE_URL = url('postgres')
+  process.env.BACKUP_DIR = snapshots
   forgetProjectDatabase(projectId)
 
   const db = await workspaceRawClient(projectId)
@@ -126,10 +136,14 @@ beforeAll(async () => {
 }, 180_000)
 
 afterAll(async () => {
-  if (ORIGINAL_DATA_URL === undefined) delete process.env.DATA_DATABASE_URL
-  else process.env.DATA_DATABASE_URL = ORIGINAL_DATA_URL
+  for (const [name, value] of saved) {
+    if (value === undefined) delete process.env[name]
+    else process.env[name] = value
+  }
+  fs.rmSync(snapshots, { recursive: true, force: true })
   await disconnectRegionalClients().catch(() => {})
   await prisma.databaseCredential.deleteMany({ where: { projectId } }).catch(() => {})
+  await prisma.workspaceBackup.deleteMany({ where: { projectId } }).catch(() => {})
   await prisma.workspace.deleteMany({ where: { projectId } }).catch(() => {})
   await prisma.permissionPolicy.deleteMany({ where: { projectId } }).catch(() => {})
   await prisma.project.deleteMany({ where: { id: projectId } }).catch(() => {})
@@ -172,6 +186,20 @@ describe('before anyone has signed up', () => {
   it('writes nothing the second time', async () => {
     expect(await ensureAuthSchema(await workspaceRawClient(projectId), schema)).toBe('present')
   })
+
+  it('has nobody in auth.users and no session, as a new project has on Supabase, not an error', async () => {
+    expect(await asLogin(rw, `SELECT * FROM auth.users`)).toEqual([])
+    expect(await asLogin(rw, `SELECT * FROM auth.sessions`)).toEqual([])
+  })
+
+  it('shows a users table of the project’s own from its first row, with nothing run in between', async () => {
+    await asLogin(rw, [`CREATE TABLE users (id uuid PRIMARY KEY, email text, created_at text)`, `INSERT INTO users VALUES ('${ana.id}', '${ana.email}', 'a while ago')`])
+    expect(await asLogin(rw, `SELECT id, email, created_at FROM auth.users`)).toEqual([{ id: ana.id, email: ana.email, created_at: null }])
+    // Ids auth.uid() could never be: said, not shown as a project without people.
+    await asLogin(rw, [`DROP TABLE users`, `CREATE TABLE users (id bigint PRIMARY KEY, email text)`])
+    await expect(asLogin(rw, `SELECT * FROM auth.users`)).rejects.toThrow(/whose ids are uuids.*ids of type bigint/)
+    await asLogin(rw, `DROP TABLE users`)
+  })
 })
 
 describe('a users table made after the login was issued', () => {
@@ -213,13 +241,25 @@ describe('a users table made after the login was issued', () => {
   })
 
   it('finds one person through the table’s index, not by reading everyone', async () => {
-    const plan = await asLogin<{ 'QUERY PLAN': string }>(rw, [
-      `SET enable_seqscan = off`,
-      `EXPLAIN SELECT email FROM auth.users WHERE id = '${ana.id}'`,
-    ])
-    const text = plan.map((r) => r['QUERY PLAN']).join('\n')
-    expect(text).toContain('users_pkey')
-    expect(text).not.toContain('Function Scan')
+    const planOf = async (query: string) =>
+      (await asLogin<{ 'QUERY PLAN': string }>(rw, [`SET enable_seqscan = off`, `EXPLAIN (VERBOSE) ${query}`])).map((r) => r['QUERY PLAN']).join('\n')
+    const byId = await planOf(`SELECT email FROM auth.users WHERE id = '${ana.id}'`)
+    expect(byId).toContain('users_pkey')
+    expect(byId).not.toContain('Function Scan')
+    // The rest of the row is read only for a query that asks for it.
+    expect(byId).not.toContain('to_jsonb')
+    expect(await planOf(`SELECT id FROM auth.users WHERE email = '${ana.email}'`)).toContain('users_email_key')
+    expect(await planOf(`SELECT raw_user_meta_data FROM auth.users WHERE id = '${ana.id}'`)).toContain('users_pkey')
+  })
+
+  it('goes on answering when a column it shows is gone, as after a rollback of the change that added it', async () => {
+    const asked = () => asLogin(rw, `SELECT email, raw_user_meta_data, raw_app_meta_data FROM auth.users WHERE id = '${ana.id}'`)
+    await asSuper([`ALTER TABLE "${schema}".users ADD COLUMN avatar_url text, ADD COLUMN metadata jsonb`, `UPDATE "${schema}".users SET avatar_url = 'a.png', metadata = '{"plan":"pro"}'`])
+    expect((await asked())[0].raw_user_meta_data).toEqual({ name: 'Ana', avatar_url: 'a.png', plan: 'pro' })
+    await asSuper(`ALTER TABLE "${schema}".users DROP COLUMN avatar_url, DROP COLUMN metadata, DROP COLUMN name`)
+    expect(await asked()).toEqual([{ email: ana.email, raw_user_meta_data: {}, raw_app_meta_data: { provider: 'email', role: 'coach' } }])
+    // None of that was the schema's to follow: what it runs is the same.
+    expect(await ensureAuthSchema(await workspaceRawClient(projectId), schema)).toBe('present')
   })
 })
 
@@ -268,6 +308,11 @@ describe('a migration written for Supabase, run as it is', () => {
     }
   })
 
+  it('reads sessions through the table itself from the first sign-in, not the way it waited for one', async () => {
+    const [source] = await asSuper<{ l: string }>(`SELECT l.lanname AS l FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang WHERE p.proname = 'backenly_sessions'`)
+    expect(source.l).toBe('sql')
+  })
+
   it('finds the caller’s session in auth.sessions until it is signed out', async () => {
     const live = () => asRequest('authenticated', { sub: ana.id, ...session }, `SELECT session_is_live() AS live`)
     expect(await live()).toEqual([{ live: true }])
@@ -292,12 +337,109 @@ describe('what the logins can reach as tables appear', () => {
     expect(await code(asLogin(ro, `INSERT INTO "_made_later" (note) VALUES ('x')`))).not.toBe('ok')
   })
 
+  it('hands it to the login that may change the schema, whose migrations put triggers and policies on it', async () => {
+    // Nothing else is behind, so it is this table's owner that the next refresh notices.
+    await refreshLoginAccess(projectId)
+    expect(await refreshLoginAccess(projectId)).toBe(false)
+    await (await workspaceRawClient(projectId)).$executeRawUnsafe(`CREATE TABLE "${schema}"."_backenly_made" (id int)`)
+    const trigger = () => code(asLogin(rw, `CREATE TRIGGER quiet BEFORE UPDATE ON "_backenly_made" FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()`))
+    expect(await trigger()).toBe('42501')
+    expect(await refreshLoginAccess(projectId)).toBe(true)
+    expect(await trigger()).toBe('ok')
+  })
+
   it('brings the read-only login up to a table made over the read-write one when its details are read', async () => {
     await asLogin(rw, [`CREATE TABLE plans (id int PRIMARY KEY)`, `ALTER TABLE plans ENABLE ROW LEVEL SECURITY`, `INSERT INTO plans VALUES (1)`])
     expect(await code(asLogin(ro, `SELECT * FROM plans`))).toBe('42501')
     expect(await refreshLoginAccess(projectId)).toBe(true)
     expect(await asLogin(ro, `SELECT * FROM plans`)).toEqual([{ id: 1 }])
     expect(await refreshLoginAccess(projectId)).toBe(false)
+  })
+
+  it('reaches a materialized view, which failed every sync of a project that had one', async () => {
+    await asLogin(rw, `CREATE MATERIALIZED VIEW plan_count AS SELECT count(*)::int AS n FROM plans`)
+    expect(await code(asLogin(ro, `SELECT * FROM plan_count`))).toBe('42501')
+    expect(await refreshLoginAccess(projectId)).toBe(true)
+    expect(await asLogin(ro, `SELECT * FROM plan_count`)).toEqual([{ n: 1 }])
+    expect(await refreshLoginAccess(projectId)).toBe(false)
+  })
+
+  it('never holds a table up: behind a session that has it, it gives up at once and comes back later', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {})
+    await asLogin(rw, `CREATE TABLE busy (id int)`)
+    const reader = new Client({ connectionString: url(DATABASE) })
+    await reader.connect()
+    try {
+      // What pg_dump does to every table it dumps, for as long as it runs.
+      await reader.query('BEGIN')
+      await reader.query(`LOCK TABLE "${schema}".busy IN ACCESS SHARE MODE`)
+      const started = Date.now()
+      const pass = refreshLoginAccess(projectId, { everyMinute: true })
+      let longest = 0
+      for (let i = 0; i < 12; i += 1) {
+        const asked = Date.now()
+        await asSuper(`SELECT * FROM "${schema}".busy`)
+        longest = Math.max(longest, Date.now() - asked)
+      }
+      expect(await pass).toBe(false)
+      expect(Date.now() - started).toBeLessThan(5_000)
+      expect(longest).toBeLessThan(700)
+      expect(warn.mock.calls.flat().join(' ')).toContain('next try in 1 min')
+    } finally {
+      await reader.query('ROLLBACK')
+      await reader.end()
+      warn.mockRestore()
+    }
+    // The pass leaves it for a minute; whoever needs it now does not wait for that.
+    expect(await refreshLoginAccess(projectId, { everyMinute: true })).toBe(false)
+    expect(await code(asLogin(ro, `SELECT * FROM busy`))).toBe('42501')
+    expect(await refreshLoginAccess(projectId)).toBe(true)
+    expect(await code(asLogin(ro, `SELECT * FROM busy`))).toBe('ok')
+  })
+
+  it('needs no lock on a table it has nothing to do to, so a dump of the rest does not stop it', async () => {
+    const dump = new Client({ connectionString: url(DATABASE) })
+    await dump.connect()
+    try {
+      await dump.query('BEGIN')
+      await dump.query(`LOCK TABLE "${schema}".users, "${schema}".profiles, "${schema}".notes, "${schema}".plans, "${schema}".busy IN ACCESS SHARE MODE`)
+      await asLogin(rw, `CREATE TABLE made_meanwhile (id int)`)
+      expect(await refreshLoginAccess(projectId)).toBe(true)
+      expect(await code(asLogin(ro, `SELECT * FROM made_meanwhile`))).toBe('ok')
+    } finally {
+      await dump.query('ROLLBACK')
+      await dump.end()
+    }
+  })
+
+  it('is kept up every minute for every project with a login, whatever Backenly built in it', async () => {
+    const visited = async () => (await projectsWithLogins(HOME_REGION)).some((p) => p.id === projectId)
+    // Nothing here was built by Backenly's records: no table, function or bucket of it is registered.
+    expect(await prisma.table.count({ where: { projectId } })).toBe(0)
+    expect(await visited()).toBe(true)
+    expect((await projectsWithLogins('us-east-1')).some((p) => p.id === projectId)).toBe(false)
+    // A paused project's logins are stopped.
+    await prisma.project.update({ where: { id: projectId }, data: { pausedAt: new Date() } })
+    expect(await visited()).toBe(false)
+    await prisma.project.update({ where: { id: projectId }, data: { pausedAt: null } })
+  })
+
+  it('notices a table that stopped admitting the project’s own functions, and auth.users closed to a login', async () => {
+    const rules = await productionRulesSha(projectId, 'users')
+    await asSuper(`DROP POLICY bkn_direct_owner ON "${schema}".users`)
+    // A preview branch staged before that policy came, or after it went, still merges: it is no rule of the project's.
+    expect(await productionRulesSha(projectId, 'users')).toBe(rules)
+    expect(await refreshLoginAccess(projectId)).toBe(true)
+    expect(await productionRulesSha(projectId, 'users')).toBe(rules)
+    expect(await asSuper(`SELECT 1 FROM pg_policies WHERE schemaname = '${schema}' AND tablename = 'users' AND policyname = 'bkn_direct_owner'`)).toHaveLength(1)
+    await asSuper(`CREATE POLICY bkn_direct_owner_too ON "${schema}".users FOR SELECT TO authenticated USING (false)`)
+    expect(await productionRulesSha(projectId, 'users')).not.toBe(rules)
+    await asSuper(`DROP POLICY bkn_direct_owner_too ON "${schema}".users`)
+
+    await asSuper(`REVOKE SELECT ON auth.users FROM "${ro}"`)
+    expect(await code(asLogin(ro, `SELECT * FROM auth.users`))).toBe('42501')
+    expect(await refreshLoginAccess(projectId)).toBe(true)
+    expect(await asLogin(ro, `SELECT email FROM auth.users ORDER BY 1`)).toEqual([{ email: ana.email }, { email: ben.email }])
   })
 
   it('dumps the whole schema with the read-only login, as the console’s command does', async () => {
@@ -313,13 +455,22 @@ describe('what the logins can reach as tables appear', () => {
 
   it('keeps a function made over the read-write login reading everyone once that login is gone', async () => {
     expect(await asRequest('authenticated', { sub: ben.id }, `SELECT everyone() AS n`)).toEqual([{ n: '2' }])
-    const db = await workspaceRawClient(projectId)
-    await db.$queryRawUnsafe(`SELECT public.backenly_direct_drop_role($1)`, rw)
-    await prisma.databaseCredential.deleteMany({ where: { projectId, mode: 'READ_WRITE' } })
+    // And one over a table made the moment before, which no sync has seen.
+    await asLogin(rw, [
+      `CREATE TABLE ledger (id int)`,
+      `INSERT INTO ledger VALUES (1), (2), (3)`,
+      `ALTER TABLE ledger ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY`,
+      `CREATE FUNCTION entries() RETURNS bigint LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $$ SELECT count(*) FROM "${schema}".ledger $$`,
+      `GRANT EXECUTE ON FUNCTION entries() TO authenticated`,
+    ])
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {}) // no pooler here
+    await revokeDirectAccess(projectId, 'READ_WRITE')
+    warn.mockRestore()
     const [fn] = await asSuper<{ o: string }>(`SELECT pg_get_userbyid(proowner) AS o FROM pg_proc WHERE proname = 'everyone'`)
     expect(fn.o).toBe(owner)
     // It read one row here before: the caller's own, with no error to say so.
     expect(await asRequest('authenticated', { sub: ben.id }, `SELECT everyone() AS n`)).toEqual([{ n: '2' }])
+    expect(await asRequest('authenticated', { sub: ben.id }, `SELECT entries() AS n`)).toEqual([{ n: '3' }])
   })
 
   it('never lets the application read people it was not asked as: the owner role’s policy is not its own', async () => {
@@ -335,16 +486,60 @@ describe('what the logins can reach as tables appear', () => {
   })
 })
 
+describe('a snapshot of the project', () => {
+  const elsewhere = `p_${randomBytes(16).toString('hex')}`
+  afterAll(() => on(url('postgres'), `DROP DATABASE IF EXISTS ${elsewhere} WITH (FORCE)`))
+
+  it('restores on another server with the names its policies call, and the people they are about', async () => {
+    const made = await backupWorkspace(projectId)
+    expect(made).toMatchObject({ success: true })
+    const file = path.join(snapshots, 'elsewhere.sql')
+    fs.writeFileSync(file, gunzipSync(fs.readFileSync(made.filePath!)))
+    await on(url('postgres'), `CREATE DATABASE ${elsewhere}`)
+    execFileSync('psql', ['-v', 'ON_ERROR_STOP=1', '-q', '-f', file, '-d', url(elsewhere)], { stdio: 'pipe' })
+    expect(await on(url(elsewhere), `SELECT email FROM auth.users ORDER BY 1`)).toEqual([{ email: ana.email }, { email: ben.email }])
+    const own = await on(url(elsewhere), [
+      `SELECT set_config('request.jwt.claims', '{"sub":"${ana.id}","role":"authenticated"}', false)`,
+      `GRANT USAGE ON SCHEMA "${schema}" TO authenticated`,
+      `GRANT SELECT ON "${schema}".profiles TO authenticated`,
+      `SET ROLE authenticated`,
+      `SELECT bio FROM "${schema}".profiles`,
+    ])
+    expect(own).toEqual([{ bio: 'mine' }])
+  })
+
+  it('restores in place, where the names are already there, and leaves them as they are', async () => {
+    // xmin is the transaction that last wrote each: none of them by the restore, which would hold auth.users
+    // locked for as long as it ran.
+    const written = () => asSuper(`SELECT proname, xmin::text FROM pg_proc WHERE pronamespace = 'auth'::regnamespace AND proname IN ('uid', 'role', 'email', 'jwt') ORDER BY 1`)
+    const before = await written()
+    expect(before).toHaveLength(4)
+    await asSuper(`DELETE FROM "${schema}".profiles`)
+    const restored = await restoreWorkspace(projectId)
+    expect(restored).toMatchObject({ success: true })
+    expect(await asRequest('authenticated', { sub: ana.id }, `SELECT bio FROM profiles`)).toEqual([{ bio: 'mine' }])
+    expect(await asLogin(ro, `SELECT email FROM auth.users ORDER BY 1`)).toEqual([{ email: ana.email }, { email: ben.email }])
+    expect(await written()).toEqual(before)
+  })
+})
+
 describe('putting another users table in place', () => {
-  it('is never stopped by auth.users, which then shows the new one', async () => {
+  it('is never stopped by auth.users, which shows the new one at once', async () => {
     await asSuper([
       `ALTER TABLE "${schema}".users RENAME TO users_before`,
       `CREATE TABLE "${schema}".users (id uuid PRIMARY KEY, email text)`,
       `INSERT INTO "${schema}".users VALUES ('${ben.id}', 'restored@example.test')`,
       `DROP TABLE "${schema}".users_before CASCADE`,
     ])
-    expect(await ensureAuthSchema(await workspaceRawClient(projectId), schema)).toBe('installed')
     expect(await asSuper(`SELECT id, email, created_at FROM auth.users`)).toEqual([{ id: ben.id, email: 'restored@example.test', created_at: null }])
+  })
+
+  it('leaves auth.users empty when a rollback takes the table away, once the rollback has settled', async () => {
+    await asSuper(`DROP TABLE "${schema}".users CASCADE`)
+    expect(await code(asSuper(`SELECT * FROM auth.users`))).toBe('42P01')
+    // What every change and every rollback ends with (lib/changes/freshness.ts).
+    await refreshSchemaViews(projectId, ['users'])
+    expect(await asSuper(`SELECT * FROM auth.users`)).toEqual([])
   })
 })
 
@@ -364,6 +559,10 @@ describe('where there must be none', () => {
 
   it('makes nothing in a database several projects share', async () => {
     expect(await ensureAuthSchema(client, schema)).toBe('shared_database')
+    // Nor does a snapshot of a project that has them, restored there.
+    const names = await authSchemaForSnapshot(await workspaceRawClient(projectId), schema)
+    expect(names).toContain('CREATE SCHEMA IF NOT EXISTS auth')
+    await on(url(other), names)
     expect(await client.$queryRawUnsafe(`SELECT nspname FROM pg_namespace WHERE nspname = 'auth'`)).toEqual([])
   })
 
@@ -372,5 +571,18 @@ describe('where there must be none', () => {
     await on(url(other), [`CREATE SCHEMA auth`, `CREATE FUNCTION auth.uid() RETURNS text LANGUAGE sql AS $$ SELECT 'theirs' $$`])
     expect(await ensureAuthSchema(client, schema)).toBe('not_ours')
     expect(await on(url(other), `SELECT auth.uid() AS u`)).toEqual([{ u: 'theirs' }])
+  })
+
+  it('nor does restoring a bundle there change it, though its functions call the same names', async () => {
+    const dump = withAuthSchema(Buffer.from(`CREATE SCHEMA "${schema}";\nCREATE FUNCTION "${schema}".me() RETURNS text LANGUAGE sql AS $$ SELECT auth.uid()::text $$;\n`))
+    const file = path.join(snapshots, 'bundle.sql')
+    fs.writeFileSync(file, dump!)
+    const replay = (database: string) => execFileSync('psql', ['-v', 'ON_ERROR_STOP=1', '-q', '-f', file, '-d', url(database)], { stdio: 'pipe' })
+    replay(other)
+    expect(await on(url(other), `SELECT auth.uid() AS u, "${schema}".me() AS me`)).toEqual([{ u: 'theirs', me: 'theirs' }])
+    // On a machine that has none, the bundle makes it, before the function that needs it.
+    await on(url(other), [`DROP SCHEMA "${schema}" CASCADE`, `DROP SCHEMA auth CASCADE`])
+    replay(other)
+    expect(await on(url(other), `SELECT auth.uid() AS u, "${schema}".me() AS me`)).toEqual([{ u: null, me: null }])
   })
 })

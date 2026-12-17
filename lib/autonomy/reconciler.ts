@@ -33,7 +33,6 @@ import {
   breakerMultiplier,
   type AutonomyLevel,
 } from './autonomy-level'
-import { refreshLoginAccess } from '@/lib/services/direct-access'
 import { checkBreaker } from './circuit-breaker'
 import { classifyFix } from '@/lib/core/fix-classifier'
 import { isPersonDismissal, worseThanDismissed } from '@/lib/core/finding-decisions'
@@ -1160,14 +1159,6 @@ async function reconcile(projectId: string): Promise<ReconciliationPlan | LiveRe
       },
     })
     .catch(() => {})
-
-  // The project's database logins reach its tables whatever the dial says. A
-  // table made over the read-write login belongs to that login until this runs,
-  // and the read-only one cannot read it, so a pg_dump fails. Adopting the
-  // change did this too, but waits for a person in Review-only and never runs in
-  // Off. It grants only to the logins Backenly issued, and only when one is
-  // behind (lib/services/direct-access.ts).
-  await refreshLoginAccess(projectId)
 
   // Subsystem-recurrence measurement. Deliberately placed after the tick marker
   // and before the mode dispatch, so it observes every project the loop visits

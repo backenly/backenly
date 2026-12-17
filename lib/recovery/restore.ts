@@ -56,7 +56,7 @@ import {
   unwrapDataKey,
 } from './crypto'
 import { isChangeVaultSchema, isMovedSchema } from '@/lib/security/workspace-schema'
-import { authSchemaStatements } from '@/lib/postgrest/auth-schema'
+import { AUTH_SCHEMA, authSchemaStatements, ifSchemaMissing } from '@/lib/postgrest/auth-schema'
 import { ALL_FUNCTION_STATE_SQL, currentFunctionSql, type RealtimeFunctionName } from '@/lib/realtime/channel-sql'
 import { BUNDLE_FILES, MANIFEST_FILE } from './export'
 import { extractTar } from './tar'
@@ -489,7 +489,9 @@ async function runStep(
  * holds the workspace's own schema only, so on a new machine a policy calling
  * auth.uid() failed the replay at its first use. Only for a bundle of one
  * workspace, which is the only kind whose database had an `auth` schema, and
- * only when the dump names it: nothing is added to any other restore.
+ * only when the dump names it: nothing is added to any other restore. Nor is
+ * anything changed on a machine that has an `auth` schema already, which may be
+ * somebody else's.
  */
 export function withAuthSchema(dump: Buffer | null): Buffer | null {
   if (!dump || dump.length === 0) return dump
@@ -497,8 +499,7 @@ export function withAuthSchema(dump: Buffer | null): Buffer | null {
   if (!/\bauth\.(?:uid|role|email|jwt|users|sessions)\b/.test(sql)) return dump
   const schemas = [...new Set([...sql.matchAll(/^CREATE SCHEMA "(workspace_[0-9a-f-]{36})";/gim)].map((m) => m[1]))]
   if (schemas.length !== 1) return dump
-  const statements = authSchemaStatements(schemas[0])
-  return Buffer.from(`BEGIN;\n${statements.join(';\n')};\nCOMMIT;\n${sql}`, 'utf8')
+  return Buffer.from(`${ifSchemaMissing(AUTH_SCHEMA, authSchemaStatements(schemas[0]))}${sql}`, 'utf8')
 }
 
 async function provisionRolesAndExtensions(

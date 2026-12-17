@@ -21,6 +21,10 @@
  *   realtime functions   the notify and presence functions, whose bodies are
  *                        Backenly's: a restore that put back an older body
  *                        gets the current one here (lib/realtime/channels.ts).
+ *   database logins      the project's own, which reach a table a restore put
+ *                        back as they did the one before it, and auth.users,
+ *                        which follows its users table (followTables,
+ *                        lib/services/direct-access.ts).
  *
  * Each step is best-effort: a view that could not be refreshed is logged, and
  * never fails the change or the restore that already happened.
@@ -92,5 +96,12 @@ export async function refreshSchemaViews(projectId: string, tables: Iterable<str
     } catch (err) {
       logFailure(projectId, 'row-event capture', err)
     }
+  }
+
+  try {
+    const { followTables } = await import('@/lib/services/direct-access')
+    await followTables(projectId, names)
+  } catch (err) {
+    logFailure(projectId, "its database logins' access", err)
   }
 }

@@ -655,10 +655,15 @@ BEGIN
       EXECUTE format('GRANT %I TO %I', p_owner, p_rw);
     END IF;
     EXECUTE format('ALTER SCHEMA %I OWNER TO %I', p_schema, p_owner);
+    -- Only what is not the owner role's already. ALTER ... OWNER TO takes the
+    -- strongest lock there is even where it changes nothing, and this runs as
+    -- one transaction, so handing over every table again held all of them at
+    -- once: behind a pg_dump, the whole project waited for the dump to end.
     FOR t IN
       SELECT c.relname, c.relkind
       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
       WHERE n.nspname = p_schema AND c.relkind IN ('r', 'p', 'S', 'v', 'm')
+        AND c.relowner <> (SELECT o.oid FROM pg_roles o WHERE o.rolname = p_owner)
         -- Sequences owned by a serial/identity column follow their table's
         -- owner automatically; ALTERing them directly errors (0A000).
         AND NOT (c.relkind = 'S' AND EXISTS (
@@ -668,8 +673,12 @@ BEGIN
     LOOP
       IF t.relkind = 'S' THEN
         EXECUTE format('ALTER SEQUENCE %I.%I OWNER TO %I', p_schema, t.relname, p_owner);
-      ELSIF t.relkind IN ('v', 'm') THEN
+      ELSIF t.relkind = 'v' THEN
         EXECUTE format('ALTER VIEW %I.%I OWNER TO %I', p_schema, t.relname, p_owner);
+      ELSIF t.relkind = 'm' THEN
+        -- ALTER VIEW refuses one ("is not a view"), which failed every sync of
+        -- a project that had a materialized view and a read-write login.
+        EXECUTE format('ALTER MATERIALIZED VIEW %I.%I OWNER TO %I', p_schema, t.relname, p_owner);
       ELSE
         EXECUTE format('ALTER TABLE %I.%I OWNER TO %I', p_schema, t.relname, p_owner);
       END IF;

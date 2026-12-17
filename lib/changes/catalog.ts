@@ -454,14 +454,31 @@ export const DATA_PLANE_POLICY = 'bkn_pgrst_soft_delete'
  */
 export function isDirectAccessPolicy(p: PolicyState): boolean {
   if (!p.permissive || p.roles.length !== 1) return false
-  if (p.name === 'bkn_direct_owner') {
-    const own = /^bkn_own_[0-9a-f]{12}$/.test(p.roles[0]) ? `(CURRENT_USER = '${p.roles[0]}'::name)` : null
-    return own !== null && p.cmd === '*' && p.using === own && p.check === own
-  }
+  if (p.name === 'bkn_direct_owner') return p.cmd === '*' && admitsOwnerRoleOnly(p.roles, p.using, p.check)
   if (p.using !== 'true') return false
   if (p.name === 'bkn_direct_read') return p.cmd === 'r' && p.check === null && p.roles[0] === 'backenly_external'
   if (p.name === 'bkn_direct_write') return p.cmd === '*' && p.check === 'true' && /^bkn_rw_[0-9a-f]{12}$/.test(p.roles[0])
   return false
+}
+
+/** The owner role's policy as PostgreSQL holds it: for that role alone, and only while code runs as it. */
+function admitsOwnerRoleOnly(roles: readonly string[], using: string | null, check: string | null): boolean {
+  if (roles.length !== 1 || !/^bkn_own_[0-9a-f]{12}$/.test(roles[0])) return false
+  const own = `(CURRENT_USER = '${roles[0]}'::name)`
+  return using === own && check === own
+}
+
+/** The same policy, as a row of pg_policies. */
+export function isDirectOwnerPolicy(p: {
+  name: string
+  cmd: string
+  permissive: string
+  roles: string[] | string | null
+  qual: string | null
+  with_check: string | null
+}): boolean {
+  const roles = Array.isArray(p.roles) ? p.roles : String(p.roles ?? '').replace(/^\{|\}$/g, '').split(',').filter(Boolean)
+  return p.name === 'bkn_direct_owner' && p.cmd === 'ALL' && p.permissive === 'PERMISSIVE' && admitsOwnerRoleOnly(roles, p.qual, p.with_check)
 }
 
 /** The owner default backenly_pgrst_apply_owner_defaults sets, as pg_get_expr renders it. */

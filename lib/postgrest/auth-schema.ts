@@ -37,8 +37,18 @@
  * or a rollback put another `users` table in place under it: a view over the
  * table itself would follow the old one out, or stop it being dropped. The
  * function is STABLE, not SECURITY DEFINER and sets nothing, so the planner
- * inlines it and a lookup by id uses the table's index
+ * inlines it and a lookup by id or address uses the table's index
  * (tests/integration/auth-schema-names.spec.ts pins that).
+ *
+ * The body names two columns, the id and the address. Everything else it reads
+ * from the row as JSON, where a column that is not there is null: a migration
+ * or a rollback that drops one leaves auth.users answering, with no window in
+ * which every policy and function reading it fails.
+ *
+ * Before its table exists (`users` comes with the first sign-up, `_sessions`
+ * with the first sign-in) a view is empty, as on a new Supabase project. The
+ * function is PL/pgSQL until then and looks for the table each time, so nobody
+ * is missing from it once there is one; the next sync puts the SQL body in.
  *
  * ── Who may read them ────────────────────────────────────────────────────────
  *
@@ -54,6 +64,7 @@
  */
 
 import type { WorkspaceRawClient } from '@/lib/data-plane/regional'
+import { outsideSqlCapture } from '@/lib/execution/sql-recorder'
 
 export const AUTH_SCHEMA = 'auth'
 
@@ -109,31 +120,21 @@ const SESSIONS_COLUMNS: ReadonlyArray<[name: string, type: string]> = [
   ['tag', 'text'],
 ]
 
-/** One column of the project's live users table. */
-export interface UsersColumn {
-  name: string
-  /** format_type's rendering: 'uuid', 'text', 'timestamp with time zone'. */
-  type: string
+/** What a project has of the two tables behind the views. */
+export interface NamedTables {
+  /** Its `users` table, when its ids are uuids as auth.uid() is; null where there is none such. */
+  users: { email: boolean } | null
+  sessions: boolean
 }
 
-/** The table ensureAuthUsersTable makes, for a project whose first user is still to come. */
-const CANONICAL_USERS: readonly UsersColumn[] = [
-  { name: 'id', type: 'uuid' },
-  { name: 'email', type: 'text' },
-  { name: 'name', type: 'text' },
-  { name: 'role', type: 'text' },
-  { name: 'is_blocked', type: 'boolean' },
-  { name: 'last_login', type: 'timestamp with time zone' },
-  { name: 'createdAt', type: 'timestamp with time zone' },
-  { name: 'updatedAt', type: 'timestamp with time zone' },
-]
+/** A project nobody has signed up to yet. */
+const NO_TABLES: NamedTables = { users: null, sessions: false }
 
 const qi = (name: string) => `"${name.replace(/"/g, '""')}"`
 
 /**
- * The SELECT behind auth.users for a users table with these columns, or null
- * when its ids are not uuids: auth.uid() is a uuid, so on such a project the
- * names could never match anyone.
+ * The SELECT behind auth.users. A column a users table may or may not have is
+ * read from the row, so the same text serves every such table:
  *
  *   role, aud            'authenticated', as on Supabase, where they are the
  *                        database's role. The app's own role is
@@ -141,36 +142,40 @@ const qi = (name: string) => `"${name.replace(/"/g, '""')}"`
  *   email_confirmed_at   when the account was made, for a verified address:
  *                        Backenly keeps whether an address was verified, not when.
  *   banned_until         'infinity' for a blocked account.
+ *
+ * OFFSET 0 keeps the row's JSON to one reading per person, and none at all for
+ * a query that needs only the id or the address.
  */
-export function usersSourceBody(schema: string, columns: readonly UsersColumn[]): string | null {
-  const types = new Map(columns.map((c) => [c.name, c.type]))
-  if (types.get('id') !== 'uuid') return null
-  const first = (...names: string[]) => names.find((n) => types.has(n))
+export function usersSourceBody(schema: string, users: { email: boolean } | null): string {
+  const has = (column: string) => `r.j -> '${column}' = 'true'::jsonb`
+  const text = (column: string) => `r.j ->> '${column}'`
+  // A time under either of its names. Only what reads as a date is cast: the
+  // column may be the developer's own, of another type.
   const time = (...names: string[]) => {
-    const name = first(...names)
-    return name ? `u.${qi(name)}::timestamptz` : 'NULL::timestamptz'
+    const value = `coalesce(${names.map(text).join(', ')})`
+    return `CASE WHEN ${value} ~ '^[0-9]{4,}-[0-9]{2}-[0-9]{2}' THEN ${value}::timestamptz END`
   }
-  const text = (name: string) => (types.has(name) ? `u.${qi(name)}::text` : 'NULL::text')
   const created = time('createdAt', 'created_at')
-  const confirmed = types.get('email_verified') === 'boolean' ? `CASE WHEN u."email_verified" THEN ${created} END` : 'NULL::timestamptz'
-  const kept = ['jsonb', 'json'].includes(types.get('metadata') ?? '') ? `coalesce(u."metadata"::jsonb, '{}'::jsonb)` : `'{}'::jsonb`
+  const confirmed = `CASE WHEN ${has('email_verified')} THEN ${created} END`
   return `SELECT u."id",
        'authenticated'::text,
        'authenticated'::text,
-       ${text('email')},
+       ${users?.email ? 'u."email"::text' : text('email')},
        ${confirmed},
        NULL::text,
        NULL::timestamptz,
        ${confirmed},
        ${time('last_login', 'lastLogin')},
        jsonb_strip_nulls(jsonb_build_object('provider', coalesce(nullif(${text('oauth_provider')}, ''), 'email'), 'role', ${text('role')})),
-       jsonb_strip_nulls(jsonb_build_object('name', ${text('name')}, 'avatar_url', ${text('avatar_url')})) || ${kept},
+       jsonb_strip_nulls(jsonb_build_object('name', ${text('name')}, 'avatar_url', ${text('avatar_url')}))
+         || CASE WHEN jsonb_typeof(r.j -> 'metadata') = 'object' THEN r.j -> 'metadata' ELSE '{}'::jsonb END,
        ${created},
        ${time('updatedAt', 'updated_at')},
-       ${types.get('is_blocked') === 'boolean' ? `CASE WHEN u."is_blocked" THEN 'infinity'::timestamptz END` : 'NULL::timestamptz'},
+       CASE WHEN ${has('is_blocked')} THEN 'infinity'::timestamptz END,
        NULL::timestamptz,
        false
-  FROM ${qi(schema)}."users" u`
+  FROM ${qi(schema)}."users" u
+ CROSS JOIN LATERAL (SELECT to_jsonb(u) AS j OFFSET 0) r`
 }
 
 /**
@@ -195,53 +200,141 @@ export function sessionsSourceBody(schema: string): string {
  WHERE s.revoked_at IS NULL`
 }
 
+/** A function's body in its language: the SQL one the planner inlines, or the one that waits for its table. */
+interface Source {
+  language: 'sql' | 'plpgsql'
+  body: string
+}
+
+/**
+ * The same rows while the table may not be there yet: none until it is, then
+ * all of them. It is never inlined, so it stands only until the next install
+ * finds the table. A `users` table whose ids are not uuids is said to be one:
+ * auth.uid() could match nobody in it, and an empty auth.users would hide that.
+ */
+function waiting(schema: string, table: string, select: string, wantsUuid: boolean): Source {
+  const name = `${qi(schema)}.${qi(table)}`
+  return {
+    language: 'plpgsql',
+    body: `${wantsUuid ? '\nDECLARE ids text;' : ''}
+BEGIN
+  IF pg_catalog.to_regclass('${name}') IS NULL THEN
+    RETURN;
+  END IF;${
+    wantsUuid
+      ? `
+  SELECT pg_catalog.format_type(a.atttypid, NULL) INTO ids FROM pg_catalog.pg_attribute a
+   WHERE a.attrelid = pg_catalog.to_regclass('${name}') AND a.attname = 'id' AND NOT a.attisdropped;
+  IF ids IS DISTINCT FROM 'uuid' THEN
+    RAISE EXCEPTION 'auth.users needs a users table whose ids are uuids, as auth.uid() is. This one has %.',
+      coalesce('ids of type ' || ids, 'no id column') USING ERRCODE = 'feature_not_supported';
+  END IF;`
+      : ''
+  }
+  RETURN QUERY EXECUTE $rows$${select}$rows$;
+END`,
+  }
+}
+
 const MAIN_SCHEMA = /^workspace_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
-const sourceSql = (name: string, columns: ReadonlyArray<[string, string]>, body: string) =>
+const sourceSql = (name: string, columns: ReadonlyArray<[string, string]>, source: Source) =>
   `CREATE OR REPLACE FUNCTION ${AUTH_SCHEMA}.${name}()
  RETURNS TABLE (${columns.map(([n, t]) => `${qi(n)} ${t}`).join(', ')})
- LANGUAGE sql STABLE PARALLEL SAFE
- AS $auth$${body}$auth$`
+ LANGUAGE ${source.language} STABLE PARALLEL SAFE
+ AS $auth$${source.body}$auth$`
 
 const viewSql = (name: string, source: string, columns: ReadonlyArray<[string, string]>) =>
   `CREATE OR REPLACE VIEW ${AUTH_SCHEMA}.${name} AS SELECT ${columns.map(([n]) => qi(n)).join(', ')} FROM ${AUTH_SCHEMA}.${source}()`
 
-/** Every function the schema holds, by name, with the body it should have. */
-function wantedBodies(schema: string, users: readonly UsersColumn[]): Map<string, string> {
-  const bodies = new Map(CLAIM_READERS.map((r) => [r.name, r.body]))
-  const usersBody = usersSourceBody(schema, users)
-  if (usersBody) bodies.set(USERS_SOURCE, usersBody)
-  bodies.set(SESSIONS_SOURCE, sessionsSourceBody(schema))
-  return bodies
+/** The two functions the views select from, as they should be for the tables the project has. */
+function wantedSources(schema: string, tables: NamedTables): Array<{ view: string; name: string; columns: ReadonlyArray<[string, string]>; source: Source }> {
+  return [
+    {
+      view: 'users',
+      name: USERS_SOURCE,
+      columns: USERS_COLUMNS,
+      source: tables.users
+        ? { language: 'sql', body: usersSourceBody(schema, tables.users) }
+        : waiting(schema, 'users', usersSourceBody(schema, null), true),
+    },
+    {
+      view: 'sessions',
+      name: SESSIONS_SOURCE,
+      columns: SESSIONS_COLUMNS,
+      source: tables.sessions
+        ? { language: 'sql', body: sessionsSourceBody(schema) }
+        : waiting(schema, '_sessions', sessionsSourceBody(schema), false),
+    },
+  ]
 }
 
+/** What a database has of the schema: each function's body by name, each view's columns in order. */
+interface Installed {
+  bodies: Record<string, string>
+  views: Record<string, string[]>
+}
+
+const NOTHING: Installed = { bodies: {}, views: {} }
+
+const isView = (installed: Installed, view: string, columns: ReadonlyArray<[string, string]>) =>
+  JSON.stringify(installed.views[view] ?? null) === JSON.stringify(columns.map(([n]) => n))
+
 /**
- * The statements that make the schema and everything in it, in order. Safe to
- * run over what is there. The last two function bodies name tables that may not
- * exist yet (nobody has signed up), so they are not checked as they are made.
+ * The statements that bring the schema to what it should be, in order, leaving
+ * out what is there already: replacing a view takes a lock that waits for every
+ * session reading it, and holds up every one that comes after. The functions'
+ * bodies may name tables that are still to come, so they are not checked as
+ * they are made.
  */
-export function authSchemaStatements(schema: string, users: readonly UsersColumn[] = CANONICAL_USERS): string[] {
-  const bodies = wantedBodies(schema, users)
-  const usersBody = bodies.get(USERS_SOURCE)
+export function authSchemaStatements(schema: string, tables: NamedTables = NO_TABLES, installed: Installed = NOTHING): string[] {
+  const statements = CLAIM_READERS.filter((r) => installed.bodies[r.name] !== r.body).map(
+    (r) => `CREATE OR REPLACE FUNCTION ${AUTH_SCHEMA}.${r.name}() RETURNS ${r.returns} LANGUAGE sql STABLE PARALLEL SAFE AS $auth$${r.body}$auth$`,
+  )
+  for (const { view, name, columns, source } of wantedSources(schema, tables)) {
+    if (installed.bodies[name] !== source.body) {
+      statements.push(sourceSql(name, columns, source), `REVOKE ALL ON FUNCTION ${AUTH_SCHEMA}.${name}() FROM PUBLIC`)
+    }
+    if (!isView(installed, view, columns)) statements.push(viewSql(view, name, columns))
+  }
+  if (statements.length === 0) return []
   return [
     `SET LOCAL check_function_bodies = off`,
     `CREATE SCHEMA IF NOT EXISTS ${AUTH_SCHEMA}`,
     `COMMENT ON SCHEMA ${AUTH_SCHEMA} IS '${AUTH_SCHEMA_MARKER}'`,
     `GRANT USAGE ON SCHEMA ${AUTH_SCHEMA} TO PUBLIC`,
-    ...CLAIM_READERS.map(
-      (r) => `CREATE OR REPLACE FUNCTION ${AUTH_SCHEMA}.${r.name}() RETURNS ${r.returns} LANGUAGE sql STABLE PARALLEL SAFE AS $auth$${r.body}$auth$`,
-    ),
-    ...(usersBody
-      ? [
-          sourceSql(USERS_SOURCE, USERS_COLUMNS, usersBody),
-          `REVOKE ALL ON FUNCTION ${AUTH_SCHEMA}.${USERS_SOURCE}() FROM PUBLIC`,
-          viewSql('users', USERS_SOURCE, USERS_COLUMNS),
-        ]
-      : []),
-    sourceSql(SESSIONS_SOURCE, SESSIONS_COLUMNS, bodies.get(SESSIONS_SOURCE)!),
-    `REVOKE ALL ON FUNCTION ${AUTH_SCHEMA}.${SESSIONS_SOURCE}() FROM PUBLIC`,
-    viewSql('sessions', SESSIONS_SOURCE, SESSIONS_COLUMNS),
+    ...statements,
   ]
+}
+
+/**
+ * The statements that make a schema of Backenly's SQL names, as one a restore
+ * can run on any PostgreSQL before the project's own schema: it makes the
+ * schema where there is none, and does nothing where there is one, whether
+ * Backenly's, which the next sync keeps current, or somebody else's.
+ * `ownDatabaseOnly`: nor in a database several projects share, which a
+ * project's snapshot may be restored into.
+ */
+export function ifSchemaMissing(name: string, statements: readonly string[], opts: { ownDatabaseOnly?: boolean } = {}): string {
+  const own = opts.ownDatabaseOnly === true
+  return `DO $backenly$${own ? '\nDECLARE shared boolean := false;' : ''}
+BEGIN
+  IF pg_catalog.to_regnamespace('${name}') IS NOT NULL THEN
+    RETURN;
+  END IF;${
+    own
+      ? `
+  IF pg_catalog.to_regprocedure('public.backenly_direct_shared_database()') IS NOT NULL THEN
+    EXECUTE 'SELECT public.backenly_direct_shared_database()' INTO shared;
+  END IF;
+  IF shared THEN
+    RETURN;
+  END IF;`
+      : ''
+  }
+${statements.map((s) => `  EXECUTE $statement$${s}$statement$;`).join('\n')}
+END $backenly$;
+`
 }
 
 /**
@@ -250,7 +343,7 @@ export function authSchemaStatements(schema: string, users: readonly UsersColumn
  * (public.backenly_direct_shared_database); one whose helpers cannot is treated
  * as shared, and gets nothing.
  */
-async function ownDatabase(db: Pick<WorkspaceRawClient, '$queryRawUnsafe'>): Promise<boolean> {
+export async function ownDatabase(db: Pick<WorkspaceRawClient, '$queryRawUnsafe'>): Promise<boolean> {
   const [probe] = await db.$queryRawUnsafe<Array<{ present: boolean }>>(
     `SELECT to_regprocedure('public.backenly_direct_shared_database()') IS NOT NULL AS present`,
   )
@@ -259,55 +352,62 @@ async function ownDatabase(db: Pick<WorkspaceRawClient, '$queryRawUnsafe'>): Pro
   return row?.shared === false
 }
 
-/** Whether this database has an `auth` schema and it is Backenly's: what a dump of the project takes with it. */
-export async function authSchemaIsOurs(db: Pick<WorkspaceRawClient, '$queryRawUnsafe'>): Promise<boolean> {
+/**
+ * The schemas of Backenly's SQL names this database has, which a dump of the
+ * project takes with its own: a policy calling auth.uid() cannot be restored
+ * without them. They hold definitions only, so nobody's data is in it twice.
+ * Never one somebody else made: the project's logins cannot read its tables,
+ * and the dump would fail on the first.
+ */
+export async function nameSchemasIn(db: Pick<WorkspaceRawClient, '$queryRawUnsafe'>): Promise<string[]> {
   const [row] = await db.$queryRawUnsafe<Array<{ ours: boolean | null }>>(
     `SELECT obj_description(to_regnamespace('${AUTH_SCHEMA}'), 'pg_namespace') = '${AUTH_SCHEMA_MARKER}' AS ours`,
   )
-  return row?.ours === true
+  return row?.ours === true ? [AUTH_SCHEMA] : []
 }
 
-interface SchemaState {
-  /** null: no such schema. */
-  marker: string | null
+interface SchemaState extends Installed {
   exists: boolean
-  bodies: Record<string, string>
-  views: string[]
-  users: UsersColumn[]
+  /** The schema's comment; null for none. */
+  marker: string | null
+  tables: NamedTables
 }
 
 /**
- * What the database has. The users table's columns come from pg_attribute, not
- * information_schema, which hides a table the application holds no grant on.
+ * What the database has. The tables are read from the catalog itself, not
+ * information_schema, which hides one the application holds no grant on.
  */
 async function readState(db: Pick<WorkspaceRawClient, '$queryRawUnsafe'>, schema: string): Promise<SchemaState> {
-  const [row] = await db.$queryRawUnsafe<Array<{ exists: boolean; marker: string | null; bodies: unknown; views: unknown; users: unknown }>>(
+  const [row] = await db.$queryRawUnsafe<
+    Array<{ exists: boolean; marker: string | null; bodies: unknown; views: unknown; users: unknown; sessions: boolean }>
+  >(
     `SELECT n.oid IS NOT NULL AS exists,
             obj_description(n.oid, 'pg_namespace') AS marker,
-            (SELECT coalesce(jsonb_object_agg(p.proname, p.prosrc), '{}'::jsonb) FROM pg_proc p WHERE p.pronamespace = n.oid AND p.pronargs = 0) AS bodies,
-            (SELECT coalesce(jsonb_agg(c.relname), '[]'::jsonb) FROM pg_class c WHERE c.relnamespace = n.oid AND c.relkind = 'v') AS views,
-            (SELECT coalesce(jsonb_agg(jsonb_build_object('name', a.attname, 'type', format_type(a.atttypid, NULL)) ORDER BY a.attnum), '[]'::jsonb)
+            (SELECT jsonb_object_agg(p.proname, p.prosrc) FROM pg_proc p WHERE p.pronamespace = n.oid AND p.pronargs = 0) AS bodies,
+            (SELECT jsonb_object_agg(c.relname, (SELECT jsonb_agg(a.attname ORDER BY a.attnum) FROM pg_attribute a
+                                                  WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped))
+               FROM pg_class c WHERE c.relnamespace = n.oid AND c.relkind = 'v') AS views,
+            (SELECT jsonb_object_agg(a.attname, format_type(a.atttypid, NULL))
                FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace w ON w.oid = c.relnamespace
-              WHERE w.nspname = $1 AND c.relname = 'users' AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped) AS users
+              WHERE w.nspname = $1 AND c.relname = 'users' AND c.relkind IN ('r', 'p') AND a.attname IN ('id', 'email')
+                AND a.attnum > 0 AND NOT a.attisdropped) AS users,
+            EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace w ON w.oid = c.relnamespace
+                     WHERE w.nspname = $1 AND c.relname = '_sessions' AND c.relkind IN ('r', 'p')) AS sessions
        FROM (SELECT 1) one LEFT JOIN pg_namespace n ON n.nspname = '${AUTH_SCHEMA}'`,
     schema,
   )
-  const users = (row?.users as UsersColumn[] | null) ?? []
+  const columns = (row?.users as Record<string, string> | null) ?? {}
   return {
     exists: row?.exists === true,
     marker: row?.marker ?? null,
     bodies: (row?.bodies as Record<string, string> | null) ?? {},
-    views: (row?.views as string[] | null) ?? [],
-    users: users.length > 0 ? users : [...CANONICAL_USERS],
+    views: (row?.views as Record<string, string[]> | null) ?? {},
+    tables: { users: columns.id === 'uuid' ? { email: 'email' in columns } : null, sessions: row?.sessions === true },
   }
 }
 
-function isCurrent(state: SchemaState, schema: string): boolean {
-  if (!state.exists) return false
-  const wanted = wantedBodies(schema, state.users)
-  for (const [name, body] of wanted) if (state.bodies[name] !== body) return false
-  return state.views.includes('sessions') && (!wanted.has(USERS_SOURCE) || state.views.includes('users'))
-}
+/** What is left to do, none when the schema is as it should be. */
+const statementsLeft = (state: SchemaState, schema: string) => authSchemaStatements(schema, state.tables, state)
 
 export type AuthSchemaOutcome = 'installed' | 'present' | 'shared_database' | 'not_ours'
 
@@ -316,9 +416,10 @@ const AUTH_SCHEMA_LOCK = 0x61757468
 
 /**
  * Make the auth schema what it should be for this project, where it is not:
- * the whole of it in one transaction, under a lock, so two callers at the same
- * moment never collide and nothing ever sees half of it. Asked before anything
- * is written: in place, this is two reads.
+ * whatever is left of it in one transaction, under a lock, so two callers at the
+ * same moment never collide and nothing ever sees half of it. Asked before
+ * anything is written: in place, this is three reads. Outside the record of a
+ * change that happens to be open, which is of what the project did.
  *
  * `schemaName` is the project's own schema. A preview branch shares its
  * project's database, and auth.users there stays production's people.
@@ -328,18 +429,36 @@ export async function ensureAuthSchema(db: WorkspaceRawClient, schemaName: strin
   if (!(await ownDatabase(db))) return 'shared_database'
   const before = await readState(db, schemaName)
   if (before.exists && before.marker !== AUTH_SCHEMA_MARKER) return 'not_ours'
-  if (isCurrent(before, schemaName)) return 'present'
-  return db.$transaction(
-    async (tx) => {
-      await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock($1::bigint)`, AUTH_SCHEMA_LOCK)
-      const now = await readState(tx, schemaName)
-      if (now.exists && now.marker !== AUTH_SCHEMA_MARKER) return 'not_ours' as const
-      if (isCurrent(now, schemaName)) return 'present' as const
-      for (const statement of authSchemaStatements(schemaName, now.users)) await tx.$executeRawUnsafe(statement)
-      return 'installed' as const
-    },
-    { maxWait: 10_000, timeout: 30_000 },
+  if (statementsLeft(before, schemaName).length === 0) return 'present'
+  return outsideSqlCapture(() =>
+    db.$transaction(
+      async (tx) => {
+        await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock($1::bigint)`, AUTH_SCHEMA_LOCK)
+        const now = await readState(tx, schemaName)
+        if (now.exists && now.marker !== AUTH_SCHEMA_MARKER) return 'not_ours' as const
+        const left = statementsLeft(now, schemaName)
+        if (left.length === 0) return 'present' as const
+        // A view is only replaced by a release that gives it another column:
+        // never by waiting behind a long transaction that has read it.
+        await tx.$executeRawUnsafe(`SET LOCAL lock_timeout = '3s'`)
+        for (const statement of left) await tx.$executeRawUnsafe(statement)
+        return 'installed' as const
+      },
+      { maxWait: 10_000, timeout: 30_000 },
+    ),
   )
+}
+
+/**
+ * What a snapshot of the project starts with, for a restore on another server:
+ * the schema as it is now, made there only if that server has none
+ * (ifSchemaMissing). A policy calling auth.uid() cannot be restored without it.
+ * '' where the database has no auth schema of Backenly's.
+ */
+export async function authSchemaForSnapshot(db: Pick<WorkspaceRawClient, '$queryRawUnsafe'>, schemaName: string): Promise<string> {
+  const state = await readState(db, schemaName)
+  if (state.marker !== AUTH_SCHEMA_MARKER) return ''
+  return ifSchemaMissing(AUTH_SCHEMA, authSchemaStatements(schemaName, state.tables), { ownDatabaseOnly: true })
 }
 
 const notOursSaid = new Set<string>()
@@ -387,12 +506,8 @@ BEGIN
   END IF;
   FOREACH r IN ARRAY ARRAY[${named.map((r) => `'${r}'`).join(', ')}] LOOP
     CONTINUE WHEN NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r);
-    IF to_regclass('${AUTH_SCHEMA}.users') IS NOT NULL THEN
-      EXECUTE format('GRANT SELECT ON ${AUTH_SCHEMA}.users TO %I', r);
-      EXECUTE format('GRANT EXECUTE ON FUNCTION ${AUTH_SCHEMA}.${USERS_SOURCE}() TO %I', r);
-    END IF;
-    EXECUTE format('GRANT SELECT ON ${AUTH_SCHEMA}.sessions TO %I', r);
-    EXECUTE format('GRANT EXECUTE ON FUNCTION ${AUTH_SCHEMA}.${SESSIONS_SOURCE}() TO %I', r);
+    EXECUTE format('GRANT SELECT ON ${AUTH_SCHEMA}.users, ${AUTH_SCHEMA}.sessions TO %I', r);
+    EXECUTE format('GRANT EXECUTE ON FUNCTION ${AUTH_SCHEMA}.${USERS_SOURCE}(), ${AUTH_SCHEMA}.${SESSIONS_SOURCE}() TO %I', r);
   END LOOP;
 END $grant$`)
 }

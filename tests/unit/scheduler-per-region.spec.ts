@@ -96,6 +96,7 @@ describe('instrumentation.ts', () => {
     'snapshotScheduledDbStorage',
     'ingestConfiguredLogs',
     'reconcileScheduledFileStorage',
+    'projectsWithLogins',
   ]
 
   it('schedules the platform’s work with cron.platform, in the home region only', () => {

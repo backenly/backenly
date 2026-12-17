@@ -45,6 +45,7 @@
 import crypto from 'crypto'
 import jwt from 'jsonwebtoken'
 import type { WorkspaceRawClient } from '@/lib/data-plane/regional'
+import { ensureAuthSchemaOrWarn } from '@/lib/postgrest/auth-schema'
 import { JWT_CLAIM_FN, jwtClaimFunctionSql, SESSION_HELPER_FUNCTIONS, sessionHelperStatements } from '@/lib/postgrest/rls-translation'
 
 export type AuthMethod = 'password' | 'otp' | 'oauth' | 'recovery' | 'custom'
@@ -123,6 +124,7 @@ export async function ensureSessionsTable(db: WorkspaceRawClient, schemaName: st
   )
   if (present?.t) {
     await ensureSessionHelpers(db, schemaName)
+    await ensureAuthSchemaOrWarn(db, schemaName, 'sign-in')
     ensured.add(schemaName)
     return
   }
@@ -152,6 +154,8 @@ export async function ensureSessionsTable(db: WorkspaceRawClient, schemaName: st
     if (!hasSqlState(e, ['42P07', '23505'])) throw e
   }
   await ensureSessionHelpers(db, schemaName)
+  // auth.sessions reads this table from here on (lib/postgrest/auth-schema.ts).
+  await ensureAuthSchemaOrWarn(db, schemaName, 'first sign-in')
   ensured.add(schemaName)
 }
 
