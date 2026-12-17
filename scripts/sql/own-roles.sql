@@ -332,7 +332,10 @@ $fn$;
 -- each, acting as the roles that own them. Only what it lacks: a GRANT writes a
 -- table's row in the catalog even when it changes nothing, a migration that
 -- alters that table meanwhile then fails ("tuple concurrently updated"), and
--- there may be thousands of them.
+-- there may be thousands of them. A schema whose table a role is changing in a
+-- transaction it keeps open is left for the next time, after three seconds or
+-- the caller's own lock_timeout: no plugin holds up what Backenly does for the
+-- rest of the project.
 CREATE OR REPLACE FUNCTION backenly_meta.give_own(p_role text, p_on_tables text[], p_on_sequences text[]) RETURNS void
 LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp
 AS $fn$
@@ -340,8 +343,10 @@ DECLARE
   v_back  text[] := '{}';
   v_owner text;
   v_stmt  text;
+  v_waits constant boolean := current_setting('lock_timeout') = '0';
   r       record;
 BEGIN
+  IF v_waits THEN PERFORM set_config('lock_timeout', '3s', true); END IF;
   FOR r IN
     SELECT s.name, array_append(array_agg(DISTINCT pg_get_userbyid(c.relowner)::text) FILTER (WHERE c.oid IS NOT NULL), s.owner) AS owners,
            NOT has_schema_privilege(p_role, n.oid, 'USAGE') AS usage,
@@ -357,13 +362,18 @@ BEGIN
       v_stmt := backenly_meta.take_role(v_owner);
       IF v_stmt IS NOT NULL THEN v_back := v_back || v_stmt; END IF;
     END LOOP;
-    IF r.usage THEN EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', r.name, p_role); END IF;
-    IF r.tables THEN EXECUTE format('GRANT %s ON ALL TABLES IN SCHEMA %I TO %I', array_to_string(p_on_tables, ', '), r.name, p_role); END IF;
-    IF r.sequences THEN EXECUTE format('GRANT %s ON ALL SEQUENCES IN SCHEMA %I TO %I', array_to_string(p_on_sequences, ', '), r.name, p_role); END IF;
+    BEGIN
+      IF r.usage THEN EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', r.name, p_role); END IF;
+      IF r.tables THEN EXECUTE format('GRANT %s ON ALL TABLES IN SCHEMA %I TO %I', array_to_string(p_on_tables, ', '), r.name, p_role); END IF;
+      IF r.sequences THEN EXECUTE format('GRANT %s ON ALL SEQUENCES IN SCHEMA %I TO %I', array_to_string(p_on_sequences, ', '), r.name, p_role); END IF;
+    EXCEPTION WHEN lock_not_available OR internal_error THEN -- the second is "tuple concurrently updated"
+      RAISE WARNING 'schema % is being changed, so % is given what is new in it the next time: %', r.name, p_role, SQLERRM;
+    END;
   END LOOP;
   FOREACH v_stmt IN ARRAY v_back LOOP
     EXECUTE v_stmt;
   END LOOP;
+  IF v_waits THEN PERFORM set_config('lock_timeout', '0', true); END IF;
 END
 $fn$;
 
@@ -982,6 +992,12 @@ $fn$;
 --   the project's own                over another schema would fail every restore.
 --                                    And what runs when Backenly writes a row
 --                                    there would be a plugin's to replace
+--   a role of the project's own      a cast, which the check of a foreign key
+--   having another role act on its   runs as the owner of the table the key
+--   behalf                           names; and a trigger on its own table that
+--                                    runs another role's SECURITY DEFINER
+--                                    function, such as the one that records rows
+--                                    for webhooks, over rows it made up
 --
 -- Read from the role running the statement as well as the one that logged in:
 -- a SECURITY DEFINER function of the project's runs as its owner in whichever
@@ -993,6 +1009,7 @@ AS $fn$
 DECLARE
   c_reserved constant text   := '^(pg_|workspace_|backenly|bkn_|postgrest|pgrst)';
   c_taken    constant text[] := ARRAY['public', 'information_schema', 'auth', 'storage'];
+  c_other    constant text   := '^bkn_(?!rw_|own_)'; -- a customer's role that is not the project's own hand
   r       record;
   v_name  text;
   v_own   text[];
@@ -1032,14 +1049,31 @@ BEGIN
     FROM pg_event_trigger_ddl_commands() c
     LEFT JOIN pg_catalog.pg_shdepend s ON s.classid = c.classid AND s.objid = c.objid AND s.objsubid = 0 AND s.deptype = 'o'
      AND s.dbid = (SELECT b.oid FROM pg_catalog.pg_database b WHERE b.datname = current_database())
-    LEFT JOIN pg_catalog.pg_roles o ON o.oid = s.refobjid AND o.rolname ~ '^bkn_(?!rw_|own_)'
+    LEFT JOIN pg_catalog.pg_roles o ON o.oid = s.refobjid AND o.rolname ~ c_other
    WHERE (c.schema_name ~ '^workspace_' OR (c.schema_name IS NULL AND c.object_identity ~ '[ "]workspace_'))
-     AND (o.oid IS NOT NULL OR current_user ~ '^bkn_(?!rw_|own_)')
+     AND (o.oid IS NOT NULL OR current_user ~ c_other)
    LIMIT 1;
   IF FOUND THEN
     RAISE EXCEPTION 'the project''s schema is its read-write login''s to change: % cannot be made, changed or owned there by %', v_item, v_other
       USING ERRCODE = 'insufficient_privilege',
             HINT = 'Make it in a schema of that role''s own, or as the read-write login.';
+  END IF;
+  IF current_user ~ c_other THEN
+    IF tg_tag = 'CREATE CAST' THEN
+      RAISE EXCEPTION 'only the project''s read-write login can make a cast, because the check of a foreign key runs it as another role'
+        USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    SELECT p.oid::regprocedure::text, pg_get_userbyid(p.proowner)::text INTO v_item, v_other
+      FROM pg_event_trigger_ddl_commands() c
+      JOIN pg_catalog.pg_trigger t ON c.classid = 'pg_catalog.pg_trigger'::regclass AND t.oid = c.objid
+      JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+     WHERE p.prosecdef AND NOT pg_has_role(current_user, p.proowner, 'USAGE')
+     LIMIT 1;
+    IF FOUND THEN
+      RAISE EXCEPTION 'a trigger of this role cannot run %, which runs with the access of %', v_item, v_other
+        USING ERRCODE = 'insufficient_privilege',
+              HINT = 'Use a function of the role''s own, or make the trigger as the read-write login.';
+    END IF;
   END IF;
 
   -- And it stands on its own. Read from what the statement touched and the parts

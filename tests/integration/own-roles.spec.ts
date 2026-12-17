@@ -322,6 +322,24 @@ suite('a project’s own schemas and roles', () => {
     await asRw(A, `DROP TABLE ${main}.given; REVOKE ALL ON ${main}.orders FROM ${slack}; GRANT SELECT ON ${main}.orders TO ${slack}; REVOKE CREATE ON SCHEMA ${main} FROM ${slack}`)
   })
 
+  it('gives a role no way to have another role act for it: by a cast, or by a trigger on rows it made up', async () => {
+    const main = `"${A.schema}"`
+    const record = (schema: string) => `CREATE FUNCTION ${schema}.recorded() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $f$ BEGIN RETURN NEW; END $f$`
+    const trigger = (fn: string) => `CREATE TRIGGER t AFTER INSERT ON plugin_slack.events FOR EACH ROW EXECUTE FUNCTION ${fn}()`
+    const cast = 'CREATE CAST (plugin_slack.ref AS int) WITH FUNCTION plugin_slack.to_int(plugin_slack.ref) AS IMPLICIT'
+    // As Backenly's own webhook recorder is: every role may attach it, and it runs as the project.
+    await asRw(A, `${record(main)}; CREATE FUNCTION ${main}.stamped() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN RETURN NEW; END $f$`)
+    await as(A, slack, slackPassword, `${record('plugin_slack')}; CREATE TYPE plugin_slack.ref AS (id int); CREATE FUNCTION plugin_slack.to_int(plugin_slack.ref) RETURNS int LANGUAGE sql AS 'SELECT $1.id'`)
+    for (const sql of [trigger(`${main}.recorded`), cast]) {
+      expect({ sql, refusal: await refusal(() => as(A, slack, slackPassword, sql)) }).toEqual({ sql, refusal: expect.objectContaining({ code: '42501' }) })
+      expect({ sql, refusal: await refusal(() => asRw(A, `SET ROLE ${slack}; ${sql}`)) }).toEqual({ sql, refusal: expect.objectContaining({ code: '42501' }) })
+    }
+    // Its own function, one that runs as whoever wrote the row, and the read-write login doing either, are as anywhere.
+    for (const fn of ['plugin_slack.recorded', `${main}.stamped`]) await as(A, slack, slackPassword, `${trigger(fn)}; DROP TRIGGER t ON plugin_slack.events`)
+    await asRw(A, `${trigger(`${main}.recorded`)}; DROP TRIGGER t ON plugin_slack.events; ${cast}; DROP CAST (plugin_slack.ref AS int)`)
+    await asRw(A, `DROP FUNCTION ${main}.recorded(); DROP FUNCTION ${main}.stamped(); DROP FUNCTION plugin_slack.recorded(); DROP TYPE plugin_slack.ref CASCADE`)
+  })
+
   it('lets its own schemas use the project’s tables, and not the other way round', async () => {
     const main = `"${A.schema}"`
     await asRw(A, `CREATE TYPE reports.size AS ENUM ('s'); CREATE FUNCTION reports.label() RETURNS text LANGUAGE sql AS $f$ SELECT 'x'::text $f$`)
@@ -694,7 +712,17 @@ suite('a project’s own schemas and roles', () => {
     await as(A, slack, slackPassword, 'CREATE TABLE later (a int)')
     await syncDirectAccessGrants(A.id)
     await asRw(A, 'INSERT INTO plugin_slack.later VALUES (1)')
-    await as(A, slack, slackPassword, 'DROP TABLE later; DROP SEQUENCE later_ids')
+    // A plugin that keeps a transaction open on a new table holds up that table, and nothing Backenly does for the project.
+    await as(A, slack, slackPassword, 'CREATE TABLE held (a int)')
+    const open = await session(slack, slackPassword, A.database)
+    await open.query('BEGIN; ALTER TABLE held ADD COLUMN b int')
+    const reads = async () => (await asRw<{ may: boolean }>(A, `SELECT has_table_privilege('plugin_slack.held', 'SELECT') AS may`))[0].may
+    expect(await within(20_000, syncDirectAccessGrants(A.id))).toBe('done')
+    expect(await reads()).toBe(false)
+    await open.query('ROLLBACK')
+    await syncDirectAccessGrants(A.id)
+    expect(await reads()).toBe(true)
+    await as(A, slack, slackPassword, 'DROP TABLE later; DROP TABLE held; DROP SEQUENCE later_ids')
     await setSchemaChanges(A.id, true)
     await asRw(A, 'CREATE TABLE reports.more (a int); ALTER TABLE plugin_slack.events ADD COLUMN at timestamptz')
   })
