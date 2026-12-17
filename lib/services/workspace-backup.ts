@@ -60,6 +60,7 @@ import {
   snapshotKey,
   s3Location,
 } from '@/lib/services/snapshot-store'
+import { portablePolicies } from '@/lib/services/export-policies'
 import { dumpPattern, ownReadersInTheWay, ownSchemasToDump } from '@/lib/services/own-roles'
 import { skipUnreachable } from '@/lib/autonomy/region-skip'
 import { libpqChildEnv } from '@/lib/services/libpq-env'
@@ -509,7 +510,14 @@ export async function backupWorkspace(projectId: string): Promise<BackupResult> 
 async function snapshotOwnSchemas(projectId: string, placement: ProjectDatabase): Promise<void> {
   try {
     const { args } = buildConnection('read', backupTargetOf(placement))
-    const { schemas, unreadable } = await ownSchemasToDump(projectId, args[args.indexOf('--username') + 1])
+    const { schemas, held, unreadable } = await ownSchemasToDump(projectId, args[args.indexOf('--username') + 1])
+    if (held.length > 0) {
+      const error = `Not in today's snapshot, because a database session kept a table there locked: ${held.join(', ')}.`
+      console.error(`[Backup] ${projectId}: ${held.length} of its own schema(s) held by a session, so not snapshotted`)
+      await prisma.workspaceBackup.create({
+        data: { projectId, filename: getBackupFilename(), filePath: '', sizeBytes: BigInt(0), schemaName: `${OWN_SCHEMAS}${JSON.stringify(held)}`, status: 'failed', error },
+      })
+    }
     if (unreadable.length > 0) {
       console.error(`[Backup] ${projectId}: ${unreadable.length} of its own schema(s) cannot be read for a snapshot: no backup role is set up here`)
     }
@@ -744,9 +752,15 @@ export async function restoreWorkspace(
 
     // Decompress BEFORE touching the live schema. A corrupt or truncated
     // archive must fail while the project's data is still there.
+    //
+    // Its policies are created for those of their roles the server still has,
+    // as a portable export's are (lib/services/export-policies.ts). A snapshot
+    // outlives the roles its policies name: a login revoked since, or a role of
+    // the project's own removed, and one such policy failed the whole restore.
     await pipeline(
       fs.createReadStream(/*turbopackIgnore: true*/ gzPath),
       zlib.createGunzip(),
+      portablePolicies(),
       fs.createWriteStream(/*turbopackIgnore: true*/ sqlPath)
     )
 

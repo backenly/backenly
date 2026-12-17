@@ -1897,6 +1897,25 @@ $fn$;
 
 REVOKE ALL ON FUNCTION public.backenly_capture_outside(text, text) FROM PUBLIC;
 
+-- Whether this transaction moved an object to the schema it is in now. ALTER …
+-- SET SCHEMA is reported under the new schema alone, so a table the project
+-- moved out of its workspace would read as work in a schema of its own, and the
+-- project would have lost it without a word. The move rewrites the object's
+-- dependency on its schema and leaves the one on its owner; making the object
+-- writes both. True as well for one moved between two schemas of the project's
+-- own: again an event too many, never one too few.
+CREATE OR REPLACE FUNCTION public.backenly_capture_moved(p_class oid, p_object oid) RETURNS boolean
+LANGUAGE sql STABLE SET search_path = pg_catalog
+AS $fn$
+  SELECT EXISTS (SELECT 1 FROM pg_depend d
+                  WHERE d.classid = p_class AND d.objid = p_object AND d.refclassid = 'pg_namespace'::regclass AND age(d.xmin) <= 0)
+     AND EXISTS (SELECT 1 FROM pg_shdepend s
+                  WHERE s.dbid = (SELECT b.oid FROM pg_database b WHERE b.datname = current_database())
+                    AND s.classid = p_class AND s.objid = p_object AND s.deptype = 'o' AND age(s.xmin) > 0)
+$fn$;
+
+REVOKE ALL ON FUNCTION public.backenly_capture_moved(oid, oid) FROM PUBLIC;
+
 CREATE OR REPLACE FUNCTION public.backenly_capture_ddl() RETURNS event_trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public
 AS $fn$
@@ -1907,11 +1926,14 @@ DECLARE
 BEGIN
   IF session_user NOT LIKE 'bkn\_%' THEN RETURN; END IF;
   v_home := public.backenly_capture_home_schema(session_user);
-  FOR r IN SELECT command_tag, object_type, object_identity, schema_name
+  FOR r IN SELECT command_tag, object_type, object_identity, schema_name, classid, objid
            FROM pg_event_trigger_ddl_commands()
   LOOP
-    CONTINUE WHEN public.backenly_capture_outside(r.schema_name, r.object_identity);
     v_schema := COALESCE(r.schema_name, split_part(r.object_identity, '.', 1), v_home);
+    IF public.backenly_capture_outside(r.schema_name, r.object_identity) THEN
+      CONTINUE WHEN NOT public.backenly_capture_moved(r.classid, r.objid);
+      v_schema := v_home; -- the schema it left
+    END IF;
     INSERT INTO public.schema_drift_events
       ("id", "projectId", "roleName", "commandTag", "objectType", "objectIdentity", "schemaName", "capturedAt", "status")
     VALUES (

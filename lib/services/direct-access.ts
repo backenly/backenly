@@ -1232,7 +1232,7 @@ export async function getDirectAccessStatus(projectId: string): Promise<DirectAc
   const names = await namesToDump(projectId)
   const [credentials, own, connectionLimit] = await Promise.all([
     Promise.all(rows.map((r) => withSchemaChanges(projectId, buildCredential(r, schema, target, names)))),
-    ownRolesStatus(projectId),
+    ownRolesStatus(projectId, rows.find((r) => r.mode === 'READ_WRITE')?.roleName ?? null),
     // Every read of the credentials applies the plan's limit, so a plan
     // change reaches the logins at the next one (applyConnectionLimit).
     applyConnectionLimit(projectId, rows.map((r) => r.roleName)),

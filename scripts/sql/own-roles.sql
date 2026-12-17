@@ -904,7 +904,8 @@ END
 $fn$;
 
 -- Give the backup role read on every schema of the project's own, and answer
--- what it still cannot read. Called before each export and snapshot of them:
+-- those it still cannot read whole: one of their tables is being changed in a
+-- transaction that stays open. Called before each export and snapshot of them:
 -- pg_dump stops at the first table it may not lock, and here the tables are the
 -- project's, made by its own roles at any time.
 CREATE OR REPLACE FUNCTION public.backenly_own_schemas_readable() RETURNS text[]
@@ -916,11 +917,12 @@ DECLARE
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = v_backup) THEN RETURN '{}'; END IF;
   PERFORM backenly_meta.give_own(v_backup, ARRAY['SELECT'], ARRAY['SELECT']);
-  SELECT coalesce(array_agg(format('%I.%I', n.nspname, c.relname) ORDER BY 1), '{}') INTO v_left
+  SELECT coalesce(array_agg(s.name ORDER BY s.name), '{}') INTO v_left
     FROM public.backenly_own_schemas() s
     JOIN pg_catalog.pg_namespace n ON n.nspname = s.name
-    JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relkind IN ('r', 'p', 'S', 'm', 'v', 'f')
-   WHERE NOT has_schema_privilege(v_backup, n.oid, 'USAGE') OR NOT has_table_privilege(v_backup, c.oid, 'SELECT');
+   WHERE NOT has_schema_privilege(v_backup, n.oid, 'USAGE')
+      OR EXISTS (SELECT 1 FROM pg_catalog.pg_class c
+                  WHERE c.relnamespace = n.oid AND c.relkind IN ('r', 'p', 'S', 'm', 'v', 'f') AND NOT has_table_privilege(v_backup, c.oid, 'SELECT'));
   RETURN v_left;
 END
 $fn$;

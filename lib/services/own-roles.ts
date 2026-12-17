@@ -111,12 +111,15 @@ export async function ownSchemaNames(db: Pick<RawClient, '$queryRaw'>): Promise<
  * The project's own schemas a dump can hold, and those it cannot: `login`, the
  * role pg_dump connects as, must be able to read every table in one, because
  * pg_dump stops at the first it may not lock. The backup role is given read on
- * all of them first; only an installation without that role leaves any out.
+ * all of them first. `held`: it could not be given one yet, because a session is
+ * changing a table there, so a dump now would lack it. `unreadable`: an
+ * installation without that role, where no later dump would have it either.
  */
-export async function ownSchemasToDump(projectId: string, login: string): Promise<{ schemas: string[]; unreadable: string[] }> {
+export async function ownSchemasToDump(projectId: string, login: string): Promise<{ schemas: string[]; held: string[]; unreadable: string[] }> {
   const db = await workspaceRawClient(projectId)
-  if (!(await installedIn(db))) return { schemas: [], unreadable: [] }
-  await db.$queryRaw`SELECT public.backenly_own_schemas_readable() AS unreadable`
+  if (!(await installedIn(db))) return { schemas: [], held: [], unreadable: [] }
+  const [given] = await db.$queryRaw<Array<{ left: string[] }>>`SELECT public.backenly_own_schemas_readable() AS "left"`
+  const left = new Set(given?.left ?? [])
   const rows = await db.$queryRaw<Array<{ name: string; readable: boolean }>>`
     SELECT s.name,
            has_schema_privilege(${login}, n.oid, 'USAGE')
@@ -126,15 +129,18 @@ export async function ownSchemasToDump(projectId: string, login: string): Promis
       FROM public.backenly_own_schemas() s
       JOIN pg_namespace n ON n.nspname = s.name
      ORDER BY s.name`
-  return { schemas: rows.filter((r) => r.readable).map((r) => r.name), unreadable: rows.filter((r) => !r.readable).map((r) => r.name) }
+  const not = rows.filter((r) => !r.readable).map((r) => r.name)
+  return { schemas: rows.filter((r) => r.readable).map((r) => r.name), held: not.filter((name) => left.has(name)), unreadable: not.filter((name) => !left.has(name)) }
 }
 
 /**
  * What the project's own schemas have on its tables that a restore of them
  * cannot carry over, one sentence each. A restore replaces every table. A
  * foreign key is made again on the restored one (backenly_own_follow_restore,
- * scripts/sql/own-roles.sql); a view, a policy or a column of one of its types
- * would go on using the old one, in a copy nobody sees and the project pays for.
+ * scripts/sql/own-roles.sql), except on a partitioned table, where PostgreSQL
+ * takes none without checking every row; a view, a policy or a column of one of
+ * its types would go on using the old one, in a copy nobody sees and the project
+ * pays for.
  */
 export async function ownReadersInTheWay(db: Pick<RawClient, '$queryRaw' | '$queryRawUnsafe'>, schema: string): Promise<string[]> {
   const own = new Set(await ownSchemaNames(db))
@@ -278,13 +284,30 @@ export async function restoreOwnRoles(projectId: string, why: string): Promise<v
 }
 
 /**
+ * A database nobody has made ready yet, and its read-write login with it, when
+ * the console reads them: backenly.create_role sends whoever asks too early to
+ * that page. Never throws: the hourly pass does the same.
+ */
+async function readyNow(projectId: string, db: RawClient, rw: string): Promise<void> {
+  try {
+    const [state] = await db.$queryRaw<Array<{ configured: boolean }>>`SELECT configured FROM public.backenly_own_roles_state()`
+    if (state?.configured || !(await prepareOwnRoles(projectId, db))) return
+    await db.$queryRaw`SELECT public.backenly_own_roles_sync(${rw}) AS allowed`
+  } catch (err) {
+    console.warn(`[OwnRoles] project=${projectId}: not made ready for roles of its own (${reason(err)}); the hourly pass tries again`)
+  }
+}
+
+/**
  * What a project has of its own, for the console. Null where its database can
  * have none, or where it could not be read: the logins are shown either way.
+ * `rw`, its read-write login, is made ready for them first where it is not.
  */
-export async function ownRolesStatus(projectId: string): Promise<OwnRolesStatus | null> {
+export async function ownRolesStatus(projectId: string, rw: string | null = null): Promise<OwnRolesStatus | null> {
   try {
     const db = await workspaceRawClient(projectId)
     if (!(await installedIn(db))) return null
+    if (rw) await readyNow(projectId, db, rw)
     const roles = await db.$queryRaw<
       Array<{ name: string; role: string; can_log_in: boolean; created_at: Date; connections: number; schemas: string[] }>
     >`SELECT name, role, can_log_in, created_at, connections, schemas FROM public.backenly_own_roles_list()`

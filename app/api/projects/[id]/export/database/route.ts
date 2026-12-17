@@ -119,6 +119,14 @@ export async function GET(request: NextRequest) {
       )
     }
 
+    // Refused rather than left out: a file that ends as whole must be.
+    if (own.held.length > 0) {
+      return NextResponse.json(
+        { error: `A database session is changing a table in ${own.held.join(', ')}, so nothing was exported. Try again when it has finished.`, code: 'OWN_SCHEMAS_BUSY' },
+        { status: 503 },
+      )
+    }
+
     const args = [
       ...conn.args,
       `--schema=${schema}`,

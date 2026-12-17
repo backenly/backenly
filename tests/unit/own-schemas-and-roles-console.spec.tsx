@@ -166,6 +166,16 @@ it('removes a role once the admin has read what that does, and says so', async (
   expect(section()!.textContent).not.toContain(READERS.role)
 })
 
+it('still says so when that was the last of them and schema changes are refused', async () => {
+  current = status('refused', { ...OWN, roles: [READERS], schemas: [] })
+  await renderPanel()
+  fireEvent.click(within(section()!).getByRole('button', { name: 'Remove' }))
+  current = status('refused', { ...OWN, roles: [], schemas: [] })
+  fireEvent.click(screen.getByRole('button', { name: 'Remove role' }))
+  await settle()
+  expect(screen.getByRole('status').textContent).toBe('readers removed.')
+})
+
 it('says that a role which owns a schema stays, unable to connect, before and after', async () => {
   current = status('allowed', OWN)
   removal = { ok: true, status: 200, body: { removed: false, stopped: true } }

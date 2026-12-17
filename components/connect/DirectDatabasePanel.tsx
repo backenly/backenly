@@ -578,8 +578,9 @@ export function DirectDatabasePanel({ projectId, region }: { projectId: string; 
     </Row>
   )
   // Shown once there can be any, and for as long as there are some: a role made
-  // before schema changes were refused again still connects.
-  const ownSection = own && (ownAllowed || own.roles.length > 0 || own.schemas.length > 0) && (
+  // before schema changes were refused again still connects. And while it says
+  // what became of the last one.
+  const ownSection = own && (ownAllowed || own.roles.length > 0 || own.schemas.length > 0 || note?.mode === null) && (
     <Section
       id="postgres-own"
       title="Your schemas and roles"

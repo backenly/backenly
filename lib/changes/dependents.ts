@@ -32,7 +32,11 @@ export interface VaultReader {
 export interface SchemaReader extends VaultReader {
   /** The schema the dependent is in. */
   schema: string
-  /** A foreign key, which a restore makes again on the restored table (lib/services/own-roles.ts). */
+  /**
+   * A foreign key a restore makes again on the restored table
+   * (lib/services/own-roles.ts): not one a partitioned table declares. Its
+   * partitions' own copies of that one go with it.
+   */
   foreignKey: boolean
 }
 
@@ -82,7 +86,9 @@ SELECT DISTINCT
   pg_describe_object(deps.refclassid, deps.refobjid, 0) AS reads,
   deps.owner,
   (SELECT n.nspname::text FROM pg_namespace n WHERE n.oid = deps.ns) AS schema,
-  EXISTS (SELECT 1 FROM pg_constraint k WHERE deps.classid = 'pg_constraint'::regclass AND k.oid = deps.objid AND k.contype = 'f') AS "foreignKey"
+  EXISTS (SELECT 1 FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid
+           WHERE deps.classid = 'pg_constraint'::regclass AND k.oid = deps.objid AND k.contype = 'f'
+             AND (k.conparentid <> 0 OR c.relkind <> 'p')) AS "foreignKey"
 FROM deps JOIN v ON deps.ns IS NOT NULL AND deps.ns <> v.oid
 ORDER BY 1, 2
 `

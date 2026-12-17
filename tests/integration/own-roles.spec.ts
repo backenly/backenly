@@ -246,6 +246,12 @@ suite('a project’s own schemas and roles', () => {
     expect((await lookup(slack, A.database))[0].passwd).toBe((await onServer(slack)).rolpassword)
     await createRole(A, 'plugin_slack', slackPassword)
     expect(await asRw(A, `SELECT backenly.role_name('plugin_slack') AS role, backenly.role_name('nobody') AS none`)).toEqual([{ role: slack, none: null }])
+    // A password it gave itself is unknown to the pooler, and an installer that runs on every start puts that right.
+    await as(A, slack, slackPassword, `ALTER ROLE CURRENT_USER PASSWORD '${password()}'`)
+    expect((await lookup(slack, A.database))[0].passwd).not.toBe((await onServer(slack)).rolpassword)
+    await createRole(A, 'plugin_slack', slackPassword)
+    expect(await signsIn(A, slack, slackPassword)).toBe(true)
+    expect((await lookup(slack, A.database))[0].passwd).toBe((await onServer(slack)).rolpassword)
   })
 
   it('tells the console and an agent what there is', async () => {
@@ -475,6 +481,8 @@ suite('a project’s own schemas and roles', () => {
 
     await asRw(A, `CREATE SCHEMA noise; CREATE TABLE noise.t (id int); CREATE POLICY p ON noise.t USING (true); GRANT USAGE ON SCHEMA noise TO ${slack}; GRANT SELECT (id) ON noise.t TO ${slack}`)
     await asRw(A, `ALTER DEFAULT PRIVILEGES IN SCHEMA noise GRANT SELECT ON TABLES TO ${slack}`)
+    await asRw(A, 'CREATE TABLE noise.u (id int); ALTER TABLE noise.u ADD COLUMN more int; CREATE VIEW noise.v AS SELECT id FROM noise.u; ALTER VIEW noise.v RENAME TO w')
+    await asRw(A, 'ALTER TABLE noise.u ADD COLUMN later int')
     await createRole(A, 'noisy', password(), 'noisy')
     await asRw(A, 'DROP POLICY p ON noise.t; DROP TABLE noise.t; DROP SCHEMA noise CASCADE; DROP SCHEMA noisy CASCADE')
     expect(await asRw(A, `SELECT backenly.drop_role('noisy') AS dropped`)).toEqual([{ dropped: true }])
@@ -486,6 +494,17 @@ suite('a project’s own schemas and roles', () => {
     const pending = await drift.pending(A.id)
     expect(pending.map((e) => e.commandTag)).toEqual(expect.arrayContaining(['CREATE TABLE', 'GRANT', 'DROP TABLE']))
     await drift.adopt(A.id, pending.map((e) => e.id))
+
+    // Moved out of it, a table is gone from the project as if it were dropped.
+    for (const make of ['CREATE TABLE', 'CREATE VIEW'] as const) {
+      const alter = make.replace('CREATE', 'ALTER')
+      await asRw(A, `${make} "${A.schema}".leaves ${make === 'CREATE TABLE' ? '(id int)' : 'AS SELECT 1 AS id'}`)
+      await drift.adopt(A.id, (await drift.pending(A.id)).map((e) => e.id))
+      await asRw(A, `${alter} "${A.schema}".leaves SET SCHEMA reports`)
+      expect((await drift.pending(A.id)).map((e) => ({ tag: e.commandTag, what: e.objectIdentity, schema: e.schemaName }))).toEqual([{ tag: alter, what: 'reports.leaves', schema: A.schema }])
+      await drift.adopt(A.id, (await drift.pending(A.id)).map((e) => e.id))
+      await asRw(A, `${make.replace('CREATE', 'DROP')} reports.leaves`)
+    }
   })
 
   // ── Removed ───────────────────────────────────────────────────────────────
@@ -579,6 +598,13 @@ suite('a project’s own schemas and roles', () => {
     await asRw(A, 'CREATE SCHEMA early; DROP SCHEMA early')
     expect(await onServer(stray)).toBeUndefined()
     expect(await reconcileOwnRoles()).toMatchObject({ synced: 0, dropped: 0 })
+
+    // Or at once, when someone opens the page the refusal names.
+    await cluster.rows(cluster.url('regional_admin', A.database), `REVOKE CREATE ON DATABASE "${A.database}" FROM ${rw}; DELETE FROM backenly_meta.own_roles_settings`)
+    expect(await refusal(() => createRole(A, 'plugin_slack', slackPassword))).toMatchObject({ code: '55000', hint: expect.stringContaining('Open Connect → Postgres') })
+    expect((await getDirectAccessStatus(A.id)).own).toMatchObject({ limit: allowance.ownRoles })
+    expect(await createRole(A, 'plugin_slack', slackPassword)).toBe(slack)
+    await asRw(A, 'CREATE SCHEMA early; DROP SCHEMA early')
   })
 
   it('is brought up to date by several syncs at the same moment, which write only what is missing', async () => {
@@ -639,7 +665,7 @@ suite('a project’s own schemas and roles', () => {
   })
 
   it('exports them with the project’s schema, as one file any PostgreSQL takes', async () => {
-    expect(await ownSchemasToDump(A.id, 'backenly_backup')).toEqual({ schemas: ['Odd "name"', 'plugin_slack', 'reports'], unreadable: [] })
+    expect(await ownSchemasToDump(A.id, 'backenly_backup')).toEqual({ schemas: ['Odd "name"', 'plugin_slack', 'reports'], held: [], unreadable: [] })
     mockExportOf = A.id
     const res = (await exportDatabase(new NextRequest(`http://localhost/api/projects/${A.id}/export/database?mode=full`))) as Response
     const text = await res.text()
@@ -661,6 +687,28 @@ suite('a project’s own schemas and roles', () => {
     expect(await asSuperuser(`SELECT body FROM plugin_slack.events`, [], elsewhere)).toEqual([{ body: 'in the snapshot' }])
     expect(await asSuperuser(`SELECT to_regnamespace('"Odd ""name"""') IS NOT NULL AS there`, [], elsewhere)).toEqual([{ there: true }])
     fs.rmSync(path.dirname(file), { recursive: true, force: true })
+  })
+
+  it('never leaves out one that a session holds without saying so: the export is refused, and the snapshot of it failed', async () => {
+    await as(A, slack, slackPassword, 'CREATE TABLE held (a int)')
+    const open = await session(slack, slackPassword, A.database)
+    await open.query('BEGIN; ALTER TABLE held ADD COLUMN b int')
+
+    mockExportOf = A.id
+    const res = (await exportDatabase(new NextRequest(`http://localhost/api/projects/${A.id}/export/database?mode=full`))) as Response
+    expect({ status: res.status, body: await res.json() }).toEqual({ status: 503, body: { code: 'OWN_SCHEMAS_BUSY', error: expect.stringContaining('changing a table in plugin_slack') } })
+
+    const earlier = new Set((await listBackups(A.id)).map((b) => b.id))
+    expect(await backupWorkspace(A.id)).toMatchObject({ success: true })
+    const taken = (await listBackups(A.id)).filter((b) => !earlier.has(b.id)) as Array<{ status: string; error: string | null; ownSchemas?: string[] }>
+    expect(taken.map((b) => ({ of: b.ownSchemas ?? 'the project', status: b.status })).sort((x, y) => String(x.of).localeCompare(String(y.of)))).toEqual([
+      { of: ['Odd "name"', 'reports'], status: 'completed' },
+      { of: ['plugin_slack'], status: 'failed' },
+      { of: 'the project', status: 'completed' },
+    ])
+    expect(taken.find((b) => b.status === 'failed')?.error).toContain('plugin_slack')
+    await open.query('ROLLBACK')
+    await as(A, slack, slackPassword, 'DROP TABLE held')
   })
 
   it('keeps each project’s newest two of them, apart from the project schema’s, until none are taken any more', async () => {
@@ -693,14 +741,17 @@ suite('a project’s own schemas and roles', () => {
     // One names an order the snapshot does not have.
     await asRw(A, `INSERT INTO ${main}.orders (id, total) VALUES (50, 1); INSERT INTO plugin_slack.notes VALUES (50)`)
     await asRw(A, `CREATE VIEW reports.totals AS SELECT total FROM ${main}.orders`)
+    // PostgreSQL takes no unchecked key on a partitioned table, so that one cannot follow.
+    await asRw(A, `CREATE TABLE plugin_slack.parted (order_id int REFERENCES ${main}.orders, at date) PARTITION BY RANGE (at); CREATE TABLE plugin_slack.parted_2026 PARTITION OF plugin_slack.parted FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')`)
     const table = async () => (await asRw<{ oid: number }>(A, `SELECT '${main}.orders'::regclass::oid AS oid`))[0].oid
     const before = await table()
     const refused = await restoreWorkspace(A.id)
     expect(refused).toMatchObject({ success: false, error: expect.stringContaining('view reports.totals') })
-    expect(refused.error).not.toContain('of an order')
+    expect(refused.error).toContain('on table plugin_slack.parted reads table orders')
+    expect(refused.error).not.toMatch(/of an order|parted_2026/)
     expect(await table()).toBe(before)
 
-    await asRw(A, 'DROP VIEW reports.totals')
+    await asRw(A, 'DROP VIEW reports.totals; DROP TABLE plugin_slack.parted')
     expect(await restoreWorkspace(A.id)).toMatchObject({ success: true })
     expect(await table()).not.toBe(before)
     // The key is the restored table's: what it has is taken, what it has not is refused, and a delete there reaches it.
@@ -717,6 +768,17 @@ suite('a project’s own schemas and roles', () => {
     expect(await restoreWorkspace(A.id)).toMatchObject({ success: false, error: expect.stringContaining('by_code') })
     expect(await table()).toBe(now)
     await asRw(A, 'DROP TABLE plugin_slack.notes')
+  })
+
+  it('restores a snapshot taken before a role its policies name was removed', async () => {
+    const main = `"${A.schema}"`
+    const passing = await createRole(A, 'passing', null)
+    await asRw(A, `CREATE TABLE ${main}.guarded (id int); ALTER TABLE ${main}.guarded ENABLE ROW LEVEL SECURITY; CREATE POLICY theirs ON ${main}.guarded TO ${passing} USING (id > 0); CREATE POLICY shared ON ${main}.guarded TO ${passing}, ${slack} USING (id > 0)`)
+    expect(await backupWorkspace(A.id)).toMatchObject({ success: true })
+    expect(await asRw(A, `SELECT backenly.drop_role('passing') AS dropped`)).toEqual([{ dropped: true }])
+    expect(await restoreWorkspace(A.id)).toMatchObject({ success: true })
+    expect(await asRw(A, `SELECT policyname::text AS name, roles::text[] AS roles FROM pg_policies WHERE tablename = 'guarded' AND policyname NOT LIKE 'bkn%'`)).toEqual([{ name: 'shared', roles: [slack] }])
+    await asRw(A, `DROP TABLE ${main}.guarded`)
   })
 
   // ── Refused again, revoked, deleted ───────────────────────────────────────

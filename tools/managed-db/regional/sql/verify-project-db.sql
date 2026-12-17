@@ -203,6 +203,7 @@ BEGIN
       ('public.backenly_capture_drop()',                                false),
       ('public.backenly_capture_home_schema(text)',                     false),
       ('public.backenly_capture_outside(text,text)',                    false),
+      ('public.backenly_capture_moved(oid,oid)',                       false),
       ('public.backenly_direct_own_role_elsewhere(text)',               false),
       ('public.backenly_own_schemas()',                                 true),
       ('public.backenly_own_roles_configure(text,integer,integer)',     true),
