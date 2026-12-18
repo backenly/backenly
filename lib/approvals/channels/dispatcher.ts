@@ -322,13 +322,21 @@ export async function getChannelBranchesSummary(projectId: string): Promise<{
   projectName: string
   branches: BranchSlashItem[]
 }> {
-  const [{ listBranches, diffBranch }, project] = await Promise.all([
+  const [{ diffBranch }, project, active] = await Promise.all([
     import('@/lib/branches/engine'),
     prisma.project.findUnique({ where: { id: projectId }, select: { name: true } }),
+    prisma.workspaceBranch.findMany({
+      where: { projectId, status: 'active' },
+      orderBy: { createdAt: 'desc' },
+      take: 5,
+      select: {
+        id: true,
+        name: true,
+        createdAt: true,
+        _count: { select: { migrations: true } },
+      },
+    }),
   ])
-
-  const allBranches = await listBranches(projectId)
-  const active = allBranches.filter((b) => b.status === 'active').slice(0, 5)
 
   const branches: BranchSlashItem[] = await Promise.all(
     active.map(async (b) => {
@@ -339,7 +347,7 @@ export async function getChannelBranchesSummary(projectId: string): Promise<{
       return {
         id: b.id,
         name: b.name,
-        diffCount,
+        diffCount: Math.max(b._count.migrations, diffCount),
         createdAt: b.createdAt.toISOString(),
       }
     }),
