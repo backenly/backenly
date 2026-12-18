@@ -98,6 +98,7 @@ export async function notifyDeployPublished(input: {
   tablesUpdated: number
   summary?: string
   force?: boolean
+  baseUrl?: string
 }) {
   const channel = await prisma.projectApprovalChannel.findUnique({
     where: { projectId: input.projectId },
@@ -115,7 +116,7 @@ export async function notifyDeployPublished(input: {
   const projectName = channel.project.name
   const tableLabel = input.tablesUpdated === 1 ? '1 table' : `${input.tablesUpdated} tables`
   const headline = `🚀 Published v${input.version} to production (${tableLabel} updated)`
-  const consoleUrl = consoleApprovalUrl(input.projectId)
+  const consoleUrl = consoleApprovalUrl(input.projectId, undefined, input.baseUrl)
 
   return postAlertToChannels({
     projectId: input.projectId,
@@ -166,6 +167,7 @@ export async function notifyErrorSpike(input: {
   errorRatePct: number
   sampleError?: string
   force?: boolean
+  baseUrl?: string
 }) {
   const channel = await prisma.projectApprovalChannel.findUnique({
     where: { projectId: input.projectId },
@@ -181,7 +183,7 @@ export async function notifyErrorSpike(input: {
   }
 
   const projectName = channel.project.name
-  const consoleUrl = consoleApprovalUrl(input.projectId)
+  const consoleUrl = consoleApprovalUrl(input.projectId, undefined, input.baseUrl)
   const handoverPayload: ChannelButtonPayload = {
     projectId: input.projectId,
     kind: 'error_spike',
@@ -259,6 +261,7 @@ export async function notifyQuotaWarning(input: {
   currentValue?: string
   limitValue?: string
   force?: boolean
+  baseUrl?: string
 }) {
   const channel = await prisma.projectApprovalChannel.findUnique({
     where: { projectId: input.projectId },
@@ -277,7 +280,7 @@ export async function notifyQuotaWarning(input: {
   const usageLine =
     input.currentValue && input.limitValue ? ` (${input.currentValue} / ${input.limitValue})` : ''
   const headline = `📊 Project reached ${input.percentUsed}% of monthly ${input.resource} limit${usageLine}`
-  const consoleUrl = consoleApprovalUrl(input.projectId)
+  const consoleUrl = consoleApprovalUrl(input.projectId, undefined, input.baseUrl)
 
   return postAlertToChannels({
     projectId: input.projectId,
@@ -385,7 +388,11 @@ export async function buildProjectDigest(
   }
 }
 
-export async function sendProjectDigest(projectId: string, forcePeriod?: 'daily' | 'weekly') {
+export async function sendProjectDigest(
+  projectId: string,
+  forcePeriod?: 'daily' | 'weekly',
+  baseUrl?: string,
+) {
   const channel = await prisma.projectApprovalChannel.findUnique({
     where: { projectId },
     select: { digestFrequency: true, slackEnabled: true, discordEnabled: true },
@@ -402,7 +409,7 @@ export async function sendProjectDigest(projectId: string, forcePeriod?: 'daily'
   }
 
   const periodLabel = period === 'daily' ? 'Daily' : 'Weekly'
-  const consoleUrl = consoleApprovalUrl(projectId)
+  const consoleUrl = consoleApprovalUrl(projectId, undefined, baseUrl)
   const streakLabel =
     summary.zeroIncidentStreakDays === 1
       ? '1 day'

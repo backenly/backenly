@@ -198,9 +198,19 @@ export const POST = withProjectAccess(async (req: NextRequest, { user, project, 
     body = {}
   }
 
+  const forwardedHost = req.headers.get('x-forwarded-host')
+  const forwardedProto = req.headers.get('x-forwarded-proto') || 'https'
+  const originHeader = req.headers.get('origin')
+  const baseUrl =
+    originHeader?.startsWith('https://')
+      ? originHeader
+      : forwardedHost
+        ? `${forwardedProto}://${forwardedHost}`
+        : resolvePublicBaseUrl(req)
+
   if (body.action === 'send_digest') {
     const { sendProjectDigest } = await import('@/lib/approvals/channels/alerts')
-    const res = await sendProjectDigest(projectId)
+    const res = await sendProjectDigest(projectId, undefined, baseUrl)
     if (!res.ok) {
       return NextResponse.json(
         { error: ('error' in res && res.error) || 'Failed to send digest' },
@@ -227,6 +237,7 @@ export const POST = withProjectAccess(async (req: NextRequest, { user, project, 
             currentValue: '8,000',
             limitValue: '10,000',
             force: true,
+            baseUrl,
           })
         : body.action === 'simulate_deploy'
           ? await notifyDeployPublished({
@@ -235,6 +246,7 @@ export const POST = withProjectAccess(async (req: NextRequest, { user, project, 
               tablesUpdated: 3,
               summary: 'Simulated deploy notification from Project Settings.',
               force: true,
+              baseUrl,
             })
           : await notifyErrorSpike({
               projectId,
@@ -242,6 +254,7 @@ export const POST = withProjectAccess(async (req: NextRequest, { user, project, 
               errorRatePct: 12,
               sampleError: '502 Bad Gateway (simulated 5xx spike)',
               force: true,
+              baseUrl,
             })
 
     if ('skipped' in res && res.skipped) {
@@ -260,16 +273,6 @@ export const POST = withProjectAccess(async (req: NextRequest, { user, project, 
   if (!cfg) {
     return NextResponse.json({ error: 'Approval channels not configured yet.' }, { status: 400 })
   }
-
-  const forwardedHost = req.headers.get('x-forwarded-host')
-  const forwardedProto = req.headers.get('x-forwarded-proto') || 'https'
-  const originHeader = req.headers.get('origin')
-  const baseUrl =
-    originHeader?.startsWith('https://')
-      ? originHeader
-      : forwardedHost
-        ? `${forwardedProto}://${forwardedHost}`
-        : resolvePublicBaseUrl(req)
 
   const testPayload = {
     kind: 'mcp' as const,
