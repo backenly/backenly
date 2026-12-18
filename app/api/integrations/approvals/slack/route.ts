@@ -3,14 +3,14 @@ export const dynamic = 'force-dynamic'
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db/prisma'
 import { decrypt } from '@/lib/services/encryption'
-import { executeChannelDecision, getHandoverContext } from '@/lib/approvals/channels/dispatcher'
+import { executeChannelDecision } from '@/lib/approvals/channels/dispatcher'
 import { recordTestChannelAction } from '@/lib/approvals/channels/test-events'
 import {
   resolveSlackUserEmail,
   updateSlackApprovalMessage,
   verifySlackSignature,
 } from '@/lib/approvals/channels/slack'
-import { buildAgentHandoverPrompt, type ChannelButtonPayload } from '@/lib/approvals/channels/types'
+import { formatHandoverReply, type ChannelButtonPayload } from '@/lib/approvals/channels/types'
 
 /**
  * POST /api/integrations/approvals/slack
@@ -74,14 +74,14 @@ export async function POST(req: NextRequest) {
   }
 
   if (button.decision === 'handover') {
-    const ctx = await getHandoverContext(button.projectId, button.kind, button.approvalId)
-    const prompt = buildAgentHandoverPrompt({
-      projectId: button.projectId,
-      kind: button.kind,
-      approvalId: button.approvalId,
-      ...ctx,
-    })
-    return ephemeral(`Copy this prompt into your coding agent (Claude Code / Cursor / Codex):\n\`\`\`\n${prompt}\n\`\`\``)
+    return ephemeral(
+      formatHandoverReply({
+        projectId: button.projectId,
+        kind: button.kind,
+        approvalId: button.approvalId,
+        maxChars: 3800,
+      }),
+    )
   }
 
   const slackUserId = slackPayload.user?.id

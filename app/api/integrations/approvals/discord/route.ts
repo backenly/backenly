@@ -3,8 +3,8 @@ export const dynamic = 'force-dynamic'
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db/prisma'
 import { decrypt } from '@/lib/services/encryption'
-import { executeChannelDecision, getChannelSlashSummary, getHandoverContext } from '@/lib/approvals/channels/dispatcher'
-import { buildAgentHandoverPrompt } from '@/lib/approvals/channels/types'
+import { executeChannelDecision, getChannelSlashSummary } from '@/lib/approvals/channels/dispatcher'
+import { formatHandoverReply } from '@/lib/approvals/channels/types'
 import { recordTestChannelAction } from '@/lib/approvals/channels/test-events'
 import {
   buildDiscordSlashResponse,
@@ -98,17 +98,15 @@ export async function POST(req: NextRequest) {
   }
 
   if (button.decision === 'handover') {
-    const ctx = await getHandoverContext(button.projectId, button.kind, button.approvalId)
-    const prompt = buildAgentHandoverPrompt({
-      projectId: button.projectId,
-      kind: button.kind,
-      approvalId: button.approvalId,
-      ...ctx,
-    })
     return NextResponse.json({
       type: 4,
       data: {
-        content: `Copy this prompt into your coding agent (Claude Code / Cursor / Codex):\n\`\`\`\n${prompt}\n\`\`\``,
+        content: formatHandoverReply({
+          projectId: button.projectId,
+          kind: button.kind,
+          approvalId: button.approvalId,
+          maxChars: 1950,
+        }),
         flags: 64,
       },
     })
@@ -126,13 +124,13 @@ export async function POST(req: NextRequest) {
 
   const backenlyUser = mappedEmail
     ? await prisma.user.findUnique({
-        where: { email: mappedEmail },
-        select: { id: true, email: true, deletedAt: true, suspendedAt: true },
-      })
+      where: { email: mappedEmail },
+      select: { id: true, email: true, deletedAt: true, suspendedAt: true },
+    })
     : await prisma.user.findFirst({
-        where: { provider: 'discord', providerId: discordUserId, deletedAt: null, suspendedAt: null },
-        select: { id: true, email: true, deletedAt: true, suspendedAt: true },
-      })
+      where: { provider: 'discord', providerId: discordUserId, deletedAt: null, suspendedAt: null },
+      select: { id: true, email: true, deletedAt: true, suspendedAt: true },
+    })
 
   if (!backenlyUser || backenlyUser.deletedAt || backenlyUser.suspendedAt) {
     return NextResponse.json({

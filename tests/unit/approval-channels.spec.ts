@@ -14,6 +14,7 @@ import {
   verifyDiscordSignature,
 } from '@/lib/approvals/channels/discord'
 import { pickTargetChannel } from '@/lib/approvals/channels/dispatcher'
+import { formatHandoverReply } from '@/lib/approvals/channels/types'
 import type { ApprovalNotificationPayload } from '@/lib/approvals/channels/types'
 
 const SAMPLE_PAYLOAD: ApprovalNotificationPayload = {
@@ -129,5 +130,22 @@ describe('Channel routing and slash commands', () => {
 
     const discordPending = buildDiscordSlashResponse('pending', 'shop-prod', 'proj-1', items)
     expect(discordPending.data.embeds?.[0].title).toContain('Pending Approvals (1)')
+  })
+
+  it('falls back to console link + compact prompt when handover exceeds channel character limit', () => {
+    const hugeSql = 'SELECT 1;\n'.repeat(400)
+    const reply = formatHandoverReply({
+      projectId: 'proj-1',
+      kind: 'mcp',
+      approvalId: 'app-999',
+      title: 'huge_migration',
+      sqlOrDetails: hugeSql,
+      maxChars: 1950,
+      consoleUrl: 'https://backenly.com/app/projects/proj-1/autonomy',
+    })
+    expect(reply.length).toBeLessThanOrEqual(1950)
+    expect(reply).toContain('too large for this chat channel')
+    expect(reply).toContain('https://backenly.com/app/projects/proj-1/autonomy')
+    expect(reply).toContain('check_approval')
   })
 })
