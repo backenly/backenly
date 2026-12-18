@@ -4338,6 +4338,19 @@ export async function dispatchTool(
           ...(typeof status.connectionLimit === 'number' ? { connectionLimit: status.connectionLimit } : {}),
           psqlCommand: c.psqlCommand,
           pgDumpCommand: c.pgDumpCommand,
+          // Schemas and roles the project made itself over this login
+          // (lib/services/own-roles.ts), and how another is made. In data, not
+          // the summary: that is cut at its limit, from the end.
+          ...(c.schemaChanges === 'allowed' && status.own
+            ? {
+                ownSchemasAndRoles: {
+                  howTo:
+                    "For a plugin, tenant or service that needs a schema and a role of its own: CREATE SCHEMA works as usual; instead of CREATE ROLE run SELECT backenly.create_role('<name>', '<password>', '<schema>') over this login. It returns the role's name in Postgres, to connect with and to GRANT to. These schemas can use the project's tables; nothing in the project's own schema can use them.",
+                  schemas: status.own.schemas.map((s) => s.name),
+                  roles: status.own.roles.map((r) => ({ name: r.name, role: r.role, canLogIn: r.canLogIn })),
+                },
+              }
+            : {}),
         },
       })
 

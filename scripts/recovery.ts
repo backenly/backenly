@@ -135,6 +135,10 @@ async function runExport(args: Args): Promise<number> {
     // Stated positively rather than left to be inferred from what is missing.
     console.log(`\n  NOT in this bundle: ${absent.join(', ')}`)
   }
+  if (result.notIncluded.length > 0) {
+    console.log(`\n  NOT in this bundle: the schemas you made yourself (${result.notIncluded.join(', ')}).`)
+    console.log('  Take a snapshot in Database → Snapshots, download theirs, and keep it beside this.')
+  }
 
   console.log(`
 ────────────────────────────────────────────────────────────────────────

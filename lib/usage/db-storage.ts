@@ -19,6 +19,7 @@ import { prisma } from '@/lib/db/prisma'
 import { projectSchemaPrefix, workspaceSchemaName } from '@/lib/security/workspace-schema'
 import { recordUsage } from '@/lib/usage/ledger'
 import { workspaceRawClient } from '@/lib/data-plane/regional'
+import { ownSchemaNames } from '@/lib/services/own-roles'
 
 function thisMonth(): string {
   return new Date().toISOString().slice(0, 7) // YYYY-MM
@@ -76,8 +77,10 @@ export async function dbSizeBasis(projectId: string): Promise<DbSizeBasis> {
 }
 
 /**
- * On-disk bytes of every schema a project owns: its workspace schema and each
- * branch (or staging) schema of the same project. Tables, indexes and TOAST.
+ * On-disk bytes of every schema a project owns: its workspace schema, each
+ * branch (or staging) schema of the same project, and the schemas it made
+ * itself in its own database (lib/services/own-roles.ts), which hold its data
+ * like any other. Tables, indexes and TOAST.
  *
  * The schemas are read from pg_namespace, matched as the canonical name or with
  * `left(nspname, length(prefix)) = prefix`, the same rule project deletion uses:
@@ -98,6 +101,7 @@ export async function measureProjectDbSize(projectId: string): Promise<DbSizeRea
   const canonical = workspaceSchemaName(projectId)
   const prefix = projectSchemaPrefix(projectId)
   const db = await workspaceRawClient(projectId)
+  const own = await ownSchemaNames(db)
   if ((await dbSizeBasis(projectId)) === 'reusable_excluded') {
     try {
       // Every relation with storage that pg_total_relation_size counts: each
@@ -107,7 +111,7 @@ export async function measureProjectDbSize(projectId: string): Promise<DbSizeRea
           SELECT c.oid, c.relkind, c.reltoastrelid
           FROM pg_class c
           JOIN pg_namespace n ON n.oid = c.relnamespace
-          WHERE (n.nspname = ${canonical} OR left(n.nspname, length(${prefix})) = ${prefix})
+          WHERE (n.nspname = ${canonical} OR left(n.nspname, length(${prefix})) = ${prefix} OR n.nspname = ANY(${own}::text[]))
             AND c.relkind IN ('r', 'm', 'p')
         ), heaps AS (
           SELECT oid FROM rels WHERE relkind IN ('r', 'm')
@@ -138,7 +142,7 @@ export async function measureProjectDbSize(projectId: string): Promise<DbSizeRea
     SELECT COALESCE(SUM(pg_total_relation_size(c.oid)), 0)::bigint AS total_bytes
     FROM pg_class c
     JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE (n.nspname = ${canonical} OR left(n.nspname, length(${prefix})) = ${prefix})
+    WHERE (n.nspname = ${canonical} OR left(n.nspname, length(${prefix})) = ${prefix} OR n.nspname = ANY(${own}::text[]))
       AND c.relkind IN ('r', 'm', 'p')`
   const onDiskBytes = BigInt(rows[0]?.total_bytes ?? 0)
   return { bytes: onDiskBytes, onDiskBytes, reusableBytes: BigInt(0), basis: 'on_disk' }

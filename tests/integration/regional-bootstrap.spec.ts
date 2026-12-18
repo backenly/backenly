@@ -491,7 +491,7 @@ suite('a region’s first database', () => {
     expect(result.output).toContain('step roles: re-applied (files unchanged)')
     expect(result.output).toContain(`database ${POOLER_DB}: created`)
     expect(result.output).toContain('step pooler: applied')
-    expect(result.output).toContain('backenly_pooler: logins table, lookup, databases and privileges as declared')
+    expect(result.output).toContain('backenly_pooler: logins table, own-login secret, lookup, databases and privileges as declared')
     // The steps after it need a superuser on stock PostgreSQL, as the first
     // apply's did; the next test finishes the run as one.
     expect(result.status).not.toBe(0)
@@ -598,7 +598,7 @@ suite('a region’s first database', () => {
     for (const step of [...STEPS, 'pooler']) expect(result.output).toContain(`step ${step}: current`)
     for (const role of [...LOGINS, POOLER_AUTH]) expect(result.output).toContain(`credential ${role}: recorded`)
     // The pooler's database is verified by the check too.
-    expect(result.output).toContain('backenly_pooler: logins table, lookup, databases and privileges as declared')
+    expect(result.output).toContain('backenly_pooler: logins table, own-login secret, lookup, databases and privileges as declared')
     expect(await rows(superUrl(), `SELECT step, checksum, applied_at, applied_by FROM backenly_meta.bootstrap_steps ORDER BY step`)).toEqual(before)
   })
 

@@ -5,7 +5,9 @@
  * Every plan, Free included, gets direct connections (the Pricing page's
  * promise). What grows with the plan is how many connections each of a
  * project's logins may hold at once (every project in a region shares one
- * Postgres instance, and its max_connections).
+ * Postgres instance, and its max_connections), and how many roles of its own a
+ * project may have (scripts/sql/own-roles.sql). Roles belong to that instance
+ * too, so each plan has a number, well past what one application needs.
  *
  * Plans are named by code (lib/entitlements/plan-names.ts). A code this table
  * does not know, or an account with no plan at all, gets the Free allowance:
@@ -23,11 +25,13 @@ export interface DirectPostgresAllowance {
   planName: string
   /** Connections each of a project's logins may hold at once (Postgres CONNECTION LIMIT). */
   connectionLimit: number
+  /** Roles of its own a project may have at once. */
+  ownRoles: number
 }
 
-const FREE: Omit<DirectPostgresAllowance, 'planName'> = { connectionLimit: 2 }
-const PRO: Omit<DirectPostgresAllowance, 'planName'> = { connectionLimit: 5 }
-const ENTERPRISE: Omit<DirectPostgresAllowance, 'planName'> = { connectionLimit: 20 }
+const FREE: Omit<DirectPostgresAllowance, 'planName'> = { connectionLimit: 2, ownRoles: 10 }
+const PRO: Omit<DirectPostgresAllowance, 'planName'> = { connectionLimit: 5, ownRoles: 100 }
+const ENTERPRISE: Omit<DirectPostgresAllowance, 'planName'> = { connectionLimit: 20, ownRoles: 500 }
 
 const BY_PLAN: Record<string, Omit<DirectPostgresAllowance, 'planName'>> = {
   SANDBOX: FREE,

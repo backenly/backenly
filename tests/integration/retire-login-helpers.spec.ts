@@ -115,6 +115,7 @@ beforeAll(async () => {
   // A definer like the RDS master: CREATEROLE, not a superuser, owning the helpers.
   await q(`CREATE ROLE ${DEFINER} NOLOGIN CREATEROLE`)
   await q(`ALTER FUNCTION public.backenly_direct_retire_role(text) OWNER TO ${DEFINER}`)
+  await q(`ALTER FUNCTION public.backenly_direct_own_role_elsewhere(text) OWNER TO ${DEFINER}`)
   await q(`ALTER FUNCTION public.backenly_fn_role_retire(text) OWNER TO ${DEFINER}`)
   // Logins it made with createrole_self_grant unset: ADMIN on each, none of its privileges.
   await q(`SET createrole_self_grant = ''`)

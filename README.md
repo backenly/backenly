@@ -366,9 +366,11 @@ docker compose -f docker-compose.dev.yml up -d postgrest
 #    Backenly is fully operational without it. The first line marks the database
 #    as holding this deployment's one project, so its admin may allow schema
 #    changes over a read-write login; a database left unmarked is treated as
-#    shared by several projects, where such a login changes rows only.
+#    shared by several projects, where such a login changes rows only. The last
+#    line lets that login make schemas and roles of the project's own.
 bash scripts/install-sql.sh scripts/sql/dedicated-database.sql
 bash scripts/install-sql.sh scripts/setup-direct-access.sql
+bash scripts/install-sql.sh scripts/sql/own-roles.sql
 ```
 
 Those scripts talk to PostgreSQL through one explicit mechanism, chosen by

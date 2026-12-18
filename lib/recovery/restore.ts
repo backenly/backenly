@@ -831,19 +831,46 @@ async function reconcileDerivedState(
   }
   if (functions.length > 0) reowned.push(`${functions.length} function(s)`)
 
-  for (const file of ['postgrest-schema-registry.sql', 'postgrest-ddl-sync.sql']) {
+  // The direct-login helpers came back with public too, as the application
+  // role's, and what own-roles.sql keeps in schemas of its own did not: every
+  // sync failed on the first table it read. Nobody may call them between the
+  // two steps, and their files grant each again to who may.
+  const logins = (
+    await psql(
+      admin,
+      `SELECT pr.oid::regprocedure::text FROM pg_proc pr
+         JOIN pg_namespace n ON n.oid = pr.pronamespace
+        WHERE n.nspname = 'public' AND pr.proname ~ '^backenly_(direct|own|capture|guard_own)_'`,
+    )
+  )
+    .split('\n')
+    .map(s => s.trim())
+    .filter(Boolean)
+  for (const signature of logins) {
+    await psql(admin, `REVOKE ALL ON FUNCTION ${signature} FROM PUBLIC; ALTER FUNCTION ${signature} OWNER TO ${quoteIdent(adminRole)}`)
+  }
+  if (logins.length > 0) reowned.push(`${logins.length} login helper(s)`)
+
+  const ownRoles = logins.some(s => /^(public\.)?backenly_own_roles_sync\(/.test(s))
+  const support = [
+    'postgrest-schema-registry.sql',
+    'postgrest-ddl-sync.sql',
+    ...(logins.length > 0 ? ['../setup-direct-access.sql'] : []),
+    ...(ownRoles ? ['own-roles.sql'] : []),
+  ]
+  for (const file of support) {
     const full = path.join(process.cwd(), 'scripts', 'sql', file)
     if (!fs.existsSync(/*turbopackIgnore: true*/ full)) {
       // Refused rather than skipped. A restore that silently omits the data
       // plane's support objects produces a deployment whose /db/* answers
       // PGRST106 for every table, and reports success while doing it.
       throw new Error(
-        `${full} is missing, so the PostgREST support objects cannot be reinstalled. ` +
+        `${full} is missing, so the ${support.indexOf(file) < 2 ? 'PostgREST support objects' : 'direct logins'} cannot be reinstalled. ` +
           `Run the restore from a Backenly checkout.`,
       )
     }
     await psqlFile(admin, full)
-    applied.push(file)
+    applied.push(path.basename(file))
   }
 
   // Re-register every workspace the bundle restored, so the data plane serves
