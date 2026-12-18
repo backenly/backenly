@@ -36,8 +36,12 @@ export const POSTGREST_ROLES: readonly string[] = ['anon', 'authenticated', 'ser
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
-/** The names lib/services/direct-access.ts and function-db-role.ts give a project's roles. */
-const PROJECT_ROLE_PATTERN = '^bkn_(fn|ro|rw|own)_[0-9a-f]{12}$'
+/**
+ * The names lib/services/direct-access.ts and function-db-role.ts give a
+ * project's roles, and those of roles projects made themselves
+ * (lib/services/own-roles.ts), which work in schemas Backenly does not manage.
+ */
+const PROJECT_ROLE_PATTERN = '^bkn_((fn|ro|rw|own)_[0-9a-f]{12}|role_[0-9a-f]{12}_[0-9a-f]{12})$'
 
 /** The project id a canonical `workspace_<id>` schema name carries, or null. */
 function projectIdOf(schema: string): string | null {

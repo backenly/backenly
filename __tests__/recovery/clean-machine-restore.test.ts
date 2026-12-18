@@ -22,6 +22,7 @@
  */
 
 import { describe, test, expect, beforeAll, afterAll } from '@jest/globals'
+import { execFileSync } from 'child_process'
 import { randomBytes } from 'crypto'
 import * as fs from 'fs'
 import * as os from 'os'
@@ -60,6 +61,13 @@ let vaultName = ''
 let sourceUserCount = 0
 let sourceStorage = ''
 let targetStorage = ''
+let notIncluded: string[] = []
+/** A project's read-write login, and a schema it made itself. */
+const OWN_LOGIN = `bkn_rw_${SUFFIX}`
+const OWN_SCHEMA = `made_by_the_project_${SUFFIX}`
+const DIRECT_LOGINS = ['scripts/setup-direct-access.sql', 'scripts/sql/own-roles.sql']
+/** Set once this suite has installed them in the database every suite shares, where they are not left. */
+let installedHere = false
 
 function urlForDatabase(base: string, name: string): string {
   const u = new URL(base)
@@ -83,6 +91,23 @@ async function onAdmin(sql: string): Promise<void> {
   await client.connect()
   try {
     await client.query(sql)
+  } finally {
+    await client.end()
+  }
+}
+
+async function removeOwnRolesSupport(): Promise<void> {
+  const client = new Client({ connectionString: sourceUrl })
+  await client.connect()
+  try {
+    await client.query(`DROP SCHEMA IF EXISTS "${OWN_SCHEMA}" CASCADE; DROP ROLE IF EXISTS ${OWN_LOGIN}`)
+    if (!installedHere) return
+    await client.query(`DROP SCHEMA IF EXISTS backenly CASCADE; DROP SCHEMA IF EXISTS backenly_meta CASCADE; DROP EVENT TRIGGER IF EXISTS backenly_own_schema_guard`)
+    const { rows } = await client.query<{ f: string }>(
+      `SELECT oid::regprocedure::text AS f FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND proname ~ '^backenly_(own|guard_own)_'`,
+    )
+    for (const { f } of rows) await client.query(`DROP FUNCTION ${f}`)
+    installedHere = false
   } finally {
     await client.end()
   }
@@ -195,11 +220,18 @@ beforeAll(async () => {
   await fs.promises.writeFile(path.join(sourceStorage, 'readme.txt'), STORAGE_TEXT)
   await fs.promises.writeFile(path.join(sourceStorage, 'avatars', 'one.bin'), STORAGE_BYTES)
 
+  // With direct logins installed, and a schema one of them made.
+  installedHere = (await prisma.$queryRaw<{ n: number }[]>`SELECT count(*)::int AS n FROM pg_proc WHERE proname = 'backenly_own_roles_sync'`)[0].n === 0
+  for (const file of DIRECT_LOGINS) execFileSync('psql', ['-v', 'ON_ERROR_STOP=1', '-q', '-f', file, '-d', sourceUrl], { stdio: 'pipe' })
+  await onAdmin(`CREATE ROLE ${OWN_LOGIN} NOLOGIN; CREATE SCHEMA "${OWN_SCHEMA}" AUTHORIZATION ${OWN_LOGIN}`)
+
   const exported = await exportDeploymentBundle({
     outDir: bundleDir,
     storageDir: sourceStorage,
   })
   credential = exported.credential
+  notIncluded = exported.notIncluded
+  await removeOwnRolesSupport()
 
   // The clean machine. Created empty, immediately before the restore.
   await onAdmin(`CREATE DATABASE "${TARGET_DB}"`)
@@ -240,6 +272,7 @@ beforeAll(async () => {
 })
 
 afterAll(async () => {
+  await removeOwnRolesSupport().catch(() => {})
   if (schemaName) {
     await prisma.$executeRawUnsafe(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`).catch(() => {})
   }
@@ -487,6 +520,26 @@ describe('the data plane can work on the recovered machine', () => {
       schemaName,
     )
     expect(rows.map(r => r.grantee).sort()).toEqual(['anon', 'authenticated', 'service_role'])
+  })
+})
+
+describe('direct logins, and the schemas they make', () => {
+  test('the bundle says which schemas it does not hold', () => {
+    expect(notIncluded).toContain(OWN_SCHEMA)
+  })
+
+  test('what they call came back whole, as the installer’s and nobody else’s to run', async () => {
+    const rows = await onTarget<{ name: string; owner: string; anyone: boolean; app: boolean }>(
+      `SELECT p.proname::text AS name, pg_get_userbyid(p.proowner)::text AS owner,
+              has_function_privilege('anon', p.oid, 'EXECUTE') AS anyone, has_function_privilege(current_user, p.oid, 'EXECUTE') AS app
+         FROM pg_proc p WHERE p.proname IN ('backenly_own_roles_sync', 'backenly_direct_create_role', 'backenly_direct_sync_schema') ORDER BY 1`,
+    )
+    expect(rows).toHaveLength(3)
+    for (const row of rows) expect(row).toMatchObject({ anyone: false, app: true })
+    for (const row of rows) expect(row.owner).not.toBe(APP_ROLE)
+    // Both read a table that no bundle carries.
+    expect(await onTarget(`SELECT configured FROM public.backenly_own_roles_state()`)).toEqual([{ configured: false }])
+    expect(await onTarget(`SELECT name FROM public.backenly_own_roles_list()`)).toEqual([])
   })
 })
 

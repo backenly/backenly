@@ -403,6 +403,10 @@ async function dropProjectSchemasAndLogins(
 ): Promise<{ dropped: string[]; retiredSchemas: string[]; retiredLogins: string[]; pendingLogins: string[] }> {
   const schemas = await resolveProjectSchemas(tx, projectId)
   const logins = projectLoginNames(projectId, credentialRoles, schemas)
+  // A self-hosted deployment's database outlives its project, so the schemas
+  // and roles the project made itself go here (lib/services/own-roles.ts).
+  const { removeAllOwn } = await import('@/lib/services/own-roles')
+  await removeAllOwn(tx)
   // Validated against the project's own namespace, then quoted. The identifier
   // cannot come from a request body: it came from pg_namespace.
   const { dropped, retired } = await dropOrRetireSchemas(tx, schemas, { retire: await loginsRetirable(tx, logins) })
@@ -470,7 +474,9 @@ async function dropRegionalProjectData(
  * grant in it, and the logins, which belong to the whole instance and now hold
  * nothing anywhere, are dropped through the data instance's own database. One
  * that something outside the project's database still names is retired
- * instead, as everywhere (lib/projects/logins.ts).
+ * instead, as everywhere (lib/projects/logins.ts). The roles the project made
+ * itself go the same way, found by the database their names carry
+ * (lib/services/own-roles.ts), so also by a retry once it is gone.
  *
  * Idempotent: a database already gone (a deletion whose later step failed)
  * is not dropped again, and the logins its project's rows still name are.
@@ -490,6 +496,7 @@ async function dropDedicatedProjectData(
   const region = placement.region
   const database = placement.database as string
   const credentialRoles = await credentialRoleNames(prisma, projectId)
+  const { ownRoleNames } = await import('@/lib/services/own-roles')
 
   let schemas: string[] = []
   if (await projectDatabaseExists(region, database)) {
@@ -499,12 +506,17 @@ async function dropDedicatedProjectData(
         await tx.$executeRawUnsafe(`SET LOCAL statement_timeout = '${STATEMENT_TIMEOUT}'`)
         const found = await resolveProjectSchemas(tx as Tx, projectId)
         await retireLogins(tx as Tx, projectLoginNames(projectId, credentialRoles, found))
+        // After the read-write login, which is what makes them.
+        await retireLogins(tx as Tx, await ownRoleNames(tx as Tx, database))
         return found
       },
       { timeout: TRANSACTION_TIMEOUT_MS, maxWait: TRANSACTION_MAX_WAIT_MS },
     )
   }
-  const logins = projectLoginNames(projectId, credentialRoles, schemas)
+  const logins = [
+    ...projectLoginNames(projectId, credentialRoles, schemas),
+    ...(await ownRoleNames(dataInstanceRawClient(region), database)),
+  ]
 
   if (region !== HOME_REGION) {
     const [{ present }] = await regionRawClient(region, projectId).$queryRaw<{ present: boolean }[]>`

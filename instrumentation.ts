@@ -959,6 +959,13 @@ export async function register() {
         await ensureSessionHelpersForLogins().catch((err: any) =>
           console.error('[DirectAccess] SQL helpers pass error:', err?.message)
         )
+        // And their plan's limits reach the roles they made themselves, the
+        // pooler's key included (lib/services/own-roles.ts), which also drops
+        // any role a deletion left once its database was gone.
+        const { reconcileOwnRoles } = await import('./lib/services/own-roles')
+        await reconcileOwnRoles().catch((err: any) =>
+          console.error('[OwnRoles] pass error:', err?.message)
+        )
       })
 
       // ── Row-level security: every template's rule holds for the owner too ──

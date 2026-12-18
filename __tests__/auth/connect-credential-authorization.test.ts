@@ -13,6 +13,9 @@
  *   POST   /api/projects/[id]/database-access/rotate  rotate them
  *   GET    /api/projects/[id]/export/database     stream a full pg_dump
  *
+ * (DELETE /api/projects/[id]/database-access/roles, added later, removes a role
+ * the project made itself, which ends a credential, so it has the same floor.)
+ *
  * Every one of those GRANTS something: a credential, or the tenant's data in
  * bulk. The repository's own rule (lib/edition/guard.ts, /api/api-keys) is that
  * issuing a credential is administration, so the floor pinned here is:
@@ -166,6 +169,11 @@ async function dbAccess(method: 'GET' | 'POST' | 'DELETE', token: string, projec
 async function rotate(token: string, projectId: string) {
   const { POST } = await import('@/app/api/projects/[id]/database-access/rotate/route')
   return POST(req({ method: 'POST', token, path: `/api/projects/${projectId}/database-access/rotate`, body: { mode: 'READ_ONLY' } }) as any)
+}
+
+async function removeRole(token: string, projectId: string, role: string) {
+  const { DELETE } = await import('@/app/api/projects/[id]/database-access/roles/route')
+  return DELETE(req({ method: 'DELETE', token, path: `/api/projects/${projectId}/database-access/roles?role=${encodeURIComponent(role)}` }) as any)
 }
 
 async function exportDb(token: string, projectId: string) {
@@ -331,6 +339,23 @@ describe('direct database credentials', () => {
     expect(get.status).toBe(200)
     expect(post.status).not.toBe(403)
     expect(rot.status).not.toBe(403)
+  })
+
+  it('only an ADMIN may remove a role the project made, and only one of that form', async () => {
+    const role = 'bkn_role_0123456789ab_0123456789ab'
+    const stranger = await makeUser()
+    for (const rank of ['VIEWER', 'DEVELOPER'] as const) {
+      const f = await fixture(rank)
+      expect(((await removeRole(f.member.token, f.projectId, role)) as any).status).toBe(403)
+      expect(((await removeRole(stranger.token, f.projectId, role)) as any).status).toBe(403)
+    }
+    const f = await fixture('ADMIN')
+    // Past the floor, this project has none.
+    expect(((await removeRole(f.member.token, f.projectId, role)) as any).status).toBe(404)
+    // Never a name of Backenly's, nor of one of the logins it makes.
+    for (const other of ['backenly_app', 'postgres', 'bkn_rw_0123456789ab', `${role}x`, `${role}"; DROP ROLE x`, '']) {
+      expect([other, ((await removeRole(f.member.token, f.projectId, other)) as any).status]).toEqual([other, 400])
+    }
   })
 })
 

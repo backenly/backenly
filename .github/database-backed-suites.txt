@@ -859,6 +859,17 @@ tests/integration/pooler-auth.spec.ts
 # server binaries (PG_BINDIR); fails rather than skips in CI.
 tests/integration/pooler-logins.spec.ts
 
+# A project's own schemas and roles, made over its read-write login once an
+# admin allows schema changes (scripts/sql/own-roles.sql): the suite builds a
+# region as the two above do and takes a project through its life there. A role
+# made in one call signs in and is served by the pooler's lookup with exactly
+# the server's verifier, reaches its own schema and nothing else, and no name
+# or lock of one project's reaches another's. They stop for a pause, come back,
+# count towards the database size, are kept in snapshots and exports, keep
+# their grants through a restore, and go with the project. Needs PostgreSQL 16
+# server binaries (PG_BINDIR); fails rather than skips in CI.
+tests/integration/own-roles.spec.ts
+
 # ── Credential rotation ─────────────────────────────────────────────────────
 #
 # A rotation proven only by "the new password works" is not proven: the point of
