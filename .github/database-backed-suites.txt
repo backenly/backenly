@@ -3187,3 +3187,11 @@ tests/integration/branch-copies-generated-columns.spec.ts
 # needs a real Postgres, in a database of its own, with an application role
 # that is not a superuser.
 tests/integration/auth-schema-names.spec.ts
+# A bucket whose uploads, reads and deletes the project's own row-level security
+# on storage_objects decides: policies written over the project's read-write
+# login, asked as real end users through the PostgREST host and the real
+# postgrest binary, at every way a file gets in or out and at each step of an
+# upload; nothing allowed when a policy fails or cannot be asked, and no row of
+# storage_objects written by hand. Needs a real Postgres with a database of its
+# own and an application role that is not a superuser, and PGRST_HOST_BINARY.
+tests/integration/storage-sql-policies.spec.ts

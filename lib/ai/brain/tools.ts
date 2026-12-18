@@ -1420,10 +1420,11 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     "Set a bucket's access policy — the field serving, upload clamping and the console all enforce. " +
     'public_read: anyone with the URL reads objects marked public. cdn_cacheable: public_read plus aggressive caching. ' +
     'private: signed URLs only. owner_only: each object is readable only by the end user who uploaded it (and operators). ' +
+    'policies: your SELECT policies on storage_objects decide (only where security is managed by your migrations). ' +
     'The answer reports the enforced state read back from the bucket.',
     {
       bucketName: { type: 'string' },
-      policy: { type: 'string', enum: ['public_read', 'cdn_cacheable', 'private', 'owner_only'] },
+      policy: { type: 'string', enum: ['public_read', 'cdn_cacheable', 'private', 'owner_only', 'policies'] },
     },
     ['bucketName', 'policy']),
   fn('set_bucket_uploads',
@@ -1432,11 +1433,12 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     'that table of this project, their id in that column, such as listed:admins.user_id (admins adding product ' +
     'photos from the app); the table and column must exist, and the user is looked up at every upload. ' +
     'server_only: only your server, with a service-role key; the ' +
-    'project\'s team can still upload from the console (product photos, downloads). Applies from the next upload. ' +
+    'project\'s team can still upload from the console (product photos, downloads). policies: your INSERT and DELETE ' +
+    'policies on storage_objects decide (only where security is managed by your migrations). Applies from the next upload. ' +
     'Who may READ the files is the access policy (set_bucket_policy).',
     {
       bucketName: { type: 'string' },
-      uploads: { type: 'string', description: 'signed_in, listed:<table>.<column> (such as listed:admins.user_id) or server_only.' },
+      uploads: { type: 'string', description: 'signed_in, listed:<table>.<column> (such as listed:admins.user_id), server_only or policies.' },
     },
     ['bucketName', 'uploads']),
   fn('set_bucket_file_rules',

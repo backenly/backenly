@@ -65,6 +65,7 @@
 
 import type { WorkspaceRawClient } from '@/lib/data-plane/regional'
 import { outsideSqlCapture } from '@/lib/execution/sql-recorder'
+import { ensureStorageSchema, STORAGE_SCHEMA, storageSchemaIsOurs, storageSchemaStatements } from './storage-schema'
 
 export const AUTH_SCHEMA = 'auth'
 
@@ -354,8 +355,8 @@ export async function ownDatabase(db: Pick<WorkspaceRawClient, '$queryRawUnsafe'
 
 /**
  * The schemas of Backenly's SQL names this database has, which a dump of the
- * project takes with its own: a policy calling auth.uid() cannot be restored
- * without them. They hold definitions only, so nobody's data is in it twice.
+ * project takes with its own: a policy calling auth.uid() or
+ * storage.foldername() (storage-schema.ts) cannot be restored without them. They hold definitions only, so nobody's data is in it twice.
  * Never one somebody else made: the project's logins cannot read its tables,
  * and the dump would fail on the first.
  */
@@ -363,7 +364,7 @@ export async function nameSchemasIn(db: Pick<WorkspaceRawClient, '$queryRawUnsaf
   const [row] = await db.$queryRawUnsafe<Array<{ ours: boolean | null }>>(
     `SELECT obj_description(to_regnamespace('${AUTH_SCHEMA}'), 'pg_namespace') = '${AUTH_SCHEMA_MARKER}' AS ours`,
   )
-  return row?.ours === true ? [AUTH_SCHEMA] : []
+  return [...(row?.ours === true ? [AUTH_SCHEMA] : []), ...((await storageSchemaIsOurs(db)) ? [STORAGE_SCHEMA] : [])]
 }
 
 interface SchemaState extends Installed {
@@ -423,10 +424,25 @@ const AUTH_SCHEMA_LOCK = 0x61757468
  *
  * `schemaName` is the project's own schema. A preview branch shares its
  * project's database, and auth.users there stays production's people.
+ *
+ * The functions a Supabase storage policy calls go in after it, in their own
+ * `storage` schema (storage-schema.ts), and also where `auth` could not be made.
+ * The answer is about `auth`; a failure of theirs is logged, and the next call
+ * tries again.
  */
 export async function ensureAuthSchema(db: WorkspaceRawClient, schemaName: string): Promise<AuthSchemaOutcome> {
   if (!MAIN_SCHEMA.test(schemaName)) return 'shared_database'
   if (!(await ownDatabase(db))) return 'shared_database'
+  try {
+    return await installAuthSchema(db, schemaName)
+  } finally {
+    await ensureStorageSchema(db).catch((err) =>
+      console.warn('[storage schema] not installed', { schema: schemaName, error: err instanceof Error ? err.message : String(err) }),
+    )
+  }
+}
+
+async function installAuthSchema(db: WorkspaceRawClient, schemaName: string): Promise<AuthSchemaOutcome> {
   const before = await readState(db, schemaName)
   if (before.exists && before.marker !== AUTH_SCHEMA_MARKER) return 'not_ours'
   if (statementsLeft(before, schemaName).length === 0) return 'present'
@@ -451,14 +467,16 @@ export async function ensureAuthSchema(db: WorkspaceRawClient, schemaName: strin
 
 /**
  * What a snapshot of the project starts with, for a restore on another server:
- * the schema as it is now, made there only if that server has none
- * (ifSchemaMissing). A policy calling auth.uid() cannot be restored without it.
- * '' where the database has no auth schema of Backenly's.
+ * the schemas of nameSchemasIn as they are now, each made there only if that
+ * server has none of its name (ifSchemaMissing). '' where the database has none.
  */
-export async function authSchemaForSnapshot(db: Pick<WorkspaceRawClient, '$queryRawUnsafe'>, schemaName: string): Promise<string> {
+export async function nameSchemasForSnapshot(db: Pick<WorkspaceRawClient, '$queryRawUnsafe'>, schemaName: string): Promise<string> {
   const state = await readState(db, schemaName)
-  if (state.marker !== AUTH_SCHEMA_MARKER) return ''
-  return ifSchemaMissing(AUTH_SCHEMA, authSchemaStatements(schemaName, state.tables), { ownDatabaseOnly: true })
+  const own = { ownDatabaseOnly: true }
+  return [
+    ...(state.marker === AUTH_SCHEMA_MARKER ? [ifSchemaMissing(AUTH_SCHEMA, authSchemaStatements(schemaName, state.tables), own)] : []),
+    ...((await storageSchemaIsOurs(db)) ? [ifSchemaMissing(STORAGE_SCHEMA, storageSchemaStatements(), own)] : []),
+  ].join('')
 }
 
 const notOursSaid = new Set<string>()

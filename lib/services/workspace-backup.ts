@@ -81,7 +81,7 @@ import {
 } from '@/lib/data-plane/regional'
 import { serviceRegion } from '@/lib/data-plane/serving'
 import { enqueueRegionalJob } from '@/lib/queue'
-import { authSchemaForSnapshot } from '@/lib/postgrest/auth-schema'
+import { nameSchemasForSnapshot } from '@/lib/postgrest/auth-schema'
 
 const execFileAsync = promisify(execFile)
 
@@ -459,20 +459,20 @@ export async function requestRestore(
 
 /**
  * What goes before the dump in the file. The dump is of the project's schema
- * alone, and a policy in it may call auth.uid(), which lives in a schema beside
- * it (lib/postgrest/auth-schema.ts): downloaded and restored on another
- * server, it stopped at the first one. Kept in the file rather than added to a
+ * alone, and a policy in it may call auth.uid() or storage.foldername(), which
+ * live in schemas beside it (lib/postgrest/auth-schema.ts): downloaded and
+ * restored on another server, it stopped at the first one. Kept in the file rather than added to a
  * download, because another region's snapshot is downloaded straight from its
- * bucket (regionalSnapshotLink). A restore in place finds the schema there and
+ * bucket (regionalSnapshotLink). A restore in place finds them there and
  * changes nothing. Never a reason for the snapshot to fail: without it, it
  * still restores in place.
  */
 async function namesForRestore(projectId: string, schemaName: string): Promise<string> {
   try {
-    const names = await authSchemaForSnapshot(await workspaceRawClient(projectId), schemaName)
-    return names && `-- Backenly: auth.uid(), auth.users and the rest, which this project's policies\n-- and functions may call. Made only where the database has no auth schema.\n${names}\n`
+    const names = await nameSchemasForSnapshot(await workspaceRawClient(projectId), schemaName)
+    return names && `-- Backenly: auth.uid(), storage.foldername() and the rest, which this project's\n-- policies and functions may call. Each schema is made only where there is none.\n${names}\n`
   } catch (err: any) {
-    console.warn(`[Backup] ${projectId}: its snapshot does not carry the auth schema: ${sanitizeError(err?.message ?? '')}`)
+    console.warn(`[Backup] ${projectId}: its snapshot does not carry the auth and storage schemas: ${sanitizeError(err?.message ?? '')}`)
     return ''
   }
 }
@@ -993,6 +993,19 @@ export async function restoreWorkspace(
     } catch (accessErr: any) {
       console.error(
         `[Restore] Restored ${projectId}, but its function owners and grants were not put back: ${sanitizeError(accessErr?.message ?? '')}`,
+      )
+    }
+
+    // The project's record of its files went back to the snapshot with the rest,
+    // and the files did not. Its own policies may decide who reads them
+    // (lib/storage/sql-policies.ts). Logged, never a failed restore: the
+    // restored data is in place, and the daily pass tries again.
+    try {
+      const { storagePoliciesAfterRestore } = await import('@/lib/storage/sql-policies')
+      await storagePoliciesAfterRestore(projectId)
+    } catch (storageErr: any) {
+      console.error(
+        `[Restore] Restored ${projectId}, but its record of stored files was not brought level with them: ${sanitizeError(storageErr?.message ?? '')}`,
       )
     }
 

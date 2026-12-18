@@ -50,6 +50,16 @@ export interface UploadOptions {
   checksumSha256?: string | null
   /** The row that held the name while this upload was in flight (a multipart upload's tracking row): not another file. */
   claimedBy?: string
+  /**
+   * Which stored file this upload takes the place of, where the project's
+   * policies were asked about it (lib/storage/sql-policies.ts): that one, or
+   * none for null. Any other file holding the name by the time it is stored
+   * refuses the upload (409 FILE_EXISTS), since nobody asked about that one.
+   * Absent, the bucket's own overwrite rule decides, as it does for everyone else.
+   */
+  replaces?: string | null
+  /** The size the caller was asked about, for an upload in parts: refused when the parts add up to another by the time they are put together. */
+  expectedBytes?: bigint
 }
 
 /**
@@ -359,6 +369,9 @@ export class LocalStorageService implements StorageService {
       const st = await fs.stat(chunkPath)
       totalBytes += BigInt(st.size)
     }
+    const changed = () =>
+      new UploadRejectedError('PARTS_CHANGED', 'A part was sent again while the file was being put together, so nothing was stored. Start the upload again.')
+    if (options.expectedBytes !== undefined && totalBytes !== options.expectedBytes) throw changed()
 
     const maxAssembledBytes = BigInt(
       process.env.STORAGE_SIGNED_MAX_BYTES || String(2 * 1024 * 1024 * 1024)
@@ -396,6 +409,7 @@ export class LocalStorageService implements StorageService {
               createWriteStream(tempPath, { flags: 'a' })
             )
           }
+          if (options.expectedBytes !== undefined && BigInt((await fs.stat(tempPath)).size) !== totalBytes) throw changed()
           await fs.rename(tempPath, destinationFilePath)
         } catch (err) {
           await fs.unlink(tempPath).catch(() => {})
@@ -435,6 +449,7 @@ export class LocalStorageService implements StorageService {
         blockExecutables: true,
         maxFileSizeBytes: true,
         overwriteStrategy: true,
+        uploadPolicy: true,
       },
     })
 
@@ -510,13 +525,16 @@ export class LocalStorageService implements StorageService {
 
     // ============ P1: OVERWRITE STRATEGY HANDLING ============
     // Check if file with same name already exists (active files only)
-    const existingFile = await prisma.storageFile.findFirst({
+    const settled = options.replaces !== undefined
+    const existingFile = options.replaces === null ? null : await prisma.storageFile.findFirst({
       where: {
         bucketId,
         name: file.name,
         deletedAt: null, // Ignore soft-deleted files
-        // This upload's own tracking row is not another file.
-        ...(options.claimedBy ? { NOT: { id: options.claimedBy } } : {}),
+        ...(options.replaces
+          ? { id: options.replaces }
+          // This upload's own tracking row is not another file.
+          : options.claimedBy ? { NOT: { id: options.claimedBy } } : {}),
       },
     })
 
@@ -597,9 +615,9 @@ export class LocalStorageService implements StorageService {
     storageFile = await prisma.$transaction(async (tx) => {
       // The name is claimed under its lock: of two uploads racing for it, one
       // writes its row and the other is refused.
-      if (noOverwrite) {
+      if (noOverwrite || settled) {
         await lockObjectName(tx, bucketId, finalFileName)
-        if (await nameHeld(tx, bucketId, finalFileName, options.claimedBy)) throw fileExistsError(finalFileName)
+        if (await nameHeld(tx, bucketId, finalFileName, options.claimedBy, existingFile?.id)) throw fileExistsError(finalFileName)
       }
       // If strategy is 'replace', soft delete the existing file
       if (existingFile && bucket.overwriteStrategy === 'replace' && !noOverwrite) {
@@ -1191,9 +1209,9 @@ export class LocalStorageService implements StorageService {
 
     // A file that was never to be written over does not come back over one
     // that took its name meanwhile (lib/storage/object-claims.ts).
-    const bucketOf = await prisma.storageBucket.findUnique({ where: { id: file.bucketId }, select: { overwriteStrategy: true } })
+    const bucketOf = await prisma.storageBucket.findUnique({ where: { id: file.bucketId }, select: { overwriteStrategy: true, uploadPolicy: true } })
     const exact = (file.metadata as { exact?: unknown } | null)?.exact === true
-    const guarded = mustNotOverwrite(bucketOf ?? {}, exact)
+    const guarded = mustNotOverwrite(bucketOf ?? { uploadPolicy: null }, exact)
 
     // Restore file and increment storage counter
     await prisma.$transaction(async (tx) => {

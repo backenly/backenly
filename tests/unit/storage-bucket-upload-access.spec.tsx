@@ -22,7 +22,10 @@ const PROJECT = '00000000-0000-4000-8000-000000000002'
 const VIEWERS_PROJECT = '00000000-0000-4000-8000-000000000003'
 // The bucket in view, with the rule the server holds for it now.
 let uploadsNow = 'server_only'
-const bucketNow = () => ({ id: 'b1', name: 'photos', isPublic: true, accessPolicy: 'public_read', uploads: uploadsNow, fileCount: 0, totalSize: 0 })
+let policyNow = 'public_read'
+// Whether the project's own migrations manage its security, as the server says.
+let ownPolicies = false
+const bucketNow = () => ({ id: 'b1', name: 'photos', isPublic: policyNow === 'public_read', accessPolicy: policyNow, uploads: uploadsNow, fileCount: 0, totalSize: 0 })
 
 let role: { role: string; canWrite: boolean; canAdminister: boolean }
 let patches: Array<{ url: string; body: unknown }>
@@ -31,6 +34,8 @@ beforeEach(() => {
   role = { role: 'OWNER', canWrite: true, canAdminister: true }
   patches = []
   uploadsNow = 'server_only'
+  policyNow = 'public_read'
+  ownPolicies = false
   global.fetch = jest.fn((input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input).split('?')[0]
     if (init?.method === 'PATCH') {
@@ -40,7 +45,7 @@ beforeEach(() => {
     }
     const body =
       path === '/api/storage/files' ? { success: true, total: 0, files: [] }
-      : path === '/api/storage/buckets' ? { buckets: [bucketNow()] }
+      : path === '/api/storage/buckets' ? { buckets: [bucketNow()], ownPolicies }
       : path === '/api/storage/stats' ? { stats: { totalFiles: 0, totalSize: 0, buckets: [{ name: 'photos', fileCount: 0, totalSize: 0 }] } }
       : path.startsWith('/api/projects/') ? { success: true, data: { id: path.split('/')[3], name: 'shop', ...role } }
       : {}
@@ -128,4 +133,40 @@ it('shows a viewer who may upload, and offers no way to change it', async () => 
   await renderWorkbench(VIEWERS_PROJECT)
   expect(screen.getByText('Upload access: Your server')).toBeInTheDocument()
   expect(screen.queryByRole('button', { name: 'Upload access: Your server' })).toBeNull()
+})
+
+describe('the project’s own SQL policies', () => {
+  const open = async (button: string) => {
+    await renderWorkbench()
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for bucket photos' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: button }))
+    return screen.getByRole('dialog')
+  }
+  const policies = { name: /Your SQL policies/ }
+
+  it('are not offered where Backenly manages the security', async () => {
+    expect(within(await open('Upload access…')).queryByRole('radio', policies)).toBeNull()
+  })
+
+  it.each([
+    ['Upload access…', { uploads: 'policies' }, /INSERT and DELETE policies/],
+    ['Read access…', { accessPolicy: 'policies' }, /a SELECT policy/],
+  ])('can be chosen under %s where its migrations do, and it says what they must allow first', async (button, change, warning) => {
+    ownPolicies = true
+    const dialog = await open(button)
+    fireEvent.click(within(dialog).getByRole('radio', policies))
+    expect(within(dialog).getByText(warning)).toBeInTheDocument()
+    expect(within(dialog).queryByText(/aren’t asked/)).toBeNull()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }))
+    await settle()
+    expect(patches).toEqual([{ url: '/api/storage/buckets/b1', body: change }])
+  })
+
+  it.each(['Upload access…', 'Read access…'])('left on a bucket once Backenly manages the security are said not to be asked (%s)', async (button) => {
+    uploadsNow = 'policies'
+    policyNow = 'policies'
+    const dialog = await open(button)
+    expect(within(dialog).getByRole('radio', policies)).toBeChecked()
+    expect(within(dialog).getByText(/your policies aren’t asked/)).toBeInTheDocument()
+  })
 })

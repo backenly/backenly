@@ -16,6 +16,9 @@
  * public CDN base configured, a public file's URL points at the CDN, so those
  * reads never reach the code that enforces the policy and tightening the bucket
  * cannot revoke them until the CDN cache is purged.
+ *
+ * A fifth, the project's own SQL policies, is offered where they can be asked:
+ * on a project whose migrations manage its security.
  */
 
 import { useId, useState } from 'react'
@@ -29,6 +32,7 @@ export function BucketPolicyDialog({
   bucketName,
   current,
   cdnCaveat,
+  ownPolicies,
   onClose,
   onSave,
 }: {
@@ -36,6 +40,8 @@ export function BucketPolicyDialog({
   current: string
   /** True when a public CDN base is configured, so public reads bypass this app. */
   cdnCaveat: boolean
+  /** True when this project's migrations manage its security, so its own policies can decide. */
+  ownPolicies: boolean
   onClose: () => void
   onSave: (policy: AccessPolicy) => Promise<void>
 }) {
@@ -46,6 +52,7 @@ export function BucketPolicyDialog({
   const groupLabel = useId()
 
   const opening = !isPublicPolicy(initial) && isPublicPolicy(policy)
+  const options = ACCESS_POLICIES.filter((option) => option !== 'policies' || ownPolicies || initial === 'policies')
 
   async function save() {
     setBusy(true)
@@ -86,7 +93,7 @@ export function BucketPolicyDialog({
           Read rule for {bucketName}
         </p>
         <div role="radiogroup" aria-labelledby={groupLabel} className="space-y-[12px]">
-          {ACCESS_POLICIES.map((option) => (
+          {options.map((option) => (
             <KitRadio
               key={option}
               name="bucket-policy"
@@ -104,6 +111,18 @@ export function BucketPolicyDialog({
         {opening && (
           <KitNote icon={AlertTriangle} tone="warn">
             Files already marked private stay private; opening the bucket doesn’t publish them.
+          </KitNote>
+        )}
+
+        {policy === 'policies' && policy !== initial && (
+          <KitNote icon={AlertTriangle} tone="warn">
+            Until storage_objects has a SELECT policy for them, your app’s users can’t read this bucket. Your server still can.
+          </KitNote>
+        )}
+        {policy === 'policies' && !ownPolicies && (
+          <KitNote icon={AlertTriangle} tone="warn">
+            Backenly manages this project’s security now, so your policies aren’t asked and your app’s users can’t read this
+            bucket. Choose another rule to let them.
           </KitNote>
         )}
 

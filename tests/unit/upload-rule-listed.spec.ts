@@ -40,11 +40,11 @@ describe('a rule that names a list', () => {
     expect(uploadListOf('listed:Admins.userId')).toEqual({ table: 'Admins', column: 'userId' })
   })
 
-  it('is a rule, of the kind a person chooses between the other two', () => {
+  it('is a rule, of the kind a person chooses between the others', () => {
     expect(isUploadRule('listed:admins.user_id')).toBe(true)
     expect(uploadRuleOf('listed:admins.user_id')).toBe('listed:admins.user_id')
     expect(uploadKindOf('listed:admins.user_id')).toBe('listed')
-    expect(UPLOAD_KINDS).toEqual(['signed_in', 'listed', 'server_only'])
+    expect(UPLOAD_KINDS).toEqual(['signed_in', 'listed', 'server_only', 'policies'])
     expect(uploadKindOf('signed_in')).toBe('signed_in')
     expect(uploadKindOf('server_only')).toBe('server_only')
   })
@@ -128,9 +128,9 @@ describe('the words', () => {
     expect(words).toContain('storage { action: "set_uploads", bucketName: "products", uploads: "listed:<table>.<column>" }')
   })
 
-  it('name all three rules to whoever sends a value that is none of them', () => {
+  it('name every rule to whoever sends a value that is none of them', () => {
     const words = unknownRuleWords('everyone')
     expect(words).toContain('Unknown uploads value "everyone"')
-    for (const rule of ['signed_in', 'listed:<table>.<column>', 'listed:admins.user_id', 'server_only']) expect(words).toContain(rule)
+    for (const rule of ['signed_in', 'listed:<table>.<column>', 'listed:admins.user_id', 'server_only', 'policies']) expect(words).toContain(rule)
   })
 })

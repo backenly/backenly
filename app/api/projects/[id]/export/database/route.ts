@@ -140,8 +140,9 @@ export async function GET(request: NextRequest) {
     ]
     if (mode === 'schema') args.push('--schema-only')
     if (mode === 'data') args.push('--data-only')
-    // With auth.uid() and the rest, which the project's policies and functions
-    // may call (nameSchemasIn): without them the first such policy does not restore.
+    // With auth.uid(), storage.foldername() and the rest, which the project's
+    // policies and functions may call (nameSchemasIn): without them the first
+    // such policy does not restore.
     else args.push(...(await workspaceRawClient(validated.projectId).then(nameSchemasIn).catch(() => [])).map((name) => `--schema=${name}`))
 
     const header = [

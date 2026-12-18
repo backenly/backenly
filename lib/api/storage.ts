@@ -4,9 +4,9 @@ export interface StorageBucket {
   id: string
   name: string
   isPublic: boolean
-  /** 'public_read' | 'cdn_cacheable' | 'private' | 'owner_only'. */
+  /** 'public_read' | 'cdn_cacheable' | 'private' | 'owner_only' | 'policies'. */
   accessPolicy?: string
-  /** Who may upload into it: 'signed_in' | 'listed:<table>.<column>' | 'server_only' (lib/storage/upload-access.ts). */
+  /** Who may upload into it: 'signed_in' | 'listed:<table>.<column>' | 'server_only' | 'policies' (lib/storage/upload-access.ts). */
   uploads?: string
   /** Which files it takes (lib/storage/file-rules.ts): MIME types (empty for any), extensions from before, the largest file. */
   rules?: { allowedTypes: string[]; allowedExtensions: string[]; maxFileSizeBytes: number; maxFileSizeMb: number }
@@ -74,22 +74,24 @@ export async function getBuckets(projectId?: string): Promise<StorageBucket[]> {
   return data.buckets
 }
 /**
- * The buckets plus the deployment-level caveat, for surfaces that need both.
+ * The buckets plus what holds for all of them, for surfaces that need both.
  *
  * `getBuckets` stays as it is so existing callers are untouched; this is the
  * shape the storage panel needs, because the CDN caveat is a property of the
- * deployment rather than of any one bucket.
+ * deployment, and whether the project's own SQL policies can decide a bucket is
+ * one of the project, rather than of any one bucket.
  */
 export async function getBucketsWithCaveat(
   projectId?: string,
-): Promise<{ buckets: StorageBucket[]; cdnServesPublicObjects: boolean }> {
+): Promise<{ buckets: StorageBucket[]; cdnServesPublicObjects: boolean; ownPolicies: boolean }> {
   const qs = projectId ? `?projectId=${encodeURIComponent(projectId)}` : ''
-  const res = await apiRequest<{ buckets: StorageBucket[]; cdnServesPublicObjects?: boolean }>(
+  const res = await apiRequest<{ buckets: StorageBucket[]; cdnServesPublicObjects?: boolean; ownPolicies?: boolean }>(
     `/api/storage/buckets${qs}`,
   )
   return {
     buckets: res.buckets ?? [],
     cdnServesPublicObjects: Boolean(res.cdnServesPublicObjects),
+    ownPolicies: Boolean(res.ownPolicies),
   }
 }
 

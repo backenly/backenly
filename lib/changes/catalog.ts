@@ -159,6 +159,8 @@ export const CAPTURE_TRIGGER = 'backenly_webhook_capture'
  * other, and never written by Backenly.
  */
 export const MARKED_PLATFORM_TABLES = [{ name: 'storage_objects', marker: 'backenly:storage_objects' }] as const
+/** The policy on storage_objects that keeps it out of REST requests, there where Backenly granted it to the API roles (lib/storage/sql-policies.ts). */
+export const STORAGE_NOT_OVER_REST = 'storage_objects_not_over_rest'
 
 export const PLATFORM_OBJECTS = {
   // End users' sessions and the helpers that read them (lib/auth/end-user-sessions.ts,
@@ -167,15 +169,20 @@ export const PLATFORM_OBJECTS = {
   // sync and an hourly pass), the table on its first sign-in; so is the per-user time
   // a sign-out everywhere ended their tokens from before sessions (revokeUserSessions),
   // and emailed sign-in codes (lib/services/end-user-email-codes.ts), on a schema's
-  // first request.
+  // first request. The storage ones ask a project's policies on storage_objects
+  // and keep that table Backenly's to write (lib/storage/sql-policies.ts): made
+  // when a bucket is first given to those policies.
   tables: ['_backenly_webhook_outbox', '_backenly_presence', '_sessions', '_session_cutoffs', '_email_codes'],
-  triggers: [CAPTURE_TRIGGER, 'backenly_presence_notify'],
+  triggers: [CAPTURE_TRIGGER, 'backenly_presence_notify', 'backenly_storage_guard'],
   functions: [
     'backenly_capture_webhook_event',
     'backenly_notify_presence',
     'backenly_jwt',
     'backenly_auth_time',
     'backenly_session_is_live',
+    'backenly_storage_may',
+    'backenly_storage_list',
+    'backenly_storage_guard',
   ],
 } as const
 
