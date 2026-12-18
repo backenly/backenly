@@ -1,6 +1,7 @@
 /**
  * A project's own PostgreSQL logins: bkn_ro_ and bkn_rw_ for direct access,
- * and bkn_fn_ for its functions.
+ * bkn_fn_ for its functions, and bkn_role_ for the roles it made itself
+ * (lib/services/own-roles.ts), whose names a caller finds and passes in.
  *
  * run_query provisions bkn_ro_<hex> for any project an agent queries, the
  * owner may have enabled bkn_rw_<hex>, and the function runtime derives
@@ -47,9 +48,9 @@ export function projectLoginNames(projectId: string, credentialRoles: string[], 
  * Drop these login roles in the cluster `tx` is connected to.
  *
  * Through the definer helpers where the installer created them:
- * public.backenly_direct_drop_role for bkn_ro_/bkn_rw_ (terminates sessions,
- * strips policies, reassigns, drops) and public.backenly_fn_role_drop for
- * bkn_fn_. Otherwise a guarded manual drop, which only a login that may drop
+ * public.backenly_direct_drop_role for bkn_ro_/bkn_rw_/bkn_role_ (terminates
+ * sessions, strips policies, reassigns, drops) and public.backenly_fn_role_drop
+ * for bkn_fn_. Otherwise a guarded manual drop, which only a login that may drop
  * the role can run: the app role on a managed database is NOCREATEROLE and
  * holds none of these roles' privileges, so there it fails with 42501.
  * Existence is CHECKED rather than caught: an error inside the transaction
@@ -81,7 +82,7 @@ export async function dropLogins(tx: Tx, candidates: string[]): Promise<string[]
 
     // Each helper validates its argument against its own role shape, and
     // answers false for a login it retired.
-    if (helpers?.direct && /^bkn_(ro|rw)_/.test(role)) {
+    if (helpers?.direct && /^bkn_(ro|rw|role)_/.test(role)) {
       const [{ gone }] = await tx.$queryRaw<{ gone: boolean }[]>`SELECT public.backenly_direct_drop_role(${role}) AS gone`
       if (!gone) retired.push(role)
     } else if (helpers?.fn && /^bkn_fn_/.test(role)) {
@@ -201,7 +202,7 @@ export async function retireLogins(tx: Tx, candidates: string[]): Promise<string
   for (const role of candidates) {
     if (!(await loginExists(tx, role))) continue
     // Each helper validates its argument against its own role shape.
-    if (means.direct && /^bkn_(ro|rw)_/.test(role)) {
+    if (means.direct && /^bkn_(ro|rw|role)_/.test(role)) {
       await tx.$queryRaw`SELECT public.backenly_direct_retire_role(${role}) AS retired`
     } else if (means.fn && /^bkn_fn_/.test(role)) {
       await tx.$queryRaw`SELECT public.backenly_fn_role_retire(${role}) AS retired`

@@ -556,6 +556,11 @@ export async function changeUsersTable(
   }
   const { governedChange } = await import('@/lib/changes/ledger')
   await governedChange(projectId, title, work)
+  // The change's own close does this too (lib/changes/freshness.ts), where
+  // changes are recorded. The next statement of a developer's may be a foreign
+  // key to this table, over a login made before it.
+  const { followTables } = await import('@/lib/services/direct-access')
+  await followTables(projectId, ['users'])
 }
 
 /** Whether the users table still needs the row-level security ensureUsersRlsPolicy installs. */

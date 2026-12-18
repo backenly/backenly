@@ -468,6 +468,23 @@ export function buildFixAction(
   }
 }
 
+// ── The statement a finding hands over ──────────────────────────────────────
+
+/**
+ * The statement a finding hands its owner to run, when its probe derived one:
+ * the queue shows it as code under the hint, and `autonomy findings` gives it
+ * to agents as `sql`. Named per type, because `details.sql` is not always a
+ * fix: behavioural_regression's is the slow statement itself.
+ */
+export function suggestedStatementOf(
+  type: string,
+  details: Record<string, unknown> | null | undefined,
+): string | null {
+  if (normalizeFindingType(type, details ?? null)?.base !== 'schema_design_defect') return null
+  const sql = details?.sql
+  return typeof sql === 'string' && sql.trim() ? sql.trim() : null
+}
+
 // ── Friendly remediation hints for findings without an executable fix ─────────
 
 /**
@@ -857,7 +874,7 @@ If the column is deliberately different now, tell your coding agent to rebuild i
     }
 
     case 'schema_design_defect': {
-      const sql = details?.sql as string | undefined
+      const sql = suggestedStatementOf(type, details)
       const problem = details?.reason as string | undefined
       // Must never answer null. A notify_only finding with no hint is the exact
       // dead end this function exists to prevent ("No fix action mapped for
@@ -871,7 +888,10 @@ If the column is deliberately different now, tell your coding agent to rebuild i
         )
       }
       if (!sql) return problem!
-      return `${problem ? problem + ' ' : ''}Run this when you are ready:\n\n${sql}`
+      return (
+        `${problem ? problem + ' ' : ''}Backenly does not make this change on its own. When you are ` +
+        `ready, ask your coding agent to run this with apply_migration:\n\n${sql}`
+      )
     }
 
     case 'missing_archival_job': {

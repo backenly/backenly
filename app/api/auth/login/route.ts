@@ -8,6 +8,9 @@ import { createSession } from '@/lib/auth/session'
 import { logAuthEvent } from '@/lib/services/logging'
 import { sendAccountLockedEmail } from '@/lib/auth/email'
 import { isBlocked, recordSecurityEvent } from '@/lib/platform-controls'
+import { admitLoginAttempt, admitLoginRequest } from '@/lib/security/platform-auth-limits'
+import type { RateLimitResult } from '@/lib/security/auth-rate-limit'
+import { throttleDecision } from '@/lib/security/rate-limit-decision'
 import { z } from 'zod'
 import crypto from 'crypto'
 
@@ -17,53 +20,44 @@ const loginSchema = z.object({
   totpCode: z.string().optional(), // Optional 2FA code
 })
 
-// ── IP-based brute-force protection (5 attempts / 15 min per IP) ─────────────
-const loginAttempts = new Map<string, { count: number; resetAt: number }>()
-const MAX_IP_ATTEMPTS = 5
-const WINDOW_MS = 15 * 60 * 1000
-
-function checkIpBruteForce(ip: string): { allowed: boolean; retryAfterMs?: number } {
-  const now = Date.now()
-  const record = loginAttempts.get(ip)
-  if (!record || record.resetAt < now) {
-    loginAttempts.set(ip, { count: 1, resetAt: now + WINDOW_MS })
-    return { allowed: true }
-  }
-  if (record.count >= MAX_IP_ATTEMPTS) {
-    return { allowed: false, retryAfterMs: record.resetAt - now }
-  }
-  record.count++
-  return { allowed: true }
-}
-
-function resetIpBruteForce(ip: string) {
-  loginAttempts.delete(ip)
-}
+// The budgets for many people behind one address, and why they count
+// failures: lib/security/platform-auth-limits.ts. One account's password is
+// guarded by the account lockout below, whichever addresses the guesses come
+// from.
 
 // ── Account-level lockout constants ──────────────────────────────────────────
 const MAX_ACCOUNT_ATTEMPTS = 5
 const ACCOUNT_LOCK_DURATION_MS = 30 * 60 * 1000 // 30 minutes
 
-export async function POST(request: NextRequest) {
-  const ip = clientIpFromHeaders(request) ?? 'unknown'
-
-  // 1. IP-level rate limit
-  const rateCheck = checkIpBruteForce(ip)
-  if (!rateCheck.allowed) {
-    // Surface an IP brute-force burst on the Security tab.
+/**
+ * The answer when the address has used a budget up. A burst of failures is
+ * also put on the Security tab; the every-attempt ceiling is not a guessing
+ * signal on its own.
+ */
+function tooManyAttempts(ip: string, result: RateLimitResult, budget: 'attempts' | 'failures'): NextResponse {
+  if (budget === 'failures' && result.outcome === 'limit_exceeded') {
     recordSecurityEvent({
       kind: 'auth_anomaly',
       severity: 'high',
       ip: ip === 'unknown' ? null : ip,
-      summary: `Login brute-force: IP ${ip} exceeded ${MAX_IP_ATTEMPTS} attempts / 15min`,
-      detail: { ip, surface: 'login', limit: MAX_IP_ATTEMPTS },
+      summary: `Login brute-force: ${ip} used up its failed sign-in budget`,
+      detail: { ip, surface: 'login', budget },
     }).catch(() => {})
-    const retryAfterSec = Math.ceil((rateCheck.retryAfterMs ?? WINDOW_MS) / 1000)
-    return NextResponse.json(
-      { error: 'Too many login attempts. Please try again later.', code: 'RATE_LIMITED' },
-      { status: 429, headers: { 'Retry-After': String(retryAfterSec) } }
-    )
   }
+  // A limiter that cannot count answers 503, not "too many attempts".
+  const d = throttleDecision(result, 'RATE_LIMITED')
+  return NextResponse.json(
+    { error: d.status === 429 ? 'Too many login attempts. Please try again later.' : d.message, code: d.code },
+    { status: d.status, headers: d.headers }
+  )
+}
+
+export async function POST(request: NextRequest) {
+  const ip = clientIpFromHeaders(request) ?? 'unknown'
+
+  // 1. Every attempt from one address, against a ceiling well above a room.
+  const admitted = await admitLoginRequest(ip)
+  if (!admitted.allowed) return tooManyAttempts(ip, admitted, 'attempts')
 
   try {
     let body: unknown
@@ -77,6 +71,11 @@ export async function POST(request: NextRequest) {
     }
 
     const { email, password, totpCode } = loginSchema.parse(body)
+
+    // Failed attempts from one address: spent now, before anything is
+    // checked, and given back only once the sign-in is complete.
+    const attempt = await admitLoginAttempt(ip)
+    if (attempt.denied) return tooManyAttempts(ip, attempt.denied, 'failures')
 
     // Founder blocklist — blocks IP / email / domain at the login surface so
     // an admin can stop an active abuser immediately. Reuses the same code
@@ -190,6 +189,9 @@ export async function POST(request: NextRequest) {
     // 6. 2FA check — if user has 2FA enabled, require TOTP code (#71)
     if (user.twoFactorEnabled) {
       if (!totpCode) {
+        // The password is right and no code was tried: the first half of a
+        // two-factor sign-in, not a guess.
+        await attempt.succeeded()
         return NextResponse.json(
           { error: 'Two-factor authentication code required', code: 'TOTP_REQUIRED' },
           { status: 401 }
@@ -239,7 +241,7 @@ export async function POST(request: NextRequest) {
       },
     })
 
-    resetIpBruteForce(ip)
+    await attempt.succeeded()
 
     // 8. Create session with refresh token
     const { token, refreshToken, sessionId } = await createSession(

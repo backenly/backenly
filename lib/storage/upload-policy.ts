@@ -25,6 +25,7 @@ export type UploadRejectionCode =
   | 'FILE_EXISTS'
   | 'INVALID_OBJECT_NAME'
   | 'CHECKSUM_MISMATCH'
+  | 'PARTS_CHANGED'
 
 const STATUS: Record<UploadRejectionCode, 400 | 403 | 404 | 409 | 413> = {
   BUCKET_NOT_FOUND: 404,
@@ -39,6 +40,7 @@ const STATUS: Record<UploadRejectionCode, 400 | 403 | 404 | 409 | 413> = {
   FILE_EXISTS: 409,
   INVALID_OBJECT_NAME: 400,
   CHECKSUM_MISMATCH: 400,
+  PARTS_CHANGED: 409,
 }
 
 /** A refusal of the upload itself: the caller's to fix, never a server failure. */

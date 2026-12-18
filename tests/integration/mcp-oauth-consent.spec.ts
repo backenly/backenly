@@ -11,6 +11,10 @@
  * The consent page now asks for JSON and navigates itself
  * (app/mcp/authorize/ConsentForm.tsx). This pins the server half of that, and
  * that a plain form post still gets the 303.
+ *
+ * It also pins the access the person chose (Hack Hour rehearsal, 2026-12-10):
+ * write only when they picked Read and write and the client asked to write;
+ * read-only otherwise, and recorded so on the connection as on its token.
  */
 
 import '../helpers/real-web-standard'
@@ -19,7 +23,7 @@ import { NextRequest } from 'next/server'
 import { POST as authorizeRoute } from '@/app/api/mcp/oauth/authorize/route'
 import { CONFIRM_TYP, signAuthzToken } from '@/lib/mcp/oauth-authz'
 import { generateToken } from '@/lib/auth/jwt'
-import { hashToken, SCOPE_READ } from '@/lib/mcp/oauth'
+import { hashToken, SCOPE_READ, SCOPE_WRITE } from '@/lib/mcp/oauth'
 import { prisma } from '@/lib/db/prisma'
 
 const REDIRECT = 'http://127.0.0.1:53682/callback'
@@ -30,14 +34,14 @@ let projectId: string
 let clientId: string
 let session: string
 
-function confirmFor(uid: string, state = 'st-123'): string {
+function confirmFor(uid: string, state = 'st-123', scope: string = SCOPE_READ): string {
   const verifier = crypto.randomBytes(32).toString('base64url')
   return signAuthzToken(
     {
       client_id: clientId,
       redirect_uri: REDIRECT,
       code_challenge: crypto.createHash('sha256').update(verifier).digest('base64url'),
-      scope: SCOPE_READ,
+      scope,
       state,
       uid,
     },
@@ -77,7 +81,7 @@ afterAll(async () => {
 describe('the consent page, asking for JSON', () => {
   it('gets the callback to navigate to, with a working code and the state, instead of a redirect the CSP blocks', async () => {
     const res = await authorizeRoute(
-      consentPost({ confirm: confirmFor(userId), project_id: projectId, read_only: 'on', decision: 'approve' }, { json: true }),
+      consentPost({ confirm: confirmFor(userId), project_id: projectId, access: 'read', decision: 'approve' }, { json: true }),
     )
     expect(res.status).toBe(200)
     expect(res.headers.get('location')).toBeNull()
@@ -115,12 +119,54 @@ describe('the consent page, asking for JSON', () => {
 describe('a plain form post (no JavaScript)', () => {
   it('still gets the 303 to the callback', async () => {
     const res = await authorizeRoute(
-      consentPost({ confirm: confirmFor(userId, 'st-form'), project_id: projectId, read_only: 'on', decision: 'approve' }, { json: false }),
+      consentPost({ confirm: confirmFor(userId, 'st-form'), project_id: projectId, access: 'read', decision: 'approve' }, { json: false }),
     )
     expect(res.status).toBe(303)
     const to = new URL(res.headers.get('location')!)
     expect(`${to.origin}${to.pathname}`).toBe(REDIRECT)
     expect(to.searchParams.get('state')).toBe('st-form')
+  })
+})
+
+const READ_WRITE = `${SCOPE_READ} ${SCOPE_WRITE}`
+
+/** Approve with these fields; the code's scope and the connection it names. */
+async function approveWith(fields: Record<string, string>, scope: string, state: string) {
+  const res = await authorizeRoute(
+    consentPost({ confirm: confirmFor(userId, state, scope), project_id: projectId, decision: 'approve', ...fields }, { json: true }),
+  )
+  expect(res.status).toBe(200)
+  const code = new URL(((await res.json()) as { redirectTo: string }).redirectTo).searchParams.get('code')!
+  const row = await prisma.mcpOAuthCode.findUnique({ where: { codeHash: hashToken(code) } })
+  const connection = await prisma.apiKey.findUnique({ where: { id: row!.apiKeyId } })
+  return { scope: row!.scope, readOnly: connection!.mcpReadOnly, permissions: connection!.permissions }
+}
+
+describe('the access the person chose', () => {
+  it('Read and write, for a client that asked to write, grants mcp:write and a read-write connection', async () => {
+    const got = await approveWith({ access: 'write' }, READ_WRITE, 'st-rw')
+    expect(got.scope).toBe(READ_WRITE)
+    expect(got.readOnly).toBe(false)
+  })
+
+  it('Read only grants mcp:read and a read-only connection, though the client asked to write', async () => {
+    const got = await approveWith({ access: 'read' }, READ_WRITE, 'st-ro')
+    expect(got.scope).toBe(SCOPE_READ)
+    expect(got.readOnly).toBe(true)
+    expect(got.permissions).toEqual(['read'])
+  })
+
+  it('a form that sends no choice gets read-only', async () => {
+    const got = await approveWith({}, READ_WRITE, 'st-none')
+    expect(got.scope).toBe(SCOPE_READ)
+    expect(got.readOnly).toBe(true)
+  })
+
+  it('Read and write cannot widen a client that asked only to read, and its connection says read-only', async () => {
+    const got = await approveWith({ access: 'write' }, SCOPE_READ, 'st-widen')
+    expect(got.scope).toBe(SCOPE_READ)
+    expect(got.readOnly).toBe(true)
+    expect(got.permissions).toEqual(['read'])
   })
 })
 

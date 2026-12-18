@@ -159,10 +159,17 @@ export async function archiveTable(
     if (readers.length > 0) {
       throw new Error(`${table} was not dropped, because other objects read it: ${describeReaders(readers)}. Remove or change them first, then drop ${table}.`)
     }
+    // Counted as Backenly sees the table, as a column's kept values are
+    // (keepColumnValues): it keeps its own policies in the vault, and with no
+    // claims a table only the service role may read showed none of its rows,
+    // so a drop of 609 rows answered "Its 0 rows are kept" and its checksum
+    // covered nothing (production, 2026-12-10). The entry says how it was
+    // counted, so its integrity check counts the same way (recovery.ts).
+    await seeEveryRow(client)
     return tableChecksum(client, vault, table)
   })
 
-  change.preserved.push({ kind: 'table', table, vault, vaultTable: table, rows: kept.rows, checksum: kept.checksum })
+  change.preserved.push({ kind: 'table', table, vault, vaultTable: table, rows: kept.rows, checksum: kept.checksum, countedAs: 'platform' })
   return { handled: true, rows: kept.rows, vault, seq: change.seq }
 }
 

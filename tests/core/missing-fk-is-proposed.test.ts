@@ -18,6 +18,10 @@
  * These pin both halves of the fix: the type is approval-gated, and the finding
  * carries the exact ON DELETE rule so the approval is about the behaviour rather
  * than about the word "constraint".
+ *
+ * Hack Hour rehearsal on production, 2026-12-10: the rule offered was still
+ * ON DELETE CASCADE, inferred from a column name. A finding's key now refuses
+ * the delete (NO ACTION, PostgreSQL's default) unless the column says otherwise.
  */
 
 import { describe, test, expect, beforeAll, afterAll } from '@jest/globals'
@@ -78,7 +82,7 @@ describe('missing_fk is a proposal', () => {
   test('the classifier gates it on approval, with a risk note', () => {
     const c = classifyFix('missing_fk', byLocation('orders', 'user_id')!.details as any)
     expect(c.decision).toBe('approval')
-    expect(c.riskNote).toMatch(/ON DELETE CASCADE/)
+    expect(c.riskNote).toMatch(/ON DELETE NO ACTION/)
   })
 
   test('the reconciler tiers it as needing approval, at every autonomy level', () => {
@@ -89,11 +93,17 @@ describe('missing_fk is a proposal', () => {
   test('the finding names the exact delete rule that would be installed', () => {
     const d = byLocation('orders', 'user_id')!.details as any
     expect(d.referencedTable).toBe('users')
-    expect(d.onDelete).toBe('CASCADE')
+    expect(d.onDelete).toBe('NO ACTION')
     // The consequence has to be in the sentence a human reads, not only in a
     // field a developer could inspect.
-    expect(d.reason).toMatch(/ON DELETE CASCADE/)
-    expect(d.reason).toMatch(/also delete every "orders" row/i)
+    expect(d.reason).toMatch(/ON DELETE NO ACTION/)
+    expect(d.reason).toMatch(/would then be refused while "orders" rows still point at it/)
+    expect(d.reason).not.toMatch(/CASCADE/)
+  })
+
+  test('a self-reference that cannot be blanked refuses the delete rather than removing the rows under it', () => {
+    expect(plannedCascadeRule('parent_id', 'categories', { selfRef: true, nullable: false }).onDelete).toBe('NO ACTION')
+    expect(plannedCascadeRule('parent_id', 'categories', { selfRef: true, nullable: true }).onDelete).toBe('SET NULL')
   })
 
   test('the preview is computed with the function the executor uses', () => {
@@ -106,6 +116,16 @@ describe('missing_fk is a proposal', () => {
     // being computed rather than hardcoded to CASCADE in the detector.
     expect(d.onDelete).toBe('SET NULL')
     expect(d.reason).toMatch(/blank "user_id"/i)
+  })
+
+  test('approving it installs the rule the finding named', async () => {
+    const { repairForeignKeyColumn } = await import('@/lib/ai/fk-repair')
+    const r = await repairForeignKeyColumn(projectId, 'orders', 'user_id', 'users')
+    expect(r.success).toBe(true)
+    const keys = await prisma.$queryRawUnsafe<Array<{ del: string }>>(
+      `SELECT confdeltype::text AS del FROM pg_constraint WHERE conrelid = '"${schema}"."orders"'::regclass AND contype = 'f'`,
+    )
+    expect(keys.map(k => k.del)).toEqual(['a']) // a: NO ACTION
   })
 
   test('approving it still has a real repair behind the button', () => {

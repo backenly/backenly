@@ -467,20 +467,35 @@ SECURITY DEFINER
 SET search_path = pg_catalog, public
 AS $fn$
 DECLARE
-  t       text;
-  revoked integer := 0;
+  t      record;
+  closed integer := 0;
 BEGIN
   FOR t IN
-    SELECT table_name FROM information_schema.tables
-     WHERE table_schema = target_schema
+    SELECT c.relname,
+           -- On the table or on a column of it. A REVOKE that takes nothing away
+           -- still writes the table's catalog row, and fails a statement that has
+           -- written it and not committed, or is failed by one.
+           EXISTS (
+             SELECT 1 FROM (SELECT c.relacl AS acl
+                            UNION ALL
+                            SELECT a.attacl FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attacl IS NOT NULL) held
+              CROSS JOIN LATERAL aclexplode(held.acl) g
+               JOIN pg_roles r ON r.oid = g.grantee
+              WHERE r.rolname IN ('anon', 'authenticated', 'service_role')) AS open
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = target_schema
+       AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
        -- `users` holds end-user credentials; `_`-prefixed tables are platform
        -- internals (_token_blacklist, _backenly_presence, migration bookkeeping).
-       AND (table_name = 'users' OR table_name LIKE '\_%')
+       AND (c.relname = 'users' OR c.relname LIKE '\_%')
   LOOP
-    EXECUTE format('REVOKE ALL ON %I.%I FROM anon, authenticated, service_role', target_schema, t);
-    revoked := revoked + 1;
+    IF t.open THEN
+      EXECUTE format('REVOKE ALL ON %I.%I FROM anon, authenticated, service_role', target_schema, t.relname);
+    END IF;
+    closed := closed + 1;
   END LOOP;
-  RETURN revoked;
+  RETURN closed;
 END;
 $fn$;
 

@@ -3,7 +3,7 @@ export const dynamic = 'force-dynamic'
 import { NextRequest } from 'next/server'
 import { clampIsPublic } from '@/lib/storage/access-policy'
 import { v1ApiMiddleware, requirePermission, requireCapability, requireStorageWriter, requireUploadRule } from '@/lib/api/v1/middleware'
-import { uploadsForCreatedBucket } from '@/lib/storage/upload-access'
+import { uploadsForCreatedBucket, decidedByPolicies } from '@/lib/storage/upload-access'
 import { createErrorResponse, createSuccessResponse, ErrorCodes } from '@/lib/api/v1/errors'
 import { storageService } from '@/lib/services/storage'
 import { prisma } from '@/lib/db'
@@ -11,7 +11,8 @@ import { processImage, mimeToExtension } from '@/lib/storage/image-processor'
 import { assertQuotaAvailable, QuotaExceededError } from '@/lib/services/storageQuota'
 import { isUploadRejected, MAX_BUFFERED_UPLOAD_BYTES } from '@/lib/storage/upload-policy'
 import { uploadRefusalCode } from '@/lib/storage/file-rules'
-import { exactObjectName } from '@/lib/storage/object-claims'
+import { exactObjectName, checksumOf } from '@/lib/storage/object-claims'
+import { linkAfterUpload, replacedFileId } from '@/lib/storage/sql-policies'
 import { objectName } from '@/lib/storage/object-name'
 import path from 'path'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
@@ -189,9 +190,14 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
 
     // The bucket says who may upload into it: a signed-in end user only where
     // its uploads are signed_in, a service-role key anywhere. Asked before the
-    // file is read, so a refused upload reads and stores nothing.
-    const uploadRuleCheck = await requireUploadRule(context, bucketRecord)
-    if (uploadRuleCheck) return uploadRuleCheck
+    // file is read, so a refused upload reads and stores nothing. Where the
+    // project's own policies decide, they are asked below, about the file as it
+    // is stored.
+    const byPolicies = decidedByPolicies(bucketRecord.uploadPolicy)
+    if (!byPolicies) {
+      const uploadRuleCheck = await requireUploadRule(context, bucketRecord, { name: filePath, size: file.size, mimeType })
+      if (uploadRuleCheck) return uploadRuleCheck
+    }
 
     // ── Read file into buffer ─────────────────────────────────────────────
     const arrayBuffer = await file.arrayBuffer()
@@ -233,6 +239,24 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       }
     }
 
+    // The project's own policies are asked about the row the file will have: the
+    // name, size, type and SHA-256 it is stored with, whatever processing made of
+    // the one that was sent, and the file it would replace.
+    let replaces: string | null | undefined
+    if (byPolicies) {
+      if (!context.apiKey.serviceRole && bucketRecord.overwriteStrategy === 'replace' && !exact) {
+        replaces = await replacedFileId(context.projectId, bucketRecord.id, finalPath)
+      }
+      const refused = await requireUploadRule(context, bucketRecord, {
+        name: finalPath,
+        size: buffer.length,
+        mimeType: finalMimeType,
+        checksumSha256: checksumOf(buffer),
+        replaces,
+      })
+      if (refused) return refused
+    }
+
     // ── Upload to storage service ─────────────────────────────────────────
     const fileRecord = await storageService.uploadFile(
       bucketRecord.id,
@@ -251,6 +275,8 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
         uploader: apiUploader(context),
         exact,
         checksumSha256: declaredChecksum,
+        // The file the policies were asked about, or none: never another that took the name since.
+        ...(replaces !== undefined ? { replaces } : {}),
       }
     )
 
@@ -264,7 +290,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       // storage key, kept as it was.
       name: fileRecord.name,
       path: fileRecord.path,
-      url: fileRecord.url,
+      url: await linkAfterUpload(context.projectId, bucketRecord, context, fileRecord.id, fileRecord.url),
       size: Number(fileRecord.size),
       contentType: finalMimeType,
       // Clamped to the bucket, never OR'd with it. `isPublic || bucket.isPublic`

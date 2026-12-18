@@ -80,7 +80,7 @@ export async function POST() {
         encrypted: c.encrypted,
       })),
       // Stated positively rather than left to be worked out from what is absent.
-      absent: missingComponents(result.manifest),
+      absent: [...missingComponents(result.manifest), ...result.notIncluded.map((name) => `your schema ${name} (download its own snapshot)`)],
     })
   } catch (err) {
     // Deliberately not echoing the underlying message. pg_dump failures can

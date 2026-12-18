@@ -182,7 +182,9 @@ export async function POST(request: NextRequest) {
 
   const confirmToken = String(form.get('confirm') ?? '')
   const projectId = String(form.get('project_id') ?? '')
-  const readOnly = String(form.get('read_only') ?? '') === 'on'
+  // The access the person chose on the consent screen: "write" only when they
+  // picked Read and write. A form that sends no choice is read-only.
+  const access = String(form.get('access') ?? '')
   const decision = String(form.get('decision') ?? '')
 
   const confirm = verifyAuthzToken(confirmToken, CONFIRM_TYP)
@@ -218,8 +220,13 @@ export async function POST(request: NextRequest) {
   }
 
   // Read-only is the human's choice here, and it narrows the granted scope. A
-  // client that asked for mcp:write does NOT get it if the user said read-only:
-  // the consent screen outranks the request, which is the point of consent.
+  // client that asked for mcp:write does NOT get it unless the person chose
+  // Read and write: the consent screen outranks the request, which is the point
+  // of consent. Nor can that choice widen a client that asked only to read; its
+  // connection is then recorded read-only too, as its token is, so History, the
+  // audit log and the agents list say what the token can do.
+  const askedToWrite = confirm.scope.split(/\s+/).includes(SCOPE_WRITE)
+  const readOnly = !(access === 'write' && askedToWrite)
   const grantedScope = readOnly ? SCOPE_READ : confirm.scope
 
   // The connection. An ApiKey row so quota, rate limiting, usage logging, audit

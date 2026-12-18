@@ -33,7 +33,7 @@ import { prisma } from '@/lib/db/prisma'
 import { GET as exportGET } from '@/app/api/projects/[id]/export/database/route'
 import { EXPORT_LIMITS, activeExports } from '@/lib/services/database-export'
 import { EXPORT_COMPLETE_LINE } from '@/lib/services/export-completion'
-import { forgetProjectDatabase } from '@/lib/data-plane/regional'
+import { disconnectRegionalClients, forgetProjectDatabase } from '@/lib/data-plane/regional'
 
 const HOST = 'workspace-db.internal.example'
 const DATA_HOST = 'data-instance.internal.example'
@@ -42,6 +42,7 @@ const saved = {
   PATH: process.env.PATH,
   BACKUP_DATABASE_URL: process.env.BACKUP_DATABASE_URL,
   DATA_BACKUP_DATABASE_URL: process.env.DATA_BACKUP_DATABASE_URL,
+  DATA_DATABASE_URL: process.env.DATA_DATABASE_URL,
 }
 const answerWithinMs = EXPORT_LIMITS.answerWithinMs
 let bin = ''
@@ -209,12 +210,21 @@ it('does not call a pg_dump that was killed one that is not there', async () => 
 describe('which database is dumped', () => {
   const OWN_DATABASE = `p_${randomUUID().replace(/-/g, '')}`
 
+  // Asked which schemas the project made itself before it is dumped, so it
+  // exists, on the test's own server; only the dump goes to DATA_HOST.
+  beforeAll(async () => {
+    process.env.DATA_DATABASE_URL = process.env.TEST_DATABASE_URL
+    await prisma.$executeRawUnsafe(`CREATE DATABASE "${OWN_DATABASE}"`)
+  })
+
   afterAll(async () => {
     await prisma.project.update({
       where: { id: currentProjectId },
       data: { databaseTenancy: 'shared', databaseName: null, databaseInstance: null },
     })
     forgetProjectDatabase(currentProjectId)
+    await disconnectRegionalClients()
+    await prisma.$executeRawUnsafe(`DROP DATABASE IF EXISTS "${OWN_DATABASE}" WITH (FORCE)`)
   })
 
   it("is the region's, with the project's schema, for a project without a database of its own", async () => {
@@ -245,6 +255,24 @@ describe('which database is dumped', () => {
       expect(res.text).toContain(`--schema=workspace_${currentProjectId} `)
       expect(res.text).not.toContain(HOST)
       expect(res.text).not.toContain('--dbname backenly')
+    }
+  })
+
+  // A file without them would look whole (tests/integration/own-roles.spec.ts has one with them).
+  it('is refused when it cannot say which schemas the project made itself', async () => {
+    await disconnectRegionalClients()
+    await prisma.$executeRawUnsafe(`ALTER DATABASE "${OWN_DATABASE}" RENAME TO "${OWN_DATABASE}_away"`)
+    try {
+      standIn('', 0, '', { args: true })
+      const res = await callExport()
+      expect(res.status).toBe(503)
+      expect(res.json).toEqual({
+        code: 'OWN_SCHEMAS_UNREADABLE',
+        error: 'The schemas you made yourself could not be read just now, so nothing was exported. Try again in a moment.',
+      })
+    } finally {
+      await disconnectRegionalClients()
+      await prisma.$executeRawUnsafe(`ALTER DATABASE "${OWN_DATABASE}_away" RENAME TO "${OWN_DATABASE}"`)
     }
   })
 })

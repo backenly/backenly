@@ -9,6 +9,8 @@ import { isStorageUnavailable } from '@/lib/storage/errors'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
 import { withFileName } from '@/lib/storage/file-names'
 import { linkLifetime } from '@/lib/storage/link-lifetime'
+import { uploadRuleOf } from '@/lib/storage/upload-access'
+import { decideRead, policyAllows, storagePolicyProblem } from '@/lib/storage/sql-policies'
 
 /**
  * GET /v1/{projectId}/storage/files/{fileId}[?expiresIn=seconds]
@@ -61,14 +63,19 @@ async function handleGET(
     // read key resolved any file id in a private or owner_only bucket to its
     // metadata and a working URL. Denied reads answer 404, not 403: a file id
     // must not become an existence oracle.
-    const { mayRead } = await import('@/lib/storage/access-policy')
+    // A bucket the project's own policies decide asks them, as this caller.
     const reader = context.endUserId
       ? { kind: 'endUser' as const, userId: context.endUserId }
       : context.apiKey.serviceRole || context.apiKey.role === 'admin'
         ? { kind: 'operator' as const, userId: context.apiKey.userId }
         : { kind: 'anonymous' as const }
     const decision = row
-      ? mayRead({ bucketPolicy: row.bucket.accessPolicy, fileIsPublic: row.isPublic, uploadedBy: row.uploadedBy }, reader)
+      ? await decideRead(
+          context.projectId,
+          { id: params.fileId, bucketPolicy: row.bucket.accessPolicy, fileIsPublic: row.isPublic, uploadedBy: row.uploadedBy },
+          reader,
+          context,
+        )
       : { allowed: false }
     if (!row || !decision.allowed) {
       return createErrorResponse(ErrorCodes.NOT_FOUND, 'File not found', 404)
@@ -108,6 +115,8 @@ async function handleGET(
         503
       )
     }
+    const problem = storagePolicyProblem(error)
+    if (problem) return createErrorResponse(problem.code, problem.message, problem.status)
     console.error('Storage get file error:', error)
     return createErrorResponse(
       ErrorCodes.INTERNAL_ERROR,
@@ -146,17 +155,31 @@ async function handleDELETE(
 
     // Deleting is held to ownership or operator authority. 'write' permission
     // alone let any publishable key — "safe in a browser" — delete any file in
-    // the project by id.
+    // the project by id. Where the project's own policies decide what goes into
+    // the bucket, they decide what leaves it too: a DELETE policy on
+    // storage_objects, for a signed-in user.
     {
       const { prisma } = await import('@/lib/db/prisma')
       const row = await prisma.storageFile.findFirst({
         where: { id: params.fileId, projectId: context.projectId, deletedAt: null },
-        select: { uploadedBy: true },
+        select: { uploadedBy: true, bucket: { select: { name: true, uploadPolicy: true } } },
       })
       if (!row) {
         return createErrorResponse(ErrorCodes.NOT_FOUND, 'File not found', 404)
       }
       const operatorGrade = context.apiKey.serviceRole || context.apiKey.role === 'admin'
+      if (!operatorGrade && uploadRuleOf(row.bucket.uploadPolicy) === 'policies') {
+        const answer = context.endUserId ? await policyAllows(context.projectId, context, 'delete', { id: params.fileId }) : { allowed: false }
+        if (!answer.allowed) {
+          return createErrorResponse(
+            ErrorCodes.FORBIDDEN,
+            answer.said ?? 'The policies on storage_objects do not let this user delete this file.',
+            403
+          )
+        }
+        await storageService.deleteFile(params.fileId, context.projectId)
+        return createSuccessResponse({ deleted: true, id: params.fileId })
+      }
       const isUploader = context.endUserId !== null && row.uploadedBy === context.endUserId
       if (!operatorGrade && !isUploader) {
         return createErrorResponse(
@@ -174,6 +197,8 @@ async function handleDELETE(
       id: params.fileId,
     })
   } catch (error: any) {
+    const problem = storagePolicyProblem(error)
+    if (problem) return createErrorResponse(problem.code, problem.message, problem.status)
     console.error('Storage delete file error:', error)
     return createErrorResponse(
       ErrorCodes.INTERNAL_ERROR,

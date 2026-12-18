@@ -59,7 +59,14 @@
 --                                     statement executed BY a bkn_% role into
 --                                     public.schema_drift_events (the evidence
 --                                     the autonomy loop adopts or flags).
---                                     Platform DDL (backenly_user) is ignored.
+--                                     Platform DDL (backenly_user) is ignored,
+--                                     and so is what a project does in schemas
+--                                     of its own, which Backenly does not manage.
+--
+-- A project's own schemas and roles, bkn_role_<database>_<random>, are
+-- scripts/sql/own-roles.sql, installed after this file. Here 4 and 4b drop and
+-- retire such a role as they do a login, and 5 brings the read-write login in
+-- line with them.
 --
 -- Last, on a shared database every existing read-write login, and what every
 -- login holds at once, is stripped of any way to change the schema (section
@@ -231,8 +238,12 @@ BEGIN
   IF length(p_password) < 24 THEN
     RAISE EXCEPTION 'backenly_direct_set_password: password too short';
   END IF;
+  -- Kill live sessions so rotation actually revokes access now, not at next
+  -- reconnect. Before the change as well as after, for the reason given at
+  -- backenly_direct_retire_role.
+  PERFORM pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = p_role;
   EXECUTE format('ALTER ROLE %I WITH PASSWORD %L', p_role, p_password);
-  -- Kill live sessions so rotation actually revokes access now, not at next reconnect.
+  PERFORM pg_stat_clear_snapshot();
   PERFORM pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = p_role;
   RETURN true;
 END
@@ -308,6 +319,21 @@ REVOKE ALL ON FUNCTION public.backenly_direct_set_connection_limit(text, integer
 --
 -- Returns true when the role is gone (dropped now, or never existed), false
 -- when it was retired.
+--
+-- A role of a project's own (scripts/sql/own-roles.sql) carries the database it
+-- was made in. It is dropped and retired from there, and from another database
+-- only once that one is gone, which is how a deleted project's go.
+CREATE OR REPLACE FUNCTION public.backenly_direct_own_role_elsewhere(p_role text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path = pg_catalog
+AS $fn$
+  SELECT p_role ~ '^bkn_role_'
+     AND substring(p_role FROM 10 FOR 12) <> left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 12)
+     AND EXISTS (SELECT 1 FROM pg_database d
+                  WHERE left(encode(sha256(convert_to(d.datname::text, 'UTF8')), 'hex'), 12) = substring(p_role FROM 10 FOR 12))
+$fn$;
+
+REVOKE ALL ON FUNCTION public.backenly_direct_own_role_elsewhere(text) FROM PUBLIC;
+
 CREATE OR REPLACE FUNCTION public.backenly_direct_drop_role(
   p_role text
 ) RETURNS boolean
@@ -318,7 +344,10 @@ DECLARE
   granted  boolean := false;
   v_app    text := public.backenly_app_role();
   -- The project's owner role: bkn_own_ with the login's own 12 hex digits
-  -- (lib/services/direct-access.ts directAccessRoleNames).
+  -- (lib/services/direct-access.ts directAccessRoleNames). Not for a role of the
+  -- project's own (scripts/sql/own-roles.sql): what one made is never handed to
+  -- a role with more access than it had.
+  v_own    constant boolean := p_role ~ '^bkn_role_';
   v_owner  text := 'bkn_own_' || right(p_role, 12);
   v_owns   boolean;
   took_owner boolean := false;
@@ -332,11 +361,14 @@ DECLARE
   login_i  boolean;
   login_s  boolean;
 BEGIN
-  IF p_role !~ '^bkn_(ro|rw)_[0-9a-f]{12}$' THEN
+  IF p_role !~ '^bkn_((ro|rw)_[0-9a-f]{12}|role_[0-9a-f]{12}_[0-9a-f]{12})$' THEN
     RAISE EXCEPTION 'backenly_direct_drop_role: invalid role name %', p_role;
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = p_role) THEN
     RETURN true; -- already gone — idempotent
+  END IF;
+  IF public.backenly_direct_own_role_elsewhere(p_role) THEN
+    RAISE EXCEPTION 'backenly_direct_drop_role: % belongs to another database', p_role;
   END IF;
 
   -- Before anything that needs them (see above). WITH INHERIT exists from
@@ -373,10 +405,13 @@ BEGIN
   PERFORM pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = p_role;
 
   -- Policies that name this role would block DROP ROLE — remove them explicitly.
+  -- Not for a role of the project's own: its policies are the project's, and one
+  -- may name other roles too. DROP OWNED below takes the role out of each, and
+  -- drops only a policy that named no other.
   FOR pol IN
     SELECT schemaname, tablename, policyname
     FROM pg_policies
-    WHERE p_role = ANY (roles)
+    WHERE p_role = ANY (roles) AND NOT v_own
   LOOP
     EXECUTE format('DROP POLICY IF EXISTS %I ON %I.%I', pol.policyname, pol.schemaname, pol.tablename);
   END LOOP;
@@ -399,9 +434,14 @@ BEGIN
      WHERE s.refclassid = 'pg_authid'::regclass
        AND s.refobjid = (SELECT oid FROM pg_roles WHERE rolname = p_role)
        AND s.deptype = 'o'
+       AND NOT (v_own AND s.classid = 'pg_default_acl'::regclass)
        AND s.dbid = (SELECT oid FROM pg_database WHERE datname = current_database()));
 
   IF v_owns THEN
+    IF v_own THEN
+      RAISE EXCEPTION 'backenly_direct_drop_role: % still owns something in this database', p_role
+        USING ERRCODE = 'dependent_objects_still_exist';
+    END IF;
     -- Made as backenly_direct_sync_schema makes it, when a project's login
     -- outlived it: NOLOGIN, and the application acts for it.
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_owner) THEN
@@ -504,6 +544,11 @@ REVOKE ALL ON FUNCTION public.backenly_direct_drop_role(text) FROM PUBLIC;
 -- this transaction commits outlives it, so the caller calls again after its
 -- commit.
 --
+-- They are ended before the role is changed as well as after. A login may change
+-- its own password, and one that keeps the transaction it did that in open
+-- holds the row ALTER ROLE must write: a project's pause would wait on it for as
+-- long as the login liked.
+--
 -- Returns true: the login cannot log in, or does not exist.
 CREATE OR REPLACE FUNCTION public.backenly_direct_retire_role(
   p_role text
@@ -519,14 +564,15 @@ DECLARE
   login_i    boolean;
   login_s    boolean;
 BEGIN
-  IF p_role !~ '^bkn_(ro|rw)_[0-9a-f]{12}$' THEN
+  IF p_role !~ '^bkn_((ro|rw)_[0-9a-f]{12}|role_[0-9a-f]{12}_[0-9a-f]{12})$' THEN
     RAISE EXCEPTION 'backenly_direct_retire_role: invalid role name %', p_role;
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = p_role) THEN
     RETURN true;
   END IF;
-
-  EXECUTE format('ALTER ROLE %I NOLOGIN PASSWORD NULL', p_role);
+  IF public.backenly_direct_own_role_elsewhere(p_role) THEN
+    RAISE EXCEPTION 'backenly_direct_retire_role: % belongs to another database', p_role;
+  END IF;
 
   IF NOT pg_has_role(current_user, p_role, 'USAGE') THEN
     SELECT coalesce(jsonb_object_agg(m.grantor::text, jsonb_build_array(to_jsonb(m) -> 'inherit_option', to_jsonb(m) -> 'set_option')), '{}'::jsonb)
@@ -554,6 +600,9 @@ BEGIN
     END IF;
   END IF;
 
+  PERFORM pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = p_role;
+  EXECUTE format('ALTER ROLE %I NOLOGIN PASSWORD NULL', p_role);
+  PERFORM pg_stat_clear_snapshot(); -- pg_stat_activity is read once per transaction otherwise
   PERFORM pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = p_role;
 
   IF granted THEN
@@ -583,6 +632,42 @@ REVOKE ALL ON FUNCTION public.backenly_direct_retire_role(text) FROM PUBLIC;
 -- permission error. On a database shared by several projects no login may
 -- change the schema, and each sync takes from it whatever would let it
 -- (section 5c).
+--
+-- Every write is made only where something is missing. An ALTER ... OWNER TO and
+-- a GRANT both write a table's catalog row, and take or wait for its lock, even
+-- when they change nothing: over every table of a project, that held its queries
+-- up behind a pg_dump, and a statement of a migration the project was running at
+-- the same time failed with "tuple concurrently updated". A table that has what
+-- it needs is left alone. One that does not is locked before it is written, so
+-- that such a statement waits for this transaction instead.
+--
+-- One table after another, each with everything it needs, because the caller may
+-- want this in slices: with backenly.sync_budget_ms set, it stops once that long
+-- has passed and answers false, and the next call goes on from there. Handing a
+-- table over costs more the more tables a project has (the data plane's DDL
+-- trigger looks at all of them each time), so one transaction over a few hundred
+-- new tables held each of them for seconds. Answers true when nothing is left.
+
+-- Whether a role holds all of these privileges on an object. p_as are the roles
+-- whose privileges it has, itself among them. What PUBLIC may do does not count:
+-- it can be taken from PUBLIC later, and nobody would know that a login or a
+-- snapshot had depended on it. p_kind is acldefault's: 'r' a table, 's' a
+-- sequence, 'n' a schema.
+CREATE OR REPLACE FUNCTION public.backenly_direct_has(
+  p_as    oid[],
+  p_kind  "char",
+  p_acl   aclitem[],
+  p_owner oid,
+  p_privs text[]
+) RETURNS boolean
+LANGUAGE sql STABLE SET search_path = pg_catalog
+AS $fn$
+  SELECT coalesce(array_agg(a.privilege_type) FILTER (WHERE a.grantee = ANY (p_as)) @> p_privs, false)
+    FROM aclexplode(coalesce(p_acl, acldefault(p_kind, p_owner))) a
+$fn$;
+
+REVOKE ALL ON FUNCTION public.backenly_direct_has(oid[], "char", aclitem[], oid, text[]) FROM PUBLIC;
+
 CREATE OR REPLACE FUNCTION public.backenly_direct_sync_schema(
   p_schema text,
   p_ro     text DEFAULT NULL,
@@ -593,9 +678,25 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public
 AS $fn$
 DECLARE
   t record;
-  v_backup text;
+  g record;
+  v_schema  oid := (SELECT n.oid FROM pg_namespace n WHERE n.nspname = p_schema);
+  v_backup  text := coalesce(nullif(current_setting('backenly.backup_role', true), ''), 'backenly_backup');
   v_creator text;
-  v_rw_ddl boolean;
+  v_rw_ddl  boolean;
+  -- The roles this is for, as oids; null where there is none.
+  v_ro      oid;
+  v_rw      oid;
+  v_bk      oid := (SELECT r.oid FROM pg_roles r WHERE r.rolname = v_backup);
+  v_owner   oid;
+  -- And every role whose privileges each has.
+  v_ro_as   oid[];
+  v_rw_as   oid[];
+  v_bk_as   oid[];
+  v_started timestamptz := clock_timestamp();
+  v_budget  integer := nullif(current_setting('backenly.sync_budget_ms', true), '')::integer;
+  v_written integer := 0;
+  v_rw_tables    constant text[] := ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'REFERENCES'];
+  v_rw_sequences constant text[] := ARRAY['USAGE', 'SELECT', 'UPDATE'];
 BEGIN
   IF p_schema !~ '^workspace_[0-9a-fA-F][0-9a-fA-F-]{10,60}$' THEN
     RAISE EXCEPTION 'backenly_direct_sync_schema: invalid schema %', p_schema;
@@ -609,7 +710,7 @@ BEGIN
   IF p_owner IS NOT NULL AND p_owner !~ '^bkn_own_[0-9a-f]{12}$' THEN
     RAISE EXCEPTION 'backenly_direct_sync_schema: invalid owner role %', p_owner;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = p_schema) THEN
+  IF v_schema IS NULL THEN
     RETURN true; -- workspace not provisioned yet — nothing to sync
   END IF;
 
@@ -654,44 +755,29 @@ BEGIN
     IF v_rw_ddl THEN
       EXECUTE format('GRANT %I TO %I', p_owner, p_rw);
     END IF;
-    EXECUTE format('ALTER SCHEMA %I OWNER TO %I', p_schema, p_owner);
-    FOR t IN
-      SELECT c.relname, c.relkind
-      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-      WHERE n.nspname = p_schema AND c.relkind IN ('r', 'p', 'S', 'v', 'm')
-        -- Sequences owned by a serial/identity column follow their table's
-        -- owner automatically; ALTERing them directly errors (0A000).
-        AND NOT (c.relkind = 'S' AND EXISTS (
-          SELECT 1 FROM pg_depend d
-          WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid
-            AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a', 'i')))
-    LOOP
-      IF t.relkind = 'S' THEN
-        EXECUTE format('ALTER SEQUENCE %I.%I OWNER TO %I', p_schema, t.relname, p_owner);
-      ELSIF t.relkind IN ('v', 'm') THEN
-        EXECUTE format('ALTER VIEW %I.%I OWNER TO %I', p_schema, t.relname, p_owner);
-      ELSE
-        EXECUTE format('ALTER TABLE %I.%I OWNER TO %I', p_schema, t.relname, p_owner);
-      END IF;
-    END LOOP;
+    v_owner := (SELECT r.oid FROM pg_roles r WHERE r.rolname = p_owner);
+    IF (SELECT n.nspowner FROM pg_namespace n WHERE n.oid = v_schema) <> v_owner THEN
+      EXECUTE format('ALTER SCHEMA %I OWNER TO %I', p_schema, p_owner);
+    END IF;
   END IF;
 
-  -- ── Grants (idempotent — GRANT is a no-op when already granted) ────────────
-  IF p_ro IS NOT NULL THEN
-    EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', p_schema, p_ro);
-    EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO %I', p_schema, p_ro);
-    EXECUTE format('GRANT SELECT ON ALL SEQUENCES IN SCHEMA %I TO %I', p_schema, p_ro);
-  END IF;
-  IF p_rw IS NOT NULL THEN
-    IF v_rw_ddl THEN
-      EXECUTE format('GRANT USAGE, CREATE ON SCHEMA %I TO %I', p_schema, p_rw);
-    ELSE
-      -- Stripped above (section 5c).
-      EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', p_schema, p_rw);
-    END IF;
-    EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE, REFERENCES ON ALL TABLES IN SCHEMA %I TO %I', p_schema, p_rw);
-    EXECUTE format('GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA %I TO %I', p_schema, p_rw);
-  END IF;
+  v_ro := (SELECT r.oid FROM pg_roles r WHERE r.rolname = p_ro);
+  v_rw := (SELECT r.oid FROM pg_roles r WHERE r.rolname = p_rw);
+  -- Read once: asked of each grant on each table it was most of the work.
+  v_ro_as := ARRAY(SELECT r.oid FROM pg_roles r WHERE pg_has_role(v_ro, r.oid, 'USAGE'));
+  v_rw_as := ARRAY(SELECT r.oid FROM pg_roles r WHERE pg_has_role(v_rw, r.oid, 'USAGE'));
+  v_bk_as := ARRAY(SELECT r.oid FROM pg_roles r WHERE pg_has_role(v_bk, r.oid, 'USAGE'));
+
+  FOR g IN
+    SELECT w.name, w.privs
+      FROM (VALUES (v_ro, v_ro_as, p_ro, ARRAY['USAGE']),
+                   (v_rw, v_rw_as, p_rw, CASE WHEN v_rw_ddl THEN ARRAY['USAGE', 'CREATE'] ELSE ARRAY['USAGE'] END),
+                   (v_bk, v_bk_as, v_backup, ARRAY['USAGE'])) AS w(role, counts_as, name, privs)
+      JOIN pg_namespace n ON n.oid = v_schema
+     WHERE w.role IS NOT NULL AND NOT public.backenly_direct_has(w.counts_as, 'n', n.nspacl, n.nspowner, w.privs)
+  LOOP
+    EXECUTE format('GRANT %s ON SCHEMA %I TO %I', array_to_string(g.privs, ', '), p_schema, g.name);
+  END LOOP;
 
   -- ── The backup role: every workspace, with or without direct access ───────
   -- Snapshots dump each workspace as the read-only backup role: pg_dump
@@ -719,58 +805,110 @@ BEGIN
   -- The role is BYPASSRLS, so it needs no policy. Name it with
   --   ALTER DATABASE <db> SET backenly.backup_role = '<role>';
   -- when BACKENLY_BACKUP_ROLE is not the default. No role, no grant.
-  v_backup := coalesce(nullif(current_setting('backenly.backup_role', true), ''), 'backenly_backup');
-  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_backup) THEN
-    EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', p_schema, v_backup);
-    EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO %I', p_schema, v_backup);
-    EXECUTE format('GRANT SELECT ON ALL SEQUENCES IN SCHEMA %I TO %I', p_schema, v_backup);
+  IF v_bk IS NOT NULL THEN
     -- One check per statement: a privilege check on a missing role raises.
     FOREACH v_creator IN ARRAY ARRAY[public.backenly_app_role(), p_rw] LOOP
       CONTINUE WHEN v_creator IS NULL;
       CONTINUE WHEN NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_creator);
       CONTINUE WHEN NOT pg_has_role(current_user, v_creator, 'USAGE');
-      EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I GRANT SELECT ON TABLES TO %I',
-                     v_creator, p_schema, v_backup);
-      EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I GRANT SELECT ON SEQUENCES TO %I',
-                     v_creator, p_schema, v_backup);
+      FOR g IN SELECT k.word, k.kind FROM (VALUES ('TABLES', 'r'), ('SEQUENCES', 'S')) AS k(word, kind) LOOP
+        CONTINUE WHEN EXISTS (
+          SELECT 1 FROM pg_default_acl d CROSS JOIN LATERAL aclexplode(d.defaclacl) a
+           WHERE d.defaclrole = (SELECT r.oid FROM pg_roles r WHERE r.rolname = v_creator)
+             AND d.defaclnamespace = v_schema AND d.defaclobjtype = g.kind::"char"
+             AND a.grantee = v_bk AND a.privilege_type = 'SELECT');
+        EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I GRANT SELECT ON %s TO %I',
+                       v_creator, p_schema, g.word, v_backup);
+      END LOOP;
     END LOOP;
   END IF;
 
-  IF p_ro IS NULL AND p_rw IS NULL THEN
-    RETURN true; -- no direct-access role, so nothing below applies
-  END IF;
-
-  -- ── RLS pass-through policies ───────────────────────────────────────────────
-  -- Privilege checks run BEFORE policies, so TO backenly_external is safe:
-  -- another project's role never reaches policy evaluation here (no USAGE on
-  -- this schema). The read policy unlocks rows for direct SELECT on RLS-forced
-  -- tables (incl. the end-user `users` table — Supabase-precedent: the project
-  -- owner can read their own project's data). Write pass-through targets the
-  -- specific rw role only, and only exists once the owner opted into write.
+  -- ── Each table, view and sequence that lacks something ──────────────────────
+  --   its owner    the project's owner role (READ_WRITE only)
+  --   a policy     for direct SELECT, and for writes, where it has row-level
+  --                security. Privilege checks run BEFORE policies, so TO
+  --                backenly_external is safe: another project's role never
+  --                reaches policy evaluation here (no USAGE on this schema). The
+  --                read policy unlocks rows for direct SELECT on RLS-forced
+  --                tables (incl. the end-user `users` table — Supabase-precedent:
+  --                the project owner can read their own project's data). Write
+  --                pass-through targets the specific rw role only, and only
+  --                exists once the owner opted into write.
+  --   a grant      to the two logins and the backup role. The read-write login
+  --                holds the owner role's privileges while it may change the
+  --                schema, and is granted its own here once that membership is
+  --                taken from it (section 5c).
   FOR t IN
-    SELECT c.relname
-    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname = p_schema AND c.relkind IN ('r', 'p') AND c.relrowsecurity
+    SELECT c.oid, c.relname, c.relkind, k.kind,
+           v_owner IS NOT NULL AND c.relkind <> 'f' AND c.relowner <> v_owner
+             -- Sequences owned by a serial/identity column follow their table's
+             -- owner automatically; ALTERing them directly errors (0A000).
+             AND NOT (c.relkind = 'S' AND EXISTS (
+               SELECT 1 FROM pg_depend d
+                WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid
+                  AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a', 'i'))) AS hand_over,
+           c.relkind IN ('r', 'p') AND c.relrowsecurity AND v_ro IS NOT NULL AND NOT EXISTS (
+             SELECT 1 FROM pg_policy p WHERE p.polrelid = c.oid AND p.polname = 'bkn_direct_read') AS admit_ro,
+           c.relkind IN ('r', 'p') AND c.relrowsecurity AND v_rw IS NOT NULL AND NOT EXISTS (
+             SELECT 1 FROM pg_policy p WHERE p.polrelid = c.oid AND p.polname = 'bkn_direct_write') AS admit_rw,
+           (v_ro IS NOT NULL AND NOT coalesce(held.ro @> ARRAY['SELECT'], false))
+             OR (v_bk IS NOT NULL AND NOT coalesce(held.bk @> ARRAY['SELECT'], false))
+             OR (v_rw IS NOT NULL AND NOT coalesce(
+                   held.rw @> CASE WHEN c.relkind = 'S' THEN v_rw_sequences ELSE v_rw_tables END, false)) AS grant_it
+      FROM pg_class c
+     CROSS JOIN LATERAL (SELECT (CASE WHEN c.relkind = 'S' THEN 's' ELSE 'r' END)::"char" AS kind) k
+     -- backenly_direct_has, for the three of them in one reading of the grants.
+     CROSS JOIN LATERAL (
+       SELECT array_agg(a.privilege_type) FILTER (WHERE a.grantee = ANY (v_ro_as)) AS ro,
+              array_agg(a.privilege_type) FILTER (WHERE a.grantee = ANY (v_rw_as)) AS rw,
+              array_agg(a.privilege_type) FILTER (WHERE a.grantee = ANY (v_bk_as)) AS bk
+         FROM aclexplode(coalesce(c.relacl, acldefault(k.kind, c.relowner))) a) held
+     WHERE c.relnamespace = v_schema AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+     ORDER BY c.oid
   LOOP
-    IF p_ro IS NOT NULL AND NOT EXISTS (
-      SELECT 1 FROM pg_policies
-      WHERE schemaname = p_schema AND tablename = t.relname AND policyname = 'bkn_direct_read'
-    ) THEN
-      EXECUTE format(
-        'CREATE POLICY bkn_direct_read ON %I.%I FOR SELECT TO backenly_external USING (true)',
-        p_schema, t.relname
-      );
+    CONTINUE WHEN NOT (t.hand_over OR t.admit_ro OR t.admit_rw OR t.grant_it);
+    IF v_written > 0 AND clock_timestamp() - v_started > v_budget * interval '1 millisecond' THEN
+      RETURN false;
     END IF;
-    IF p_rw IS NOT NULL AND NOT EXISTS (
-      SELECT 1 FROM pg_policies
-      WHERE schemaname = p_schema AND tablename = t.relname AND policyname = 'bkn_direct_write'
-    ) THEN
-      EXECUTE format(
-        'CREATE POLICY bkn_direct_write ON %I.%I FOR ALL TO %I USING (true) WITH CHECK (true)',
-        p_schema, t.relname, p_rw
-      );
+    v_written := v_written + 1;
+
+    IF t.hand_over THEN
+      -- ALTER VIEW refuses a materialized one ("is not a view"), which failed
+      -- every sync of a project that had one and a read-write login.
+      EXECUTE format('ALTER %s %I.%I OWNER TO %I',
+                     CASE t.relkind WHEN 'S' THEN 'SEQUENCE' WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW' ELSE 'TABLE' END,
+                     p_schema, t.relname, p_owner);
     END IF;
+    IF t.admit_ro THEN
+      EXECUTE format('CREATE POLICY bkn_direct_read ON %I.%I FOR SELECT TO backenly_external USING (true)', p_schema, t.relname);
+    END IF;
+    IF t.admit_rw THEN
+      EXECUTE format('CREATE POLICY bkn_direct_write ON %I.%I FOR ALL TO %I USING (true) WITH CHECK (true)', p_schema, t.relname, p_rw);
+    END IF;
+    IF t.relkind IN ('r', 'p') AND NOT (t.hand_over OR t.admit_ro OR t.admit_rw) THEN
+      -- A GRANT alone takes no lock on the table; each of the others took its own.
+      EXECUTE format('LOCK TABLE ONLY %I.%I IN ACCESS SHARE MODE', p_schema, t.relname);
+    END IF;
+    -- Asked again, because a new owner changes who holds what.
+    FOR g IN
+      SELECT w.name, w.privs
+        FROM (VALUES (v_ro, v_ro_as, p_ro, ARRAY['SELECT']),
+                     (v_rw, v_rw_as, p_rw, CASE WHEN t.relkind = 'S' THEN v_rw_sequences ELSE v_rw_tables END),
+                     (v_bk, v_bk_as, v_backup, ARRAY['SELECT'])) AS w(role, counts_as, name, privs)
+        JOIN pg_class c ON c.oid = t.oid
+       WHERE w.role IS NOT NULL AND NOT public.backenly_direct_has(w.counts_as, t.kind, c.relacl, c.relowner, w.privs)
+    LOOP
+      EXECUTE format('GRANT %s ON %s %I.%I TO %I', array_to_string(g.privs, ', '),
+                     CASE WHEN t.relkind = 'S' THEN 'SEQUENCE' ELSE 'TABLE' END, p_schema, t.relname, g.name);
+    END LOOP;
   END LOOP;
+
+  -- Schemas and roles of the project's own (scripts/sql/own-roles.sql), where
+  -- that file is installed: a project's own database, and a self-hosted one.
+  -- Last, because it holds up another sync of the project until this one commits.
+  IF p_rw IS NOT NULL AND to_regprocedure('public.backenly_own_roles_sync(text)') IS NOT NULL THEN
+    EXECUTE 'SELECT public.backenly_own_roles_sync($1)' USING p_rw;
+  END IF;
   RETURN true;
 END
 $fn$;
@@ -1685,10 +1823,12 @@ REVOKE ALL ON FUNCTION public.backenly_direct_end_stripped_sessions(text) FROM P
 
 -- The workspace schema a capturing login belongs to, read from its NAME:
 -- bkn_ro_/bkn_rw_ + sha256(projectId) (lib/services/direct-access.ts) and
--- bkn_fn_ + sha256(schema) (scripts/sql/function-roles.sql), 12 hex each. The
--- name, not a setting such as its search_path, because a login may change its
--- own settings and could then point its events at another project. NULL when
--- no workspace matches, or more than one does.
+-- bkn_fn_ + sha256(schema) (scripts/sql/function-roles.sql), 12 hex each, and
+-- bkn_role_ + sha256(database) + random for a role of the project's own
+-- (scripts/sql/own-roles.sql), which belongs to the one workspace of the
+-- database it names. The name, not a setting such as its search_path, because
+-- a login may change its own settings and could then point its events at
+-- another project. NULL when no workspace matches, or more than one does.
 CREATE OR REPLACE FUNCTION public.backenly_capture_home_schema(p_role text) RETURNS text
 LANGUAGE plpgsql STABLE SET search_path = pg_catalog
 AS $fn$
@@ -1697,6 +1837,15 @@ DECLARE
   v_schema  text;
   v_matches int;
 BEGIN
+  IF p_role ~ '^bkn_role_[0-9a-f]{12}_[0-9a-f]{12}$' THEN
+    IF substring(p_role FROM 10 FOR 12) <> left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 12) THEN
+      RETURN NULL;
+    END IF;
+    SELECT min(n.nspname), count(*) INTO v_schema, v_matches
+      FROM pg_namespace n
+     WHERE n.nspname ~ '^workspace_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$';
+    RETURN CASE WHEN v_matches = 1 THEN v_schema END;
+  END IF;
   IF v_kind IS NULL THEN RETURN NULL; END IF;
   SELECT min(n.nspname), count(*) INTO v_schema, v_matches
     FROM pg_namespace n
@@ -1710,6 +1859,64 @@ $fn$;
 
 REVOKE ALL ON FUNCTION public.backenly_capture_home_schema(text) FROM PUBLIC;
 
+-- Whether what a statement touched lies outside every workspace: in a schema
+-- of the project's own (scripts/sql/own-roles.sql). Backenly keeps no contract
+-- for those, so nothing would ever adopt such an event, and a plugin removing
+-- its own table must not read as the project losing one.
+--
+-- An object names its schema, or, for one that has none, such as a policy or a
+-- trigger, the table it is on ("p on schema.t"). A GRANT, a REVOKE and ALTER
+-- DEFAULT PRIVILEGES name nothing, so for them it is read from the catalog:
+-- outside, unless this transaction wrote a row of a workspace's. age() of a
+-- row's xmin is zero or less when this transaction, or a subtransaction of it,
+-- wrote the row. So it is for one that started later and has committed, which
+-- records an event too many, never one too few.
+CREATE OR REPLACE FUNCTION public.backenly_capture_outside(p_schema text, p_identity text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path = pg_catalog
+AS $fn$
+  SELECT CASE
+    WHEN p_schema IS NOT NULL THEN p_schema !~ '^workspace_'
+    WHEN p_identity IS NOT NULL THEN p_identity !~ '(^|[ "])workspace_'
+    ELSE NOT EXISTS (
+      SELECT 1 FROM pg_namespace n
+       WHERE n.nspname LIKE 'workspace\_%'
+         AND (age(n.xmin) <= 0
+              OR EXISTS (SELECT 1 FROM pg_class c WHERE c.relnamespace = n.oid
+                            AND (age(c.xmin) <= 0
+                                 OR EXISTS (SELECT 1 FROM pg_attribute a
+                                             WHERE a.attrelid = c.oid AND a.attacl IS NOT NULL AND age(a.xmin) <= 0)))
+              OR EXISTS (SELECT 1 FROM pg_proc p WHERE p.pronamespace = n.oid AND age(p.xmin) <= 0)
+              OR EXISTS (SELECT 1 FROM pg_type t WHERE t.typnamespace = n.oid AND age(t.xmin) <= 0)))
+      AND NOT EXISTS (
+      SELECT 1 FROM pg_default_acl d
+       WHERE age(d.xmin) <= 0
+         AND (d.defaclnamespace = 0
+              OR d.defaclnamespace IN (SELECT n.oid FROM pg_namespace n WHERE n.nspname LIKE 'workspace\_%')))
+  END
+$fn$;
+
+REVOKE ALL ON FUNCTION public.backenly_capture_outside(text, text) FROM PUBLIC;
+
+-- Whether this transaction moved an object to the schema it is in now. ALTER …
+-- SET SCHEMA is reported under the new schema alone, so a table the project
+-- moved out of its workspace would read as work in a schema of its own, and the
+-- project would have lost it without a word. The move rewrites the object's
+-- dependency on its schema and leaves the one on its owner; making the object
+-- writes both. (PostgreSQL keeps none for the superuser a server was made with,
+-- who owns no table a login has just made.) True as well for one moved between
+-- two schemas of the project's own: again an event too many, never one too few.
+CREATE OR REPLACE FUNCTION public.backenly_capture_moved(p_class oid, p_object oid) RETURNS boolean
+LANGUAGE sql STABLE SET search_path = pg_catalog
+AS $fn$
+  SELECT EXISTS (SELECT 1 FROM pg_depend d
+                  WHERE d.classid = p_class AND d.objid = p_object AND d.refclassid = 'pg_namespace'::regclass AND age(d.xmin) <= 0)
+     AND NOT EXISTS (SELECT 1 FROM pg_shdepend s
+                      WHERE s.dbid = (SELECT b.oid FROM pg_database b WHERE b.datname = current_database())
+                        AND s.classid = p_class AND s.objid = p_object AND s.deptype = 'o' AND age(s.xmin) <= 0)
+$fn$;
+
+REVOKE ALL ON FUNCTION public.backenly_capture_moved(oid, oid) FROM PUBLIC;
+
 CREATE OR REPLACE FUNCTION public.backenly_capture_ddl() RETURNS event_trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public
 AS $fn$
@@ -1720,10 +1927,15 @@ DECLARE
 BEGIN
   IF session_user NOT LIKE 'bkn\_%' THEN RETURN; END IF;
   v_home := public.backenly_capture_home_schema(session_user);
-  FOR r IN SELECT command_tag, object_type, object_identity, schema_name
+  FOR r IN SELECT command_tag, object_type, object_identity, schema_name, classid, objid
            FROM pg_event_trigger_ddl_commands()
   LOOP
     v_schema := COALESCE(r.schema_name, split_part(r.object_identity, '.', 1), v_home);
+    IF public.backenly_capture_outside(r.schema_name, r.object_identity) THEN
+      -- ALTER only: CREATE OR REPLACE FUNCTION rewrites the same dependency.
+      CONTINUE WHEN r.command_tag NOT LIKE 'ALTER %' OR NOT public.backenly_capture_moved(r.classid, r.objid);
+      v_schema := v_home; -- the schema it left
+    END IF;
     INSERT INTO public.schema_drift_events
       ("id", "projectId", "roleName", "commandTag", "objectType", "objectIdentity", "schemaName", "capturedAt", "status")
     VALUES (
@@ -1759,6 +1971,7 @@ BEGIN
            FROM pg_event_trigger_dropped_objects()
            WHERE original AND NOT is_temporary
   LOOP
+    CONTINUE WHEN public.backenly_capture_outside(r.schema_name, r.object_identity);
     -- sql_drop runs after the catalog rows are gone, so a dropped schema is
     -- named by its identity rather than looked up.
     v_schema := COALESCE(r.schema_name,

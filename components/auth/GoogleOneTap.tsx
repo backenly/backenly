@@ -39,6 +39,7 @@ const EXPLAINED = new Set([
   'claim_requires_setup_token',
   'signup_not_allowed',
   'oauth_failed',
+  'rate_limited',
 ])
 
 type GoogleIdApi = {

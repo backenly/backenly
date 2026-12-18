@@ -95,6 +95,18 @@ export function buildMcpInstructions(
 }
 
 /**
+ * How a person gives a read-only OAuth connection write access, step by step,
+ * in the words the consent screen (app/mcp/authorize/ConsentForm.tsx) and the
+ * agents list use. Read only is that screen's default, so a person who just
+ * clicks Approve gets a read-only agent; this is what the agent tells them, in
+ * its read-only brief and when a write is refused (lib/mcp/guard.ts).
+ */
+export const READ_WRITE_BY_SIGNING_IN_AGAIN =
+  'a project admin signs in from the agent again and chooses "Read and write" on the Backenly approval screen ' +
+  '(in Claude Code: run /mcp, pick backenly, choose Re-authenticate), then disconnects the read-only connection ' +
+  'under the project → Connect → Agents (⋯ → Disconnect)'
+
+/**
  * The brief for a read-only connection: what it can read, and how a person
  * gives it write access. It used to get the read-write brief, which told the
  * agent to build with apply_migration, set_rls and db_*, tools a read-only
@@ -103,8 +115,7 @@ export function buildMcpInstructions(
  */
 function readOnlyInstructions(project: string, via: string, credential: 'oauth' | 'key' | undefined): string {
   const widen = credential === 'oauth'
-    ? 'a project admin ends this connection under the project → Connect → Agents, then connects the MCP host again ' +
-      'and unticks "Read-only access" on the consent screen'
+    ? READ_WRITE_BY_SIGNING_IN_AGAIN
     : 'a person issues a read-write MCP key under the project → Connect → Agents'
   return [
     `Backenly is connected, read-only. You can read ${project}'s backend through ${via} and the`,

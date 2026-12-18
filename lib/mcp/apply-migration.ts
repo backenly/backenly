@@ -26,6 +26,7 @@
 
 import { workspaceRawClient } from '@/lib/data-plane/regional'
 import { loneTableDrop, MigrationParseError, parseMigration, type PlannedAction } from '@/lib/mcp/migration-parser'
+import { withoutPrismaWrapper } from '@/lib/db/existing-rows'
 
 export interface MigrationRefusal {
   ok: false
@@ -286,6 +287,22 @@ export async function refusedExtension(projectId: string, planned: PlannedAction
 const KEPT_BY_RESTORE = new Set(['install_extension'])
 const keptByRestore = (steps: AppliedStep[]) => steps.filter((s) => KEPT_BY_RESTORE.has(s.tool))
 const undoneByRestore = (steps: AppliedStep[]) => steps.filter((s) => !KEPT_BY_RESTORE.has(s.tool))
+
+/** A summary's leading marks: ✅ and its kin, and emoji outside the BMP. */
+const LEADING_MARKS = /^(?:[\u2600-\u27BF\u2B00-\u2BFF\uFE0F\s]|[\uD83C-\uD83E][\uDC00-\uDFFF])+/
+
+/**
+ * The steps a restore took back, as `rolledBack` lists them. Each summary is
+ * what the step said when it ran ("✅ Added …"), which read as in effect next
+ * to "Nothing was applied" (rehearsal on production, 2026-12-10); each now
+ * says it was rolled back, without the mark.
+ */
+export function rolledBackSteps(steps: AppliedStep[]): AppliedStep[] {
+  return undoneByRestore(steps).map((s) => ({
+    ...s,
+    summary: `Rolled back: ${s.summary.replace(LEADING_MARKS, '')}`,
+  }))
+}
 const EXTENSIONS_STAY = ' The extensions it installed stay installed: an extension is database-wide, and Backenly never removes one.'
 
 const tableOf = (p: { args: Record<string, unknown> }) => String(p.args.tableName ?? '')
@@ -441,7 +458,10 @@ export async function runPlan(
         ok: false,
         code: 'MIGRATION_FAILED',
         error: `Migration stopped at: ${step.source}`,
-        detail: result.summary,
+        // PostgreSQL's words and SQLSTATE, never Prisma's wrapper around them:
+        // "Invalid `prisma.$executeRawUnsafe()` invocation: … Raw query failed"
+        // reached agents in the detail (rehearsal on production, 2026-12-10).
+        detail: withoutPrismaWrapper(result.summary),
         applied,
         remaining: planned.slice(i + 1).map((p) => p.source),
         hint: applied.length
@@ -569,17 +589,37 @@ function whyReviewed(step: PlannedAction): string {
   }
 }
 
+const statementOf = (p: PlannedAction) => p.source.split(' → ')[0]
+
+/**
+ * What waits, and why. The whole migration waits and runs as sent once a
+ * person approves it, so the sentence counts every statement and names the
+ * ones that need review. It used to name the first of those and count only the
+ * rest: four statements, two of them retypes, read "A person reviews "…" and
+ * 1 more statement before they run on production" (Hack Hour rehearsal on
+ * production, 2026-12-10), as if two were waiting.
+ */
+export function reviewSentence(statements: string[], reviewed: string[]): string {
+  const quoted = reviewed.map((s) => `"${s}"`)
+  const named = quoted.length > 3
+    ? `${quoted.slice(0, 3).join(', ')} and ${quoted.length - 3} more`
+    : quoted.length > 1 ? `${quoted.slice(0, -1).join(', ')} and ${quoted[quoted.length - 1]}` : quoted[0]
+  if (statements.length === 1) return `A person reviews ${named} before it runs on production.`
+  const which =
+    reviewed.length === 1 ? `${named} needs review`
+    : reviewed.length === statements.length ? `${reviewed.length === 2 ? 'both' : `all ${reviewed.length}`} need review: ${named}`
+    : `${reviewed.length} of them need review: ${named}`
+  return `A person reviews this migration before any of its ${statements.length} statements run on production, because ${which}.`
+}
+
 function needsReview(planned: PlannedAction[], held: PlannedAction[]): MigrationNeedsReview {
-  const first = held[0].source.split(' → ')[0]
-  const more = new Set(held.map((p) => p.source.split(' → ')[0])).size - 1
+  const statements = [...new Set(planned.map(statementOf))]
   return {
     ok: false,
     code: 'NEEDS_REVIEW',
-    error:
-      `A person reviews "${first}"${more > 0 ? ` and ${more} more statement${more === 1 ? '' : 's'}` : ''} ` +
-      `before ${more > 0 ? 'they run' : 'it runs'} on production. Nothing was applied.`,
+    error: `${reviewSentence(statements, [...new Set(held.map(statementOf))])} Nothing was applied.`,
     reasons: [...new Set(held.map(whyReviewed))],
-    statements: [...new Set(planned.map((p) => p.source.split(' → ')[0]))],
+    statements,
     applied: [],
   }
 }
@@ -724,7 +764,7 @@ export async function applyMigrationToMain(
         return {
           ...base,
           applied: stays,
-          rolledBack: undoneByRestore(ranSteps),
+          rolledBack: rolledBackSteps(ranSteps),
           recovered: true,
           hint:
             `Nothing from this migration${stays.length ? ' but its extensions' : ''} is in effect: Backenly restored the state before it and verified it ` +
@@ -764,7 +804,7 @@ export async function applyMigrationToMain(
       return {
         ...failure,
         applied: stays,
-        rolledBack: undone,
+        rolledBack: rolledBackSteps(failure.applied),
         recovered: true,
         change: recorded,
         hint:

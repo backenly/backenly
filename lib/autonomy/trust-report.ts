@@ -334,8 +334,11 @@ function architectureItem(details: string | null): { kind: ActivityItem['kind'];
  *   3. guardrail   — classifyFix genuinely gates this type on approval
  *                    (auth / external / destructive — the safety floor).
  *   4. held        — anything else (legacy rows without context).
+ *
+ * Exported for the agent's findings answer (lib/autonomy/finding-holds.ts),
+ * which says the same sentence.
  */
-function heldBecauseFor(
+export function heldBecauseFor(
   type: string,
   severity: string,
   det: Record<string, any>,

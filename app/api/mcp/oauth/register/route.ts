@@ -27,7 +27,8 @@ export const runtime = 'nodejs'
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db/prisma'
 import { isAcceptableRedirectUri, oauthError, randomToken } from '@/lib/mcp/oauth'
-import { clientIp, consume } from '@/lib/security/auth-rate-limit'
+import { clientIp } from '@/lib/security/auth-rate-limit'
+import { admitClientRegistration } from '@/lib/security/platform-auth-limits'
 
 const MAX_REDIRECT_URIS = 10
 const MAX_NAME_LEN = 120
@@ -46,10 +47,11 @@ export function OPTIONS() {
 export async function POST(request: NextRequest) {
   // The cap the header comment promises. A registration costs a row, and a
   // loop was free to mint millions of client_ids — each a valid consent-screen
-  // starter. Real hosts register once per install, so a per-IP minute cap
-  // never touches them. `consume` is the shared, fail-closed store the auth
-  // surfaces use.
-  const rate = await consume(`mcp-register:${clientIp(request)}`, 5, 60_000)
+  // starter. A host registers before its first browser sign-in, and a room of
+  // people behind one address connects within minutes, so the minute allows a
+  // burst and the hour keeps the daily ceiling (AUTH_LIMITS.mcpRegistration).
+  // The limiter is the shared, fail-closed store the auth surfaces use.
+  const rate = await admitClientRegistration(clientIp(request))
   if (!rate.allowed) {
     return NextResponse.json(
       { error: 'temporarily_unavailable', error_description: 'Too many registrations from this address. Try again shortly.' },

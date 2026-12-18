@@ -108,5 +108,6 @@ export const POST = withProjectAccess(async (req: NextRequest, { user, projectId
     success: true,
     branch: ok.branch,
     tablesCloned: ok.tablesCloned,
+    ...(ok.rowsCopied ? { rowsCopied: ok.rowsCopied } : {}),
   })
 })

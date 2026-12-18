@@ -79,3 +79,29 @@ describe('because-copy resolves aliased finding types', () => {
     expect(s.what).not.toMatch(/_/) // never leaks the raw snake_case type
   })
 })
+
+describe('because-copy tells a filter-column index from a foreign-key index', () => {
+  // The hot-path probe files its finding as missing_fk_index (the same index
+  // repair runs). Its index on createdAt was explained as a relationship that
+  // would turn every JOIN into a full table scan (Hack Hour rehearsal,
+  // 2026-12-10).
+  it('does not call an index on createdAt a relationship', () => {
+    const s = explainAutonomyEvent({
+      findingType: 'missing_fk_index',
+      tableName: 'order_items',
+      columnName: 'createdAt',
+      subtype: 'hot_path',
+    })
+
+    expect(s.what).toBe('Backenly added an index on "order_items.createdAt"')
+    expect(s.why).not.toMatch(/relationship|JOIN/)
+    expect(s.why).toMatch(/filter or sort on "createdAt"/)
+    // Nothing measured a query on it, so the sentence does not claim one was.
+    expect(s.why).not.toMatch(/hot read path/)
+  })
+
+  it('still explains a foreign-key index as the relationship it serves', () => {
+    const s = explainAutonomyEvent({ findingType: 'missing_fk_index', tableName: 'order_items', columnName: 'order_id' })
+    expect(s.why).toMatch(/unindexed relationship/)
+  })
+})

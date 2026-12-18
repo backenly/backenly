@@ -3,7 +3,8 @@ export const dynamic = 'force-dynamic'
 import { NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 import { assertSignupAllowed, SignupSlotTakenError } from '@/lib/platform-controls'
-import { consume, AUTH_LIMITS, clientIp } from '@/lib/security/auth-rate-limit'
+import { clientIp, type RateLimitResult } from '@/lib/security/auth-rate-limit'
+import { admitSignupCodeAttempt, admitSignupCodeRequest } from '@/lib/security/platform-auth-limits'
 import { EMAIL_CODE_REJECTED_MESSAGE, normalizeEmail, verifyEmailCode } from '@/lib/auth/email-code'
 import { parsePendingSignup } from '@/lib/auth/signup/pending'
 import { AccountAlreadyExistsError, completeEmailSignup } from '@/lib/auth/signup/complete-email-signup'
@@ -13,6 +14,13 @@ const schema = z.object({
   code: z.string().min(1, 'Enter the code from the email').max(32),
 })
 
+function tooManyAttempts(result: RateLimitResult): NextResponse {
+  return NextResponse.json(
+    { error: 'Too many attempts. Please wait a few minutes and try again.' },
+    { status: 429, headers: { 'Retry-After': String(result.retryAfter) } },
+  )
+}
+
 /**
  * POST /api/auth/register/verify
  *
@@ -21,23 +29,26 @@ const schema = z.object({
  */
 export async function POST(request: NextRequest) {
   const ip = clientIp(request)
-  const { limit, windowMs } = AUTH_LIMITS.emailCode.verify.ip
-  const rl = await consume(`email-code:verify:ip:${ip}`, limit, windowMs)
-  if (!rl.allowed) {
-    return NextResponse.json(
-      { error: 'Too many attempts. Please wait a few minutes and try again.' },
-      { status: 429, headers: { 'Retry-After': String(rl.retryAfter) } },
-    )
-  }
+  // Every check from one address, right codes included: a ceiling sized for
+  // a room behind one address, not a guessing control.
+  const rl = await admitSignupCodeRequest(ip)
+  if (!rl.allowed) return tooManyAttempts(rl)
 
   try {
     const parsed = schema.parse(await request.json())
     const email = normalizeEmail(parsed.email)
 
+    // Wrong and expired codes from one address, across codes: the guessing
+    // control (each code also dies after its own five wrong tries). Spent
+    // before the code is compared, and given back when it proves the address.
+    const attempt = await admitSignupCodeAttempt(ip)
+    if (attempt.denied) return tooManyAttempts(attempt.denied)
+
     const result = await verifyEmailCode('signup', email, parsed.code)
     if (!result.ok) {
       return NextResponse.json({ error: EMAIL_CODE_REJECTED_MESSAGE, code: 'CODE_REJECTED' }, { status: 400 })
     }
+    await attempt.succeeded()
 
     const pending = parsePendingSignup(result.payload)
     if (!pending) {

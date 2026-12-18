@@ -9,18 +9,28 @@
  *      absolute count, negative is a fraction of the table). Reading -1 as "one
  *      distinct value" instead of "all values distinct" turns every primary key
  *      into an enum finding.
- *   2. a table the builder just created reports NOTHING. `reltuples` is -1 until
- *      autovacuum analyses a table, so the row thresholds are also the evidence
- *      gate, and that is the property tests/probes/fresh-build-is-born-clean
- *      exists to protect at the whole-catalogue level.
+ *   2. a table the builder just created reports NOTHING, money included.
+ *      `reltuples` is -1 until autovacuum analyses a table, so the row
+ *      thresholds are also the evidence gate, and that is the property
+ *      tests/probes/fresh-build-is-born-clean exists to protect at the
+ *      whole-catalogue level.
+ *
+ * Since these findings reach people and agents, what they say and the statement
+ * they hand over are tested too: the measurement, values only where they may be
+ * quoted, and SQL that apply_migration accepts.
  */
 
 import {
   classifyDesignDefects,
   distinctCount,
+  everyValueOf,
+  sampleMoney,
   MIN_ROWS_FOR_DESIGN_CLAIM,
   type ColumnStat,
 } from '@/lib/autonomy/schema-design'
+import { parseMigration } from '@/lib/mcp/migration-parser'
+import { groupFindings } from '@/lib/core/finding-groups'
+import { suggestedStatementOf } from '@/lib/core/fix-actions'
 
 /** A column with everything correct, so each test varies exactly one thing. */
 function col(over: Partial<ColumnStat> = {}): ColumnStat {
@@ -84,14 +94,30 @@ describe('a backend with no statistics yet is reported clean', () => {
 })
 
 describe('money_as_float', () => {
-  it('flags a price stored in double precision, even with no rows', () => {
-    // Wrong at zero rows too, and cheapest to fix before there is data.
-    const d = classifyDesignDefects([
-      col({ columnName: 'price', dataType: 'double precision', estRows: -1 }),
-    ])
+  it('says nothing about a price column until its table has data', () => {
+    // The type is wrong at zero rows too, but a finding states what the data
+    // shows, and a table still being built shows nothing yet.
+    expect(
+      classifyDesignDefects([col({ columnName: 'price', dataType: 'double precision', estRows: -1 })]),
+    ).toEqual([])
+    expect(
+      classifyDesignDefects([
+        col({ columnName: 'price', dataType: 'double precision', estRows: MIN_ROWS_FOR_DESIGN_CLAIM - 1 }),
+      ]),
+    ).toEqual([])
+  })
+
+  it('flags a price stored in double precision once the table has data', () => {
+    const d = classifyDesignDefects([col({ columnName: 'price', dataType: 'double precision' })])
     expect(d).toHaveLength(1)
     expect(d[0].kind).toBe('money_as_float')
-    expect(d[0].sql).toContain('numeric(12,2)')
+    expect(d[0].sql).toBe('ALTER TABLE "orders" ALTER COLUMN "price" TYPE numeric(12,2);')
+  })
+
+  it('does not flag a rate or a percentage of an amount', () => {
+    for (const columnName of ['tax_rate', 'discount_percent', 'fee_pct', 'revenue_share']) {
+      expect(classifyDesignDefects([col({ columnName, dataType: 'double precision' })])).toEqual([])
+    }
   })
 
   it('flags real as well as double precision', () => {
@@ -111,6 +137,60 @@ describe('money_as_float', () => {
     expect(
       classifyDesignDefects([col({ columnName: 'latitude', dataType: 'double precision' })]),
     ).toEqual([])
+  })
+
+  // Values as Postgres prints them in pg_stats, from the Hack Hour shop: order
+  // totals summed in floating point beside amounts that came out whole.
+  const drifted = col({
+    columnName: 'total',
+    dataType: 'double precision',
+    estRows: 240,
+    commonValues: ['25', '27.299999999999997', '12.7'],
+    histogramValues: ['2.3', '38.099999999999994', '6.8999999999999995', '49.9'],
+  })
+
+  it('counts the sampled values that already carry floating-point error', () => {
+    expect(sampleMoney(drifted)).toMatchObject({ sampled: 7, withFloatError: 3, scale: 2, wholeDigits: 10 })
+    const [d] = classifyDesignDefects([drifted], { quoteValues: true })
+    expect(d.problem).toContain(
+      '3 of the 7 values Postgres sampled from this column carry floating-point error, ' +
+        'such as 27.299999999999997 where 27.30 was meant.',
+    )
+    expect(d.evidence).toMatchObject({ sampledValues: 7, valuesWithFloatError: 3, scale: 2 })
+    expect(d.sql).toBe('ALTER TABLE "orders" ALTER COLUMN "total" TYPE numeric(12,2);')
+  })
+
+  it('names no value from the data where values may not be quoted', () => {
+    const [d] = classifyDesignDefects([drifted])
+    expect(d.problem).toContain('3 of the 7 values Postgres sampled from this column carry floating-point error.')
+    expect(d.problem).not.toContain('27.29')
+    expect(d.problem).not.toContain('such as')
+  })
+
+  it('says the general case when every sampled amount came out whole', () => {
+    const [d] = classifyDesignDefects([
+      col({ columnName: 'unit_price', dataType: 'double precision', commonValues: ['18.9', '3.1', '25'] }),
+    ], { quoteValues: true })
+    expect(d.problem).toContain('Values like 0.1 cannot be represented exactly')
+    expect(d.evidence).toMatchObject({ sampledValues: 3, valuesWithFloatError: 0 })
+  })
+
+  it('keeps the decimal places the amounts use, rather than rounding them to cents', () => {
+    // numeric(12,2) would turn a price per token of 0.0045 into 0.00.
+    const [d] = classifyDesignDefects([
+      col({ columnName: 'price', dataType: 'double precision', commonValues: ['0.0045', '0.0105', '0.01'] }),
+    ])
+    expect(d.sql).toBe('ALTER TABLE "orders" ALTER COLUMN "price" TYPE numeric(14,4);')
+    expect(d.problem).toContain('Some amounts here use 4 decimal places, so the migration keeps 4.')
+    // 0.1 + 0.0045 drifted, but 4 places is still what it holds.
+    expect(sampleMoney(col({ commonValues: ['0.10450000000000001'] }))).toMatchObject({ withFloatError: 1, scale: 4 })
+  })
+
+  it('makes room for amounts past ten billion', () => {
+    const [d] = classifyDesignDefects([
+      col({ columnName: 'balance', dataType: 'double precision', histogramValues: ['12', '123456789012.5'] }),
+    ])
+    expect(d.sql).toBe('ALTER TABLE "orders" ALTER COLUMN "balance" TYPE numeric(14,2);')
   })
 })
 
@@ -152,11 +232,11 @@ describe('nullable_fk', () => {
 describe('missing_unique', () => {
   it('flags an email column that is already fully distinct', () => {
     const d = classifyDesignDefects([
-      col({ tableName: 'users', columnName: 'email', nullFrac: 0, nDistinct: -1, estRows: 8_000 }),
+      col({ tableName: 'customers', columnName: 'email', nullFrac: 0, nDistinct: -1, estRows: 8_000 }),
     ])
     expect(d).toHaveLength(1)
     expect(d[0].kind).toBe('missing_unique')
-    expect(d[0].sql).toContain('CREATE UNIQUE INDEX')
+    expect(d[0].sql).toBe('CREATE UNIQUE INDEX CONCURRENTLY "uq_customers_email" ON "customers" ("email");')
   })
 
   it('stays quiet once a unique index exists', () => {
@@ -230,6 +310,97 @@ describe('unconstrained_enum', () => {
     expect(
       classifyDesignDefects([col({ columnName: 'status', dataType: 'text', nDistinct: 1 })]),
     ).toEqual([])
+  })
+
+  // orders.status in the Hack Hour shop, as pg_stats has it.
+  const status = col({
+    columnName: 'status',
+    dataType: 'text',
+    estRows: 240,
+    nullFrac: 0,
+    nDistinct: 5,
+    commonValues: ['delivered', 'shipped', 'paid', 'pending', 'cancelled'],
+    commonFreqs: [0.3125, 0.254, 0.229, 0.125, 0.0795],
+  })
+
+  it('lists the values in use when the statistics hold every one of them', () => {
+    expect(everyValueOf(status)).toEqual(['cancelled', 'delivered', 'paid', 'pending', 'shipped'])
+    const [d] = classifyDesignDefects([status], { quoteValues: true })
+    expect(d.sql).toBe(
+      '-- The values in use today. Add any other value your app writes before you run it.\n' +
+        `ALTER TABLE "orders" ADD CONSTRAINT "ck_orders_status" ` +
+        `CHECK ("status" IN ('cancelled', 'delivered', 'paid', 'pending', 'shipped'));`,
+    )
+  })
+
+  it('leaves the list to the owner when the statistics miss a value', () => {
+    // ANALYZE estimated six values but listed five: a CHECK of five would refuse
+    // the rows holding the sixth.
+    expect(everyValueOf({ ...status, nDistinct: 6 })).toBeNull()
+    expect(everyValueOf({ ...status, commonFreqs: [0.3, 0.25, 0.2, 0.1, 0.05] })).toBeNull()
+    const [d] = classifyDesignDefects([{ ...status, nDistinct: 6 }], { quoteValues: true })
+    expect(d.sql).toContain(`('value_a', 'value_b')`)
+    expect(d.sql).toContain('-- SELECT "status", count(*) FROM "orders" GROUP BY 1;')
+  })
+
+  it('names no value from the data where values may not be quoted', () => {
+    const [d] = classifyDesignDefects([status])
+    expect(d.sql).toContain(`('value_a', 'value_b')`)
+    expect(d.sql).not.toContain('delivered')
+  })
+})
+
+describe("Backenly's own tables", () => {
+  it('are left alone: their shape is Backenly\'s to answer for', () => {
+    // users.role and organization_members.role hold a few values on purpose; one
+    // address may be invited to several teams.
+    expect(
+      classifyDesignDefects([
+        col({ tableName: 'users', columnName: 'role', nDistinct: 3 }),
+        col({ tableName: 'organization_members', columnName: 'role', nDistinct: 3 }),
+        col({ tableName: 'organization_invitations', columnName: 'email', nullFrac: 0, nDistinct: -1 }),
+      ]),
+    ).toEqual([])
+  })
+})
+
+describe('the statement a finding hands over', () => {
+  const findings = classifyDesignDefects(
+    [
+      col({ tableName: 'orders', columnName: 'total', dataType: 'double precision' }),
+      col({ tableName: 'orders', columnName: 'customer_id', hasFk: true, nullFrac: 0 }),
+      col({ tableName: 'customers', columnName: 'email', nullFrac: 0, nDistinct: -1 }),
+      col({ tableName: 'orders', columnName: 'status', nDistinct: 2, nullFrac: 0, commonValues: ['paid', "it's late"], commonFreqs: [0.5, 0.5] }),
+      col({ tableName: 'orders', columnName: 'kind', nDistinct: 3 }),
+    ],
+    { quoteValues: true },
+  )
+
+  it('is one apply_migration accepts, for every kind', () => {
+    expect(findings.map((f) => f.kind)).toEqual([
+      'money_as_float', 'nullable_fk', 'missing_unique', 'unconstrained_enum', 'unconstrained_enum',
+    ])
+    for (const f of findings) {
+      expect(() => parseMigration(f.sql)).not.toThrow()
+      expect(parseMigration(f.sql).length).toBeGreaterThan(0)
+    }
+  })
+
+  it('reaches the queue as code under the hint, not run into the sentence', () => {
+    const d = findings[0]
+    const details = { reason: d.problem, location: `${d.kind}:orders.total`, kind: d.kind, tableName: 'orders', columnName: 'total', sql: d.sql }
+    const [g] = groupFindings([{ id: 'f1', type: 'schema_design_defect', severity: 'warning', details }])
+    expect(g.actionable).toBe(false)
+    expect(g.manualSql).toBe(d.sql)
+    expect(g.manualHint).toContain(d.problem)
+    expect(g.manualHint).toMatch(/ask your coding agent to run this with apply_migration:$/)
+    expect(g.manualHint).not.toContain('ALTER TABLE')
+  })
+
+  it("is never another finding's details.sql, which is not always a fix", () => {
+    // behavioural_regression carries the slow statement itself.
+    expect(suggestedStatementOf('behavioural_regression', { sql: 'SELECT * FROM orders' })).toBeNull()
+    expect(suggestedStatementOf('schema_design_defect', { sql: '  ' })).toBeNull()
   })
 })
 

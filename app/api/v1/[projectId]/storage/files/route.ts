@@ -7,6 +7,7 @@ import { storageService } from '@/lib/services/storage'
 import { prisma } from '@/lib/db'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
 import { readableFilesWhere } from '@/lib/storage/file-listing'
+import { storagePolicyProblem, visibleFileIds } from '@/lib/storage/sql-policies'
 
 /** The most files one page lists; a larger `limit` is read as this. */
 const MAX_LIMIT = 1000
@@ -92,12 +93,31 @@ async function handleGET(request: NextRequest, props: { params: Promise<{ projec
     // handed out both the names and the links. The rule is applied in the
     // query (readableFilesWhere, the listing form of mayRead), so a page is
     // full and the total counts what this caller may see.
-    const { mayRead } = await import('@/lib/storage/access-policy')
+    const { mayRead, normalisePolicy } = await import('@/lib/storage/access-policy')
     const reader = context.endUserId
       ? { kind: 'endUser' as const, userId: context.endUserId }
       : context.apiKey.serviceRole || context.apiKey.role === 'admin'
         ? { kind: 'operator' as const, userId: context.apiKey.userId }
         : { kind: 'anonymous' as const }
+    // Where the project's own policies decide, the page and the count are the
+    // database's, read as this caller: what their SELECT policy shows
+    // (lib/storage/sql-policies.ts). Links are minted one file at a time, below
+    // and in files/{id}, so none is embedded here.
+    if (normalisePolicy(bucketRecord.accessPolicy) === 'policies' && reader.kind !== 'operator') {
+      const { ids, total } = await visibleFileIds(context.projectId, context, bucketRecord.id, { prefix, limit, offset })
+      const listed = ids.length > 0
+        ? await storageService.listFiles(bucketRecord.id, context.projectId, { limit: ids.length, offset: 0, readable: { id: { in: ids } } })
+        : []
+      const byId = new Map(listed.map((file) => [file.id, file]))
+      return createSuccessResponse(
+        ids.filter((id) => byId.has(id)).map((id) => {
+          const file = byId.get(id)!
+          return { id: file.id, name: file.name, url: null, size: Number(file.size), contentType: file.mimeType, isPublic: false, bucket: file.bucket, createdAt: file.createdAt }
+        }),
+        { limit, page: Math.floor(offset / limit), total, hasMore: offset + ids.length < total },
+      )
+    }
+
     const readable = readableFilesWhere(bucketRecord.accessPolicy, reader)
     if (!readable) {
       return createSuccessResponse([], { limit, page: Math.floor(offset / limit), total: 0, hasMore: false })
@@ -143,6 +163,8 @@ async function handleGET(request: NextRequest, props: { params: Promise<{ projec
       }
     )
   } catch (error: any) {
+    const problem = storagePolicyProblem(error)
+    if (problem) return createErrorResponse(problem.code, problem.message, problem.status)
     console.error('Storage list files error:', error)
     return createErrorResponse(
       ErrorCodes.INTERNAL_ERROR,

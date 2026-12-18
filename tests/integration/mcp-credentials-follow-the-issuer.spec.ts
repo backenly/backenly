@@ -151,6 +151,8 @@ beforeAll(async () => {
   const form = new FormData()
   form.set('confirm', signAuthzToken({ client_id: clientId, redirect_uri: REDIRECT, code_challenge: challenge, scope: 'mcp:read mcp:write', uid: issuerId }, CONFIRM_TYP))
   form.set('project_id', projectId)
+  // Read and write, chosen on the consent screen (Read only is its default).
+  form.set('access', 'write')
   form.set('decision', 'approve')
   const { POST: authorize } = await import('@/app/api/mcp/oauth/authorize/route')
   const consent: any = await authorize({ formData: async () => form, headers: { get: (k: string) => asIssuer[k.toLowerCase()] ?? null }, cookies: { get: () => undefined } } as any)

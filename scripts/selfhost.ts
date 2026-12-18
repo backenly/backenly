@@ -473,6 +473,14 @@ function installSuperuserPrerequisites(projectId: string): void {
   const direct = capture('bash', ['scripts/install-sql.sh', 'scripts/setup-direct-access.sql'])
   if (direct.code === 0) ok('privileged role helpers, for direct database credentials')
   else info('privileged role helpers not installed; direct psql credentials will be unavailable')
+
+  // On top of those helpers: schemas and roles of the project's own, made over
+  // its read-write login.
+  if (direct.code === 0) {
+    const own = capture('bash', ['scripts/install-sql.sh', 'scripts/sql/own-roles.sql'])
+    if (own.code === 0) ok('schemas and roles of the project\'s own, over its read-write login')
+    else info('schemas and roles of the project\'s own not installed; its read-write login cannot make them')
+  }
 }
 
 /**

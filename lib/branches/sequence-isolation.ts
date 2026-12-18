@@ -14,12 +14,14 @@
  * out interleaved ids forever after. An environment that mutates the thing it is
  * supposed to be isolated from is not an environment.
  *
- * ── What this does NOT need to handle ───────────────────────────────────────
+ * ── Identity columns ────────────────────────────────────────────────────────
  *
- * Identity columns (`GENERATED ... AS IDENTITY`) are already correct: LIKE
- * INCLUDING IDENTITY creates a fresh sequence for them. Only the older `serial`
- * form — a plain default plus a separately-owned sequence — is broken, so this
- * rewrites nextval defaults and nothing else.
+ * Identity columns (`GENERATED ... AS IDENTITY`) share nothing with main: LIKE
+ * INCLUDING IDENTITY creates a fresh sequence for them, with main's options.
+ * It starts at their START, though, so levelIdentitySequences sets it to main's
+ * value, for the reason below. Only the older `serial` form, a plain default
+ * plus a separately-owned sequence, shares main's counter, so
+ * isolateBranchSequences rewrites nextval defaults and nothing else.
  *
  * ── Why the value is copied forward ─────────────────────────────────────────
  *
@@ -167,6 +169,46 @@ export async function isolateBranchSequences(
   }
 
   return result
+}
+
+/**
+ * Set each identity column's counter in the branch to main's value.
+ *
+ * LIKE INCLUDING IDENTITY gives the branch's identity columns sequences of
+ * their own, with main's options but at their start. A branch copied with data
+ * then held the ids main had handed out, and its first insert took one of them
+ * (measured on PG 16: "duplicate key value violates unique constraint").
+ * Main's sequence is only read. One main has never advanced is left at its
+ * start, as main's is. Returns how many were set.
+ */
+export async function levelIdentitySequences(
+  client: PoolClient,
+  mainSchema: string,
+  branchSchema: string,
+): Promise<number> {
+  const { rows } = await client.query<{ branch_seq: string | null; main_seq: string | null }>(
+    `SELECT pg_catalog.pg_get_serial_sequence(pg_catalog.format('%I.%I', $2::text, c.relname), a.attname) AS branch_seq,
+            pg_catalog.pg_get_serial_sequence(pg_catalog.format('%I.%I', $1::text, c.relname), a.attname) AS main_seq
+       FROM pg_catalog.pg_class c
+       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace AND n.nspname = $2
+       JOIN pg_catalog.pg_attribute a
+         ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped AND a.attidentity <> ''
+      WHERE c.relkind IN ('r', 'p')`,
+    [mainSchema, branchSchema],
+  )
+  let leveled = 0
+  for (const r of rows) {
+    if (!r.branch_seq || !r.main_seq) continue
+    // NULL until main's counter has handed out a value.
+    const { rows: [last] } = await client.query<{ value: string | null }>(
+      'SELECT pg_catalog.pg_sequence_last_value($1::regclass)::text AS value',
+      [r.main_seq],
+    )
+    if (last?.value == null) continue
+    await client.query('SELECT pg_catalog.setval($1::regclass, $2::bigint, true)', [r.branch_seq, last.value])
+    leveled++
+  }
+  return leveled
 }
 
 /**

@@ -47,6 +47,32 @@ export interface QueryContext {
   values: unknown[]
   /** column name → PostgreSQL data_type, from the live catalog. */
   types: Map<string, string>
+  /** The write that failed: the columns it set (an insert's row, an update's patch) and their values. */
+  write?: { op: 'insert' | 'update'; columns: string[]; values: unknown[] }
+  /** The table's rules, read from its catalog after the error (lib/db/table-rules.ts). */
+  rules?: TableRules
+}
+
+/**
+ * A table's own rules, for a refused write PostgreSQL did not explain.
+ *
+ * Through Prisma, a duplicate (23505) or a missing value (23502) keeps only
+ * PostgreSQL's DETAIL line ("Key (email)=(…) already exists."), never its
+ * message, and PostgreSQL leaves the DETAIL out when row-level security applies
+ * to the role, which it does on every workspace table: the error reads
+ * "Message: `N/A`", and db_insert answered a duplicate email with error and
+ * message "N/A" (Hack Hour rehearsal on production, 2026-12-10). A foreign key
+ * keeps its message, which names the constraint but not the column.
+ */
+export interface TableRules {
+  /** Unique indexes, the primary key's included, with the columns each keys on (none for an expression). */
+  unique: Array<{ name: string; columns: string[]; predicate?: string | null }>
+  /** The unique index whose values the write repeats, when the caller found another row holding them. */
+  taken?: { name: string; columns: string[] }
+  /** NOT NULL columns, and whether the database fills each one a write leaves out (a default, an identity or a generated column). */
+  required: Array<{ column: string; filled: boolean }>
+  /** Foreign keys, with the table and columns each refers to. */
+  foreignKeys: Array<{ name: string; columns: string[]; refTable: string; refColumns: string[] }>
 }
 
 /** PostgREST-compatible superset. `code` is the SQLSTATE when one is available. */
@@ -155,6 +181,35 @@ function inferColumn(
   return undefined
 }
 
+/** "a", "a" and "b", "a", "b" and "c": each name quoted. */
+function quotedList(names: string[]): string {
+  const quoted = names.map((n) => `"${n}"`)
+  return quoted.length <= 1 ? quoted.join('') : `${quoted.slice(0, -1).join(', ')} and ${quoted[quoted.length - 1]}`
+}
+
+/** The value the failed write set for a column, as text; undefined when it set none. */
+function sentValue(ctx: QueryContext | undefined, column: string): string | undefined {
+  const write = ctx?.write
+  const at = write ? write.columns.indexOf(column) : -1
+  if (!write || at < 0) return undefined
+  const value = write.values[at]
+  if (value === null || value === undefined) return undefined
+  return typeof value === 'object' ? JSON.stringify(value) : String(value)
+}
+
+/** NOT NULL columns the failed write left empty that the database does not fill. */
+function requiredLeftEmpty(ctx: QueryContext | undefined): string[] {
+  const write = ctx?.write
+  if (!write || !ctx?.rules) return []
+  return ctx.rules.required
+    .filter(({ column, filled }) => {
+      const at = write.columns.indexOf(column)
+      if (at >= 0) return write.values[at] === null || write.values[at] === undefined
+      return write.op === 'insert' && !filled
+    })
+    .map((r) => r.column)
+}
+
 // ── main entry point ──────────────────────────────────────────────────────────
 
 /**
@@ -164,12 +219,15 @@ function inferColumn(
 export function explainDbError(err: unknown, ctx?: QueryContext): QueryError {
   const raw = err instanceof Error ? err.message : String(err)
   const { code, inner, detail } = parseRaw(raw)
+  // Prisma's "N/A": PostgreSQL gave it no words to keep. Never an answer.
+  const said = inner === 'N/A' ? '' : inner
   const table = ctx?.table
+  const ofTable = table ? `"${table}"` : 'the table'
 
   const base = (over: Partial<StructuredDbError>): QueryError =>
     new QueryError({
       code: code ?? 'DB_ERROR',
-      message: inner,
+      message: said || `PostgreSQL refused this without saying why${code ? ` (SQLSTATE ${code})` : ''}.`,
       ...(detail ? { details: detail } : {}),
       ...(code && SQLSTATE_HINT[code] ? { hint: SQLSTATE_HINT[code] } : {}),
       ...over,
@@ -236,7 +294,12 @@ export function explainDbError(err: unknown, ctx?: QueryContext): QueryError {
     }
 
     case '23502': {
-      const column = /null value in column "([^"]+)"/i.exec(inner)?.[1]
+      // Named by PostgreSQL's message, or else the required columns the write
+      // left empty (ctx.rules), since through Prisma under row-level security
+      // the error carries neither.
+      const named = /null value in column "([^"]+)"/i.exec(said)?.[1]
+      const empty = named ? [named] : requiredLeftEmpty(ctx)
+      const column = empty.length === 1 ? empty[0] : undefined
       const expected = column ? ctx?.types.get(column) : undefined
       return base({
         column,
@@ -244,35 +307,107 @@ export function explainDbError(err: unknown, ctx?: QueryContext): QueryError {
         example: exampleForType(expected),
         message: column
           ? `Column "${column}" is NOT NULL and expected a value, received null.`
-          : inner,
+          : empty.length > 1
+            ? `Columns ${quotedList(empty)} are NOT NULL and expected values, received null.`
+            : said || `A NOT NULL column of ${ofTable} was left empty.`,
       })
     }
 
     case '23505': {
       const m = /Key \(([^)]+)\)=\(([^)]*)\) already exists/i.exec(detail ?? inner)
-      const column = m?.[1]
+      if (m) {
+        const column = m[1]
+        return base({
+          column,
+          received: JSON.stringify(m[2]),
+          message: `Column "${column}" must be unique; the value ${JSON.stringify(m[2])} already exists.`,
+        })
+      }
+      // The unique index another row was found to hold the write's values for
+      // (ctx.rules.taken), or the one PostgreSQL's message names.
+      const constraint = /unique constraint "([^"]+)"/i.exec(said)?.[1]
+      const rule = ctx?.rules?.taken ?? (constraint ? ctx?.rules?.unique.find((u) => u.name === constraint) : undefined)
+      if (rule && rule.columns.length > 0) {
+        const values = rule.columns.map((c) => sentValue(ctx, c))
+        const known = values.every((v) => v !== undefined)
+        if (rule.columns.length === 1) {
+          const column = rule.columns[0]
+          return base({
+            column,
+            ...(known ? { received: JSON.stringify(values[0]) } : {}),
+            details: `constraint ${rule.name}`,
+            message: known
+              ? `Column "${column}" must be unique; the value ${JSON.stringify(values[0])} already exists.`
+              : `Column "${column}" must be unique, and another row already has this value.`,
+          })
+        }
+        return base({
+          details: `constraint ${rule.name}`,
+          message: known
+            ? `Columns ${quotedList(rule.columns)} must be unique together; another row already has ${values.map((v) => JSON.stringify(v)).join(', ')}.`
+            : `Columns ${quotedList(rule.columns)} must be unique together, and another row already has these values.`,
+        })
+      }
+      const indexes = ctx?.rules?.unique.filter((u) => u.columns.length > 0) ?? []
       return base({
-        column,
-        received: m?.[2] !== undefined ? JSON.stringify(m[2]) : undefined,
-        message: column
-          ? `Column "${column}" must be unique; the value ${JSON.stringify(m?.[2] ?? '')} already exists.`
-          : inner,
+        ...(constraint
+          ? { details: `constraint ${constraint}` }
+          : indexes.length > 0
+            ? { details: `unique: ${indexes.map((u) => `${u.name} (${u.columns.join(', ')})`).join('; ')}` }
+            : {}),
+        message: said || `Another row already has one of these values, and ${ofTable} allows each only once.`,
       })
     }
 
     case '23503': {
       const m = /Key \(([^)]+)\)=\(([^)]*)\) is not present in table "([^"]+)"/i.exec(detail ?? inner)
-      const column = m?.[1]
-      const parent = m?.[3]
+      if (m) {
+        const [, column, value, parent] = m
+        return base({
+          column,
+          received: JSON.stringify(value),
+          message: `Column "${column}" expected an existing "${parent}".id, received ${JSON.stringify(value)} which does not exist.`,
+          hint: `Insert the "${parent}" row first, then use its id here.`,
+        })
+      }
+      // A delete, or a change of a key, that rows in another table still refer to.
+      const stillUsed = /update or delete on table "[^"]+" violates foreign key constraint "([^"]+)" on table "([^"]+)"/i.exec(said)
+      if (stillUsed) {
+        return base({
+          details: `constraint ${stillUsed[1]}`,
+          message: `Rows in "${stillUsed[2]}" still refer to this row.`,
+          hint: `Delete those rows in "${stillUsed[2]}", or point them at another row, first.`,
+        })
+      }
+      // PostgreSQL's message names the constraint; its catalog (ctx.rules)
+      // names the column and the table it refers to.
+      const constraint = /violates foreign key constraint "([^"]+)"/i.exec(said)?.[1]
+      const fk = constraint ? ctx?.rules?.foreignKeys.find((f) => f.name === constraint) : undefined
+      if (fk && fk.columns.length > 0) {
+        const key = fk.refColumns.length === 1 ? fk.refColumns[0] : `(${fk.refColumns.join(', ')})`
+        const hint = `Insert the "${fk.refTable}" row first, then use its ${key} here.`
+        if (fk.columns.length === 1) {
+          const column = fk.columns[0]
+          const value = sentValue(ctx, column)
+          return base({
+            column,
+            ...(value !== undefined ? { received: JSON.stringify(value) } : {}),
+            details: `constraint ${fk.name}`,
+            message: value !== undefined
+              ? `Column "${column}" expected an existing "${fk.refTable}".${key}, received ${JSON.stringify(value)} which does not exist.`
+              : `Column "${column}" must match an existing row in "${fk.refTable}".`,
+            hint,
+          })
+        }
+        return base({
+          details: `constraint ${fk.name}`,
+          message: `Columns ${quotedList(fk.columns)} must match an existing row in "${fk.refTable}".`,
+          hint,
+        })
+      }
       return base({
-        column,
-        received: m?.[2] !== undefined ? JSON.stringify(m[2]) : undefined,
-        message: column && parent
-          ? `Column "${column}" expected an existing "${parent}".id, received ${JSON.stringify(m?.[2] ?? '')} which does not exist.`
-          : `Foreign key violation — a referenced row does not exist.`,
-        hint: parent
-          ? `Insert the "${parent}" row first, then use its id here.`
-          : SQLSTATE_HINT['23503'],
+        ...(constraint ? { details: `constraint ${constraint}` } : {}),
+        message: said || 'Foreign key violation — a referenced row does not exist.',
       })
     }
 

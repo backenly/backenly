@@ -19,7 +19,8 @@ import { prisma } from '@/lib/db/prisma'
 import { workspaceRawClient } from '@/lib/data-plane/regional'
 import { redactRows } from './read-query'
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
-import { explainDbError, type QueryContext } from '@/lib/db/query-errors'
+import { explainDbError, type QueryContext, type QueryError, type TableRules } from '@/lib/db/query-errors'
+import { readTableRules } from '@/lib/db/table-rules'
 import { typedParams, type TypedParams } from '@/lib/api/v1/typed-params'
 import { FilterError, whereConditions } from '@/lib/api/v1/where'
 
@@ -39,14 +40,85 @@ async function runAsServiceRole<T = any>(
   sql: string,
   values: unknown[] = [],
   ctx?: QueryContext,
+  write?: WriteFacts,
 ): Promise<T[]> {
   try {
     return await executeWithUserContext<T>(projectId, '', true, sql, values)
   } catch (err) {
     // Pass the bind context so the error can name the offending column even
     // when PostgreSQL reported only a type and a value (SQLSTATE 22007/22P02).
-    throw explainDbError(err, ctx)
+    const explained = explainDbError(err, ctx)
+    const code = explained.structured.code
+    if (!write || !ctx || explained.structured.column || !NAMED_BY_THE_TABLE.has(code)) throw explained
+    throw await explainedByTheTable(projectId, err, ctx, write, code).catch(() => explained)
   }
+}
+
+/** What a failed insert or update set, for a refusal PostgreSQL did not explain. */
+interface WriteFacts {
+  schema: string
+  op: 'insert' | 'update'
+  /** The columns it set (an insert's row, an update's patch), with the values sent. */
+  row: Record<string, unknown>
+}
+
+/**
+ * Refusals whose rule the error may not name, which the table's catalog does.
+ * Through Prisma, under the row-level security every workspace table has, a
+ * duplicate or a missing value reaches here as "N/A" (TableRules in
+ * lib/db/query-errors.ts), and db_insert answered a duplicate email with error
+ * and message "N/A" (Hack Hour rehearsal on production, 2026-12-10).
+ */
+const NAMED_BY_THE_TABLE = new Set(['23502', '23503', '23505'])
+
+const quoteIdent = (name: string) => `"${name.replace(/"/g, '""')}"`
+
+async function explainedByTheTable(
+  projectId: string,
+  err: unknown,
+  ctx: QueryContext,
+  write: WriteFacts,
+  code: string,
+): Promise<QueryError> {
+  let rules = await readTableRules(projectId, write.schema, ctx.table)
+  if (code === '23505') {
+    const taken = await takenUniqueRule(projectId, write, ctx.table, rules, ctx.types)
+    if (taken) rules = { ...rules, taken }
+  }
+  const columns = Object.keys(write.row)
+  return explainDbError(err, { ...ctx, write: { op: write.op, columns, values: columns.map((c) => write.row[c]) }, rules })
+}
+
+/**
+ * The unique index whose values the write repeats: the first, of those it set
+ * every column of, whose values another row already holds. Read as the write
+ * ran, as the service role, so it sees the row the write collided with; a
+ * partial index counts only the rows its predicate covers.
+ */
+async function takenUniqueRule(
+  projectId: string,
+  write: WriteFacts,
+  table: string,
+  rules: TableRules,
+  types: Map<string, string>,
+): Promise<{ name: string; columns: string[] } | undefined> {
+  const set = (c: string) => Object.prototype.hasOwnProperty.call(write.row, c) && write.row[c] !== null && write.row[c] !== undefined
+  const candidates = rules.unique.filter((u) => u.columns.length > 0 && u.columns.every(set)).slice(0, 4)
+  for (const rule of candidates) {
+    const conditions = rule.columns.map((c, i) => `${quoteIdent(c)} = $${i + 1}${castSuffix(types.get(c))}`)
+    if (rule.predicate) conditions.push(`(${rule.predicate})`)
+    try {
+      const found = await executeWithUserContext<{ taken: boolean }>(
+        projectId, '', true,
+        `SELECT EXISTS (SELECT 1 FROM ${quoteIdent(write.schema)}.${quoteIdent(table)} WHERE ${conditions.join(' AND ')}) AS taken`,
+        rule.columns.map((c) => coerceValue(types.get(c), write.row[c])),
+      )
+      if (found[0]?.taken === true) return { name: rule.name, columns: rule.columns }
+    } catch {
+      // A column its type cannot compare (json): this index cannot be checked.
+    }
+  }
+  return undefined
 }
 
 // Error formatting lives in lib/db/query-errors.ts. It replaced a lookup table
@@ -360,7 +432,8 @@ export async function dbInsert(projectId: string, input: DbInsertInput) {
   const placeholders = cols.map((c, i) => `$${i + 1}${castSuffix(types.get(c))}`).join(', ')
   const values = cols.map((c) => coerceValue(types.get(c), (row as any)[c]))
   const sql = `INSERT INTO "${schema}"."${table}" (${colList}) VALUES (${placeholders}) RETURNING *`
-  const result = await runAsServiceRole(projectId, sql, values, { table, columns: cols, values, types })
+  const sent = Object.fromEntries(cols.map((c) => [c, (row as any)[c]]))
+  const result = await runAsServiceRole(projectId, sql, values, { table, columns: cols, values, types }, { schema, op: 'insert', row: sent })
   const returned = Array.isArray(result) && result[0] ? [result[0] as Record<string, unknown>] : []
   const { rows: safeRows, redactedColumns } = redactRows(returned)
   return { row: safeRows[0] ?? null, ...(redactedColumns.length > 0 ? { redactedColumns } : {}) }
@@ -400,7 +473,8 @@ export async function dbUpdate(projectId: string, input: DbUpdateInput) {
   if (conditions.length === 0) throw new Error('`filter` is required (refusing table-wide UPDATE).')
 
   const sql = `UPDATE "${schema}"."${table}" SET ${setSqlParts.join(', ')} WHERE ${conditions.join(' AND ')} RETURNING *`
-  const result = await runAsServiceRole(projectId, sql, bound.values, bound.context(table))
+  const set = Object.fromEntries(setCols.map((c) => [c, (patch as any)[c]]))
+  const result = await runAsServiceRole(projectId, sql, bound.values, bound.context(table), { schema, op: 'update', row: set })
   const rows = Array.isArray(result) ? result : []
   const { rows: safeRows, redactedColumns } = redactRows(rows as Record<string, unknown>[])
   return { updated: rows.length, rows: safeRows, ...(redactedColumns.length > 0 ? { redactedColumns } : {}) }

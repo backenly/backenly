@@ -32,6 +32,10 @@ import { createSession } from '@/lib/auth/session'
 import { createProvisionedProject } from '@/lib/projects/provision'
 import { resetSingleTenantCache } from '@/lib/edition/single-tenant/project-resolver'
 import { GET, POST } from '@/app/api/projects/[id]/architecture/route'
+import { dispatchTool } from '@/lib/ai/brain/tools'
+import { listBaseTables } from '@/lib/structural-evolution/facts'
+import { workspaceAt } from '@/lib/structural-evolution/workspace'
+import { remember } from '@/lib/evolution-engine/memory'
 
 let ownerId: string
 let token: string
@@ -48,6 +52,11 @@ beforeAll(async () => {
   const project = await createProvisionedProject({ name: 'architecture-look-now', userId: ownerId })
   projectId = project.id
   schema = project.postgresSchema
+  // One table of the app's own, and Backenly's end-user sign-in sessions.
+  await prisma.$executeRawUnsafe(`CREATE TABLE IF NOT EXISTS "${schema}"."orders" (id uuid PRIMARY KEY, total numeric)`)
+  await prisma.$executeRawUnsafe(
+    `CREATE TABLE IF NOT EXISTS "${schema}"."_sessions" (id uuid PRIMARY KEY, user_id uuid, revoked_at timestamptz, revoked_reason text)`,
+  )
 }, 120_000)
 
 afterAll(async () => {
@@ -94,4 +103,42 @@ it('says when it last looked', async () => {
   expect(res.status).toBe(200)
   const summary = await res.json()
   expect(new Date(summary.analyzedAt).getTime()).toBeGreaterThan(Date.now() - 5 * 60_000)
+}, 120_000)
+
+// Hack Hour rehearsal on production, 2026-12-10: `autonomy { action:
+// "evolution" }` answered "_sessions: It holds about 17,438 rows; size alone is
+// not a reason to split a table", about the sign-in sessions Backenly keeps
+// for the app's end users, from a review dated the night before, and said
+// neither when it ran nor that it runs once a day.
+it("leaves Backenly's own tables out of the review", async () => {
+  const tables = await listBaseTables(await workspaceAt(projectId))
+  expect(tables).toContain('orders')
+  expect(tables.filter((t) => t.startsWith('_'))).toEqual([])
+
+  // A review recorded before this change still names _sessions: not shown.
+  await remember({
+    projectId,
+    record: {
+      v: 1, decisionId: 'assessment-pass', concernKey: '*', proposalKey: '*', planId: '*', primitive: '*', subject: '*',
+      event: 'assessed',
+      payload: {
+        recommendations: [],
+        noChange: [
+          { subject: '_sessions', reason: 'It holds about 17,438 rows; size alone is not a reason to split a table.' },
+          { subject: 'orders', reason: 'It holds about 2,000 rows; size alone is not a reason to split a table.' },
+        ],
+        watching: 0,
+      },
+    } as any,
+    milestone: false,
+    sentence: 'assessed 2 concern(s)',
+  })
+  const summary = await (await GET(req('GET'), params) as any).json()
+  expect(summary.noChange.map((n: any) => n.subject)).toEqual(['orders'])
+}, 120_000)
+
+it("says in the agent's answer when the review ran and how often it runs", async () => {
+  const res = await dispatchTool('get_evolution_proposals', {}, { projectId })
+  expect(res.summary).not.toMatch(/_sessions/)
+  expect(res.summary).toMatch(/\nThe architecture review behind this ran \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC\. It runs (once a day|when someone presses Look now)/)
 }, 120_000)

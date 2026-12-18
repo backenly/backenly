@@ -20,6 +20,8 @@ import { PrismaClient } from '@prisma/client'
 import { runReconcilerLive } from '@/lib/autonomy/reconciler'
 import { reviewedMergesOf, MERGE_HOLD_MS } from '@/lib/authority/reviewed-merges'
 import { summariseFinding } from '@/lib/core/finding-summaries'
+import { dispatchTool } from '@/lib/ai/brain/tools'
+import { holdsOf } from '@/lib/autonomy/finding-holds'
 
 process.env.ENABLE_AUTONOMY_RECONCILER = 'true'
 process.env.ENABLE_AUTONOMY_LIVE_EXECUTION = 'true'
@@ -128,12 +130,53 @@ describe('the repair loop, the minute after a reviewed merge', () => {
     expect(text).toContain('item_blackout_dates.item_id')
     expect(text).not.toMatch(/Sequential scan/)
   })
+
+  // Hack Hour rehearsal on production, 2026-12-10: the agent's findings answer
+  // listed the held repair with no status and no reason, so the agent polled for
+  // three minutes and reported that Backenly did not repair the table and "may
+  // be set to report only". The Autonomy page had the reason all along.
+  describe("the agent's findings answer, the minute after a reviewed merge", () => {
+    const listed = async () => {
+      const res = await dispatchTool('list_findings', {}, { projectId })
+      return { summary: res.summary, rows: ((res.data as any)?.findings ?? []) as any[] }
+    }
+
+    it('says the repair waits for a person, why, and until when', async () => {
+      const { summary, rows } = await listed()
+      const row = rows.find((r) => r.target === 'item_blackout_dates.item_id')
+      expect(row?.status).toBe('pending_approval')
+      expect(row?.hold?.why).toMatch(
+        /^item_blackout_dates was changed by a merge Adarsh CJ approved \(change #1\) .+ For a day after a reviewed merge, a change Backenly would make to its tables waits for a person/,
+      )
+      const until = new Date(mergedAt.getTime() + MERGE_HOLD_MS)
+      expect(row?.hold?.until).toBe(until.toISOString())
+      expect(summary).toContain(`waits for a person until ${until.toISOString().slice(0, 16).replace('T', ' ')} UTC | item_blackout_dates.item_id`)
+    })
+
+    it('says when that day is over, with no time already past', async () => {
+      const finding = await findingOf('item_blackout_dates')
+      const dayLater = new Date(mergedAt.getTime() + MERGE_HOLD_MS + 60_000)
+      const hold = (await holdsOf(projectId, [finding!], dayLater)).get(finding!.id)
+      expect(hold?.why).toMatch(/^A reviewed merge changed item_blackout_dates, .+ That day is over, so the merge no longer holds this change\.$/)
+      expect(hold?.until).toBeUndefined()
+    })
+
+    it('puts no hold on a finding nothing holds', async () => {
+      const open = await prisma.healthFinding.create({
+        data: { projectId, type: 'function_integration_missing', severity: 'warning', status: 'open', details: { tableName: 'invoices' } },
+      })
+      const { rows } = await listed()
+      const row = rows.find((r) => r.id === open.id)
+      expect(row?.status).toBe('open')
+      expect(row).not.toHaveProperty('hold')
+    })
+  })
 })
 
 describe('which merges hold a table', () => {
   it('a merge holds only the tables it left changed, for a day', async () => {
     expect(await reviewedMergesOf(projectId, 'item_blackout_dates', mergedAt)).toEqual([
-      { seq: 1, approvedBy: 'Adarsh CJ', minutesBefore: 0 },
+      { seq: 1, approvedBy: 'Adarsh CJ', minutesBefore: 0, at: mergedAt.toISOString() },
     ])
     expect(await reviewedMergesOf(projectId, 'invoices', mergedAt)).toEqual([])
     const dayLater = new Date(mergedAt.getTime() + MERGE_HOLD_MS + 60_000)

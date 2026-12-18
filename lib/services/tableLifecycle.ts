@@ -224,9 +224,11 @@ export async function dropWorkspaceColumn(
   if (!columnName || !COLUMN_NAME_RE.test(columnName)) {
     return { success: false, message: 'Invalid column name.', error: 'INVALID_COLUMN_NAME' }
   }
+  // A refusal is the answer (a view over the column in a schema of the
+  // project's own): never an action a model would pick in its place.
   return executeAction(
     { action: 'DROP_COLUMN', params: { tableName, columnName, confirmed: true } },
-    projectId,
+    projectId, undefined, 0, undefined, false,
   )
 }
 

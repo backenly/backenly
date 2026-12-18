@@ -150,7 +150,13 @@ export async function getAuthEmailPolicy(projectId: string): Promise<AuthEmailPo
 const governed = async <T>(projectId: string, title: string, fn: () => Promise<T>) => (await import('@/lib/changes/ledger')).governedChange(projectId, title, fn)
 
 export async function saveAuthEmailPolicy(projectId: string, raw: unknown): Promise<SaveAuthEmailPolicyResult> {
-  return governed(projectId, 'Change sign-in settings', () => writeAuthEmailPolicy(projectId, raw))
+  const saved = await governed(projectId, 'Change sign-in settings', () => writeAuthEmailPolicy(projectId, raw))
+  // A project that writes its own SQL names its people in it, so its users
+  // table is made as soon as these settings say Backenly signs them in, not at
+  // the first sign-up (lib/security/security-mode.ts). A change of its own, so
+  // undoing the settings does not take the table with it.
+  if (saved.ok) await (await import('@/lib/security/security-mode')).makeUsersTableForOwnSql(projectId)
+  return saved
 }
 
 async function writeAuthEmailPolicy(projectId: string, raw: unknown): Promise<SaveAuthEmailPolicyResult> {

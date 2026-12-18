@@ -3,7 +3,8 @@ export const dynamic = 'force-dynamic'
 import { NextRequest, NextResponse } from 'next/server'
 import { z } from 'zod'
 import { sendSignupCodeEmail } from '@/lib/auth/email'
-import { consume, AUTH_LIMITS, clientIp } from '@/lib/security/auth-rate-limit'
+import { AUTH_LIMITS, clientIp } from '@/lib/security/auth-rate-limit'
+import { admitSignupResend } from '@/lib/security/platform-auth-limits'
 import { normalizeEmail, reissueEmailCode, throttleEmailCodeSend } from '@/lib/auth/email-code'
 import {
   deliverPlatformEmail,
@@ -28,7 +29,7 @@ const schema = z.object({
  */
 export async function POST(request: NextRequest) {
   const ip = clientIp(request)
-  const rl = await consume(`email-code:resend:ip:${ip}`, AUTH_LIMITS.signup.ip.limit, AUTH_LIMITS.signup.ip.windowMs)
+  const rl = await admitSignupResend(ip)
   if (!rl.allowed) {
     return NextResponse.json(
       { error: 'Too many requests. Please try again later.' },

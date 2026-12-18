@@ -382,53 +382,14 @@ async function handleCall(request: NextRequest, auth: McpGuardAuth, startedAt: n
     }))
   }
 
-  // check_intent_conformance — synthetic read-only tool. Compares the intent
-  // ledger against the live catalog so an agent can verify that a build
-  // produced the shape it asked for. No brain call, no mutation.
+  // check_intent_conformance and check_sensor_health — synthetic read-only
+  // tools, also read_backend_state's "conformance" and "sensors" sections
+  // (below). No brain call, no mutation.
   if (tool === 'check_intent_conformance') {
-    const { checkIntentConformance } = await import('@/lib/autonomy/intent-conformance')
-    const report = await checkIntentConformance(auth.projectId)
-    const only = typeof args.tableName === 'string' ? args.tableName.toLowerCase().trim() : ''
-    const findings = only ? report.findings.filter((f) => f.table === only) : report.findings
-
-    const summary = findings.length === 0
-      ? `No drift across ${report.checked} recorded column intent(s).` +
-        (report.unverifiable > 0
-          ? ` ${report.unverifiable} column(s) have no recorded intent and are unverified, not proven healthy.`
-          : '')
-      : `${findings.length} conformance issue(s):\n` +
-        findings.map((f) => `  • ${f.detail}`).join('\n')
-
-    recordMcpCall(
-      { ...auth, endpoint: ENDPOINT, startedAt },
-      { statusCode: 200, tool, mutation: false, summary: `conformance: ${findings.length} finding(s)` },
-    )
-    return withCors(NextResponse.json({
-      ok: true,
-      summary,
-      data: { ...report, findings },
-      needsUser: false,
-      timing: { ms: Date.now() - startedAt, heavy: false },
-    }))
+    return withCors(await intentConformanceAnswer(auth, tool, args.tableName, startedAt))
   }
-
-  // check_sensor_health — synthetic read-only tool. Reports whether the
-  // autonomy probes can still detect anything, distinguishing "verified clean"
-  // from "has never produced a finding, so its silence proves nothing".
   if (tool === 'check_sensor_health') {
-    const { checkSensorHealth, summariseSensorHealth } = await import('@/lib/autonomy/sensor-health')
-    const report = await checkSensorHealth(auth.projectId)
-    recordMcpCall(
-      { ...auth, endpoint: ENDPOINT, startedAt },
-      { statusCode: 200, tool, mutation: false, summary: `sensors: ${report.unverified} unverified, ${report.errored} errored` },
-    )
-    return withCors(NextResponse.json({
-      ok: true,
-      summary: summariseSensorHealth(report),
-      data: report,
-      needsUser: false,
-      timing: { ms: Date.now() - startedAt, heavy: false },
-    }))
+    return withCors(await sensorHealthAnswer(auth, tool, startedAt))
   }
 
   // check_approval — synthetic read-only tool: poll the status of an
@@ -698,6 +659,13 @@ async function handleCall(request: NextRequest, auth: McpGuardAuth, startedAt: n
     }
     dispatchName = target
     delete dispatchArgs.section
+    // Two sections are the route's own tools, answered here as they are by name.
+    if (target === 'check_intent_conformance') {
+      return withCors(await intentConformanceAnswer(auth, tool, dispatchArgs.tableName, startedAt))
+    }
+    if (target === 'check_sensor_health') {
+      return withCors(await sensorHealthAnswer(auth, tool, startedAt))
+    }
   }
 
   // ── Readiness is a read here ──────────────────────────────────────────────
@@ -933,6 +901,68 @@ async function handleCall(request: NextRequest, auth: McpGuardAuth, startedAt: n
   }
 }
 
+/**
+ * check_intent_conformance, and read_backend_state { section: "conformance" }:
+ * the intent ledger against the live catalog, so an agent can verify that a
+ * build produced the shape it asked for. Recorded as the tool the agent called.
+ */
+async function intentConformanceAnswer(
+  auth: McpGuardAuth,
+  tool: string,
+  tableName: unknown,
+  startedAt: number,
+): Promise<NextResponse> {
+  const { checkIntentConformance } = await import('@/lib/autonomy/intent-conformance')
+  const report = await checkIntentConformance(auth.projectId)
+  const only = typeof tableName === 'string' ? tableName.toLowerCase().trim() : ''
+  const findings = only ? report.findings.filter((f) => f.table === only) : report.findings
+
+  const summary = (findings.length === 0
+    ? `No drift across ${report.checked} recorded column intent(s).` +
+      (report.unverifiable > 0
+        ? ` ${report.unverifiable} column(s) have no recorded intent and are unverified, not proven healthy.`
+        : '')
+    : `${findings.length} conformance issue(s):\n` +
+      findings.map((f) => `  • ${f.detail}`).join('\n')) +
+    // Said with every answer, so a pass is not read as more than it checked
+    // (Hack Hour rehearsal, 2026-12-10).
+    '\nCompared: each column\'s type, nullability and foreign key with what was asked for. ' +
+    'CHECK constraints and unique keys are not compared; get_table_schema shows them.'
+
+  recordMcpCall(
+    { ...auth, endpoint: ENDPOINT, startedAt },
+    { statusCode: 200, tool, mutation: false, summary: `conformance: ${findings.length} finding(s)` },
+  )
+  return NextResponse.json({
+    ok: true,
+    summary,
+    data: { ...report, findings },
+    needsUser: false,
+    timing: { ms: Date.now() - startedAt, heavy: false },
+  })
+}
+
+/**
+ * check_sensor_health, and read_backend_state { section: "sensors" }: whether
+ * the autonomy probes can still detect anything, distinguishing "verified
+ * clean" from "has never produced a finding, so its silence proves nothing".
+ */
+async function sensorHealthAnswer(auth: McpGuardAuth, tool: string, startedAt: number): Promise<NextResponse> {
+  const { checkSensorHealth, summariseSensorHealth } = await import('@/lib/autonomy/sensor-health')
+  const report = await checkSensorHealth(auth.projectId)
+  recordMcpCall(
+    { ...auth, endpoint: ENDPOINT, startedAt },
+    { statusCode: 200, tool, mutation: false, summary: `sensors: ${report.unverified} unverified, ${report.errored} errored` },
+  )
+  return NextResponse.json({
+    ok: true,
+    summary: summariseSensorHealth(report),
+    data: report,
+    needsUser: false,
+    timing: { ms: Date.now() - startedAt, heavy: false },
+  })
+}
+
 function withCors(res: NextResponse): NextResponse {
   for (const [k, v] of Object.entries(corsHeaders())) res.headers.set(k, v)
   return res
@@ -1125,8 +1155,10 @@ async function parkForApproval(
     return NextResponse.json({
       ok: true,
       status: 'awaiting_approval',
+      // A restore's text is whole sentences ("Restore the state before change
+      // #43: … affected."), a drop's a phrase ("Dropping the `orders` table").
       summary:
-        `${described} needs a human's approval and is waiting on the project's Autonomy page. ` +
+        `${described}${/[.!?]\s*$/.test(described) ? ' It needs' : ' needs'} a human's approval and is waiting on the project's Autonomy page. ` +
         `Nothing has changed yet.`,
       approval: {
         id: row.id,

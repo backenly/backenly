@@ -25,6 +25,7 @@ import { detectIntentDrift } from '@/lib/autonomy/intent-conformance'
 import { detectFailingFunctions } from '@/lib/autonomy/function-failures'
 import { detectFunctionsMissingIntegrations } from '@/lib/autonomy/function-integrations'
 import { detectGuessedConstraints } from '@/lib/autonomy/guessed-constraints'
+import { detectSchemaDesignDefects } from '@/lib/autonomy/schema-design'
 import { probeQueryFailed } from '@/lib/core/drift-detector'
 import { queryWorkspaceSchema } from './workspaceDatabase'
 import {
@@ -73,7 +74,7 @@ import { watchableProjectsWhere, isWatchableProject } from '@/lib/projects/backe
 import { canReach, skipUnreachable } from '@/lib/autonomy/region-skip'
 import { projectRegion } from '@/lib/data-plane/regional'
 import { partitionServed } from '@/lib/data-plane/serving'
-import { findingDetailsKeptHere } from '@/lib/data-plane/residency'
+import { findingDetailsKeptHere, quotesKeptHere } from '@/lib/data-plane/residency'
 import type { CloudRegionId } from '@/lib/regions'
 
 // ─── Types ───────────────────────────────────────────────────────────────────
@@ -549,6 +550,58 @@ export async function runObserverForProject(projectId: string): Promise<Observer
 
 const observing = new Set<string>()
 
+// ─── Defects the data opens ──────────────────────────────────────────────────
+//
+// The loop evaluates every invariant each minute, and records only what it
+// would repair itself; a notify-only gap reaches people when a pass here sees
+// it. A build or a migration asks for that pass (lib/autonomy/event-trigger.ts,
+// the event bus). The schema design probe's gaps open with no event at all:
+// they appear when autovacuum analyses a table, a minute or so after its rows
+// were written, by the app or a seed script, through no tool. Left to the
+// daily run, a defect the loop could see within minutes was recorded nowhere
+// for up to a day. So the loop hands its gaps here, and when one of these types
+// has no finding a pass records it.
+const RECORDED_ON_THE_LOOPS_WORD = new Set<string>(['schema_design_defect'])
+
+/** How long a project waits between passes asked for this way, whatever the loop keeps seeing. */
+export const LOOP_ASKED_PASS_EVERY_MS = 10 * 60_000
+const loopAskedAt = new Map<string, number>()
+
+/**
+ * Run a pass for the gaps the loop saw that no finding records yet: no live
+ * row, and no dismissal by a person (a dismissed finding stays dismissed, and
+ * asking again would only find it held). Resolves to whether a pass ran.
+ */
+export async function observeGapsTheLoopSaw(
+  projectId: string,
+  gaps: ReadonlyArray<{ type: string; details: Record<string, unknown> }>,
+): Promise<boolean> {
+  const seen = gaps.filter((g) => RECORDED_ON_THE_LOOPS_WORD.has(g.type))
+  if (seen.length === 0) return false
+
+  // Imported lazily: desired-state imports this module.
+  const { gapIdentity } = await import('@/lib/autonomy/desired-state')
+  const rows = await prisma.healthFinding.findMany({
+    where: { projectId, type: { in: [...RECORDED_ON_THE_LOOPS_WORD] }, status: { in: ['open', 'pending_approval', 'dismissed'] } },
+    select: { type: true, status: true, details: true },
+  })
+  const recorded = new Set(
+    rows
+      .filter((r) => r.status !== 'dismissed' || isPersonDismissal(r.details))
+      .map((r) => gapIdentity(r.type, (r.details ?? {}) as Record<string, unknown>)),
+  )
+  if (seen.every((g) => recorded.has(gapIdentity(g.type, g.details)))) return false
+
+  // A pass that ran and still left one unrecorded (its probe failed, say) is
+  // not repeated every minute.
+  const asked = loopAskedAt.get(projectId)
+  if (asked !== undefined && Date.now() - asked < LOOP_ASKED_PASS_EVERY_MS) return false
+  if (loopAskedAt.size >= 10_000) loopAskedAt.clear()
+  loopAskedAt.set(projectId, Date.now())
+  const result = await runObserverForProject(projectId)
+  return !result.skipped
+}
+
 async function observeProject(projectId: string, result: ObserverResult): Promise<ObserverResult> {
 
   // Gather all raw findings in parallel — each detector is isolated
@@ -614,6 +667,13 @@ async function observeProject(projectId: string, result: ObserverResult): Promis
     // question, never mints a finding for it. The ones the loop repairs are
     // left to the loop.
     detectOverPermissiveRls(projectId).then((found) => found.filter((f) => !f.autoFixable)),
+    // Column types and constraints the data contradicts: money in a float, an
+    // email column unique in practice with nothing enforcing it, a status
+    // column with no CHECK. Notify-only, since every fix migrates an existing
+    // column, so the loop evaluates it every minute and this is where it is
+    // recorded. A finding names values from the data (a sampled amount, the
+    // statuses in use) only where the project's data is kept with it.
+    quotesKeptHere(projectId).then((quoteValues) => detectSchemaDesignDefects(projectId, { quoteValues })),
   ]
 
   const settled = await Promise.allSettled(detectors)

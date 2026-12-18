@@ -27,6 +27,7 @@
  * (replayMerge), and one created before logging merges the older additive way.
  */
 
+import type { PoolClient } from 'pg'
 import { projectDatabase, projectPool, workspaceRawClient } from '@/lib/data-plane/regional'
 import { prisma } from '@/lib/db/prisma'
 import { executeAction } from '@/lib/ai/minimal-executor'
@@ -34,12 +35,16 @@ import { readWorkspaceSchema } from '@/lib/typegen/schema-reader'
 import { mapPgType } from '@/lib/import/supabase-map'
 import { computeSchemaDiff, validateBranchName, branchSchemaName, type SchemaDiff } from './diff'
 import { replicateRls, verifyRlsParity, type RlsCloneResult } from './rls-clone'
-import { isolateBranchSequences, verifySequenceIsolation } from './sequence-isolation'
+import { isolateBranchSequences, levelIdentitySequences, verifySequenceIsolation } from './sequence-isolation'
 import { replicateForeignKeys, verifyForeignKeyParity, type ForeignKeyCloneResult } from './fk-clone'
+import { tablesHidingRows } from './copy-visibility'
+import { PLATFORM_IDENTITY } from '@/lib/data-plane/as-owner'
+import { rlsSessionParams, rlsSessionSql } from '@/lib/services/rls-session'
 import { registerSchemaByName } from '@/lib/postgrest/registration'
 import { BranchCreateBusyError, withBranchCreateLock } from './create-lock'
 import type { StagedStep } from './staged-steps'
 import { authorsOf, displayPrefix, type MergeAuthorship, type RecordedAuthor } from '@/lib/changes/authorship'
+import { quoteIdent } from '@/lib/changes/names'
 
 /** How many branches a project may have active at once. */
 export const MAX_ACTIVE_BRANCHES = 5
@@ -128,6 +133,30 @@ export async function createBranch(
   }
 }
 
+/**
+ * Each table's columns that an insert may set, in column order, and whether
+ * one of them is an identity column GENERATED ALWAYS. A generated column is
+ * left out: the database computes it and refuses a value for it.
+ */
+async function writableColumns(
+  client: PoolClient,
+  schema: string,
+  tables: string[],
+): Promise<Map<string, { names: string[]; alwaysIdentity: boolean }>> {
+  const { rows } = await client.query<{ table_name: string; names: string[] | null; always_identity: boolean | null }>(
+    `SELECT c.relname AS table_name,
+            array_agg(a.attname::text ORDER BY a.attnum) FILTER (WHERE a.attgenerated = '') AS names,
+            bool_or(a.attidentity = 'a') AS always_identity
+       FROM pg_catalog.pg_class c
+       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace AND n.nspname = $1
+       LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+      WHERE c.relname = ANY($2::text[])
+      GROUP BY c.relname`,
+    [schema, tables],
+  )
+  return new Map(rows.map((r) => [r.table_name, { names: r.names ?? [], alwaysIdentity: r.always_identity === true }]))
+}
+
 /** createBranch, under the project's branch-creation lock. */
 async function cutBranch(projectId: string, userId: string, name: string, options: CreateBranchOptions) {
   const active = await prisma.workspaceBranch.count({ where: { projectId, status: 'active' } })
@@ -161,6 +190,8 @@ async function cutBranch(projectId: string, userId: string, name: string, option
   let rls: RlsCloneResult = { policiesCreated: 0, tablesEnabled: 0, tablesForced: 0, failures: [] }
   let sequencesIsolated = 0
   let foreignKeys: ForeignKeyCloneResult = { created: 0, skipped: [] }
+  /** Each table's rows copied into the branch, when its data was asked for. */
+  let rowsCopied: Record<string, number> | null = null
 
   const pool = await branchPool(projectId)
   const client = await pool.connect()
@@ -169,6 +200,18 @@ async function cutBranch(projectId: string, userId: string, name: string, option
     // child copied after a write main committed mid-clone could name a parent
     // copied before it, and the key would refuse the branch.
     await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ')
+    // As Backenly, seeing every row: the service-role session every policy
+    // Backenly writes admits, as a restore and the vault copies take it
+    // (lib/data-plane/as-owner.ts). Every workspace table forces row-level
+    // security, which binds this connection too (it owns the tables and does
+    // not bypass RLS), so as nobody the copy read an owner-scoped table as
+    // empty and copied none of its rows, said nothing, and was refused writing
+    // a table only the service role may write (production, 2026-12-10: "new row
+    // violates row-level security policy for table "categories""). The keys
+    // replicated after the copy are checked against the rows under the same
+    // policies, so they need it too. Transaction-local: it ends with this
+    // transaction and never reaches the pooled connection's next user.
+    await client.query(rlsSessionSql(), rlsSessionParams(PLATFORM_IDENTITY))
     await client.query(`CREATE SCHEMA "${schemaName}"`)
     for (const t of main.tables) {
       await client.query(
@@ -206,12 +249,49 @@ async function cutBranch(projectId: string, userId: string, name: string, option
     // Ordered before the data copy so the sequence is level with main before any
     // row lands, and so the very first branch write already uses a local counter.
     const seq = await isolateBranchSequences(client, schemaName)
+    // An identity column has a counter of its own already, but at its start:
+    // level it with main's too, or the first insert after a copy with data
+    // takes an id a copied row holds.
+    await levelIdentitySequences(client, mainSchema, schemaName)
 
     if (includeData) {
-      for (const t of main.tables) {
-        await client.query(
-          `INSERT INTO "${schemaName}"."${t.tableName}" SELECT * FROM "${mainSchema}"."${t.tableName}"`,
+      // Every row or none: a table whose policies would show the copy only
+      // part of it refuses the branch, by name, rather than copying that part
+      // (lib/branches/copy-visibility.ts). Decided from the catalog, since a
+      // count read through the same policies would agree with the copy.
+      const hidden = await tablesHidingRows(client, mainSchema, main.tables.map((t) => t.tableName))
+      if (hidden.length > 0) {
+        throw new Error(
+          `Backenly cannot read every row of ${hidden.map((h) => `"${h.table}"`).join(', ')}: ${hidden[0].reason}` +
+          `${hidden.length > 1 ? ` (and ${hidden.length - 1} more)` : ''}. Nothing was created. Create the branch without data, ` +
+          'or let the service role read those tables.',
         )
+      }
+      // Only the columns an insert may set, by name. The database computes a
+      // generated column itself and refuses a value for one, so copying every
+      // column failed on any table with full-text search ("cannot insert a
+      // non-DEFAULT value into column "search_vector""); an identity column
+      // GENERATED ALWAYS refuses one too, unless the insert overrides it. The
+      // branch computes its generated values from the copied columns, and
+      // keeps main's ids.
+      const writable = await writableColumns(client, mainSchema, main.tables.map((t) => t.tableName))
+      rowsCopied = {}
+      for (const t of main.tables) {
+        const columns = writable.get(t.tableName)
+        if (!columns) throw new Error(`"${t.tableName}" was not found on main to copy its rows`)
+        const list = columns.names.map(quoteIdent).join(', ')
+        try {
+          const res = await client.query(
+            list
+              ? `INSERT INTO "${schemaName}"."${t.tableName}" (${list})${columns.alwaysIdentity ? ' OVERRIDING SYSTEM VALUE' : ''} ` +
+                `SELECT ${list} FROM "${mainSchema}"."${t.tableName}"`
+              // No column an insert may set: each copied row takes its defaults.
+              : `INSERT INTO "${schemaName}"."${t.tableName}" SELECT FROM "${mainSchema}"."${t.tableName}"`,
+          )
+          rowsCopied[t.tableName] = res.rowCount ?? 0
+        } catch (err: any) {
+          throw new Error(`copying the rows of "${t.tableName}" failed: ${err?.message ?? err}`)
+        }
       }
     }
 
@@ -281,12 +361,15 @@ async function cutBranch(projectId: string, userId: string, name: string, option
     sequencesIsolated,
     foreignKeysReplicated: foreignKeys.created,
     foreignKeysSkipped: foreignKeys.skipped,
+    ...(rowsCopied ? { rowsCopied } : {}),
   })
   return {
     ok: true as const,
     branch: row,
     tablesCloned: main.tables.length,
     dataCopied: includeData,
+    /** Each table's rows copied from main, by table; null when no data was copied. */
+    rowsCopied,
     policiesReplicated: rls.policiesCreated,
     sequencesIsolated,
     foreignKeysReplicated: foreignKeys.created,

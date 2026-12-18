@@ -331,7 +331,7 @@ describe('on a database shared by several projects, as this one is', () => {
 
     expect(await holds(l.login)).toEqual([])
     const [{ roles }] = await q(
-      `SELECT array_agg(g.rolname::text ORDER BY 1) AS roles FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid
+      `SELECT array_agg(g.rolname::text ORDER BY g.rolname) AS roles FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid
         WHERE m.member = $1::regrole`,
       [l.login],
     )
@@ -615,7 +615,11 @@ describe('held by a definer that is not a superuser, as on Amazon RDS', () => {
       for (const { rolname } of await q(`SELECT rolname FROM pg_roles WHERE rolname IN ('backenly_external', 'backenly_no_schema_changes')`)) {
         await q(`GRANT ${rolname} TO ${definer} WITH ADMIN TRUE, INHERIT FALSE, SET FALSE`)
       }
-      for (const fn of ['backenly_direct_create_role(text, text, text, text)', 'backenly_direct_drop_role(text)']) {
+      for (const fn of [
+        'backenly_direct_create_role(text, text, text, text)',
+        'backenly_direct_drop_role(text)',
+        'backenly_direct_own_role_elsewhere(text)',
+      ]) {
         await q(`ALTER FUNCTION public.${fn} OWNER TO ${definer}`)
       }
       await q(`CREATE ROLE ${app} NOLOGIN`)

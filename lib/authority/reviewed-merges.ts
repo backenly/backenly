@@ -28,6 +28,8 @@ export interface ReviewedMerge {
   /** The name of the person who approved it, when it can be read. */
   approvedBy: string | null
   minutesBefore: number
+  /** When the merge was recorded (ISO): its hold ends MERGE_HOLD_MS after. */
+  at: string
 }
 
 const bare = (name: string) => name.replace(/^.*\./, '').replace(/"/g, '')
@@ -60,5 +62,6 @@ export async function reviewedMergesOf(projectId: string, table: string, now: Da
     seq: r.seq,
     approvedBy: r.actorUserId ? nameOf.get(r.actorUserId) ?? null : null,
     minutesBefore: Math.max(0, Math.round((now.getTime() - r.createdAt.getTime()) / 60_000)),
+    at: r.createdAt.toISOString(),
   }))
 }

@@ -13,8 +13,9 @@
  * in one transaction under a lock on (bucket, name), whenever the upload must
  * not overwrite: the bucket refuses overwrites, or the request said `exact`
  * (the name exactly as given, refused if taken, never renamed or replaced, as
- * Supabase's upload without upsert). Two uploads racing for one name: one
- * creates its row, the other is refused (409 FILE_EXISTS).
+ * Supabase's upload without upsert), or the project's own policies decide what
+ * goes into the bucket. Two uploads racing for one name: one creates its row,
+ * the other is refused (409 FILE_EXISTS).
  *
  * An upload still in flight holds its name too, so a second signer is refused
  * at signing rather than at the end: a signed upload until its link could no
@@ -29,6 +30,7 @@ import { createHash } from 'crypto'
 import type { Prisma } from '@prisma/client'
 import { prisma } from '@/lib/db/prisma'
 import { UploadRejectedError } from '@/lib/storage/upload-policy'
+import { decidedByPolicies } from '@/lib/storage/upload-access'
 
 /** How long a signed upload that has not confirmed still holds its name: its link's life and then some. */
 export const SIGNED_UPLOAD_CLAIM_MS = 2 * 60 * 60 * 1000
@@ -55,9 +57,35 @@ export function exactObjectName(raw: unknown): string | UploadRejectedError {
   return name
 }
 
-/** Whether this upload must not take a name another file holds. */
-export function mustNotOverwrite(bucket: { overwriteStrategy?: string | null }, exact: boolean): boolean {
-  return exact || bucket.overwriteStrategy === 'deny'
+/**
+ * Whether this upload must not take a name another file holds: the request said
+ * `exact`, the bucket refuses overwrites, or the project's own policies decide
+ * its uploads (lib/storage/sql-policies.ts) and it does not replace files. They
+ * were asked about one name, so the file is stored under that one or not at all:
+ * a bucket that numbers a taken name would store `me_1.png` on the word of a
+ * policy that allows `me.png` alone. `uploadPolicy` has to be said, so a caller
+ * that did not read it does not compile.
+ */
+export function mustNotOverwrite(
+  bucket: { overwriteStrategy?: string | null; uploadPolicy: string | null | undefined },
+  exact: boolean,
+): boolean {
+  if (exact || bucket.overwriteStrategy === 'deny') return true
+  return decidedByPolicies(bucket.uploadPolicy) && bucket.overwriteStrategy !== 'replace'
+}
+
+/**
+ * mustNotOverwrite for an upload that goes straight to storage, by a signed link
+ * or in parts. Those add a file and replace none, so where the project's
+ * policies decide, a taken name is refused whatever the bucket does with one:
+ * otherwise two files would hold it, and the next upload to replace "the" file
+ * of that name would be asked about either.
+ */
+export function directMustNotOverwrite(
+  bucket: { overwriteStrategy?: string | null; uploadPolicy: string | null | undefined },
+  exact: boolean,
+): boolean {
+  return mustNotOverwrite(bucket, exact || decidedByPolicies(bucket.uploadPolicy))
 }
 
 export function fileExistsError(name: string): UploadRejectedError {
@@ -83,15 +111,16 @@ function holdsName(row: MetaRow, now: number): boolean {
   return true
 }
 
-/** Whether another row holds this (stored) name in this bucket. */
+/** Whether a row other than these holds this (stored) name in this bucket. */
 export async function nameHeld(
   db: Prisma.TransactionClient | typeof prisma,
   bucketId: string,
   storedName: string,
-  exceptId?: string,
+  ...except: Array<string | null | undefined>
 ): Promise<boolean> {
+  const others = except.filter((id): id is string => !!id)
   const rows: MetaRow[] = await db.storageFile.findMany({
-    where: { bucketId, name: storedName, deletedAt: null, ...(exceptId ? { NOT: { id: exceptId } } : {}) },
+    where: { bucketId, name: storedName, deletedAt: null, ...(others.length > 0 ? { NOT: { id: { in: others } } } : {}) },
     select: { id: true, metadata: true, createdAt: true },
   })
   const now = Date.now()

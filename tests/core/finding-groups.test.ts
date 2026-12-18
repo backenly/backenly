@@ -114,6 +114,58 @@ describe('groupFindings — one cause, one row', () => {
   })
 })
 
+/** missing_fk_index as each detector writes it: a declared key, or a filter column guessed from its name. */
+function fkIndex(table: string, column: string): GroupableFinding {
+  return {
+    id: `fki-${table}-${column}`,
+    type: 'missing_fk_index',
+    severity: 'info',
+    details: {
+      tableName: table,
+      columnName: column,
+      basis: 'foreign_key',
+      reason: `Column "${column}" has a foreign key but no index — joins will scan the full table`,
+    },
+  }
+}
+function filterColumn(table: string, column: string): GroupableFinding {
+  return {
+    id: `hot-${table}-${column}`,
+    type: 'missing_fk_index',
+    severity: 'info',
+    details: {
+      tableName: table,
+      columnName: column,
+      location: `${table}.${column}`,
+      subtype: 'hot_path',
+      reason: `Column "${column}" on "${table}" is a common filter column with no index — list and lookup queries will slow as the table grows.`,
+    },
+  }
+}
+
+describe('groupFindings — index gaps of different kinds', () => {
+  // Hack Hour rehearsal, 2026-12-10: a person dropped the index behind
+  // order_items.order_id, and the queue showed "6 columns used to join or
+  // filter have no index" with one "Approve & fix all 6", which also built
+  // indexes on createdAt and updatedAt that nobody asked for.
+  test('a filter column guessed from its name is not grouped with a foreign key that has no index', () => {
+    const groups = groupFindings([
+      fkIndex('order_items', 'order_id'),
+      fkIndex('orders', 'customer_id'),
+      filterColumn('order_items', 'createdAt'),
+      filterColumn('orders', 'createdAt'),
+    ])
+
+    expect(groups).toHaveLength(2)
+    const join = groups.find(g => g.findingIds.includes('fki-order_items-order_id'))!
+    const filter = groups.find(g => g.findingIds.includes('hot-order_items-createdAt'))!
+    expect(join.findingIds.sort()).toEqual(['fki-order_items-order_id', 'fki-orders-customer_id'])
+    expect(filter.findingIds.sort()).toEqual(['hot-order_items-createdAt', 'hot-orders-createdAt'])
+    expect(join.title).toBe('2 columns used to join tables have no index')
+    expect(filter.title).toBe('2 common filter columns have no index')
+  })
+})
+
 describe('groupFindings — safety properties', () => {
   test('never loses a finding, whatever the mix', () => {
     const findings = [

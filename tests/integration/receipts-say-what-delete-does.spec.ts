@@ -13,7 +13,8 @@
  *
  * Read here as an agent reads them, on a real provisioned project: the
  * create_table receipt, the note on a UNIQUE index scoped to live rows, the
- * note on a UNIQUE constraint over every row, and the runtime API guide.
+ * notes on a UNIQUE constraint and a UNIQUE index over every row, and the
+ * runtime API guide.
  */
 
 jest.mock('@cloud/entitlements', () => {
@@ -106,6 +107,19 @@ describe('what an agent is told a delete does', () => {
     expect(out).toMatchObject({ ok: true })
     const receipt = (out as any).applied[0].summary as string
     expect(receipt).toContain('the SDK\'s delete() on notes sets "deleted_at" and keeps the row, so its value stays taken')
+    expect(receipt).toContain('a DELETE on /db or /api/v2 removes the row and frees it')
+    expect(receipt).not.toMatch(WRONG)
+  }, 120_000)
+
+  it('a UNIQUE index declared in SQL over every row says which delete keeps its value taken', async () => {
+    // The Hack Hour rehearsal on production (2026-12-10): this receipt still
+    // said "a client DELETE … sets deleted_at", and the agent told its person
+    // that deleting a customer through the API keeps the email taken.
+    expect(await migrate('CREATE TABLE tags (label text NOT NULL)')).toMatchObject({ ok: true })
+    const out = await migrate('CREATE UNIQUE INDEX tags_label_key ON tags (label)')
+    expect(out).toMatchObject({ ok: true })
+    const receipt = (out as any).applied[0].summary as string
+    expect(receipt).toContain('the SDK\'s delete() on tags sets "deleted_at" and keeps the row, so its value stays taken')
     expect(receipt).toContain('a DELETE on /db or /api/v2 removes the row and frees it')
     expect(receipt).not.toMatch(WRONG)
   }, 120_000)

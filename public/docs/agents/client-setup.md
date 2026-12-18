@@ -20,7 +20,7 @@ Claude Code, remote (Streamable HTTP, nothing to install):
 claude mcp add --transport http backenly https://backenly.com/api/mcp --header "x-api-key: <scoped-key>"
 ```
 
-Remote with a browser sign-in instead of a key: add the URL with no header, run `/mcp`, pick `backenly` and choose Authenticate. You approve the connection on backenly.com and choose the project there; read-only is an option on that screen.
+Remote with a browser sign-in instead of a key: add the URL with no header, run `/mcp`, pick `backenly` and choose Authenticate. You approve the connection on backenly.com and choose the project there. Read only is selected to start; choose Read and write to let the agent make changes.
 
 ```
 claude mcp add --transport http backenly https://backenly.com/api/mcp

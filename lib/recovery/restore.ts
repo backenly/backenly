@@ -56,6 +56,8 @@ import {
   unwrapDataKey,
 } from './crypto'
 import { isChangeVaultSchema, isMovedSchema } from '@/lib/security/workspace-schema'
+import { AUTH_SCHEMA, authSchemaStatements, ifSchemaMissing } from '@/lib/postgrest/auth-schema'
+import { STORAGE_SCHEMA, storageSchemaStatements } from '@/lib/postgrest/storage-schema'
 import { ALL_FUNCTION_STATE_SQL, currentFunctionSql, type RealtimeFunctionName } from '@/lib/realtime/channel-sql'
 import { BUNDLE_FILES, MANIFEST_FILE } from './export'
 import { extractTar } from './tar'
@@ -466,7 +468,7 @@ async function runStep(
     case 'restore-platform-database':
       return replaySql(await readComponent(bundle, 'platform-database'), options, 'platform')
     case 'restore-workspace-schemas':
-      return replaySql(await readComponent(bundle, 'workspace-schemas'), options, 'workspaces')
+      return replaySql(withAuthSchema(await readComponent(bundle, 'workspace-schemas')), options, 'workspaces')
     case 'restore-storage-objects':
       return restoreStorageObjects(bundle, options)
     case 'restore-function-definitions':
@@ -480,6 +482,32 @@ async function runStep(
     default:
       throw new Error(`No implementation for restore step "${step}"`)
   }
+}
+
+/**
+ * The workspace dump, with the `auth` and `storage` schemas its policies and
+ * views may name (auth.uid(), auth.users, storage.foldername();
+ * lib/postgrest/auth-schema.ts, storage-schema.ts) made first. The dump holds
+ * the workspace's own schema only, so on a new machine a policy calling
+ * auth.uid() failed the replay at its first use. Only for a bundle of one
+ * workspace, which is the only kind whose database had these schemas, and only
+ * the ones the dump names: nothing is added to any other restore. Nor is
+ * anything changed on a machine that has a schema of either name already, which
+ * may be somebody else's.
+ */
+export function withAuthSchema(dump: Buffer | null): Buffer | null {
+  if (!dump || dump.length === 0) return dump
+  const sql = dump.toString('utf8')
+  const auth = /\bauth\.(?:uid|role|email|jwt|users|sessions)\b/.test(sql)
+  const storage = /\bstorage\.(?:foldername|filename|extension)\b/.test(sql)
+  if (!auth && !storage) return dump
+  const schemas = [...new Set([...sql.matchAll(/^CREATE SCHEMA "(workspace_[0-9a-f-]{36})";/gim)].map((m) => m[1]))]
+  if (schemas.length !== 1) return dump
+  const first = [
+    ...(auth ? [ifSchemaMissing(AUTH_SCHEMA, authSchemaStatements(schemas[0]))] : []),
+    ...(storage ? [ifSchemaMissing(STORAGE_SCHEMA, storageSchemaStatements())] : []),
+  ]
+  return Buffer.from(`${first.join('')}${sql}`, 'utf8')
 }
 
 async function provisionRolesAndExtensions(
@@ -811,19 +839,46 @@ async function reconcileDerivedState(
   }
   if (functions.length > 0) reowned.push(`${functions.length} function(s)`)
 
-  for (const file of ['postgrest-schema-registry.sql', 'postgrest-ddl-sync.sql']) {
+  // The direct-login helpers came back with public too, as the application
+  // role's, and what own-roles.sql keeps in schemas of its own did not: every
+  // sync failed on the first table it read. Nobody may call them between the
+  // two steps, and their files grant each again to who may.
+  const logins = (
+    await psql(
+      admin,
+      `SELECT pr.oid::regprocedure::text FROM pg_proc pr
+         JOIN pg_namespace n ON n.oid = pr.pronamespace
+        WHERE n.nspname = 'public' AND pr.proname ~ '^backenly_(direct|own|capture|guard_own)_'`,
+    )
+  )
+    .split('\n')
+    .map(s => s.trim())
+    .filter(Boolean)
+  for (const signature of logins) {
+    await psql(admin, `REVOKE ALL ON FUNCTION ${signature} FROM PUBLIC; ALTER FUNCTION ${signature} OWNER TO ${quoteIdent(adminRole)}`)
+  }
+  if (logins.length > 0) reowned.push(`${logins.length} login helper(s)`)
+
+  const ownRoles = logins.some(s => /^(public\.)?backenly_own_roles_sync\(/.test(s))
+  const support = [
+    'postgrest-schema-registry.sql',
+    'postgrest-ddl-sync.sql',
+    ...(logins.length > 0 ? ['../setup-direct-access.sql'] : []),
+    ...(ownRoles ? ['own-roles.sql'] : []),
+  ]
+  for (const file of support) {
     const full = path.join(process.cwd(), 'scripts', 'sql', file)
     if (!fs.existsSync(/*turbopackIgnore: true*/ full)) {
       // Refused rather than skipped. A restore that silently omits the data
       // plane's support objects produces a deployment whose /db/* answers
       // PGRST106 for every table, and reports success while doing it.
       throw new Error(
-        `${full} is missing, so the PostgREST support objects cannot be reinstalled. ` +
+        `${full} is missing, so the ${support.indexOf(file) < 2 ? 'PostgREST support objects' : 'direct logins'} cannot be reinstalled. ` +
           `Run the restore from a Backenly checkout.`,
       )
     }
     await psqlFile(admin, full)
-    applied.push(file)
+    applied.push(path.basename(file))
   }
 
   // Re-register every workspace the bundle restored, so the data plane serves

@@ -10,7 +10,7 @@
 import { isReservedWorkspaceTable } from '@/lib/security/workspace-schema'
 import type { RelatedRowsVia } from '@/lib/services/rls-ownership'
 import { addForeignKeySql, columnForeignKeySql, describeTarget, isDeclaredForeignKey } from '@/lib/db/declared-foreign-key'
-import { postgresWords } from '@/lib/db/existing-rows'
+import { postgresWords, sqlStateOf } from '@/lib/db/existing-rows'
 import { ruleChecksFor, uniqueByName } from '@/lib/db/name-rules'
 import { getActiveGraph, saveNewGraph } from '@/lib/orchestration/graph-pointer'
 import { withoutTables } from '@/lib/orchestration/graph-tables'
@@ -4120,7 +4120,8 @@ async function executeSingleAction(
           return { success: true, message: 'No backups yet. I\'ll create one daily automatically. You can also ask "backup my database" anytime.' }
         }
         const list = backups.map(b =>
-          `• **${b.filename}** — ${b.status} — ${b.sizeBytes / BigInt(1024)} KB — ${new Date(b.createdAt).toLocaleString()}`
+          `• **${b.filename}** — ${b.status} — ${b.sizeBytes / BigInt(1024)} KB — ${new Date(b.createdAt).toLocaleString()}` +
+          ('ownSchemas' in b ? ` — the schemas you made yourself: ${b.ownSchemas.join(', ')}` : '')
         ).join('\n')
         return { success: true, message: `**Backups** (${backups.length}):\n${list}`, data: backups.map(snapshotForJson) }
       }
@@ -6815,6 +6816,25 @@ async function executeDropColumn(params: any, projectId: string, target: SchemaT
       ? `ALTER TABLE ${table} DROP COLUMN ${quoteIdent(columnName)}`
       : `ALTER TABLE ${table} DROP COLUMN IF EXISTS ${quoteIdent(columnName)} CASCADE`
 
+    const hasDependents = (dependents: string[]): ExecutionResult => ({
+      success: false,
+      message:
+        `Column \`${columnName}\` was not dropped from \`${tableName}\`: ` +
+        (dependents.length
+          ? `${dependents.join(', ')} ${dependents.length === 1 ? 'depends' : 'depend'} on it. `
+          : `other objects depend on it. `) +
+        `Remove or change ${dependents.length === 1 ? 'that' : 'those'} first, then drop the column.`,
+      error: 'Column has dependents',
+      code: 'COLUMN_HAS_DEPENDENTS',
+    } as ExecutionResult)
+    // But never what the project built on it in a schema of its own, which is
+    // not Backenly's to drop and not in History to bring back.
+    if (!asWritten && !onBranch) {
+      const { ownReadersOfColumn } = await import('@/lib/services/own-roles')
+      const own = await ownReadersOfColumn(db, postgresSchema, tableName, columnName)
+      if (own.length > 0) return hasDependents(own)
+    }
+
     let kept: Awaited<ReturnType<typeof import('@/lib/changes/preserve').keepColumnValues>> = { handled: false }
     try {
       if (onBranch) {
@@ -6830,18 +6850,7 @@ async function executeDropColumn(params: any, projectId: string, target: SchemaT
     } catch (err: any) {
       const text = `${err?.code ?? ''} ${err?.message ?? ''}`
       if (!asWritten || !/2BP01|other objects depend on it/i.test(text)) throw err
-      const dependents = await columnDependents(db, postgresSchema, tableName, columnName).catch(() => [] as string[])
-      return {
-        success: false,
-        message:
-          `Column \`${columnName}\` was not dropped from \`${tableName}\`: ` +
-          (dependents.length
-            ? `${dependents.join(', ')} ${dependents.length === 1 ? 'depends' : 'depend'} on it. `
-            : `other objects depend on it. `) +
-          `Remove or change ${dependents.length === 1 ? 'that' : 'those'} first, then drop the column.`,
-        error: 'Column has dependents',
-        code: 'COLUMN_HAS_DEPENDENTS',
-      } as ExecutionResult
+      return hasDependents(await columnDependents(db, postgresSchema, tableName, columnName).catch(() => [] as string[]))
     }
 
     if (onBranch) {
@@ -7202,7 +7211,7 @@ async function executeCreateBucket(params: any, projectId: string): Promise<Exec
     return unknownUploadsRule(uploadAccess.unknownRuleWords(requestedUploads))
   }
   const uploads = uploadAccess.isUploadRule(requestedUploads) ? requestedUploads : uploadAccess.NEW_BUCKET_UPLOADS
-  const listRefusal = await uploadListRefusal(uploads, projectId)
+  const listRefusal = (await uploadListRefusal(uploads, projectId)) ?? (await ownPoliciesRefusal(uploads, projectId))
   if (listRefusal) return listRefusal
   // Which files it takes (lib/storage/file-rules.ts): the defaults unless the
   // call says. A rule that is not one is refused before anything is made.
@@ -7424,10 +7433,10 @@ async function executeSetBucketPublic(params: any, projectId: string): Promise<E
 }
 
 /**
- * STORAGE: Set a bucket's access policy — the four-value contract the
- * serving path, upload clamping and the console enforce. set_bucket_public
- * covers only public_read ↔ private; without this, owner_only and
- * cdn_cacheable were unreachable from the agent lane.
+ * STORAGE: Set a bucket's access policy — the contract the serving path,
+ * upload clamping and the console enforce. set_bucket_public covers only
+ * public_read ↔ private; without this, owner_only, cdn_cacheable and policies
+ * were unreachable from the agent lane.
  */
 async function executeSetBucketPolicy(params: any, projectId: string): Promise<ExecutionResult> {
   const { bucketName, policy } = params
@@ -7446,6 +7455,8 @@ async function executeSetBucketPolicy(params: any, projectId: string): Promise<E
     const { prisma } = await import('@/lib/db')
     const bucket = await prisma.storageBucket.findFirst({ where: { name: bucketName, projectId } })
     if (!bucket) return { success: false, message: `Bucket "${bucketName}" not found` }
+    const notOffered = await ownPoliciesRefusal(policy, projectId)
+    if (notOffered) return notOffered
 
     // isPublic stays a derived label, exactly as executeSetBucketPublic
     // writes it, so the two doors can never leave the pair disagreeing.
@@ -7501,8 +7512,27 @@ async function uploadListRefusal(uploads: unknown, projectId: string): Promise<E
 }
 
 /**
+ * For a bucket about to be decided by the project's own policies: makes ready
+ * for it (lib/storage/sql-policies.ts), or says why it cannot be. Null for any
+ * other rule, and when all is in place.
+ */
+async function ownPoliciesRefusal(rule: unknown, projectId: string): Promise<ExecutionResult | null> {
+  if (rule !== 'policies') return null
+  const { enableStoragePolicies, storagePoliciesRefusal } = await import('@/lib/storage/sql-policies')
+  try {
+    await enableStoragePolicies(projectId)
+    return null
+  } catch (error: any) {
+    const refused = storagePoliciesRefusal(error)
+    if (refused) return { success: false, message: `${refused.message} Nothing changed.`, error: refused.code }
+    console.warn('[storage] The storage policies could not be made ready', { projectId, error: error?.message })
+    return { success: false, message: "This project's storage policies could not be made ready just now, so nothing changed. Try again.", error: 'STORAGE_POLICY_UNAVAILABLE' }
+  }
+}
+
+/**
  * STORAGE: Set who may upload into a bucket (lib/storage/upload-access.ts):
- * signed_in, listed:<table>.<column> or server_only. A change in History like
+ * signed_in, listed:<table>.<column>, server_only or policies. A change in History like
  * the bucket's other settings, restored with them (lib/changes/resources/storage.ts).
  */
 async function executeSetBucketUploads(params: any, projectId: string): Promise<ExecutionResult> {
@@ -7516,7 +7546,7 @@ async function executeSetBucketUploads(params: any, projectId: string): Promise<
     const { prisma } = await import('@/lib/db')
     const bucket = await prisma.storageBucket.findFirst({ where: { name: bucketName, projectId } })
     if (!bucket) return { success: false, message: `Bucket "${bucketName}" not found. read_backend_state { section: "buckets" } lists the buckets in this project.` }
-    const listRefusal = await uploadListRefusal(uploads, projectId)
+    const listRefusal = (await uploadListRefusal(uploads, projectId)) ?? (await ownPoliciesRefusal(uploads, projectId))
     if (listRefusal) return listRefusal
 
     // Read back, so the answer reports what uploads will meet, not the request.
@@ -10525,10 +10555,11 @@ async function executeCreateIndex(params: any, projectId: string, target: Schema
             `on the REST API) can target it.`
           : '') +
         (softDelete && asWritten
-          ? `\n\nIt covers every row, soft-deleted ones too: a client DELETE on ${tableName} sets "deleted_at" and ` +
-            `keeps the row, so its value stays taken. An upsert (ON CONFLICT, or on_conflict on the REST API) can ` +
-            `target it. For uniqueness among live rows only, declare it WHERE deleted_at IS NULL: on_conflict ` +
-            `cannot target that one, and an ON CONFLICT in SQL has to repeat its WHERE.`
+          ? `\n\nIt covers every row, soft-deleted ones too: the SDK's delete() on ${tableName} sets "deleted_at" ` +
+            `and keeps the row, so its value stays taken (a DELETE on /db or /api/v2 removes the row and frees it). ` +
+            `An upsert (ON CONFLICT, or on_conflict on the REST API) can target it. For uniqueness among live rows ` +
+            `only, declare it WHERE deleted_at IS NULL: on_conflict cannot target that one, and an ON CONFLICT in ` +
+            `SQL has to repeat its WHERE.`
           : '') +
         (softDeleteScoped
           ? `\n\nScoped to \`WHERE deleted_at IS NULL\`, because "${tableName}" uses soft delete: the SDK's ` +
@@ -10557,7 +10588,11 @@ async function executeCreateIndex(params: any, projectId: string, target: Schema
     // A duplicate-key failure on CREATE UNIQUE INDEX means the table already
     // holds rows that violate the requested uniqueness. That is the single most
     // useful thing to say, and "Failed to create index: <pg error>" buried it.
-    if (error?.code === '23505' || /duplicate key value|could not create unique index/i.test(error?.message ?? '')) {
+    // The SQLSTATE is read through Prisma's wrapper (sqlStateOf): its `code` is
+    // P2010, and under row-level security PostgreSQL leaves the key out, so
+    // Prisma's message is only "Duplicate keys exist." and neither test below
+    // matched. Production answered the wrapper itself (rehearsal, 2026-12-10).
+    if (sqlStateOf(error) === '23505' || /duplicate key value|could not create unique index/i.test(error?.message ?? '')) {
       return {
         success: false,
         message:
@@ -10569,18 +10604,24 @@ async function executeCreateIndex(params: any, projectId: string, target: Schema
         code: 'DUPLICATE_ROWS',
       }
     }
-    if (error?.code === '42703' || /column .* does not exist/i.test(error?.message ?? '')) {
+    if (sqlStateOf(error) === '42703' || /column .* does not exist/i.test(error?.message ?? '')) {
       return {
         success: false,
         message:
           `Cannot index ${tableName} (${columns.join(', ')}) — one of those columns does not exist. ` +
           `Call get_table_schema { tableName: "${tableName}" } for the real column list. ` +
-          `Original error: ${error.message}`,
-        error: error.message,
+          `PostgreSQL: ${postgresWords(error)}`,
+        error: postgresWords(error),
         code: 'COLUMN_NOT_FOUND',
       }
     }
-    return { success: false, message: `Failed to create index: ${error.message}`, error: error.message, code: 'INDEX_FAILED' }
+    const state = sqlStateOf(error)
+    return {
+      success: false,
+      message: `Failed to create index: ${postgresWords(error)}${state ? ` (SQLSTATE ${state})` : ''}`,
+      error: postgresWords(error),
+      code: 'INDEX_FAILED',
+    }
   }
 }
 
@@ -11133,14 +11174,15 @@ async function executeAddConstraint(params: any, projectId: string, schemaTarget
       try {
         await db.$executeRawUnsafe(`ALTER TABLE ${qualified} ALTER COLUMN "${columnName}" ${verb}`)
       } catch (err: any) {
-        if (err?.code === '23502' || /contains null values/i.test(err?.message ?? '')) {
+        // Through Prisma the SQLSTATE is in its wrapper, not err.code (P2010),
+        // and its message for a 23502 is only PostgreSQL's DETAIL, or "N/A".
+        if (sqlStateOf(err) === '23502' || /contains null values/i.test(err?.message ?? '')) {
           return {
             success: false,
             message:
               `Cannot set ${tableName}.${columnName} NOT NULL — it already contains NULL rows. ` +
-              `Backfill them first (db_update with a filter on ${columnName} IS NULL), then retry. ` +
-              `Original error: ${err.message}`,
-            error: err.message,
+              `Backfill them first (db_update with a filter on ${columnName} IS NULL), then retry.`,
+            error: postgresWords(err),
             code: 'NULL_ROWS_PRESENT',
           }
         }
@@ -15496,6 +15538,17 @@ async function executeAdoptExternalSchema(projectId: string): Promise<ExecutionR
       if (!r.success) console.warn(`[Adopt] registerTable(${tableName}) failed: ${r.error ?? r.message}`)
       return r.success
     })
+
+    // Nothing was adopted because it could not be: not the same as nothing
+    // to adopt, which is what this used to answer.
+    if (result.outcome === 'unverified') {
+      return {
+        success: false,
+        message: `Nothing was adopted: ${result.reason}. Any schema change made over a direct connection is still pending. Try again in a minute.`,
+        error: result.reason ?? 'the live schema could not be established',
+        data: result,
+      }
+    }
 
     if (result.adoptedEvents === 0) {
       return {

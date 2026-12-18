@@ -78,10 +78,18 @@ async function pgQuery<T extends Record<string, unknown> = Record<string, unknow
  * queries: adding it would mint a finding against essentially every table in
  * every project at once, and a fleet-wide storm is not how a new candidate
  * column should be introduced.
+ *
+ * `updated_at` / `updatedAt` are NOT here either. Every UPDATE rewrites them,
+ * and PostgreSQL can only update a row in place (a HOT update) when no indexed
+ * column changes, so an index on one turns every update of the table into a
+ * full update that also writes every other index. Nothing Backenly generates
+ * filters on them. The probe indexed them on name alone on every table past
+ * the size floor (Hack Hour rehearsal, 2026-12-10: a seeded 609-row
+ * order_items got two findings, createdAt and updatedAt, and the room's
+ * debrief would have had to explain an index on updatedAt).
  */
 const HOT_FILTER_COLS = [
   'created_at', 'createdAt',
-  'updated_at', 'updatedAt',
   'status', 'slug', 'email', 'handle',
 ]
 
@@ -153,7 +161,12 @@ export async function detectMissingHotPathIndexes(projectId: string): Promise<Ra
       if (indexed.has(`${table_name}.${column_name}`)) continue
       findings.push({
         type: 'missing_fk_index', // routed through the same CREATE_INDEX path
-        severity: 'warning',
+        // A guess from the column's name: nothing measured a scan. It was rated
+        // 'warning', above a declared foreign key with no index ('info',
+        // lib/core/drift-detector.ts), so the guess outranked the real gap in
+        // every list and was repaired first. `subtype` keeps it apart from the
+        // foreign-key gaps when findings are grouped (lib/core/finding-groups.ts).
+        severity: 'info',
         autoFixable: true,
         details: {
           tableName: table_name,

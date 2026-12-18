@@ -124,7 +124,7 @@ it('shows a session and a transaction string per login, through the pooler, mask
   // port 5432 locked the same login out of port 6543 for a minute
   // (production QA, 2026-11-27).
   expect(text).toContain(
-    'over TLS, with up to 2 connections at once: 1 on port 5432 and 1 on port 6543, so using one port never takes from the other. ' +
+    "Each login reaches only this project's database, over TLS, with up to 2 connections at once: 1 on port 5432 and 1 on port 6543, so using one port never takes from the other. " +
       'Every change to a login is recorded',
   )
   // Nothing of the retired regional endpoint is left.

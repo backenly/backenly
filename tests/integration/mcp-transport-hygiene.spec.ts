@@ -28,6 +28,8 @@ import { randomUUID } from 'crypto'
 import { NextRequest } from 'next/server'
 import { prisma } from '@/lib/db/prisma'
 import { POST as registerPOST } from '@/app/api/mcp/oauth/register/route'
+import { AUTH_LIMITS, consume } from '@/lib/security/auth-rate-limit'
+import { platformAuthKeys } from '@/lib/security/platform-auth-limits'
 import { BackenlyClient, BackenlyHttpError } from '../../packages/mcp-server/src/http'
 
 const DB_URL = process.env.TEST_DATABASE_URL
@@ -58,17 +60,31 @@ function registerReq(body: unknown, ip: string) {
 }
 
 describe('T8: registration is capped per source and idempotent per client', () => {
-  it('the sixth registration in a minute from one address is refused', async () => {
+  // A room of people behind one address connects within minutes, and every MCP
+  // host registers before its first browser sign-in: sixty in a minute is a
+  // burst the cap allows (AUTH_LIMITS.mcpRegistration).
+  it('sixty registrations in a minute from one address are accepted, and the sixty-first is refused', async () => {
     const name = `cap-probe-${randomUUID().slice(0, 8)}`
     madeClientNames.push(name)
     const ip = `203.0.113.${Math.floor(Math.random() * 200) + 1}`
     const statuses: number[] = []
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < AUTH_LIMITS.mcpRegistration.minute.limit + 1; i++) {
       const res = await registerPOST(registerReq({ client_name: name, redirect_uris: ['https://x.example/cb'] }, ip))
       statuses.push(res.status)
     }
-    expect(statuses.slice(0, 5).every((s) => s === 201)).toBe(true)
-    expect(statuses[5]).toBe(429)
+    expect(statuses.slice(0, 60).every((s) => s === 201)).toBe(true)
+    expect(statuses[60]).toBe(429)
+  }, 60_000)
+
+  it('an address that has used up its hour is refused in a fresh minute', async () => {
+    const name = `hour-probe-${randomUUID().slice(0, 8)}`
+    madeClientNames.push(name)
+    const ip = `198.51.100.${Math.floor(Math.random() * 200) + 30}`
+    const { hour } = AUTH_LIMITS.mcpRegistration
+    for (let i = 0; i < hour.limit; i++) await consume(platformAuthKeys.mcpRegistrationHour(ip), hour.limit, hour.windowMs)
+    const res = await registerPOST(registerReq({ client_name: name, redirect_uris: ['https://x.example/cb'] }, ip))
+    expect(res.status).toBe(429)
+    expect(await prisma.mcpOAuthClient.count({ where: { clientName: name } })).toBe(0)
   }, 60_000)
 
   it('the same name + redirect set answers the SAME client_id and stores one row', async () => {
