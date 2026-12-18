@@ -200,6 +200,7 @@ export interface PendingSlashItem {
   kind: ApprovalKind
   title: string
   target: string
+  handoverSupported: boolean
   createdAt: string
 }
 
@@ -223,22 +224,26 @@ export async function getChannelSlashSummary(projectId: string): Promise<{
     }),
   ])
 
+  const { hasHealthFindingHandover } = await import('./types')
   const pending: PendingSlashItem[] = [
     ...mcpPending.map((r) => ({
       id: r.id,
       kind: 'mcp' as const,
       title: `${r.tool}: ${r.target}`,
       target: r.target,
+      handoverSupported: true,
       createdAt: r.createdAt.toISOString(),
     })),
     ...healthPending.map((h) => {
       const d = (h.details as Record<string, unknown> | null) ?? {}
       const title = typeof d.title === 'string' ? d.title : h.type
+      const kind = (h.type === 'architecture_evolution' ? 'architecture' : 'health_finding') as ApprovalKind
       return {
         id: h.id,
-        kind: (h.type === 'architecture_evolution' ? 'architecture' : 'health_finding') as ApprovalKind,
+        kind,
         title,
         target: h.type,
+        handoverSupported: kind === 'health_finding' && hasHealthFindingHandover(d),
         createdAt: h.detectedAt.toISOString(),
       }
     }),

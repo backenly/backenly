@@ -284,6 +284,7 @@ export const POST = withProjectAccess(async (req: NextRequest, { user, project, 
     sqlOrDetails: '-- SELECT 1; (test card only)',
     requestedBy: user.email,
     riskLevel: 'normal' as const,
+    handoverSupported: true,
     consoleUrl: consoleApprovalUrl(projectId, 'mcp', baseUrl),
   }
 

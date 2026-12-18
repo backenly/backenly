@@ -22,7 +22,11 @@ import {
   verifyDiscordSignature,
 } from '@/lib/approvals/channels/discord'
 import { pickTargetChannel } from '@/lib/approvals/channels/dispatcher'
-import { buildAgentHandoverPrompt, formatHandoverReply } from '@/lib/approvals/channels/types'
+import {
+  buildAgentHandoverPrompt,
+  formatHandoverReply,
+  hasHealthFindingHandover,
+} from '@/lib/approvals/channels/types'
 import type { ApprovalNotificationPayload } from '@/lib/approvals/channels/types'
 
 const SAMPLE_PAYLOAD: ApprovalNotificationPayload = {
@@ -31,6 +35,7 @@ const SAMPLE_PAYLOAD: ApprovalNotificationPayload = {
   projectName: 'shop-prod',
   approvalId: 'app-456',
   title: 'merge_branch: add-payments',
+  handoverSupported: true,
   summary: 'Merge 2 DDL statements onto main.',
   sqlOrDetails: 'CREATE TABLE payments (id UUID PRIMARY KEY);\nALTER TABLE orders ADD COLUMN payment_id UUID;',
   requestedBy: 'MCP Agent',
@@ -128,7 +133,14 @@ describe('Channel routing and slash commands', () => {
 
   it('builds /backenly status and pending responses for Slack and Discord', () => {
     const items = [
-      { id: 'app-1', kind: 'mcp' as const, title: 'drop_table: temp', target: 'temp', createdAt: new Date().toISOString() },
+      {
+        id: 'app-1',
+        kind: 'mcp' as const,
+        title: 'drop_table: temp',
+        target: 'temp',
+        handoverSupported: true,
+        createdAt: new Date().toISOString(),
+      },
     ]
     const slackStatus = buildSlackSlashResponse('status', 'shop-prod', 'proj-1', items)
     expect(slackStatus.text).toContain('1 pending')
@@ -201,5 +213,47 @@ describe('Channel routing and slash commands', () => {
     })
     expect(brPrompt).toContain('preview branch')
     expect(brPrompt).toContain('br-1')
+  })
+
+  it('gates Handover to Agent button by handoverSupported and backend finding context', () => {
+    expect(hasHealthFindingHandover({ title: 'Informational warning' })).toBe(false)
+    expect(hasHealthFindingHandover({ sql: 'ALTER TABLE orders ENABLE ROW LEVEL SECURITY;' })).toBe(true)
+    expect(hasHealthFindingHandover({ fix: { type: 'add_rls' } })).toBe(true)
+
+    const archPayload: ApprovalNotificationPayload = {
+      ...SAMPLE_PAYLOAD,
+      kind: 'architecture',
+      handoverSupported: false,
+    }
+    const slackBlocks = buildSlackApprovalBlocks(archPayload)
+    expect(JSON.stringify(slackBlocks)).not.toContain('backenly_handover')
+
+    const discordMsg = buildDiscordApprovalMessage(archPayload)
+    expect(discordMsg.components[0].components).toHaveLength(3)
+    expect(JSON.stringify(discordMsg.components)).not.toContain('Handover to Agent')
+
+    const noHandoverItems = [
+      {
+        id: 'arch-1',
+        kind: 'architecture' as const,
+        title: 'Extract refunds table',
+        target: 'architecture_evolution',
+        handoverSupported: false,
+        createdAt: new Date().toISOString(),
+      },
+    ]
+    const slackPending = buildSlackSlashResponse('pending', 'shop-prod', 'proj-1', noHandoverItems)
+    expect(JSON.stringify(slackPending)).not.toContain('backenly_handover')
+    const discordPending = buildDiscordSlashResponse('pending', 'shop-prod', 'proj-1', noHandoverItems)
+    expect(discordPending.data.components).toBeUndefined()
+
+    const emptyBranchSlack = buildSlackBranchesSlashResponse('shop-prod', 'proj-1', [
+      { id: 'br-0', name: 'empty-branch', diffCount: 0 },
+    ])
+    expect(JSON.stringify(emptyBranchSlack)).not.toContain('backenly_handover')
+    const emptyBranchDiscord = buildDiscordBranchesSlashResponse('shop-prod', 'proj-1', [
+      { id: 'br-0', name: 'empty-branch', diffCount: 0 },
+    ])
+    expect(emptyBranchDiscord.data.components[0].components).toHaveLength(1)
   })
 })

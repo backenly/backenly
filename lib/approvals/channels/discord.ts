@@ -122,18 +122,22 @@ export function buildDiscordApprovalMessage(payload: ApprovalNotificationPayload
               digestOrVersion: payload.digestOrVersion,
             }),
           },
-          {
-            type: 2, // Button
-            style: 2, // Secondary (grey)
-            label: 'Handover to Agent',
-            custom_id: encodeDiscordCustomId({
-              projectId: payload.projectId,
-              kind: payload.kind,
-              approvalId: payload.approvalId,
-              decision: 'handover',
-              digestOrVersion: payload.digestOrVersion,
-            }),
-          },
+          ...(payload.handoverSupported
+            ? [
+                {
+                  type: 2, // Button
+                  style: 2, // Secondary (grey)
+                  label: 'Handover to Agent',
+                  custom_id: encodeDiscordCustomId({
+                    projectId: payload.projectId,
+                    kind: payload.kind,
+                    approvalId: payload.approvalId,
+                    decision: 'handover',
+                    digestOrVersion: payload.digestOrVersion,
+                  }),
+                },
+              ]
+            : []),
           {
             type: 2, // Link Button
             style: 5,
@@ -218,7 +222,7 @@ export function buildDiscordSlashResponse(
   }
 
   const lines = pending.map((p, i) => `${i + 1}. **${p.title}** (\`${p.kind}\`)`).join('\n')
-  const first = pending[0]
+  const firstHandover = pending.find((p) => p.handoverSupported)
   return {
     type: 4,
     data: {
@@ -230,24 +234,28 @@ export function buildDiscordSlashResponse(
           color: 0x8b5cf6,
         },
       ],
-      components: [
-        {
-          type: 1,
-          components: [
-            {
-              type: 2,
-              style: 2,
-              label: 'Handover Latest to Agent',
-              custom_id: encodeDiscordCustomId({
-                projectId,
-                kind: first.kind,
-                approvalId: first.id,
-                decision: 'handover',
-              }),
-            },
-          ],
-        },
-      ],
+      ...(firstHandover
+        ? {
+            components: [
+              {
+                type: 1,
+                components: [
+                  {
+                    type: 2,
+                    style: 2,
+                    label: 'Handover Latest to Agent',
+                    custom_id: encodeDiscordCustomId({
+                      projectId,
+                      kind: firstHandover.kind,
+                      approvalId: firstHandover.id,
+                      decision: 'handover',
+                    }),
+                  },
+                ],
+              },
+            ],
+          }
+        : {}),
     },
   }
 }
@@ -330,17 +338,21 @@ export function buildDiscordBranchesSlashResponse(
                 decision: 'approve',
               }),
             },
-            {
-              type: 2,
-              style: 2,
-              label: 'Handover to Agent',
-              custom_id: encodeDiscordCustomId({
-                projectId,
-                kind: 'branch_merge',
-                approvalId: first.id,
-                decision: 'handover',
-              }),
-            },
+            ...(first.diffCount > 0
+              ? [
+                  {
+                    type: 2,
+                    style: 2,
+                    label: 'Handover to Agent',
+                    custom_id: encodeDiscordCustomId({
+                      projectId,
+                      kind: 'branch_merge',
+                      approvalId: first.id,
+                      decision: 'handover',
+                    }),
+                  },
+                ]
+              : []),
           ],
         },
       ],

@@ -199,6 +199,7 @@ export async function raiseRequest(projectId: string, evolution: EvolutionReques
       requestedBy: 'Architecture Evolution Engine',
       riskLevel: 'medium',
       digestOrVersion: evolution.planVersion,
+      handoverSupported: false,
       consoleUrl: consoleApprovalUrl(projectId, 'architecture'),
     })
   })().catch(() => {})

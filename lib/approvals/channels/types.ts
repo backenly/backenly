@@ -14,7 +14,19 @@ export interface ApprovalNotificationPayload {
   riskLevel: 'high' | 'medium' | 'normal'
   /** Bound shownDigest (regional Cloud MCP) or planVersion (architecture evolution). */
   digestOrVersion?: string
+  /** True only when the backend item supports agent handover. */
+  handoverSupported?: boolean
   consoleUrl: string
+}
+
+export function hasHealthFindingHandover(details: Record<string, unknown> | null | undefined): boolean {
+  if (!details || typeof details !== 'object') return false
+  return Boolean(
+    details.fix ||
+      (typeof details.sql === 'string' && details.sql.trim()) ||
+      (typeof details.recommendedAction === 'string' && details.recommendedAction.trim()) ||
+      (typeof details.agentPrompt === 'string' && details.agentPrompt.trim()),
+  )
 }
 
 export interface ChannelButtonPayload {

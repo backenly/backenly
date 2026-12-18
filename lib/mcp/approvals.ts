@@ -440,6 +440,7 @@ export async function createApprovalRequest(input: {
       requestedBy: row.apiKeyId ? 'MCP Agent' : 'Backenly',
       riskLevel: danger.reversible ? 'medium' : 'high',
       digestOrVersion: shownDigest(row.id, danger.tool, request),
+      handoverSupported: true,
       consoleUrl: consoleApprovalUrl(input.projectId, 'mcp'),
     })
   })().catch(() => {})

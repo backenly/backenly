@@ -115,12 +115,16 @@ export function buildSlackApprovalBlocks(payload: ApprovalNotificationPayload) {
         action_id: 'backenly_reject',
         value: JSON.stringify(rejectValue),
       },
-      {
-        type: 'button',
-        text: { type: 'plain_text', text: 'Handover to Agent' },
-        action_id: 'backenly_handover',
-        value: JSON.stringify(handoverValue),
-      },
+      ...(payload.handoverSupported
+        ? [
+            {
+              type: 'button',
+              text: { type: 'plain_text', text: 'Handover to Agent' },
+              action_id: 'backenly_handover',
+              value: JSON.stringify(handoverValue),
+            },
+          ]
+        : []),
     ],
   })
 
@@ -250,17 +254,21 @@ export function buildSlackSlashResponse(
         type: 'mrkdwn',
         text: `• *${item.title}* (\`${item.kind}\`)`,
       },
-      accessory: {
-        type: 'button',
-        text: { type: 'plain_text', text: 'Handover to Agent' },
-        action_id: 'backenly_handover',
-        value: JSON.stringify({
-          projectId,
-          kind: item.kind,
-          approvalId: item.id,
-          decision: 'handover',
-        } satisfies ChannelButtonPayload),
-      },
+      ...(item.handoverSupported
+        ? {
+            accessory: {
+              type: 'button',
+              text: { type: 'plain_text', text: 'Handover to Agent' },
+              action_id: 'backenly_handover',
+              value: JSON.stringify({
+                projectId,
+                kind: item.kind,
+                approvalId: item.id,
+                decision: 'handover',
+              } satisfies ChannelButtonPayload),
+            },
+          }
+        : {}),
     })
   }
 
@@ -343,17 +351,21 @@ export function buildSlackBranchesSlashResponse(
             decision: 'approve',
           } satisfies ChannelButtonPayload),
         },
-        {
-          type: 'button',
-          text: { type: 'plain_text', text: 'Handover to Agent' },
-          action_id: 'backenly_handover',
-          value: JSON.stringify({
-            projectId,
-            kind: 'branch_merge',
-            approvalId: b.id,
-            decision: 'handover',
-          } satisfies ChannelButtonPayload),
-        },
+        ...(b.diffCount > 0
+          ? [
+              {
+                type: 'button',
+                text: { type: 'plain_text', text: 'Handover to Agent' },
+                action_id: 'backenly_handover',
+                value: JSON.stringify({
+                  projectId,
+                  kind: 'branch_merge',
+                  approvalId: b.id,
+                  decision: 'handover',
+                } satisfies ChannelButtonPayload),
+              },
+            ]
+          : []),
       ],
     })
   }
