@@ -188,7 +188,10 @@ export const POST = withProjectAccess(async (req: NextRequest, { user, project, 
     return NextResponse.json({ error: 'Only project admins can test approval channels.' }, { status: 403 })
   }
 
-  let body: { channel?: 'slack' | 'discord'; action?: 'send_digest' }
+  let body: {
+    channel?: 'slack' | 'discord'
+    action?: 'send_digest' | 'simulate_quota' | 'simulate_deploy' | 'simulate_error_spike'
+  }
   try {
     body = await req.json()
   } catch {
@@ -205,6 +208,52 @@ export const POST = withProjectAccess(async (req: NextRequest, { user, project, 
       )
     }
     return NextResponse.json(res)
+  }
+
+  if (
+    body.action === 'simulate_quota' ||
+    body.action === 'simulate_deploy' ||
+    body.action === 'simulate_error_spike'
+  ) {
+    const { notifyDeployPublished, notifyErrorSpike, notifyQuotaWarning } = await import(
+      '@/lib/approvals/channels/alerts'
+    )
+    const res =
+      body.action === 'simulate_quota'
+        ? await notifyQuotaWarning({
+            projectId,
+            resource: 'MAU',
+            percentUsed: 80,
+            currentValue: '8,000',
+            limitValue: '10,000',
+            force: true,
+          })
+        : body.action === 'simulate_deploy'
+          ? await notifyDeployPublished({
+              projectId,
+              version: 14,
+              tablesUpdated: 3,
+              summary: 'Simulated deploy notification from Project Settings.',
+              force: true,
+            })
+          : await notifyErrorSpike({
+              projectId,
+              route: '/api/v1/orders',
+              errorRatePct: 12,
+              sampleError: '502 Bad Gateway (simulated 5xx spike)',
+              force: true,
+            })
+
+    if ('skipped' in res && res.skipped) {
+      return NextResponse.json(
+        { error: 'Enable Slack or Discord above and click Save channels first.' },
+        { status: 400 },
+      )
+    }
+    if ('errors' in res && res.errors.length > 0 && !res.slackSent && !res.discordSent) {
+      return NextResponse.json({ error: res.errors.join(' | ') }, { status: 400 })
+    }
+    return NextResponse.json({ ok: true, ...res })
   }
 
   const cfg = await prisma.projectApprovalChannel.findUnique({ where: { projectId } })

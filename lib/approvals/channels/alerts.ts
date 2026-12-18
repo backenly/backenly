@@ -97,6 +97,7 @@ export async function notifyDeployPublished(input: {
   version: number
   tablesUpdated: number
   summary?: string
+  force?: boolean
 }) {
   const channel = await prisma.projectApprovalChannel.findUnique({
     where: { projectId: input.projectId },
@@ -107,7 +108,7 @@ export async function notifyDeployPublished(input: {
       project: { select: { name: true } },
     },
   })
-  if (!channel?.alertDeploys || (!channel.slackEnabled && !channel.discordEnabled)) {
+  if ((!input.force && !channel?.alertDeploys) || (!channel?.slackEnabled && !channel?.discordEnabled)) {
     return { skipped: true }
   }
 
@@ -164,6 +165,7 @@ export async function notifyErrorSpike(input: {
   route: string
   errorRatePct: number
   sampleError?: string
+  force?: boolean
 }) {
   const channel = await prisma.projectApprovalChannel.findUnique({
     where: { projectId: input.projectId },
@@ -174,7 +176,7 @@ export async function notifyErrorSpike(input: {
       project: { select: { name: true } },
     },
   })
-  if (!channel?.alertErrorSpikes || (!channel.slackEnabled && !channel.discordEnabled)) {
+  if ((!input.force && !channel?.alertErrorSpikes) || (!channel?.slackEnabled && !channel?.discordEnabled)) {
     return { skipped: true }
   }
 
@@ -256,6 +258,7 @@ export async function notifyQuotaWarning(input: {
   percentUsed: number
   currentValue?: string
   limitValue?: string
+  force?: boolean
 }) {
   const channel = await prisma.projectApprovalChannel.findUnique({
     where: { projectId: input.projectId },
@@ -266,7 +269,7 @@ export async function notifyQuotaWarning(input: {
       project: { select: { name: true } },
     },
   })
-  if (!channel?.alertQuotaWarnings || (!channel.slackEnabled && !channel.discordEnabled)) {
+  if ((!input.force && !channel?.alertQuotaWarnings) || (!channel?.slackEnabled && !channel?.discordEnabled)) {
     return { skipped: true }
   }
 
