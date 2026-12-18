@@ -169,7 +169,15 @@ export async function guestMakers(projectId: string, schemas: string[]): Promise
       FROM pg_namespace n
       JOIN (SELECT relnamespace AS schema, relowner AS maker FROM pg_class
             UNION SELECT pronamespace, proowner FROM pg_proc
-            UNION SELECT typnamespace, typowner FROM pg_type) o ON o.schema = n.oid AND o.maker <> n.nspowner
+            UNION SELECT typnamespace, typowner FROM pg_type
+            UNION SELECT collnamespace, collowner FROM pg_collation
+            UNION SELECT oprnamespace, oprowner FROM pg_operator
+            UNION SELECT opcnamespace, opcowner FROM pg_opclass
+            UNION SELECT opfnamespace, opfowner FROM pg_opfamily
+            UNION SELECT connamespace, conowner FROM pg_conversion
+            UNION SELECT stxnamespace, stxowner FROM pg_statistic_ext
+            UNION SELECT dictnamespace, dictowner FROM pg_ts_dict
+            UNION SELECT cfgnamespace, cfgowner FROM pg_ts_config) o ON o.schema = n.oid AND o.maker <> n.nspowner
      WHERE n.nspname = ANY(${schemas}::text[])
      ORDER BY 2`
 }
@@ -192,8 +200,9 @@ export async function ownReadersInTheWay(db: Pick<RawClient, '$queryRaw' | '$que
 
 /**
  * What the project's own schemas built on one column of its tables: a view, a
- * policy, a foreign key, as PostgreSQL describes them, on the column itself or
- * on a view of the project's that reads it. Backenly drops a column with
+ * policy, a foreign key, a default that uses its sequence, a column of a view's
+ * row type, as PostgreSQL describes them, on the column itself or on a view of
+ * the project's that reads it. Backenly drops a column with
  * CASCADE, which would take these too, unasked, and History could not put them
  * back (lib/ai/minimal-executor.ts).
  */
@@ -227,9 +236,15 @@ export async function ownReadersOfColumn(
        LEFT JOIN pg_policy p ON d.classid = 'pg_policy'::regclass AND p.oid = d.objid
        LEFT JOIN pg_constraint k ON d.classid = 'pg_constraint'::regclass AND k.oid = d.objid
        LEFT JOIN pg_proc f ON d.classid = 'pg_proc'::regclass AND f.oid = d.objid
-       LEFT JOIN pg_class o ON o.oid = coalesce(w.ev_class, p.polrelid)
-       JOIN pg_namespace i ON i.oid = coalesce(o.relnamespace, k.connamespace, f.pronamespace)
-      WHERE i.nspname = ANY($4::text[])
+       LEFT JOIN pg_attrdef a ON d.classid = 'pg_attrdef'::regclass AND a.oid = d.objid
+       LEFT JOIN pg_trigger g ON d.classid = 'pg_trigger'::regclass AND g.oid = d.objid
+       LEFT JOIN pg_type y ON d.classid = 'pg_type'::regclass AND y.oid = d.objid
+       LEFT JOIN pg_class o ON o.oid = coalesce(w.ev_class, p.polrelid, a.adrelid, g.tgrelid,
+                                                CASE WHEN d.classid = 'pg_class'::regclass THEN d.objid END)
+       JOIN pg_namespace i ON i.oid = coalesce(o.relnamespace, k.connamespace, f.pronamespace, y.typnamespace)
+      WHERE i.nspname = ANY($4::text[]) AND NOT coalesce(g.tgisinternal, false)
+        -- A relation's row type and an array type go with what they belong to, which is named itself.
+        AND NOT coalesce(y.typrelid <> 0 OR EXISTS (SELECT 1 FROM pg_type e WHERE e.typarray = y.oid), false)
       ORDER BY 1`,
     schema, table, column, own,
   )
@@ -331,6 +346,12 @@ export async function restoreOwnRoles(projectId: string, why: string): Promise<v
     const project = await prisma.project.findUnique({ where: { id: projectId }, select: { pausedAt: true } })
     if (!project || project.pausedAt) return
     const changed = await setActive(projectId, true)
+    // A pause that came meanwhile stopped them before this let them in again.
+    const now = await prisma.project.findUnique({ where: { id: projectId }, select: { pausedAt: true } })
+    if (!now || now.pausedAt) {
+      await setActive(projectId, false)
+      return
+    }
     if (changed) console.log(`[OwnRoles] project=${projectId}: ${changed} role(s) brought back (${why})`)
   } catch (err) {
     console.warn(`[OwnRoles] project=${projectId}: roles not brought back (${why}): ${reason(err)}; the hourly pass tries again`)

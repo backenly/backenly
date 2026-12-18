@@ -545,12 +545,16 @@ interface ToDump {
 
 /** What a dump of the project takes beside its main schema; none when it cannot be read, never a reason to show no command. */
 async function namesToDump(projectId: string): Promise<ToDump> {
+  const unread = (err: unknown): string[] => {
+    console.warn(`[DirectAccess] project=${projectId}: what a dump of it needs beside its schema could not be read: ${err instanceof Error ? err.message : String(err)}`)
+    return []
+  }
   try {
     const db = await workspaceRawClient(projectId)
-    return { both: await nameSchemasIn(db), own: await ownSchemaNames(db) }
+    const [both, own] = await Promise.all([nameSchemasIn(db).catch(unread), ownSchemaNames(db).catch(unread)])
+    return { both, own }
   } catch (err) {
-    console.warn(`[DirectAccess] project=${projectId}: what a dump of it needs beside its schema could not be read: ${err instanceof Error ? err.message : String(err)}`)
-    return { both: [], own: [] }
+    return { both: unread(err), own: [] }
   }
 }
 

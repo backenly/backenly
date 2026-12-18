@@ -401,6 +401,17 @@ suite('a project’s own schemas and roles', () => {
     expect(JSON.stringify(through)).not.toContain('other_column')
     expect(await asRw(A, 'SELECT count(*)::int AS n FROM reports.third_hand')).toEqual([{ n: 2 }])
     await asRw(A, `DROP VIEW reports.third_hand, reports.other_column, ${main}.again, ${main}.noted`)
+    // Nor what goes with the column without reading it: a default using its sequence, a column of a view's row type.
+    await asRw(A, `CREATE TABLE ${main}.counted (id int, n serial); CREATE VIEW ${main}.counted_view AS SELECT n FROM ${main}.counted;
+                  CREATE TABLE reports.numbered (k bigint DEFAULT nextval('${main}.counted_n_seq')); CREATE TABLE reports.shaped (r ${main}.counted_view);
+                  CREATE DOMAIN reports.wrapped AS ${main}.counted_view`)
+    await syncDirectAccessGrants(A.id)
+    const quiet = JSON.stringify(await dropWorkspaceColumn(A.id, { tableName: 'counted', columnName: 'n' }))
+    expect(quiet).toContain('COLUMN_HAS_DEPENDENTS')
+    for (const named of ['default value for column k of table reports.numbered', 'column r of table reports.shaped', 'type reports.wrapped']) expect(quiet).toContain(named)
+    expect(quiet).not.toContain('reports.wrapped[]')
+    expect(await asRw(A, `SELECT count(*)::int AS n FROM pg_attribute WHERE attrelid = '${main}.counted'::regclass AND attname = 'n'`)).toEqual([{ n: 1 }])
+    await asRw(A, `DROP TABLE reports.numbered, reports.shaped; DROP DOMAIN reports.wrapped; DROP VIEW ${main}.counted_view; DROP TABLE ${main}.counted`)
     await asRw(A, 'DROP VIEW reports.totals; DROP TABLE plugin_slack.notes; DROP FUNCTION reports.touch(); DROP FUNCTION reports.label(); DROP TYPE reports.size')
   })
 
@@ -683,15 +694,17 @@ suite('a project’s own schemas and roles', () => {
 
   it('snapshots them beside the project’s schema, as a file the project’s login can run again, owners and grants included', async () => {
     await as(A, slack, slackPassword, `TRUNCATE events; INSERT INTO events (body) VALUES ('in the snapshot')`)
-    await asRw(A, 'CREATE SCHEMA "Odd ""name"""')
+    await asRw(A, 'CREATE SCHEMA "Odd ""name"""; CREATE SCHEMA sorted; CREATE SCHEMA stats_only')
     // What a role made in a schema that is not its own, where it may make more and where it no longer may.
-    await asRw(A, `GRANT USAGE, CREATE ON SCHEMA reports, "Odd ""name""" TO ${slack}`)
+    await asRw(A, `GRANT USAGE, CREATE ON SCHEMA reports, "Odd ""name""", sorted, stats_only TO ${slack}`)
     await as(A, slack, slackPassword, `CREATE TABLE reports.guest (id int); CREATE TYPE reports.mood AS ENUM ('ok'); CREATE FUNCTION reports.mine() RETURNS int LANGUAGE sql AS 'SELECT 1'; CREATE TABLE "Odd ""name""".guest (id int)`)
+    // Where all it made is a collation, or statistics.
+    await as(A, slack, slackPassword, `CREATE COLLATION sorted.plain FROM "C"; CREATE STATISTICS stats_only.guessed ON (id + 1) FROM reports.guest`)
     await asRw(A, `REVOKE CREATE ON SCHEMA "Odd ""name""" FROM ${slack}`)
     expect(await backupWorkspace(A.id)).toMatchObject({ success: true })
     const listed = await listBackups(A.id)
     const own = listed.find((b) => 'ownSchemas' in b) as { id: string; status: string; ownSchemas: string[] }
-    expect(own).toMatchObject({ status: 'completed', ownSchemas: ['Odd "name"', 'plugin_slack', 'reports'] })
+    expect(own).toMatchObject({ status: 'completed', ownSchemas: ['Odd "name"', 'plugin_slack', 'reports', 'sorted', 'stats_only'] })
     expect(listed.filter((b) => !('ownSchemas' in b))).toHaveLength(1)
 
     // It is run by the project, not restored over its schema here.
@@ -705,7 +718,7 @@ suite('a project’s own schemas and roles', () => {
     fs.writeFileSync(file, Buffer.concat(chunks))
     // It names no policy of the project's schema, so it brings none of what those call.
     expect(Buffer.concat(chunks).toString('utf8')).not.toMatch(/auth\.uid|own: \[/)
-    await asRw(A, 'DROP SCHEMA plugin_slack CASCADE; DROP SCHEMA reports CASCADE; DROP SCHEMA "Odd ""name""" CASCADE')
+    await asRw(A, 'DROP SCHEMA plugin_slack CASCADE; DROP SCHEMA reports CASCADE; DROP SCHEMA "Odd ""name""" CASCADE; DROP SCHEMA sorted, stats_only CASCADE')
     const run = cluster.psqlFile(cluster.urlFor(A.rw, A.rwPassword, A.database), file)
     expect(run).toMatchObject({ status: 0 })
     expect(await as(A, slack, slackPassword, 'SELECT body FROM events')).toEqual([{ body: 'in the snapshot' }])
@@ -715,8 +728,13 @@ suite('a project’s own schemas and roles', () => {
                         FROM pg_class c, pg_class o, pg_proc p, pg_type t
                        WHERE c.oid = 'reports.guest'::regclass AND o.oid = '"Odd ""name""".guest'::regclass AND p.oid = 'reports.mine()'::regprocedure AND t.oid = 'reports.mood'::regtype`),
     ).toEqual([{ a_table: slack, another: slack, a_function: slack, a_type: slack }])
+    expect(
+      await asRw(A, `SELECT pg_get_userbyid(c.collowner)::text AS a_collation, pg_get_userbyid(s.stxowner)::text AS statistics
+                        FROM pg_collation c, pg_statistic_ext s
+                       WHERE c.oid = 'sorted.plain'::regcollation AND s.stxname = 'guessed' AND s.stxnamespace = 'stats_only'::regnamespace`),
+    ).toEqual([{ a_collation: slack, statistics: slack }])
     expect(await asRw(A, `SELECT has_schema_privilege($1, 'reports', 'CREATE') AS may, has_schema_privilege($1, 'Odd "name"', 'CREATE') AS may_not`, [slack])).toEqual([{ may: true, may_not: false }])
-    await asRw(A, `DROP TABLE reports.guest, "Odd ""name""".guest; DROP FUNCTION reports.mine(); DROP TYPE reports.mood; REVOKE ALL ON SCHEMA reports, "Odd ""name""" FROM ${slack}`)
+    await asRw(A, `DROP TABLE reports.guest, "Odd ""name""".guest; DROP FUNCTION reports.mine(); DROP TYPE reports.mood; DROP SCHEMA sorted, stats_only CASCADE; REVOKE ALL ON SCHEMA reports, "Odd ""name""" FROM ${slack}`)
     fs.rmSync(path.dirname(file), { recursive: true, force: true })
   })
 
@@ -791,6 +809,15 @@ suite('a project’s own schemas and roles', () => {
     await alsoOpen.query('BEGIN; LOCK TABLE reports.daily IN ACCESS EXCLUSIVE MODE')
     setTimeout(() => void alsoOpen.query('COMMIT').catch(() => {}), 1_500)
     expect(await ownSchemasToDump(A.id, 'backenly_backup')).toEqual({ schemas: ['Odd "name"', 'plugin_slack', 'reports'], held: [], unreadable: [] })
+    // pg_dump waits at a sequence or a view with no limit, so those count as a table does.
+    await asRw(A, 'CREATE SEQUENCE reports.counter; CREATE VIEW reports.seen AS SELECT 1 AS one')
+    expect((await ownSchemasToDump(A.id, 'backenly_backup')).held).toEqual([])
+    for (const lock of ['ALTER SEQUENCE reports.counter RENAME TO counted', 'LOCK TABLE reports.seen IN ACCESS EXCLUSIVE MODE']) {
+      await alsoOpen.query(`BEGIN; ${lock}`)
+      expect({ lock, held: (await ownSchemasToDump(A.id, 'backenly_backup')).held }).toEqual({ lock, held: ['reports'] })
+      await alsoOpen.query('ROLLBACK')
+    }
+    await asRw(A, 'DROP SEQUENCE reports.counter; DROP VIEW reports.seen')
     await as(A, slack, slackPassword, 'DROP TABLE held')
   })
 

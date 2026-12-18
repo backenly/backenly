@@ -285,7 +285,10 @@ async function collectDeploymentMetadata(): Promise<DeploymentMetadata> {
     requiredExtensions: extensions.map(e => e.extname),
     edition: process.env.BACKENLY_EDITION ?? 'single-tenant',
     schemas: ['public', ...(await workspaceSchemaNames())],
-    notIncluded: await ownSchemaNames(prisma),
+    notIncluded: await ownSchemaNames(prisma).catch((err: unknown) => {
+      console.warn(`  The schemas the project made itself could not be listed, so this bundle cannot name them: ${err instanceof Error ? err.message : String(err)}`)
+      return []
+    }),
   }
 }
 

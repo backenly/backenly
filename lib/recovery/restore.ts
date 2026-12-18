@@ -832,16 +832,15 @@ async function reconcileDerivedState(
   if (functions.length > 0) reowned.push(`${functions.length} function(s)`)
 
   // The direct-login helpers came back with public too, as the application
-  // role's, and what they keep in schemas of their own did not: every sync
-  // failed on the first table it read. Nobody may call them between the two
-  // steps, and their files grant each again to who may.
+  // role's, and what own-roles.sql keeps in schemas of its own did not: every
+  // sync failed on the first table it read. Nobody may call them between the
+  // two steps, and their files grant each again to who may.
   const logins = (
     await psql(
       admin,
       `SELECT pr.oid::regprocedure::text FROM pg_proc pr
          JOIN pg_namespace n ON n.oid = pr.pronamespace
-        WHERE n.nspname = 'public' AND pr.proname ~ '^backenly_(direct|own|capture|guard_own)_'
-          AND EXISTS (SELECT 1 FROM pg_proc o WHERE o.pronamespace = n.oid AND o.proname = 'backenly_own_roles_sync')`,
+        WHERE n.nspname = 'public' AND pr.proname ~ '^backenly_(direct|own|capture|guard_own)_'`,
     )
   )
     .split('\n')
@@ -852,7 +851,13 @@ async function reconcileDerivedState(
   }
   if (logins.length > 0) reowned.push(`${logins.length} login helper(s)`)
 
-  const support = ['postgrest-schema-registry.sql', 'postgrest-ddl-sync.sql', ...(logins.length > 0 ? ['../setup-direct-access.sql', 'own-roles.sql'] : [])]
+  const ownRoles = logins.some(s => /^(public\.)?backenly_own_roles_sync\(/.test(s))
+  const support = [
+    'postgrest-schema-registry.sql',
+    'postgrest-ddl-sync.sql',
+    ...(logins.length > 0 ? ['../setup-direct-access.sql'] : []),
+    ...(ownRoles ? ['own-roles.sql'] : []),
+  ]
   for (const file of support) {
     const full = path.join(process.cwd(), 'scripts', 'sql', file)
     if (!fs.existsSync(/*turbopackIgnore: true*/ full)) {

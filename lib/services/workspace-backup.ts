@@ -668,8 +668,13 @@ async function takeSnapshot(
     }
   } catch (err: any) {
     // A region this process cannot reach is not a failed backup of the project:
-    // nothing was attempted. Thrown as itself, before anything is recorded.
-    if (isRegionError(err)) throw err
+    // nothing was attempted. Thrown as itself, before anything is recorded, and
+    // without a dump the region let through before it stopped answering.
+    if (isRegionError(err)) {
+      await fs.promises.unlink(/*turbopackIgnore: true*/ sqlPath).catch(() => {})
+      await fs.promises.unlink(/*turbopackIgnore: true*/ gzPath).catch(() => {})
+      throw err
+    }
 
     // Name the actual cause. The raw pg_dump line ("query would be affected by
     // row-level security policy") reads like a database fault, so four days of

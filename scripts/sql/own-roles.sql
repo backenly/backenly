@@ -931,9 +931,11 @@ BEGIN
   FOR i IN 0 .. 20 LOOP
     SELECT coalesce(array_agg(DISTINCT n.nspname::text), '{}') INTO v_held
       FROM pg_catalog.pg_locks l
-      JOIN pg_catalog.pg_class c ON c.oid = l.relation AND c.relkind IN ('r', 'p')
+      -- Any relation: pg_dump's --lock-wait-timeout bounds only its wait at a
+      -- table, and it reads a sequence or a view's definition with no limit.
+      JOIN pg_catalog.pg_class c ON c.oid = l.relation
       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-     WHERE l.locktype = 'relation' AND l.mode = 'AccessExclusiveLock' AND l.pid <> pg_backend_pid()
+     WHERE l.locktype = 'relation' AND l.mode = 'AccessExclusiveLock' AND l.pid IS DISTINCT FROM pg_backend_pid()
        AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname = current_database())
        AND n.nspname IN (SELECT s.name FROM public.backenly_own_schemas() s)
        AND (v_held IS NULL OR n.nspname = ANY (v_held));
