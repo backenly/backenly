@@ -269,3 +269,97 @@ export function buildSlackSlashResponse(
     blocks,
   }
 }
+
+export function buildSlackHistorySlashResponse(
+  projectName: string,
+  changes: Array<{ seq: number; summary: string; status: string; actor: string; via?: 'slack' | 'discord' }>,
+) {
+  if (changes.length === 0) {
+    return {
+      response_type: 'ephemeral',
+      text: `*${projectName}*: No governed changes recorded yet.`,
+    }
+  }
+  const lines = changes.map((c) => {
+    const viaTag = c.via ? ` _via ${c.via === 'slack' ? 'Slack' : 'Discord'}_` : ''
+    return `• *#${c.seq}* — ${c.summary} (\`${c.status}\`, by ${c.actor}${viaTag})`
+  })
+  return {
+    response_type: 'ephemeral',
+    blocks: [
+      {
+        type: 'section',
+        text: {
+          type: 'mrkdwn',
+          text: `*${projectName}* — Last ${changes.length} governed change(s):\n${lines.join('\n')}`,
+        },
+      },
+    ],
+  }
+}
+
+export function buildSlackBranchesSlashResponse(
+  projectName: string,
+  projectId: string,
+  branches: Array<{ id: string; name: string; diffCount: number }>,
+) {
+  if (branches.length === 0) {
+    return {
+      response_type: 'ephemeral',
+      text: `*${projectName}*: No active preview branches right now.`,
+    }
+  }
+
+  const blocks: Array<Record<string, unknown>> = [
+    {
+      type: 'section',
+      text: {
+        type: 'mrkdwn',
+        text: `*${projectName}* — ${branches.length} active preview branch(es):`,
+      },
+    },
+  ]
+
+  for (const b of branches) {
+    blocks.push({
+      type: 'section',
+      text: {
+        type: 'mrkdwn',
+        text: `• *\`${b.name}\`* (${b.diffCount} change(s))`,
+      },
+    })
+    blocks.push({
+      type: 'actions',
+      elements: [
+        {
+          type: 'button',
+          text: { type: 'plain_text', text: 'Merge' },
+          style: 'primary',
+          action_id: 'backenly_approve',
+          value: JSON.stringify({
+            projectId,
+            kind: 'branch_merge',
+            approvalId: b.id,
+            decision: 'approve',
+          } satisfies ChannelButtonPayload),
+        },
+        {
+          type: 'button',
+          text: { type: 'plain_text', text: 'Handover to Agent' },
+          action_id: 'backenly_handover',
+          value: JSON.stringify({
+            projectId,
+            kind: 'branch_merge',
+            approvalId: b.id,
+            decision: 'handover',
+          } satisfies ChannelButtonPayload),
+        },
+      ],
+    })
+  }
+
+  return {
+    response_type: 'ephemeral',
+    blocks,
+  }
+}

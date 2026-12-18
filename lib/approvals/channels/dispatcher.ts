@@ -152,6 +152,23 @@ export async function executeChannelDecision(input: {
     return { ok: false, durationMs, message: ('error' in res ? res.error : undefined) || 'Dismiss refused.' }
   }
 
+  if (input.kind === 'branch_merge') {
+    if (input.decision === 'reject') {
+      return { ok: true, durationMs: Date.now() - startedAt, message: 'Branch merge cancelled.' }
+    }
+    const { mergeBranch } = await import('@/lib/branches/engine')
+    const res = await mergeBranch(input.projectId, input.approverUserId, input.approvalId)
+    const durationMs = Date.now() - startedAt
+    if (res && typeof res === 'object' && 'success' in res && res.success) {
+      return { ok: true, durationMs, message: 'Branch merged into production main.' }
+    }
+    const errMsg =
+      res && typeof res === 'object' && 'error' in res && typeof res.error === 'string'
+        ? res.error
+        : 'Branch merge failed or requires console review.'
+    return { ok: false, durationMs, message: errMsg }
+  }
+
   // health_finding
   const finding = await prisma.healthFinding.findFirst({
     where: { id: input.approvalId, projectId: input.projectId },
@@ -233,44 +250,103 @@ export async function getChannelSlashSummary(projectId: string): Promise<{
   }
 }
 
-export async function getHandoverContext(
-  projectId: string,
-  kind: ApprovalKind,
-  approvalId: string,
-): Promise<{ title?: string; summary?: string; sqlOrDetails?: string }> {
-  if (approvalId === 'test-card') {
-    return {
-      title: 'Test Approval Card (Slack / Discord Connectivity Check)',
-      summary: 'Connectivity check from Backenly Project Settings. No database changes are queued.',
-      sqlOrDetails: '-- SELECT 1; (test card only)',
-    }
-  }
-  try {
-    if (kind === 'mcp') {
-      const row = await prisma.agentApprovalRequest.findFirst({
-        where: { id: approvalId, projectId },
-        select: { tool: true, target: true, message: true, card: true },
-      })
-      if (!row) return {}
-      const card = (row.card as { prose?: string; lines?: string[] } | null) ?? null
-      return {
-        title: `${row.tool}: ${row.target}`,
-        summary: card?.prose || row.message.slice(0, 350),
-        sqlOrDetails: card?.lines?.length ? card.lines.join('\n') : undefined,
+export interface HistorySlashItem {
+  seq: number
+  summary: string
+  status: string
+  actor: string
+  via?: 'slack' | 'discord'
+  createdAt: string
+}
+
+export async function getChannelHistorySummary(projectId: string): Promise<{
+  projectName: string
+  changes: HistorySlashItem[]
+}> {
+  const [{ listChanges }, project, approvalLogs] = await Promise.all([
+    import('@/lib/changes/history'),
+    prisma.project.findUnique({ where: { id: projectId }, select: { name: true } }),
+    prisma.auditLog.findMany({
+      where: {
+        projectId,
+        type: 'mcp_approval',
+        action: { in: ['mcp_approval_approved', 'mcp_approval_rejected'] },
+      },
+      orderBy: { timestamp: 'desc' },
+      take: 25,
+      select: { details: true, userId: true, timestamp: true },
+    }),
+  ])
+
+  const { changes } = await listChanges(projectId, { limit: 5 })
+  const viaLogs = approvalLogs
+    .map((l) => {
+      try {
+        const parsed = JSON.parse(l.details) as { via?: string; target?: string }
+        return {
+          via: parsed.via === 'slack' || parsed.via === 'discord' ? parsed.via : undefined,
+          target: parsed.target,
+          ts: l.timestamp.getTime(),
+        }
+      } catch {
+        return null
       }
-    }
-    const finding = await prisma.healthFinding.findFirst({
-      where: { id: approvalId, projectId },
-      select: { type: true, details: true },
     })
-    if (!finding) return {}
-    const d = (finding.details as Record<string, unknown> | null) ?? {}
-    return {
-      title: typeof d.title === 'string' ? d.title : finding.type,
-      summary: typeof d.description === 'string' ? d.description.slice(0, 350) : undefined,
-      sqlOrDetails: typeof d.sql === 'string' ? d.sql : undefined,
-    }
-  } catch {
-    return {}
+    .filter((v): v is { via: 'slack' | 'discord' | undefined; target: string | undefined; ts: number } => Boolean(v?.via))
+
+  return {
+    projectName: project?.name || projectId,
+    changes: changes.map((c) => {
+      const createdMs = new Date(c.createdAt).getTime()
+      const matchedVia = viaLogs.find((v) => Math.abs(v.ts - createdMs) < 120_000)?.via
+      return {
+        seq: c.seq,
+        summary: String(c.summary || 'Backend change'),
+        status: c.status,
+        actor: typeof c.actor === 'string' ? c.actor : (c.actor?.label || 'system'),
+        via: matchedVia,
+        createdAt: c.createdAt,
+      }
+    }),
+  }
+}
+
+export interface BranchSlashItem {
+  id: string
+  name: string
+  diffCount: number
+  createdAt: string
+}
+
+export async function getChannelBranchesSummary(projectId: string): Promise<{
+  projectName: string
+  branches: BranchSlashItem[]
+}> {
+  const [{ listBranches, diffBranch }, project] = await Promise.all([
+    import('@/lib/branches/engine'),
+    prisma.project.findUnique({ where: { id: projectId }, select: { name: true } }),
+  ])
+
+  const allBranches = await listBranches(projectId)
+  const active = allBranches.filter((b) => b.status === 'active').slice(0, 5)
+
+  const branches: BranchSlashItem[] = await Promise.all(
+    active.map(async (b) => {
+      const d = await diffBranch(projectId, b.id).catch(() => null)
+      const diffCount = d
+        ? (d.recorded?.length ?? 0) + (d.migrations?.length ?? 0)
+        : 0
+      return {
+        id: b.id,
+        name: b.name,
+        diffCount,
+        createdAt: b.createdAt.toISOString(),
+      }
+    }),
+  )
+
+  return {
+    projectName: project?.name || projectId,
+    branches,
   }
 }

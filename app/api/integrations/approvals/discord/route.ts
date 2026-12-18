@@ -3,10 +3,17 @@ export const dynamic = 'force-dynamic'
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db/prisma'
 import { decrypt } from '@/lib/services/encryption'
-import { executeChannelDecision, getChannelSlashSummary } from '@/lib/approvals/channels/dispatcher'
+import {
+  executeChannelDecision,
+  getChannelBranchesSummary,
+  getChannelHistorySummary,
+  getChannelSlashSummary,
+} from '@/lib/approvals/channels/dispatcher'
 import { formatHandoverReply } from '@/lib/approvals/channels/types'
 import { recordTestChannelAction } from '@/lib/approvals/channels/test-events'
 import {
+  buildDiscordBranchesSlashResponse,
+  buildDiscordHistorySlashResponse,
   buildDiscordSlashResponse,
   decodeDiscordCustomId,
   postDiscordThreadReply,
@@ -69,6 +76,16 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Invalid Discord signature' }, { status: 401 })
     }
     const subcommand = interaction.data?.options?.[0]?.name || 'pending'
+    if (subcommand === 'history') {
+      const hist = await getChannelHistorySummary(channel.projectId)
+      return NextResponse.json(buildDiscordHistorySlashResponse(hist.projectName, hist.changes))
+    }
+    if (subcommand === 'branches') {
+      const br = await getChannelBranchesSummary(channel.projectId)
+      return NextResponse.json(
+        buildDiscordBranchesSlashResponse(br.projectName, channel.projectId, br.branches),
+      )
+    }
     const summary = await getChannelSlashSummary(channel.projectId)
     return NextResponse.json(
       buildDiscordSlashResponse(subcommand, summary.projectName, channel.projectId, summary.pending),

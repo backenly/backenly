@@ -1,4 +1,4 @@
-export type ApprovalKind = 'mcp' | 'health_finding' | 'architecture'
+export type ApprovalKind = 'mcp' | 'health_finding' | 'architecture' | 'branch_merge' | 'error_spike'
 
 export type ApprovalDecision = 'approve' | 'reject' | 'handover'
 
@@ -58,23 +58,40 @@ export function buildAgentHandoverPrompt(input: {
         ].join('\n')
       : undefined)
 
+  const instructions =
+    input.kind === 'error_spike'
+      ? [
+          `1. Inspect recent 5xx errors and server logs for route/target "${input.approvalId}" on project "${input.projectId}".`,
+          `2. Check recent governed changes (\`list_changes\`) and deployments to see if a recent schema or function change caused the spike.`,
+          `3. Propose a safe fix or rollback plan and verify health endpoints before deploying.`,
+        ]
+      : input.kind === 'branch_merge'
+        ? [
+            `1. Inspect preview branch "${input.approvalId}" on project "${input.projectId}" (diff statements, staged RLS, and endpoints).`,
+            `2. Verify there are no destructive side effects or schema drift against production main.`,
+            `3. Merge cleanly or propose an updated migration plan.`,
+          ]
+        : [
+            `1. Call the Backenly MCP \`check_approval\` tool for approval "${input.approvalId}" on project "${input.projectId}" to inspect the full queued payload, target, and current status.`,
+            `2. Verify whether this change has any destructive side effects, missing indexes, foreign-key table locks, or data-loss risks.`,
+            `3. Audit Row-Level Security (RLS) policies and multi-tenant isolation to confirm no unauthorized role can read or mutate rows.`,
+            `4. Check if any frontend SDK types, REST endpoints, or webhook consumers will break after this change applies.`,
+            `5. Confirm how this change can be rolled back safely via Backenly's governed change history if a regression occurs.`,
+            `6. Summarize the exact risk level and either confirm it is safe to approve or propose a safer, non-breaking alternative plan.`,
+          ]
+
   return [
-    `I am handing over a pending Backenly ${input.kind} approval for deep review before execution.`,
+    `I am handing over a pending Backenly ${input.kind} item for deep review before execution.`,
     ``,
     `Context:`,
     `- Project ID: ${input.projectId}`,
-    `- Approval ID: ${input.approvalId}`,
+    `- Approval / Target ID: ${input.approvalId}`,
     `- Type: ${input.kind}`,
     `- Request: ${title}`,
     details ? `\nProposed Changes / SQL:\n${details}` : null,
     ``,
     `Instructions for you (Coding Agent):`,
-    `1. Call the Backenly MCP \`check_approval\` tool for approval "${input.approvalId}" on project "${input.projectId}" to inspect the full queued payload, target, and current status.`,
-    `2. Verify whether this change has any destructive side effects, missing indexes, foreign-key table locks, or data-loss risks.`,
-    `3. Audit Row-Level Security (RLS) policies and multi-tenant isolation to confirm no unauthorized role can read or mutate rows.`,
-    `4. Check if any frontend SDK types, REST endpoints, or webhook consumers will break after this change applies.`,
-    `5. Confirm how this change can be rolled back safely via Backenly's governed change history if a regression occurs.`,
-    `6. Summarize the exact risk level and either confirm it is safe to approve or propose a safer, non-breaking alternative plan.`,
+    ...instructions,
   ]
     .filter((line) => line !== null)
     .join('\n')

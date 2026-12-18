@@ -5,16 +5,24 @@
  */
 
 import { createHmac, generateKeyPairSync, sign } from 'crypto'
-import { buildSlackApprovalBlocks, buildSlackSlashResponse, verifySlackSignature } from '@/lib/approvals/channels/slack'
+import {
+  buildSlackApprovalBlocks,
+  buildSlackBranchesSlashResponse,
+  buildSlackHistorySlashResponse,
+  buildSlackSlashResponse,
+  verifySlackSignature,
+} from '@/lib/approvals/channels/slack'
 import {
   buildDiscordApprovalMessage,
+  buildDiscordBranchesSlashResponse,
+  buildDiscordHistorySlashResponse,
   buildDiscordSlashResponse,
   decodeDiscordCustomId,
   encodeDiscordCustomId,
   verifyDiscordSignature,
 } from '@/lib/approvals/channels/discord'
 import { pickTargetChannel } from '@/lib/approvals/channels/dispatcher'
-import { formatHandoverReply } from '@/lib/approvals/channels/types'
+import { buildAgentHandoverPrompt, formatHandoverReply } from '@/lib/approvals/channels/types'
 import type { ApprovalNotificationPayload } from '@/lib/approvals/channels/types'
 
 const SAMPLE_PAYLOAD: ApprovalNotificationPayload = {
@@ -147,5 +155,51 @@ describe('Channel routing and slash commands', () => {
     expect(reply).toContain('too large for this chat channel')
     expect(reply).toContain('https://backenly.com/app/projects/proj-1/autonomy')
     expect(reply).toContain('check_approval')
+  })
+
+  it('builds /backenly history and /backenly branches responses for Slack and Discord', () => {
+    const slackHist = buildSlackHistorySlashResponse('shop-prod', [
+      { seq: 48, summary: 'add orders index', status: 'healthy', actor: 'alice@co.io', via: 'slack' },
+    ])
+    expect(JSON.stringify(slackHist)).toContain('#48')
+    expect(JSON.stringify(slackHist)).toContain('via Slack')
+
+    const discordHist = buildDiscordHistorySlashResponse('shop-prod', [
+      { seq: 49, summary: 'create invoices', status: 'healthy', actor: 'bob@co.io', via: 'discord' },
+    ])
+    expect(discordHist.data.embeds?.[0].description).toContain('#49')
+    expect(discordHist.data.embeds?.[0].description).toContain('via Discord')
+
+    const slackBranches = buildSlackBranchesSlashResponse('shop-prod', 'proj-1', [
+      { id: 'br-1', name: 'feat-checkout', diffCount: 3 },
+    ])
+    expect(JSON.stringify(slackBranches)).toContain('feat-checkout')
+    expect(JSON.stringify(slackBranches)).toContain('branch_merge')
+
+    const discordBranches = buildDiscordBranchesSlashResponse('shop-prod', 'proj-1', [
+      { id: 'br-1', name: 'feat-checkout', diffCount: 3 },
+    ])
+    expect(discordBranches.data.embeds?.[0].description).toContain('feat-checkout')
+    expect(discordBranches.data.components?.[0].components).toHaveLength(2)
+  })
+
+  it('builds tailored handover prompts for error_spike and branch_merge', () => {
+    const errPrompt = buildAgentHandoverPrompt({
+      projectId: 'proj-1',
+      kind: 'error_spike',
+      approvalId: '/api/v1/orders',
+      title: '5xx spike on /api/v1/orders',
+    })
+    expect(errPrompt).toContain('5xx errors')
+    expect(errPrompt).toContain('/api/v1/orders')
+
+    const brPrompt = buildAgentHandoverPrompt({
+      projectId: 'proj-1',
+      kind: 'branch_merge',
+      approvalId: 'br-1',
+      title: 'Merge feat-checkout',
+    })
+    expect(brPrompt).toContain('preview branch')
+    expect(brPrompt).toContain('br-1')
   })
 })

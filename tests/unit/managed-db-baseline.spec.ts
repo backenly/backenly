@@ -145,6 +145,7 @@ const FORWARD_MIGRATIONS = [
   '20261205120000_support_ticket_billing_account',
   '20261216180000_project_approval_channels',
   '20261217191500_approval_channel_routing',
+  '20261218141000_approval_channel_alerts_digest',
 ]
 
 describe('the assembled migration workspace', () => {

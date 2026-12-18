@@ -43,6 +43,12 @@ export const GET = withProjectAccess(async (_req: NextRequest, { projectId }) =>
     discordPublicKey: row?.discordPublicKey ?? '',
     hasDiscordBotToken: !!row?.discordBotTokenEnc,
     discordUserMap: (row?.discordUserMap as Record<string, string> | null) ?? {},
+    alertQuotaWarnings: row?.alertQuotaWarnings ?? true,
+    alertDeploys: row?.alertDeploys ?? false,
+    alertErrorSpikes: row?.alertErrorSpikes ?? false,
+    digestEnabled: row?.digestEnabled ?? false,
+    digestFrequency: row?.digestFrequency === 'daily' ? 'daily' : 'weekly',
+    lastDigestSentAt: row?.lastDigestSentAt ? row.lastDigestSentAt.toISOString() : null,
     lastTestAction: getLastTestChannelAction(projectId),
   })
 })
@@ -66,6 +72,11 @@ export const PUT = withProjectAccess(async (req: NextRequest, { user, projectId 
     discordBotToken?: string
     discordPublicKey?: string
     discordUserMap?: Record<string, string>
+    alertQuotaWarnings?: boolean
+    alertDeploys?: boolean
+    alertErrorSpikes?: boolean
+    digestEnabled?: boolean
+    digestFrequency?: string
   }
   try {
     body = await req.json()
@@ -120,6 +131,26 @@ export const PUT = withProjectAccess(async (req: NextRequest, { user, projectId 
     ...(body.discordUserMap && typeof body.discordUserMap === 'object'
       ? { discordUserMap: body.discordUserMap }
       : {}),
+    alertQuotaWarnings:
+      typeof body.alertQuotaWarnings === 'boolean'
+        ? body.alertQuotaWarnings
+        : (existing?.alertQuotaWarnings ?? true),
+    alertDeploys:
+      typeof body.alertDeploys === 'boolean'
+        ? body.alertDeploys
+        : (existing?.alertDeploys ?? false),
+    alertErrorSpikes:
+      typeof body.alertErrorSpikes === 'boolean'
+        ? body.alertErrorSpikes
+        : (existing?.alertErrorSpikes ?? false),
+    digestEnabled:
+      typeof body.digestEnabled === 'boolean'
+        ? body.digestEnabled
+        : (existing?.digestEnabled ?? false),
+    digestFrequency:
+      body.digestFrequency === 'daily' || body.digestFrequency === 'weekly'
+        ? body.digestFrequency
+        : (existing?.digestFrequency ?? 'weekly'),
   }
 
   const saved = await prisma.projectApprovalChannel.upsert({
@@ -143,6 +174,12 @@ export const PUT = withProjectAccess(async (req: NextRequest, { user, projectId 
     discordPublicKey: saved.discordPublicKey ?? '',
     hasDiscordBotToken: !!saved.discordBotTokenEnc,
     discordUserMap: (saved.discordUserMap as Record<string, string> | null) ?? {},
+    alertQuotaWarnings: saved.alertQuotaWarnings,
+    alertDeploys: saved.alertDeploys,
+    alertErrorSpikes: saved.alertErrorSpikes,
+    digestEnabled: saved.digestEnabled,
+    digestFrequency: saved.digestFrequency === 'daily' ? 'daily' : 'weekly',
+    lastDigestSentAt: saved.lastDigestSentAt ? saved.lastDigestSentAt.toISOString() : null,
   })
 })
 
@@ -151,11 +188,23 @@ export const POST = withProjectAccess(async (req: NextRequest, { user, project, 
     return NextResponse.json({ error: 'Only project admins can test approval channels.' }, { status: 403 })
   }
 
-  let body: { channel?: 'slack' | 'discord' }
+  let body: { channel?: 'slack' | 'discord'; action?: 'send_digest' }
   try {
     body = await req.json()
   } catch {
     body = {}
+  }
+
+  if (body.action === 'send_digest') {
+    const { sendProjectDigest } = await import('@/lib/approvals/channels/alerts')
+    const res = await sendProjectDigest(projectId)
+    if (!res.ok) {
+      return NextResponse.json(
+        { error: ('error' in res && res.error) || 'Failed to send digest' },
+        { status: 400 },
+      )
+    }
+    return NextResponse.json(res)
   }
 
   const cfg = await prisma.projectApprovalChannel.findUnique({ where: { projectId } })

@@ -27,6 +27,12 @@ interface ChannelConfig {
   discordPublicKey: string
   hasDiscordBotToken: boolean
   discordUserMap: Record<string, string>
+  alertQuotaWarnings: boolean
+  alertDeploys: boolean
+  alertErrorSpikes: boolean
+  digestEnabled: boolean
+  digestFrequency: 'weekly' | 'daily'
+  lastDigestSentAt?: string | null
   lastTestAction?: TestChannelAction | null
 }
 
@@ -43,6 +49,7 @@ export function ApprovalChannelsSection({
   const [discordBotToken, setDiscordBotToken] = useState('')
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState<'slack' | 'discord' | null>(null)
+  const [sendingDigest, setSendingDigest] = useState(false)
   const [status, setStatus] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [copied, setCopied] = useState<'slack' | 'discord' | null>(null)
@@ -118,6 +125,11 @@ export function ApprovalChannelsSection({
           discordAutonomyChannelId: cfg.discordAutonomyChannelId,
           discordPublicKey: cfg.discordPublicKey,
           discordUserMap: cfg.discordUserMap,
+          alertQuotaWarnings: cfg.alertQuotaWarnings,
+          alertDeploys: cfg.alertDeploys,
+          alertErrorSpikes: cfg.alertErrorSpikes,
+          digestEnabled: cfg.digestEnabled,
+          digestFrequency: cfg.digestFrequency,
           ...(discordBotToken.trim() ? { discordBotToken } : {}),
         }),
       })
@@ -135,6 +147,31 @@ export function ApprovalChannelsSection({
       setError('Could not save approval channels.')
     } finally {
       setSaving(false)
+    }
+  }
+
+  const sendDigestNow = async () => {
+    setSendingDigest(true)
+    setError(null)
+    setStatus(null)
+    try {
+      const res = await fetch(`/api/projects/${projectId}/approval-channels`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'send_digest' }),
+      })
+      const j = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setError(j.error || 'Could not send digest.')
+      } else {
+        setStatus('Digest sent to enabled channels.')
+        setCfg((prev) => (prev ? { ...prev, lastDigestSentAt: new Date().toISOString() } : prev))
+      }
+    } catch {
+      setError('Could not send digest.')
+    } finally {
+      setSendingDigest(false)
     }
   }
 
@@ -541,6 +578,103 @@ export function ApprovalChannelsSection({
                 </ol>
               </div>
             )}
+          </div>
+
+          {/* Production alerts & digest */}
+          <div className="space-y-4 px-4 py-4 sm:px-5">
+            <div>
+              <p className="text-[13.5px] font-medium text-zinc-100">Production alerts &amp; digest</p>
+              <p className="text-[12.5px] text-zinc-500">
+                Route live runtime notices and scheduled summaries to your connected Slack / Discord bots.
+              </p>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="flex items-center justify-between gap-3 rounded-lg border border-white/[0.06] bg-white/[0.02] px-3 py-2.5">
+                <div>
+                  <p className="text-[12.5px] font-medium text-zinc-200">Quota warnings</p>
+                  <p className="text-[11.5px] text-zinc-500">Alert at 80% / 100% of monthly limits</p>
+                </div>
+                <KitSwitch
+                  label="Quota warnings"
+                  checked={cfg.alertQuotaWarnings}
+                  onChange={(v) => setCfg((c) => (c ? { ...c, alertQuotaWarnings: v } : c))}
+                  disabled={!canAdminister}
+                />
+              </div>
+
+              <div className="flex items-center justify-between gap-3 rounded-lg border border-white/[0.06] bg-white/[0.02] px-3 py-2.5">
+                <div>
+                  <p className="text-[12.5px] font-medium text-zinc-200">Deploy notifications</p>
+                  <p className="text-[11.5px] text-zinc-500">Post when a new production version publishes</p>
+                </div>
+                <KitSwitch
+                  label="Deploy notifications"
+                  checked={cfg.alertDeploys}
+                  onChange={(v) => setCfg((c) => (c ? { ...c, alertDeploys: v } : c))}
+                  disabled={!canAdminister}
+                />
+              </div>
+
+              <div className="flex items-center justify-between gap-3 rounded-lg border border-white/[0.06] bg-white/[0.02] px-3 py-2.5">
+                <div>
+                  <p className="text-[12.5px] font-medium text-zinc-200">Error / 5xx spikes</p>
+                  <p className="text-[11.5px] text-zinc-500">Alert with a Handover to Agent button</p>
+                </div>
+                <KitSwitch
+                  label="Error / 5xx spikes"
+                  checked={cfg.alertErrorSpikes}
+                  onChange={(v) => setCfg((c) => (c ? { ...c, alertErrorSpikes: v } : c))}
+                  disabled={!canAdminister}
+                />
+              </div>
+
+              <div className="flex items-center justify-between gap-3 rounded-lg border border-white/[0.06] bg-white/[0.02] px-3 py-2.5">
+                <div>
+                  <p className="text-[12.5px] font-medium text-zinc-200">Summary digest</p>
+                  <p className="text-[11.5px] text-zinc-500">Changes, deploys &amp; zero-incident streak</p>
+                </div>
+                <KitSwitch
+                  label="Summary digest"
+                  checked={cfg.digestEnabled}
+                  onChange={(v) => setCfg((c) => (c ? { ...c, digestEnabled: v } : c))}
+                  disabled={!canAdminister}
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-white/[0.06] bg-white/[0.02] px-3 py-2.5">
+              <div className="flex items-center gap-3">
+                <span className="text-[12.5px] text-zinc-300">Digest frequency</span>
+                <select
+                  value={cfg.digestFrequency}
+                  onChange={(e) =>
+                    setCfg((c) =>
+                      c ? { ...c, digestFrequency: e.target.value === 'daily' ? 'daily' : 'weekly' } : c,
+                    )
+                  }
+                  disabled={!canAdminister || !cfg.digestEnabled}
+                  className="rounded-md border border-white/[0.1] bg-zinc-900 px-2.5 py-1 text-[12.5px] text-zinc-100 disabled:opacity-50"
+                >
+                  <option value="weekly">Weekly (default)</option>
+                  <option value="daily">Daily</option>
+                </select>
+                {cfg.lastDigestSentAt && (
+                  <span className="text-[11.5px] text-zinc-500">
+                    Last sent {new Date(cfg.lastDigestSentAt).toLocaleDateString()}
+                  </span>
+                )}
+              </div>
+              {canAdminister && (
+                <KitButton
+                  size="sm"
+                  loading={sendingDigest}
+                  disabled={!cfg.slackEnabled && !cfg.discordEnabled}
+                  onClick={() => void sendDigestNow()}
+                >
+                  <Send className="h-3.5 w-3.5" /> Send digest now
+                </KitButton>
+              )}
+            </div>
           </div>
 
           {/* Footer / Save */}

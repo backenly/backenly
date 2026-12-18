@@ -41,11 +41,15 @@ const KIND_TO_CODE: Record<ApprovalKind, string> = {
   mcp: 'm',
   health_finding: 'h',
   architecture: 'a',
+  branch_merge: 'b',
+  error_spike: 'e',
 }
 const CODE_TO_KIND: Record<string, ApprovalKind> = {
   m: 'mcp',
   h: 'health_finding',
   a: 'architecture',
+  b: 'branch_merge',
+  e: 'error_spike',
 }
 
 export function encodeDiscordCustomId(payload: ChannelButtonPayload): string {
@@ -237,6 +241,102 @@ export function buildDiscordSlashResponse(
               custom_id: encodeDiscordCustomId({
                 projectId,
                 kind: first.kind,
+                approvalId: first.id,
+                decision: 'handover',
+              }),
+            },
+          ],
+        },
+      ],
+    },
+  }
+}
+
+export function buildDiscordHistorySlashResponse(
+  projectName: string,
+  changes: Array<{ seq: number; summary: string; status: string; actor: string; via?: 'slack' | 'discord' }>,
+) {
+  if (changes.length === 0) {
+    return {
+      type: 4,
+      data: {
+        flags: 64,
+        content: `**${projectName}**: No governed changes recorded yet.`,
+      },
+    }
+  }
+  const lines = changes
+    .map((c) => {
+      const viaTag = c.via ? ` *via ${c.via === 'slack' ? 'Slack' : 'Discord'}*` : ''
+      return `• **#${c.seq}** — ${c.summary} (\`${c.status}\`, by ${c.actor}${viaTag})`
+    })
+    .join('\n')
+  return {
+    type: 4,
+    data: {
+      flags: 64,
+      embeds: [
+        {
+          title: `${projectName} — Last ${changes.length} Governed Change(s)`,
+          description: lines,
+          color: 0x3b82f6,
+        },
+      ],
+    },
+  }
+}
+
+export function buildDiscordBranchesSlashResponse(
+  projectName: string,
+  projectId: string,
+  branches: Array<{ id: string; name: string; diffCount: number }>,
+) {
+  if (branches.length === 0) {
+    return {
+      type: 4,
+      data: {
+        flags: 64,
+        content: `**${projectName}**: No active preview branches right now.`,
+      },
+    }
+  }
+  const lines = branches
+    .map((b, i) => `${i + 1}. **\`${b.name}\`** — ${b.diffCount} change(s)`)
+    .join('\n')
+  const first = branches[0]
+  return {
+    type: 4,
+    data: {
+      flags: 64,
+      embeds: [
+        {
+          title: `${projectName} — Active Branches (${branches.length})`,
+          description: lines,
+          color: 0x10b981,
+        },
+      ],
+      components: [
+        {
+          type: 1,
+          components: [
+            {
+              type: 2,
+              style: 3,
+              label: `Merge ${first.name.slice(0, 30)}`,
+              custom_id: encodeDiscordCustomId({
+                projectId,
+                kind: 'branch_merge',
+                approvalId: first.id,
+                decision: 'approve',
+              }),
+            },
+            {
+              type: 2,
+              style: 2,
+              label: 'Handover to Agent',
+              custom_id: encodeDiscordCustomId({
+                projectId,
+                kind: 'branch_merge',
                 approvalId: first.id,
                 decision: 'handover',
               }),

@@ -4469,6 +4469,12 @@ model ProjectApprovalChannel {
   discordBotTokenEnc       String?
   discordPublicKey         String?
   discordUserMap           Json?
+  alertQuotaWarnings       Boolean  @default(true)
+  alertDeploys             Boolean  @default(false)
+  alertErrorSpikes         Boolean  @default(false)
+  digestEnabled            Boolean  @default(false)
+  digestFrequency          String   @default("weekly")
+  lastDigestSentAt         DateTime?
   createdAt                DateTime @default(now())
   updatedAt                DateTime @updatedAt
 

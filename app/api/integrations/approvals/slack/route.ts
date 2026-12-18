@@ -3,9 +3,17 @@ export const dynamic = 'force-dynamic'
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db/prisma'
 import { decrypt } from '@/lib/services/encryption'
-import { executeChannelDecision } from '@/lib/approvals/channels/dispatcher'
+import {
+  executeChannelDecision,
+  getChannelBranchesSummary,
+  getChannelHistorySummary,
+  getChannelSlashSummary,
+} from '@/lib/approvals/channels/dispatcher'
 import { recordTestChannelAction } from '@/lib/approvals/channels/test-events'
 import {
+  buildSlackBranchesSlashResponse,
+  buildSlackHistorySlashResponse,
+  buildSlackSlashResponse,
   resolveSlackUserEmail,
   updateSlackApprovalMessage,
   verifySlackSignature,
@@ -21,6 +29,45 @@ export async function POST(req: NextRequest) {
   const params = new URLSearchParams(rawBody)
   const payloadRaw = params.get('payload')
   if (!payloadRaw) {
+    // Support Slack /backenly slash commands (pending | status | history | branches)
+    const command = params.get('command')
+    const channelId = params.get('channel_id') || ''
+    if (command && channelId) {
+      const channel = await prisma.projectApprovalChannel.findFirst({
+        where: {
+          slackEnabled: true,
+          OR: [
+            { slackChannelId: channelId },
+            { slackHighRiskChannelId: channelId },
+            { slackAutonomyChannelId: channelId },
+          ],
+        },
+      })
+      if (!channel?.slackSigningSecretEnc) {
+        return NextResponse.json({ response_type: 'ephemeral', text: 'Slack channel is not configured for Backenly.' })
+      }
+      const signingSecret = decrypt(channel.slackSigningSecretEnc)
+      const timestamp = req.headers.get('x-slack-request-timestamp')
+      const signature = req.headers.get('x-slack-signature')
+      if (!verifySlackSignature(signingSecret, timestamp, rawBody, signature)) {
+        return NextResponse.json({ error: 'Invalid Slack signature' }, { status: 401 })
+      }
+      const subcommand = (params.get('text') || 'pending').trim().split(/\s+/)[0]?.toLowerCase() || 'pending'
+      if (subcommand === 'history') {
+        const hist = await getChannelHistorySummary(channel.projectId)
+        return NextResponse.json(buildSlackHistorySlashResponse(hist.projectName, hist.changes))
+      }
+      if (subcommand === 'branches') {
+        const br = await getChannelBranchesSummary(channel.projectId)
+        return NextResponse.json(
+          buildSlackBranchesSlashResponse(br.projectName, channel.projectId, br.branches),
+        )
+      }
+      const summary = await getChannelSlashSummary(channel.projectId)
+      return NextResponse.json(
+        buildSlackSlashResponse(subcommand, summary.projectName, channel.projectId, summary.pending),
+      )
+    }
     return NextResponse.json({ error: 'Missing Slack payload' }, { status: 400 })
   }
 
