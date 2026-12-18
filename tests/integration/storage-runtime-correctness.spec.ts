@@ -192,7 +192,7 @@ describe('STO-11: multipart complete leaves exactly one real row', () => {
     const req = new NextRequest(`http://test.local/api/v1/${projectId}/storage/signed-upload`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-api-key': serviceKey },
-      body: JSON.stringify({ bucket: 'uploads', filename: 'big.bin', contentType: 'application/octet-stream', contentLength: 123 }),
+      body: JSON.stringify({ bucket: 'uploads', filename: 'big.png', contentType: 'application/octet-stream', contentLength: 123 }),
     })
     const res = await POST(req, { params: Promise.resolve({ projectId }) })
     expect(res.status).toBe(200)
@@ -296,8 +296,8 @@ describe('STO-13: a file follows its bucket unless the upload says otherwise', (
     const before = process.env.STORAGE_DRIVER
     process.env.STORAGE_DRIVER = 's3'
     try {
-      const open = await jsonPost('signed-upload', { filename: 'movie.mp4', contentType: 'video/mp4', contentLength: 2048, bucket: 'uploads' })
-      const closed = await jsonPost('signed-upload', { filename: 'movie2.mp4', contentType: 'video/mp4', contentLength: 2048, bucket: 'secrets', isPublic: true })
+      const open = await jsonPost('signed-upload', { filename: 'photo.png', contentType: 'image/png', contentLength: 2048, bucket: 'uploads' })
+      const closed = await jsonPost('signed-upload', { filename: 'photo2.png', contentType: 'image/png', contentLength: 2048, bucket: 'secrets', isPublic: true })
       expect([open.status, closed.status]).toEqual([200, 200])
       expect(await isPublicOf(open.body.data.fileId)).toBe(true)
       expect(await isPublicOf(closed.body.data.fileId)).toBe(false)
