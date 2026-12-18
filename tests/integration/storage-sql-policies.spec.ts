@@ -70,8 +70,10 @@ const suite = runnable ? describe : describe.skip
 const ADMIN_URL = process.env.TEST_DATABASE_URL || ''
 const hex = randomBytes(4).toString('hex')
 const DATABASE = `p_${randomBytes(16).toString('hex')}`
-const APP = `bkn_test_app_${hex}`
-const AUTHENTICATOR = `bkn_test_auth_${hex}`
+// Named as Backenly's own roles are (backenly_app): the guard own-roles.sql
+// installs takes a bkn_ role for one of the project's.
+const APP = `backenly_test_app_${hex}`
+const AUTHENTICATOR = `backenly_test_auth_${hex}`
 const PASSWORD = `pw-${randomBytes(18).toString('hex')}`
 const PGRST_SECRET = randomBytes(32).toString('hex')
 const PROJECT_SECRET = `storage-policies-${randomBytes(24).toString('hex')}`
@@ -334,7 +336,11 @@ suite('storage policies', () => {
       await asSuper(fs.readFileSync(path.join('scripts', 'sql', file), 'utf8').replace(/backenly_authenticator/g, AUTHENTICATOR))
     }
     await on(url('postgres'), [`GRANT anon, authenticated, service_role TO ${AUTHENTICATOR}`])
-    execFileSync('psql', ['-v', 'ON_ERROR_STOP=1', '-q', '-f', 'scripts/setup-direct-access.sql', '-d', url(DATABASE)], { stdio: 'pipe' })
+    // With the guard a project database's procedure installs after it, which
+    // every statement of the read-write login passes, its storage policies too.
+    for (const file of ['scripts/setup-direct-access.sql', 'scripts/sql/own-roles.sql']) {
+      execFileSync('psql', ['-v', 'ON_ERROR_STOP=1', '-q', '-f', file, '-d', url(DATABASE)], { stdio: 'pipe' })
+    }
 
     ownerId = (await prisma.user.create({ data: { email: `storage-policies-${hex}@example.test`, name: 'owner' }, select: { id: true } })).id
     await prisma.project.create({
