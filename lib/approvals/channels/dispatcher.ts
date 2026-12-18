@@ -232,3 +232,45 @@ export async function getChannelSlashSummary(projectId: string): Promise<{
     pending,
   }
 }
+
+export async function getHandoverContext(
+  projectId: string,
+  kind: ApprovalKind,
+  approvalId: string,
+): Promise<{ title?: string; summary?: string; sqlOrDetails?: string }> {
+  if (approvalId === 'test-card') {
+    return {
+      title: 'Test Approval Card (Slack / Discord Connectivity Check)',
+      summary: 'Connectivity check from Backenly Project Settings. No database changes are queued.',
+      sqlOrDetails: '-- SELECT 1; (test card only)',
+    }
+  }
+  try {
+    if (kind === 'mcp') {
+      const row = await prisma.agentApprovalRequest.findFirst({
+        where: { id: approvalId, projectId },
+        select: { tool: true, target: true, message: true, card: true },
+      })
+      if (!row) return {}
+      const card = (row.card as { prose?: string; lines?: string[] } | null) ?? null
+      return {
+        title: `${row.tool}: ${row.target}`,
+        summary: card?.prose || row.message.slice(0, 350),
+        sqlOrDetails: card?.lines?.length ? card.lines.join('\n') : undefined,
+      }
+    }
+    const finding = await prisma.healthFinding.findFirst({
+      where: { id: approvalId, projectId },
+      select: { type: true, details: true },
+    })
+    if (!finding) return {}
+    const d = (finding.details as Record<string, unknown> | null) ?? {}
+    return {
+      title: typeof d.title === 'string' ? d.title : finding.type,
+      summary: typeof d.description === 'string' ? d.description.slice(0, 350) : undefined,
+      sqlOrDetails: typeof d.sql === 'string' ? d.sql : undefined,
+    }
+  } catch {
+    return {}
+  }
+}

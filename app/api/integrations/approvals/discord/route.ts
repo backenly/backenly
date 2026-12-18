@@ -3,7 +3,7 @@ export const dynamic = 'force-dynamic'
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db/prisma'
 import { decrypt } from '@/lib/services/encryption'
-import { executeChannelDecision, getChannelSlashSummary } from '@/lib/approvals/channels/dispatcher'
+import { executeChannelDecision, getChannelSlashSummary, getHandoverContext } from '@/lib/approvals/channels/dispatcher'
 import { buildAgentHandoverPrompt } from '@/lib/approvals/channels/types'
 import { recordTestChannelAction } from '@/lib/approvals/channels/test-events'
 import {
@@ -98,10 +98,12 @@ export async function POST(req: NextRequest) {
   }
 
   if (button.decision === 'handover') {
+    const ctx = await getHandoverContext(button.projectId, button.kind, button.approvalId)
     const prompt = buildAgentHandoverPrompt({
       projectId: button.projectId,
       kind: button.kind,
       approvalId: button.approvalId,
+      ...ctx,
     })
     return NextResponse.json({
       type: 4,
