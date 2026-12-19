@@ -56,15 +56,6 @@ export function googleProfilePhoto(person: unknown): string | null {
   return isGooglePhotoUrl(photo.url) ? photo.url : null
 }
 
-/**
- * Fallback from Google's v2/userinfo `picture` when the People API is
- * unavailable (returns `undefined`). Validated with `isGooglePhotoUrl`.
- */
-export function googleUserinfoPhoto(userInfo: unknown): string | null {
-  const picture = (userInfo as { picture?: unknown } | null)?.picture
-  return isGooglePhotoUrl(picture) ? picture : null
-}
-
 /** Only an https address on Google's photo host is ever handed to an <img>. */
 function isGooglePhotoUrl(raw: unknown): raw is string {
   if (typeof raw !== 'string' || raw.length > 2048) return false

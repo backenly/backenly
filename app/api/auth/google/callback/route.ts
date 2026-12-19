@@ -10,7 +10,7 @@ import { assertSignupAllowed } from '@/lib/platform-controls'
 import { googleVerifiedEmail } from '@/lib/auth/oauth/verified-email'
 import { providerSignInRefusal } from '@/lib/auth/oauth/second-factor'
 import { oauthMayCreateAccount } from '@/lib/auth/setup-token'
-import { fetchGoogleProfilePhoto, googleUserinfoPhoto } from '@/lib/auth/oauth/google-photo'
+import { fetchGoogleProfilePhoto } from '@/lib/auth/oauth/google-photo'
 import { recordAvatar } from '@/lib/auth/avatar'
 
 export async function GET(request: NextRequest) {
@@ -158,13 +158,11 @@ export async function GET(request: NextRequest) {
       })
     }
 
-    const peoplePhoto = await fetchGoogleProfilePhoto(tokens.access_token)
-    if (peoplePhoto !== undefined) {
-      await recordAvatar(user.id, peoplePhoto)
-    } else {
-      const fallbackPhoto = googleUserinfoPhoto(googleUser)
-      if (fallbackPhoto) await recordAvatar(user.id, fallbackPhoto)
-    }
+    // The console avatar: the Google account's own photo, or initials when it
+    // has none. Undefined means Google could not say, so the recorded photo
+    // stays as it was; nothing about the photo can fail the sign-in.
+    const photo = await fetchGoogleProfilePhoto(tokens.access_token)
+    if (photo !== undefined) await recordAvatar(user.id, photo)
 
     // ✅ SECURITY: Create session with projectId for audit trail
     const session = await prisma.session.create({

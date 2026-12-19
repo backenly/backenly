@@ -5,7 +5,7 @@ import { verify } from 'jsonwebtoken'
 import { createSession } from '@/lib/auth/session'
 import { consume, AUTH_LIMITS, clientIp } from '@/lib/security/auth-rate-limit'
 import { signInGoogleIdentity } from '@/lib/auth/oauth/google-sign-in'
-import { fetchGoogleProfilePhoto, googleUserinfoPhoto } from '@/lib/auth/oauth/google-photo'
+import { fetchGoogleProfilePhoto } from '@/lib/auth/oauth/google-photo'
 import { recordAvatar } from '@/lib/auth/avatar'
 
 /**
@@ -109,16 +109,10 @@ export async function GET(request: NextRequest) {
   const user = signIn.user
 
   // The console avatar: the Google account's own photo, or initials when it
-  // has none. If People API is unavailable (undefined), fall back to the
-  // verified userinfo picture so Google profile photos still work for new and
-  // existing users; nothing about the photo can fail the sign-in.
-  const peoplePhoto = await fetchGoogleProfilePhoto(tokens.access_token)
-  if (peoplePhoto !== undefined) {
-    await recordAvatar(user.id, peoplePhoto)
-  } else {
-    const fallbackPhoto = googleUserinfoPhoto(googleUser)
-    if (fallbackPhoto) await recordAvatar(user.id, fallbackPhoto)
-  }
+  // has none. Undefined means Google could not say, so the recorded photo
+  // stays as it was; nothing about the photo can fail the sign-in.
+  const photo = await fetchGoogleProfilePhoto(tokens.access_token)
+  if (photo !== undefined) await recordAvatar(user.id, photo)
 
   // 6. Issue session — HttpOnly cookie only. No JWT in URL.
   const { token } = await createSession(
