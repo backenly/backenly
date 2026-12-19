@@ -11,6 +11,8 @@ import { githubVerifiedEmail } from '@/lib/auth/oauth/verified-email'
 import { providerSignInRefusal } from '@/lib/auth/oauth/second-factor'
 import { oauthMayCreateAccount } from '@/lib/auth/setup-token'
 import { requireJwtSecret } from '@/lib/auth/jwt-secret'
+import { githubProfilePhoto } from '@/lib/auth/oauth/github-photo'
+import { recordAvatar } from '@/lib/auth/avatar'
 
 export async function GET(request: NextRequest) {
   try {
@@ -174,6 +176,9 @@ export async function GET(request: NextRequest) {
         },
       })
     }
+
+    const photo = githubProfilePhoto(githubUser)
+    if (photo) await recordAvatar(user.id, photo)
 
     // ✅ SECURITY: Create session with projectId for audit trail
     const session = await prisma.session.create({
