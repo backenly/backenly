@@ -42,6 +42,9 @@
  * The file's last line is EXPORT_COMPLETE_LINE, written only after pg_dump
  * exited 0. The console checks for it before it saves anything.
  *
+ * The schemas the project made itself in its own database are in the file too
+ * (lib/services/own-roles.ts), named in its header.
+ *
  * Note: developers can also run pg_dump themselves with their read-only
  * connection string — this endpoint is the zero-install path.
  */
@@ -55,8 +58,10 @@ import { EXPORT_LIMITS, startDatabaseExport, type ExportOutcome } from '@/lib/se
 import { withProjectValidation } from '@/lib/middleware/projectValidation'
 import { resolveWorkspaceSchema } from '@/lib/services/workspace-pool'
 import { backupTargetOf, buildConnection, sanitizeError } from '@/lib/services/workspace-backup'
+import { dumpPattern, ownSchemasToDump } from '@/lib/services/own-roles'
 import { prisma } from '@/lib/db/prisma'
-import { projectDatabase } from '@/lib/data-plane/regional'
+import { projectDatabase, workspaceRawClient } from '@/lib/data-plane/regional'
+import { nameSchemasIn } from '@/lib/postgrest/auth-schema'
 import { regionErrorResponse } from '@/lib/api/v1/errors'
 
 export const dynamic = 'force-dynamic'
@@ -101,9 +106,31 @@ export async function GET(request: NextRequest) {
       return regionErrorResponse(err) ?? NextResponse.json({ error: 'Database is not configured.' }, { status: 500 })
     }
 
+    // Asked as the role pg_dump connects as, which must be able to read all of
+    // one for pg_dump to finish. A database that cannot say has none.
+    const own = await ownSchemasToDump(validated.projectId, conn.args[conn.args.indexOf('--username') + 1]).catch((err: any) => {
+      console.error('[export/database] own schemas not read:', sanitizeError(err?.message ?? ''))
+      return null
+    })
+    if (own === null) {
+      return NextResponse.json(
+        { error: 'The schemas you made yourself could not be read just now, so nothing was exported. Try again in a moment.', code: 'OWN_SCHEMAS_UNREADABLE' },
+        { status: 503 },
+      )
+    }
+
+    // Refused rather than left out: a file that ends as whole must be.
+    if (own.held.length > 0) {
+      return NextResponse.json(
+        { error: `A database session is changing a table in ${own.held.join(', ')}, so nothing was exported. Try again when it has finished.`, code: 'OWN_SCHEMAS_BUSY' },
+        { status: 503 },
+      )
+    }
+
     const args = [
       ...conn.args,
       `--schema=${schema}`,
+      ...own.schemas.map((name) => `--schema=${dumpPattern(name)}`),
       '--no-owner',
       '--no-privileges',
       '--encoding=UTF8',
@@ -113,11 +140,20 @@ export async function GET(request: NextRequest) {
     ]
     if (mode === 'schema') args.push('--schema-only')
     if (mode === 'data') args.push('--data-only')
+    // With auth.uid(), storage.foldername() and the rest, which the project's
+    // policies and functions may call (nameSchemasIn): without them the first
+    // such policy does not restore.
+    else args.push(...(await workspaceRawClient(validated.projectId).then(nameSchemasIn).catch(() => [])).map((name) => `--schema=${name}`))
 
     const header = [
       `-- Backenly database export`,
       `-- Project: ${project?.name ?? validated.projectId}`,
       `-- Schema:  ${schema}`,
+      // A name may hold anything, a new line included: JSON keeps it on this one.
+      ...(own.schemas.length > 0 ? [`-- Your own schemas: ${own.schemas.map((name) => JSON.stringify(name)).join(', ')}`] : []),
+      ...(own.unreadable.length > 0
+        ? [`-- NOT in this file, because this server has no backup role that can read them: ${own.unreadable.map((name) => JSON.stringify(name)).join(', ')}`]
+        : []),
       `-- Mode:    ${mode}${raw ? ' (raw)' : ' (portable)'}`,
       `-- Exported at: ${new Date().toISOString()}`,
       `--`,

@@ -18,8 +18,10 @@
  * Written by the storage service when a file is stored, replaced, deleted,
  * restored or removed for good, before the upload reports success. A write that
  * fails is logged and left to the reconciliation (reconcileStorageObjects),
- * which compares the table with storage_files and repairs any drift; the
- * storage cleanup job runs it for every customer-managed project.
+ * which compares the table with storage_files and repairs any drift: a minute
+ * later in the same process, since a bucket's policies may be asked about the
+ * file (lib/storage/sql-policies.ts), and daily from the storage cleanup job,
+ * for every customer-managed project.
  *
  * Row-level security is on with no policies, so no API role reads or writes it
  * unless the project's own migrations add a policy and a grant. The project's
@@ -42,6 +44,7 @@ import { sqlStateOf } from '@/lib/db/existing-rows'
 import { workspaceRawClient, type WorkspaceRawClient } from '@/lib/data-plane/regional'
 import { directAccessRoleNames } from '@/lib/services/direct-access'
 import { withFileNames } from '@/lib/storage/file-names'
+import { outsideAnyChange } from '@/lib/changes/context'
 import { MARKED_PLATFORM_TABLES } from '@/lib/changes/catalog'
 
 export const STORAGE_OBJECTS_TABLE = 'storage_objects'
@@ -79,23 +82,23 @@ export interface StorageObjectRecord {
 const modeCache = new Map<string, { keeps: boolean; at: number }>()
 const MODE_CACHE_MS = 10_000
 
+/** Whether the project is customer-managed, so keeps storage_objects. Throws when that cannot be read. */
+async function readKeeps(projectId: string): Promise<boolean> {
+  const hit = modeCache.get(projectId)
+  if (hit && Date.now() - hit.at < MODE_CACHE_MS) return hit.keeps
+  const row = await prisma.project.findUnique({ where: { id: projectId }, select: { securityMode: true } })
+  const keeps = row?.securityMode === 'customer'
+  modeCache.set(projectId, { keeps, at: Date.now() })
+  return keeps
+}
+
 /**
  * Whether the project keeps storage_objects: customer-managed. A read that
  * fails is no, so a passing fault never adds a table to a project that did not
- * ask for one; the reconciliation fills in anything missed.
+ * ask for one, and is not remembered.
  */
 export async function keepsStorageObjects(projectId: string): Promise<boolean> {
-  const hit = modeCache.get(projectId)
-  if (hit && Date.now() - hit.at < MODE_CACHE_MS) return hit.keeps
-  let keeps = false
-  try {
-    const row = await prisma.project.findUnique({ where: { id: projectId }, select: { securityMode: true } })
-    keeps = row?.securityMode === 'customer'
-  } catch {
-    keeps = false
-  }
-  modeCache.set(projectId, { keeps, at: Date.now() })
-  return keeps
+  return readKeeps(projectId).catch(() => false)
 }
 
 /** Forget the cached answers and the tables seen: for tests and tools. */
@@ -107,8 +110,33 @@ export function clearStorageObjectsCache(): void {
 const ensured = new Set<string>()
 const quote = (name: string) => `"${name.replace(/"/g, '""')}"`
 
-/** The table, its index, row-level security on, and the owner role's read-and-lock grant, where missing. */
-export async function ensureStorageObjectsTable(db: WorkspaceRawClient, projectId: string, schema: string): Promise<void> {
+/**
+ * How long a statement that changes storage_objects waits for another session to
+ * let go of it: a dump, say. Every upload and read of the table waits behind one
+ * that waits, so it gives up, and what needed it tries again later.
+ */
+export const TABLE_LOCK_WAIT = `SET LOCAL lock_timeout = 250`
+
+/** One statement that changes the table, waiting for it no longer than that. */
+async function alterBriefly(db: WorkspaceRawClient, statement: string): Promise<void> {
+  await db.$transaction(async (tx) => {
+    await tx.$executeRawUnsafe(TABLE_LOCK_WAIT)
+    await tx.$executeRawUnsafe(statement)
+  })
+}
+
+/** Another session has the table, or changed it at the same moment: the same statement may go through a moment later. */
+export function heldByAnotherSession(err: unknown): boolean {
+  return ['55P03', '40P01'].includes(sqlStateOf(err) ?? '') || /tuple concurrently (?:updated|deleted)/.test(err instanceof Error ? err.message : '')
+}
+
+/**
+ * The table, its index, row-level security on, and the owner role's
+ * read-and-lock grant, where missing. Looked at once per schema in each process,
+ * and `again` when the caller has reason to think it has gone since.
+ */
+export async function ensureStorageObjectsTable(db: WorkspaceRawClient, projectId: string, schema: string, again = false): Promise<void> {
+  if (again) ensured.delete(schema)
   if (ensured.has(schema)) return
   const table = `${quote(schema)}.${quote(STORAGE_OBJECTS_TABLE)}`
   const tableText = table.replace(/'/g, "''")
@@ -140,16 +168,52 @@ export async function ensureStorageObjectsTable(db: WorkspaceRawClient, projectI
     // Made at the same moment by another upload: it is there.
     if (!['42P07', '23505'].includes(sqlStateOf(e) ?? '')) throw e
   }
-  const [mark] = await db.$queryRawUnsafe<Array<{ note: string | null }>>(
-    `SELECT obj_description(to_regclass($1), 'pg_class') AS note`,
+  // Looked at before it is changed. Creating the index and turning row-level
+  // security on lock the table against every upload, also where there is nothing
+  // to do, and a grant waits for whoever is changing the table; this runs again
+  // whenever a question finds something missing.
+  const owner = directAccessRoleNames(projectId).owner
+  const [has] = await db.$queryRawUnsafe<
+    Array<{ note: string | null; indexed: boolean; secured: boolean; open: boolean; admits: boolean | null; lent: boolean }>
+  >(
+    `SELECT obj_description(c.oid, 'pg_class') AS note,
+            EXISTS (SELECT 1 FROM pg_class i WHERE i.relnamespace = c.relnamespace AND i.relname = 'backenly_storage_objects_by_path') AS indexed,
+            c.relrowsecurity AS secured,
+            EXISTS (SELECT 1 FROM aclexplode(c.relacl) a WHERE a.grantee = 0) AS open,
+            (SELECT p.polroles @> ARRAY[(SELECT r.oid FROM pg_roles r WHERE r.rolname = current_user)] FROM pg_policy p
+              WHERE p.polrelid = c.oid AND p.polname = 'storage_objects_backenly_writes') AS admits,
+            NOT EXISTS (SELECT 1 FROM pg_roles o WHERE o.rolname = $2 AND NOT (
+              has_table_privilege(o.oid, c.oid, 'SELECT') AND has_any_column_privilege(o.oid, c.oid, 'UPDATE')
+              AND 2 = (SELECT count(*) FROM pg_policy p WHERE p.polrelid = c.oid
+                        AND p.polname IN ('storage_objects_owner_reads', 'storage_objects_owner_updates')))) AS lent
+       FROM pg_class c WHERE c.oid = to_regclass($1)`,
     table,
+    owner,
   )
-  if (mark?.note !== STORAGE_OBJECTS_MARKER) throw new StorageObjectsTableTaken(schema)
-  await db.$executeRawUnsafe(
-    `CREATE INDEX IF NOT EXISTS "backenly_storage_objects_by_path" ON ${table} (bucket_id, path) WHERE deleted_at IS NULL`,
-  )
-  await db.$executeRawUnsafe(`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`)
-  await db.$executeRawUnsafe(`REVOKE ALL ON ${table} FROM PUBLIC`)
+  if (has?.note !== STORAGE_OBJECTS_MARKER) throw new StorageObjectsTableTaken(schema)
+  if (!has.indexed) {
+    await alterBriefly(db, `CREATE INDEX IF NOT EXISTS "backenly_storage_objects_by_path" ON ${table} (bucket_id, path) WHERE deleted_at IS NULL`)
+  }
+  if (!has.secured) await alterBriefly(db, `ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`)
+  if (has.open) await db.$executeRawUnsafe(`REVOKE ALL ON ${table} FROM PUBLIC`)
+  // Backenly writes the record as a member of the role that owns the table,
+  // which row-level security does not hold to its policies until the table
+  // forces it. A migration that forces it on every table would stop the record:
+  // each upload stored, and no row for the project's own SQL to find. This
+  // admits Backenly's role, and only it, either way.
+  if (!has.admits) {
+    await alterBriefly(
+      db,
+      // There, and for another role: this database came from one where Backenly connects as that one.
+      has.admits === false
+        ? `ALTER POLICY storage_objects_backenly_writes ON ${table} TO CURRENT_USER`
+        : `CREATE POLICY storage_objects_backenly_writes ON ${table} FOR ALL TO CURRENT_USER USING (true) WITH CHECK (true)`,
+    ).catch((e: any) => {
+      if (heldByAnotherSession(e)) throw e
+      // Made at the same moment by another server: it is there.
+      if (sqlStateOf(e) !== '42710') console.warn('[StorageObjects] Backenly\'s own policy was not made', { projectId, error: e?.message ?? String(e) })
+    })
+  }
   // The project's own functions read it and lock its rows as the owner role.
   // Row-level security is on, so the grant alone is not enough: the owner role
   // passes it while it owns the table, which the direct-access sync arranges
@@ -157,11 +221,12 @@ export async function ensureStorageObjectsTable(db: WorkspaceRawClient, projectI
   // (the first upload after the read-write login was armed) belongs to the
   // platform until the next one, and showed the owner role no rows. The two
   // policies admit that role, and only it: the API roles have no grant.
-  const owner = directAccessRoleNames(projectId).owner
-  const tableLiteral = table.replace(/'/g, "''")
-  const schemaLiteral = schema.replace(/'/g, "''")
-  await db
-    .$executeRawUnsafe(
+  // Looked at before PUBLIC lost what it had, which may be all this role had.
+  if (!has.lent || has.open) {
+    const tableLiteral = table.replace(/'/g, "''")
+    const schemaLiteral = schema.replace(/'/g, "''")
+    await alterBriefly(
+      db,
       `DO $$ BEGIN
          IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${owner}') THEN
            EXECUTE format('GRANT SELECT, UPDATE (metadata) ON %s TO %I', '${tableLiteral}', '${owner}');
@@ -175,14 +240,26 @@ export async function ensureStorageObjectsTable(db: WorkspaceRawClient, projectI
            END IF;
          END IF;
        END $$`,
-    )
-    .catch((e: any) => console.warn(`[StorageObjects] ${projectId}: the owner role's grant was not made:`, e?.message ?? e))
+    ).catch((e: any) => {
+      if (heldByAnotherSession(e)) throw e
+      console.warn(`[StorageObjects] ${projectId}: the owner role's grant was not made:`, e?.message ?? e)
+    })
+  }
   ensured.add(schema)
+}
+
+/** The table, made before any file is stored, so a project's own migrations can name it (lib/security/security-mode.ts). */
+export async function makeStorageObjectsTable(projectId: string): Promise<void> {
+  modeCache.delete(projectId)
+  if (!(await keepsStorageObjects(projectId))) return
+  await ensureStorageObjectsTable(await workspaceRawClient(projectId), projectId, `workspace_${projectId}`)
 }
 
 async function run(projectId: string, what: string, work: (db: WorkspaceRawClient, schema: string) => Promise<unknown>): Promise<void> {
   try {
-    if (!(await keepsStorageObjects(projectId))) return
+    // Not knowing is a write that failed, repaired like any other: a file with no
+    // record is one its own project's policies cannot find.
+    if (!(await readKeeps(projectId))) return
     const db = await workspaceRawClient(projectId)
     const schema = `workspace_${projectId}`
     try {
@@ -196,9 +273,40 @@ async function run(projectId: string, what: string, work: (db: WorkspaceRawClien
       await work(db, schema)
     }
   } catch (e: any) {
-    if (e instanceof StorageObjectsTableTaken) console.error('[StorageObjects] %s: %s was not recorded: %s', projectId, what, e.message)
-    else console.error('[StorageObjects] %s: %s was not recorded; the reconciliation will repair it:', projectId, what, e?.message ?? e)
+    if (e instanceof StorageObjectsTableTaken) {
+      console.error('[StorageObjects] %s: %s was not recorded: %s', projectId, what, e.message)
+      return
+    }
+    console.error('[StorageObjects] %s: %s was not recorded; the reconciliation will repair it:', projectId, what, e?.message ?? e)
+    repairSoon(projectId)
   }
+}
+
+const REPAIR_AFTER_MS = 60_000
+const REPAIR_AT_MOST_MS = 60 * 60_000
+const toRepair = new Set<string>()
+/** How long the next repair of a project waits: longer each time one fails, as where the project's own constraint refuses the record. */
+const repairWaits = new Map<string, number>()
+
+/** Reconcile the project in a minute: once, however many of its writes failed until then. A pass that fails too is left to the next failed write, or the daily one. */
+function repairSoon(projectId: string): void {
+  if (toRepair.has(projectId)) return
+  toRepair.add(projectId)
+  const wait = repairWaits.get(projectId) ?? REPAIR_AFTER_MS
+  // Its own work, whatever request it was scheduled from (lib/changes/context.ts).
+  const timer = outsideAnyChange(() =>
+    setTimeout(() => {
+      toRepair.delete(projectId)
+      reconcileStorageObjects(projectId).then(
+        () => repairWaits.delete(projectId),
+        (e: any) => {
+          repairWaits.set(projectId, Math.min(wait * 2, REPAIR_AT_MOST_MS))
+          console.error('[StorageObjects] The repair failed', { projectId, error: e?.message ?? String(e) })
+        },
+      )
+    }, wait),
+  )
+  timer.unref?.()
 }
 
 const table = (schema: string) => `${quote(schema)}.${quote(STORAGE_OBJECTS_TABLE)}`
@@ -278,6 +386,13 @@ export async function reconcileStorageObjects(projectId: string): Promise<Storag
   ensured.delete(schema)
   await ensureStorageObjectsTable(db, projectId, schema)
 
+  // The records before the files. A file is the platform's before it has a
+  // record, so every record read here has its file among those read next, and
+  // one that has none is of a file removed for good. Read the other way round, a
+  // file stored in between had a record and no file, and lost the record.
+  const rows = await db.$queryRawUnsafe<Array<{ id: string; path: string; size: string; deleted_at: Date | null }>>(
+    `SELECT id::text AS id, path, size::text AS size, deleted_at FROM ${table(schema)}`,
+  )
   const files = await prisma.storageFile.findMany({
     where: { projectId },
     select: {
@@ -287,9 +402,6 @@ export async function reconcileStorageObjects(projectId: string): Promise<Storag
   })
   const stored = files.filter((f) => !IN_FLIGHT.has(String((f.metadata as { status?: unknown } | null)?.status ?? '')))
   const named = await withFileNames(projectId, stored.map((f) => ({ ...f, originalName: '' })))
-  const rows = await db.$queryRawUnsafe<Array<{ id: string; path: string; size: string; deleted_at: Date | null }>>(
-    `SELECT id::text AS id, path, size::text AS size, deleted_at FROM ${table(schema)}`,
-  )
   const byId = new Map(rows.map((r) => [r.id, r]))
   const result: StorageObjectsReconciliation = { inserted: 0, updated: 0, removed: 0 }
 

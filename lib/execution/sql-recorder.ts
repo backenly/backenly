@@ -66,7 +66,18 @@ interface Scope {
   closed: boolean
 }
 
-const storage = new AsyncLocalStorage<Scope>()
+/**
+ * The capture, and which clients feed it, belong to the process, as the clients
+ * do (lib/db/postgres.ts, lib/data-plane/regional.ts). A built server holds this
+ * module more than once, in one copy for the scheduler and others for the
+ * routes. While each copy captured for itself, a change a route made on a client
+ * the scheduler had opened first kept none of the SQL it sent there.
+ */
+const ofTheProcess = globalThis as unknown as {
+  backenlySqlCapture?: AsyncLocalStorage<Scope>
+  backenlySqlRecorderOn?: WeakSet<object>
+}
+const storage = (ofTheProcess.backenlySqlCapture ??= new AsyncLocalStorage<Scope>())
 
 /**
  * Caps. A fix that somehow issues hundreds of statements is a bug worth seeing
@@ -163,8 +174,10 @@ export function isCapturing(): boolean {
  * project's workspace SQL runs on its region's workspace client, which is not
  * the platform client even in the home region (lib/data-plane/regional.ts), and
  * a recorder on the platform client alone would capture nothing of its changes.
+ * One list for every copy of this module, so a client two of them install on
+ * records each statement once.
  */
-let installedOn = new WeakSet<object>()
+const installedOn = () => (ofTheProcess.backenlySqlRecorderOn ??= new WeakSet<object>())
 
 /**
  * Attach the recorder to a Prisma client: the platform client, or a workspace
@@ -186,8 +199,8 @@ let installedOn = new WeakSet<object>()
 export function installSqlRecorder(client: {
   $use?: (mw: (params: any, next: (p: any) => Promise<any>) => Promise<any>) => void
 }): void {
-  if (typeof client.$use !== 'function' || installedOn.has(client)) return
-  installedOn.add(client)
+  if (typeof client.$use !== 'function' || installedOn().has(client)) return
+  installedOn().add(client)
 
   client.$use(async (params: any, next: (p: any) => Promise<any>) => {
     // Raw operations arrive as action 'executeRaw' / 'queryRaw' with no model,
@@ -211,5 +224,5 @@ export function installSqlRecorder(client: {
 
 /** Reset for tests. Never call in production — the middleware cannot be removed. */
 export function __resetInstalledForTests(): void {
-  installedOn = new WeakSet<object>()
+  ofTheProcess.backenlySqlRecorderOn = new WeakSet<object>()
 }

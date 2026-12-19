@@ -116,6 +116,50 @@ BEGIN
   END IF;
 END $roles$;
 
+-- ── Give the API roles a schema's tables ────────────────────────────────────
+-- Every table, view and sequence to authenticated and service_role, and reading
+-- to anon, but for Backenly's own tables (backenly_pgrst_revoke_internal,
+-- postgrest-schema-registry.sql). On projects Backenly secures only: the callers
+-- below ask first, and it runs with their rights, having none of its own.
+--
+-- Each grant only where it is missing. GRANT ... ON ALL TABLES writes every
+-- table's catalog row again and takes no lock on any, so a CREATE TABLE failed
+-- with "tuple concurrently updated" whenever something else had written one of
+-- them and not committed: another CREATE TABLE in the same schema, or the sync
+-- of the project's direct logins (scripts/setup-direct-access.sql).
+CREATE OR REPLACE FUNCTION public.backenly_pgrst_grant_tables(target_schema text)
+RETURNS void
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public
+AS $fn$
+DECLARE
+  g record;
+BEGIN
+  FOR g IN
+    SELECT c.relname, k.word, w.role, k.privs
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+     CROSS JOIN (VALUES ('anon'), ('authenticated'), ('service_role')) AS w(role)
+     CROSS JOIN LATERAL (
+       SELECT CASE WHEN c.relkind = 'S' THEN 'SEQUENCE' ELSE 'TABLE' END AS word,
+              CASE WHEN c.relkind = 'S' THEN CASE WHEN w.role <> 'anon' THEN ARRAY['USAGE', 'SELECT'] END
+                   WHEN w.role = 'anon' THEN ARRAY['SELECT']
+                   ELSE ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE'] END AS privs) k
+     WHERE n.nspname = target_schema
+       AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+       AND (c.relkind = 'S' OR NOT (c.relname = 'users' OR c.relname LIKE '\_%'))
+       AND EXISTS (
+         SELECT 1 FROM unnest(k.privs) AS p(priv)
+          WHERE NOT EXISTS (
+            SELECT 1 FROM aclexplode(c.relacl) a
+             WHERE a.grantee = (SELECT r.oid FROM pg_roles r WHERE r.rolname = w.role) AND a.privilege_type = p.priv))
+     ORDER BY c.oid, w.role
+  LOOP
+    EXECUTE format('GRANT %s ON %s %I.%I TO %I', array_to_string(g.privs, ', '), g.word, target_schema, g.relname, g.role);
+  END LOOP;
+END;
+$fn$;
+
 -- ── Prepare a schema for PostgREST ──────────────────────────────────────────
 -- Grants + default privileges + internal-table revocation, idempotent. Called at
 -- cutover; safe to re-run at any time.
@@ -151,13 +195,7 @@ BEGIN
   END IF;
 
   EXECUTE format('GRANT USAGE ON SCHEMA %I TO anon, authenticated, service_role', target_schema);
-  EXECUTE format(
-    'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA %I TO authenticated, service_role',
-    target_schema);
-  EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO anon', target_schema);
-  EXECUTE format(
-    'GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA %I TO authenticated, service_role',
-    target_schema);
+  PERFORM public.backenly_pgrst_grant_tables(target_schema);
 
   -- Default privileges for the roles that actually emit DDL here. Recorded for
   -- both because tables arrive from the app connection and from migrations run
@@ -171,8 +209,8 @@ BEGIN
     format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I
        GRANT SELECT ON TABLES TO anon', public.backenly_app_role(), target_schema));
 
-  -- Runs LAST: the blanket grants above would otherwise have just handed out
-  -- SELECT on the credential tables they are meant to exclude.
+  -- Runs LAST: the default privileges above give a credential table to the API
+  -- roles the moment it is made, and an older install granted every table.
   PERFORM public.backenly_pgrst_revoke_internal(target_schema);
 END;
 $fn$;
@@ -233,18 +271,13 @@ BEGIN
     -- cache but answers 403, which reads like a permissions bug rather than a
     -- provisioning gap.
     IF obj.command_tag IN ('CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO') THEN
-      -- ON ALL TABLES re-grants every table, not only the new one, which is
-      -- exactly what must not happen to a grant a customer-managed project
-      -- narrowed.
+      -- This looks at every table, not only the new one, and so gives back
+      -- what was narrowed, which is exactly what must not happen to a grant a
+      -- customer-managed project narrowed.
       IF NOT customer THEN
-        EXECUTE format(
-          'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA %I TO authenticated, service_role',
-          sch);
-        EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO anon', sch);
-        EXECUTE format(
-          'GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA %I TO authenticated, service_role', sch);
+        PERFORM public.backenly_pgrst_grant_tables(sch);
       END IF;
-      -- Re-assert the exclusion: the blanket grant above covers `users` too if
+      -- Re-assert the exclusion: the default privileges cover `users` too if
       -- the project just created it.
       PERFORM public.backenly_pgrst_revoke_internal(sch);
     END IF;
@@ -313,6 +346,7 @@ CREATE EVENT TRIGGER backenly_pgrst_drop_sync
   EXECUTE FUNCTION public.backenly_pgrst_on_drop();
 
 REVOKE ALL ON FUNCTION public.backenly_pgrst_prepare_schema(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.backenly_pgrst_grant_tables(text) FROM PUBLIC;
 
 DO $grant$
 DECLARE r text := public.backenly_app_role();

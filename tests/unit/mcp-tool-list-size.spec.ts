@@ -56,6 +56,10 @@
  * rehearsal 2026-12-10), the two names in its section enum and no other text:
  * 24 bytes on every list and 24 handed to the model, the read-only lists still
  * inside their budgets (2026-12-10).
+ * Then a bucket the project's own SQL policies decide: `policies` in
+ * set_policy's enum and one sentence on set_uploads's argument (the storage docs
+ * say the rest), 93 bytes on a read-write key's list and 93 handed to the model,
+ * nothing on a read-only one (2026-12-17).
  */
 import { mcpTools } from '@/lib/mcp/protocol/remote-server'
 
@@ -69,16 +73,16 @@ const wire = (readOnly: boolean) => bytes({ tools: tools(readOnly) })
 const model = (readOnly: boolean) =>
   bytes({ tools: tools(readOnly).map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) })
 
-it('fits a read-write key’s tools/list in 31.68 KB', () => {
-  expect(wire(false)).toBeLessThanOrEqual(31_677)
+it('fits a read-write key’s tools/list in 31.77 KB', () => {
+  expect(wire(false)).toBeLessThanOrEqual(31_770)
 })
 
 it('fits a read-only key’s tools/list in 12.62 KB', () => {
   expect(wire(true)).toBeLessThanOrEqual(12_619)
 })
 
-it('hands the model at most 28.08 KB of tool definitions on a read-write key, and 10.22 KB on a read-only one', () => {
-  expect(model(false)).toBeLessThanOrEqual(28_077)
+it('hands the model at most 28.17 KB of tool definitions on a read-write key, and 10.22 KB on a read-only one', () => {
+  expect(model(false)).toBeLessThanOrEqual(28_170)
   expect(model(true)).toBeLessThanOrEqual(10_219)
 })
 

@@ -214,7 +214,7 @@ describe('bootstrap.sh and verify.sql agree', () => {
     // Its statements, without the text of its messages and the privilege names it asks about.
     const statements = verify.replace(/'(?:[^']|'')*'/g, "''")
     expect(statements).not.toMatch(/\b(CREATE|GRANT|REVOKE|ALTER|INSERT|UPDATE|DELETE|DROP|TRUNCATE)\b|\b(BEGIN|COMMIT)\s*;/)
-    expect(verify).toContain("RAISE NOTICE 'backenly_pooler: logins table, lookup, databases and privileges as declared'")
+    expect(verify).toContain("RAISE NOTICE 'backenly_pooler: logins table, own-login secret, lookup, databases and privileges as declared'")
     expect(verify).toContain("IF current_database() <> 'backenly_pooler' THEN")
   })
 
@@ -224,7 +224,7 @@ describe('bootstrap.sh and verify.sql agree', () => {
     const steps = declared![1].trim().split(/\s+/)
     const block = section(read(`${DIR}/sql/verify-project-db.sql`), '── Every step recorded', 'IF array_length')
     const required = [...block.matchAll(/'([a-z-]+)'/g)].map((m) => m[1])
-    expect(steps).toEqual(['project-db', 'postgrest', 'drift-events', 'direct-access', 'extensions'])
+    expect(steps).toEqual(['project-db', 'postgrest', 'drift-events', 'direct-access', 'own-roles', 'extensions'])
     expect(required).toEqual(steps)
     // Each has its files, and the PostgREST one is the region's step, file for file.
     const script = read(`${DIR}/bootstrap.sh`)
@@ -238,7 +238,15 @@ describe('bootstrap.sh and verify.sql agree', () => {
       [...section(read(file), '── The definer functions', 'AS f(signature, app_calls)').matchAll(/\('(public\.[a-z_]+\([a-z,]*\))',\s*(true|false)\)/g)].map((m) => `${m[1]} ${m[2]}`)
     const region = signatures(`${DIR}/sql/verify.sql`)
     expect(region.length).toBeGreaterThan(20)
-    expect(signatures(`${DIR}/sql/verify-project-db.sql`)).toEqual(region)
+    // Besides the region's: what a project makes roles of its own with, which
+    // only a project's database has. Each function that file installs is checked.
+    const own = (signature: string) => /^public\.backenly_(own|guard_own)_/.test(signature)
+    const project = signatures(`${DIR}/sql/verify-project-db.sql`)
+    expect(project.filter((s) => !own(s))).toEqual(region)
+    expect(region.filter(own)).toEqual([])
+    const installed = [...read('scripts/sql/own-roles.sql').matchAll(/^CREATE OR REPLACE FUNCTION (public\.[a-z_]+)\(/gm)].map((m) => m[1])
+    expect(installed.length).toBeGreaterThan(5)
+    expect(project.filter(own).map((s) => s.replace(/\(.*$/, '')).sort()).toEqual([...installed].sort())
     expect(region).toContain('public.backenly_direct_login_elsewhere(text) false')
   })
 

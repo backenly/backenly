@@ -59,6 +59,9 @@ export function readableFilesWhere(bucketPolicy: unknown, reader: Reader): Prism
     if (reader.purpose === 'export') return {}
     return policy === 'owner_only' ? null : {}
   }
+  // The project's own policies decide, in the database: the listing asks them
+  // (visibleFileIds, lib/storage/sql-policies.ts), and one that does not shows nothing.
+  if (policy === 'policies') return null
   if (policy === 'owner_only') return reader.kind === 'endUser' ? { uploadedBy: reader.userId } : null
   return publicCapable ? { isPublic: true } : null
 }

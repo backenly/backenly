@@ -155,7 +155,8 @@ router.get('/:projectId/realtime', asyncRoute(realtimeAuth), asyncRoute(async (r
     // An `unavailable` answer keeps the stream: a lookup blip is not a pause.
     keepaliveTimer = setInterval(() => {
       if (closed) return
-      // And whether the project was switched to its own security since.
+      // And whether the project was switched to its own security since, or the
+      // stream's user was signed out.
       void realtimeRefusal(subscriber)
         .then((refused) => {
           if (refused && !closed) {

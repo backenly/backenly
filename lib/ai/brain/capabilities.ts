@@ -201,13 +201,13 @@ export const TOOL_CAPABILITIES: Capability[] = [
   {
     id: 'set_bucket_policy',
     name: 'Set a bucket\'s access policy',
-    what: 'Set the access policy storage enforces for a bucket: public_read, cdn_cacheable (public, cached aggressively), private (signed URLs only) or owner_only (each file readable only by the end-user who uploaded it).',
+    what: 'Set the access policy storage enforces for a bucket: public_read, cdn_cacheable (public, cached aggressively), private (signed URLs only), owner_only (each file readable only by the end-user who uploaded it) or, where the project\'s migrations manage its security, policies (its own SQL policies on storage_objects).',
     tool: 'set_bucket_policy',
   },
   {
     id: 'set_bucket_uploads',
     name: 'Set who may upload into a bucket',
-    what: 'Set who may upload into a bucket: signed_in (any signed-in end-user of the app, each changing only their own files), listed:<table>.<column> (only the end-users with a row in that table, such as listed:admins.user_id) or server_only (only the app\'s server, with a service-role key). A new bucket is server_only unless created with another rule.',
+    what: 'Set who may upload into a bucket: signed_in (any signed-in end-user of the app, each changing only their own files), listed:<table>.<column> (only the end-users with a row in that table, such as listed:admins.user_id), server_only (only the app\'s server, with a service-role key) or, where the project\'s migrations manage its security, policies (its own SQL policies on storage_objects). A new bucket is server_only unless created with another rule.',
     tool: 'set_bucket_uploads',
   },
   {

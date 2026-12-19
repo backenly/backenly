@@ -932,7 +932,8 @@ suite('a project whose migrations write its access rules, moved into a database 
         { column: 'body', expr: null },
         { column: 'draft', expr: null },
       ],
-      policies: ['posts_public_read'],
+      // The project's own, and the one that keeps Backenly writing its record of the files (lib/storage/object-metadata.ts).
+      policies: ['posts_public_read', 'storage_objects_backenly_writes'],
     })
 
     const { migrateProjectToOwnDatabase } = await import('@/lib/data-plane/tenancy-migration')

@@ -212,7 +212,10 @@ export function codeDigest(code: string): string {
  * sha256 of a table's rules on production now: its policies (name, command,
  * whether permissive, roles, USING and WITH CHECK as PostgreSQL holds them)
  * and whether row security is on and forced; for a table production does not
- * have, the digest of that. Read in the database holding the project's data.
+ * have, the digest of that. Not the policy the grants sync keeps for the
+ * project's owner role (DIRECT_OWNER_POLICY): it decides nothing the branch's
+ * rules do, and arriving on a table after a step was staged it refused the
+ * merge. Read in the database holding the project's data.
  * Throws when the catalog cannot be read: an unreadable catalog is not "no
  * rules", so it never reads as unchanged.
  */
@@ -236,9 +239,10 @@ export async function productionRulesSha(projectId: string, table: string): Prom
     schema,
     table,
   )
+  const { isDirectOwnerPolicy } = await import('@/lib/changes/catalog')
   const state = {
     table: rel[0] ? { on: rel[0].rls_on, forced: rel[0].rls_forced } : null,
-    policies: policies.map((p) => ({
+    policies: policies.filter((p) => !isDirectOwnerPolicy(p)).map((p) => ({
       name: p.name,
       cmd: p.cmd,
       permissive: p.permissive,

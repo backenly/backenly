@@ -91,3 +91,35 @@ it('records the DDL a home change ran on the home workspace client', async () =>
   const row = await prisma.backendChange.findUniqueOrThrow({ where: { id: change!.id } })
   expect((row.statements as Array<{ sql: string }>).map((s) => s.sql)).toContain(sql)
 })
+
+/**
+ * A deployed server holds this code more than once: Next.js gives the scheduler
+ * (instrumentation.ts) and the routes copies of their own. The clients are the
+ * process's, so a route's change often runs on a client the scheduler opened,
+ * and its SQL has to be on its record all the same: once, whichever copies put
+ * a recorder on the client.
+ */
+it('records it on a client another copy of the server code opened first', async () => {
+  await disconnectRegionalClients()
+  await jest.isolateModulesAsync(async () => {
+    const scheduler = await import('@/lib/data-plane/regional')
+    const recorder = await import('@/lib/execution/sql-recorder')
+    expect(scheduler.workspaceRawClient).not.toBe(workspaceRawClient)
+    await (await scheduler.workspaceRawClient(projectId)).$queryRawUnsafe('SELECT 1')
+    recorder.installSqlRecorder(prisma as any)
+  })
+
+  const onWorkspaceClient = `ALTER TABLE "${schema}"."notes" ADD COLUMN opened_elsewhere text`
+  const onPlatformClient = `ALTER TABLE "${schema}"."notes" ADD COLUMN from_the_platform text`
+  const { change } = await withChangeAttribution({ source: 'dashboard', actorUserId: ownerId }, () =>
+    withGovernedChange({ projectId, title: 'notes.opened_elsewhere' }, async () => {
+      await executeWithUserContext(projectId, '', true, onWorkspaceClient)
+      await prisma.$executeRawUnsafe(onPlatformClient)
+    }),
+  )
+
+  const row = await prisma.backendChange.findUniqueOrThrow({ where: { id: change!.id } })
+  const recorded = (row.statements as Array<{ sql: string }>).map((s) => s.sql)
+  expect(recorded.filter((s) => s === onWorkspaceClient)).toHaveLength(1)
+  expect(recorded.filter((s) => s === onPlatformClient)).toHaveLength(1)
+})

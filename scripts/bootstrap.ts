@@ -47,6 +47,7 @@ import { workspaceSchemaName } from '@/lib/security/workspace-schema'
 import { ensureSchemaRegistered, postgrestRegistryInstalled } from '@/lib/postgrest/registration'
 import { JWTSecretManager } from '@/lib/services/jwtSecretManager'
 import { ensureSessionHelpersOrWarn } from '@/lib/auth/end-user-sessions'
+import { ensureAuthSchemaOrWarn } from '@/lib/postgrest/auth-schema'
 import { directAccessHelpersInstalled, getDirectAccessStatus, provisionDirectAccess } from '@/lib/services/direct-access'
 import { functionRoleHelperInstalled, provisionFunctionRole } from '@/lib/services/ai-functions/function-db-role'
 import { createEmptyGraph } from '@/lib/orchestration/backend-state-graph'
@@ -302,6 +303,21 @@ async function ensureWorkspaceSchema(projectId: string, ownerId: string | null):
     )
   }
   step('SQL session helpers', helpers === 'installed' ? 'created' : helpers === 'present' ? 'already present' : 'skipped (see warning)')
+
+  // Supabase's names for them (auth.uid(), auth.jwt(), auth.users), where this
+  // database is marked as holding one project, which npm run selfhost does
+  // (lib/postgrest/auth-schema.ts). Nothing the API itself needs.
+  const names = await ensureAuthSchemaOrWarn(prisma, schema, 'bootstrap')
+  step(
+    'auth.uid(), auth.jwt() and auth.users',
+    names === 'installed'
+      ? 'created'
+      : names === 'present'
+        ? 'already present'
+        : names === 'shared_database'
+          ? 'skipped (this database is not marked as holding one project)'
+          : 'skipped (see warning)',
+  )
 
   const row = await prisma.workspace.findFirst({ where: { projectId }, select: { id: true, postgresSchema: true } })
   if (!row) {

@@ -1420,10 +1420,11 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     "Set a bucket's access policy — the field serving, upload clamping and the console all enforce. " +
     'public_read: anyone with the URL reads objects marked public. cdn_cacheable: public_read plus aggressive caching. ' +
     'private: signed URLs only. owner_only: each object is readable only by the end user who uploaded it (and operators). ' +
+    'policies: your SELECT policies on storage_objects decide (only where security is managed by your migrations). ' +
     'The answer reports the enforced state read back from the bucket.',
     {
       bucketName: { type: 'string' },
-      policy: { type: 'string', enum: ['public_read', 'cdn_cacheable', 'private', 'owner_only'] },
+      policy: { type: 'string', enum: ['public_read', 'cdn_cacheable', 'private', 'owner_only', 'policies'] },
     },
     ['bucketName', 'policy']),
   fn('set_bucket_uploads',
@@ -1432,11 +1433,12 @@ export const BRAIN_TOOLS: BrainToolSchema[] = [
     'that table of this project, their id in that column, such as listed:admins.user_id (admins adding product ' +
     'photos from the app); the table and column must exist, and the user is looked up at every upload. ' +
     'server_only: only your server, with a service-role key; the ' +
-    'project\'s team can still upload from the console (product photos, downloads). Applies from the next upload. ' +
+    'project\'s team can still upload from the console (product photos, downloads). policies: your INSERT and DELETE ' +
+    'policies on storage_objects decide (only where security is managed by your migrations). Applies from the next upload. ' +
     'Who may READ the files is the access policy (set_bucket_policy).',
     {
       bucketName: { type: 'string' },
-      uploads: { type: 'string', description: 'signed_in, listed:<table>.<column> (such as listed:admins.user_id) or server_only.' },
+      uploads: { type: 'string', description: 'signed_in, listed:<table>.<column> (such as listed:admins.user_id), server_only or policies.' },
     },
     ['bucketName', 'uploads']),
   fn('set_bucket_file_rules',
@@ -3717,9 +3719,9 @@ export async function dispatchTool(
 
       const tail =
         level === 'OFF'
-          ? 'The loop will observe and report but will not auto-apply anything.'
+          ? 'The loop observes and records what it would fix, and repairs nothing on its own: no index is added or rebuilt.'
           : level === 'CONSERVATIVE'
-            ? 'Every prepared fix waits for one-click approval — nothing applies on its own.'
+            ? 'Every visible fix waits for one-click approval. Silent additive upkeep (indexes, API definitions) still applies; Off stops that too.'
             : 'The loop heals everything safe on its own. Auth, external-credential and destructive changes still require explicit approval.'
       return finalize({
         ok: true,
@@ -4338,6 +4340,19 @@ export async function dispatchTool(
           ...(typeof status.connectionLimit === 'number' ? { connectionLimit: status.connectionLimit } : {}),
           psqlCommand: c.psqlCommand,
           pgDumpCommand: c.pgDumpCommand,
+          // Schemas and roles the project made itself over this login
+          // (lib/services/own-roles.ts), and how another is made. In data, not
+          // the summary: that is cut at its limit, from the end.
+          ...(c.schemaChanges === 'allowed' && status.own
+            ? {
+                ownSchemasAndRoles: {
+                  howTo:
+                    "For a plugin, tenant or service that needs a schema and a role of its own: CREATE SCHEMA works as usual; instead of CREATE ROLE run SELECT backenly.create_role('<name>', '<password>', '<schema>') over this login. It returns the role's name in Postgres, to connect with and to GRANT to. These schemas can use the project's tables; nothing in the project's own schema can use them.",
+                  schemas: status.own.schemas.map((s) => s.name),
+                  roles: status.own.roles.map((r) => ({ name: r.name, role: r.role, canLogIn: r.canLogIn })),
+                },
+              }
+            : {}),
         },
       })
 

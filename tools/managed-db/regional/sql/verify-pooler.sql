@@ -29,18 +29,22 @@ BEGIN
   -- Without these the checks below cannot even be asked.
   IF to_regnamespace('backenly_pooler') IS NULL OR to_regclass('backenly_pooler.logins') IS NULL
      OR to_regprocedure('backenly_pooler.lookup(text,text)') IS NULL OR to_regprocedure('backenly_pooler.databases()') IS NULL
+     OR to_regclass('backenly_pooler.own_login_secret') IS NULL OR to_regprocedure('backenly_pooler.own_login_key(text)') IS NULL
+     OR to_regprocedure('backenly_pooler.opened_login(text,text,text)') IS NULL OR to_regprocedure('backenly_pooler.hmac_sha256(bytea,bytea)') IS NULL
      OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'backenly_pooler_auth')
      OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'backenly_app') THEN
-    RAISE EXCEPTION 'backenly_pooler did not reach its declared state: the schema backenly_pooler, its table logins, lookup(text, text), databases(), or the roles backenly_app and backenly_pooler_auth are missing (sql/pooler.sql makes them)';
+    RAISE EXCEPTION 'backenly_pooler did not reach its declared state: the schema backenly_pooler, its tables logins and own_login_secret, its functions, or the roles backenly_app and backenly_pooler_auth are missing (sql/pooler.sql makes them)';
   END IF;
 
   -- Exactly these functions, so a call can never resolve to another signature.
   IF (SELECT array_agg(p.oid::regprocedure::text ORDER BY p.oid::regprocedure::text) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
        WHERE n.nspname = 'backenly_pooler') IS DISTINCT FROM
-     ARRAY['backenly_pooler.databases()', 'backenly_pooler.lookup(text,text)'] THEN
-    problems := problems || 'backenly_pooler holds functions other than databases() and lookup(text, text)'::text;
+     ARRAY['backenly_pooler.databases()', 'backenly_pooler.hmac_sha256(bytea,bytea)', 'backenly_pooler.lookup(text,text)',
+           'backenly_pooler.opened_login(text,text,text)', 'backenly_pooler.own_login_key(text)'] THEN
+    problems := problems || 'backenly_pooler holds functions other than the five it declares'::text;
   END IF;
-  FOREACH fn IN ARRAY ARRAY['backenly_pooler.lookup(text,text)'::regprocedure, 'backenly_pooler.databases()'::regprocedure]::oid[] LOOP
+  FOREACH fn IN ARRAY ARRAY['backenly_pooler.lookup(text,text)'::regprocedure, 'backenly_pooler.databases()'::regprocedure,
+                            'backenly_pooler.own_login_key(text)'::regprocedure]::oid[] LOOP
     IF NOT (SELECT prosecdef FROM pg_proc WHERE oid = fn) THEN
       problems := problems || format('%s is not SECURITY DEFINER', fn::regprocedure);
     END IF;
@@ -64,6 +68,10 @@ BEGIN
     problems := problems || 'backenly_pooler.logins does not have its primary key and three checks'::text;
   END IF;
 
+  IF (SELECT count(*) FROM backenly_pooler.own_login_secret) <> 1 THEN
+    problems := problems || 'backenly_pooler.own_login_secret does not hold its one secret'::text;
+  END IF;
+
   -- Privileges, as each role would actually have them (memberships included).
   FOR c IN
     SELECT * FROM (VALUES
@@ -84,6 +92,15 @@ BEGIN
       ('backenly_pooler_auth', 'any privilege on logins',                  has_table_privilege('backenly_pooler_auth', 'backenly_pooler.logins', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER'), false),
       ('backenly_pooler_auth', 'EXECUTE on lookup',                        has_function_privilege('backenly_pooler_auth', 'backenly_pooler.lookup(text, text)', 'EXECUTE'), true),
       ('backenly_pooler_auth', 'EXECUTE on databases',                     has_function_privilege('backenly_pooler_auth', 'backenly_pooler.databases()', 'EXECUTE'), true),
+      ('public',               'any privilege on own_login_secret',        has_table_privilege('public', 'backenly_pooler.own_login_secret', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER'), false),
+      ('public',               'EXECUTE on own_login_key',                 has_function_privilege('public', 'backenly_pooler.own_login_key(text)', 'EXECUTE'), false),
+      ('public',               'EXECUTE on opened_login',                  has_function_privilege('public', 'backenly_pooler.opened_login(text, text, text)', 'EXECUTE'), false),
+      ('backenly_pooler_auth', 'any privilege on own_login_secret',        has_table_privilege('backenly_pooler_auth', 'backenly_pooler.own_login_secret', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER'), false),
+      ('backenly_pooler_auth', 'EXECUTE on own_login_key',                 has_function_privilege('backenly_pooler_auth', 'backenly_pooler.own_login_key(text)', 'EXECUTE'), false),
+      ('backenly_pooler_auth', 'EXECUTE on opened_login',                  has_function_privilege('backenly_pooler_auth', 'backenly_pooler.opened_login(text, text, text)', 'EXECUTE'), false),
+      ('backenly_app',         'any privilege on own_login_secret',        has_table_privilege('backenly_app', 'backenly_pooler.own_login_secret', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER'), false),
+      ('backenly_app',         'EXECUTE on own_login_key',                 has_function_privilege('backenly_app', 'backenly_pooler.own_login_key(text)', 'EXECUTE'), true),
+      ('backenly_app',         'EXECUTE on opened_login',                  has_function_privilege('backenly_app', 'backenly_pooler.opened_login(text, text, text)', 'EXECUTE'), false),
       ('backenly_app',         'CONNECT on the database',                  has_database_privilege('backenly_app', 'backenly_pooler', 'CONNECT'), true),
       ('backenly_app',         'TEMPORARY or CREATE on the database',      has_database_privilege('backenly_app', 'backenly_pooler', 'TEMPORARY, CREATE'), false),
       ('backenly_app',         'USAGE on schema backenly_pooler',          has_schema_privilege('backenly_app', 'backenly_pooler', 'USAGE'), true),
@@ -105,5 +122,5 @@ BEGIN
   IF cardinality(problems) > 0 THEN
     RAISE EXCEPTION 'backenly_pooler did not reach its declared state: %', array_to_string(problems, '; ');
   END IF;
-  RAISE NOTICE 'backenly_pooler: logins table, lookup, databases and privileges as declared';
+  RAISE NOTICE 'backenly_pooler: logins table, own-login secret, lookup, databases and privileges as declared';
 END $$;
