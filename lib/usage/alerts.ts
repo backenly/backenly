@@ -158,6 +158,32 @@ async function notify(
       ...(axis !== 'spend' && (level === '50' || level === '80') ? { next: atQuotaSentence(axis, limits, dbBasis) } : {}),
     },
   })
+
+  const pct = level === 'cap' ? 100 : Number(level)
+  if (Number.isFinite(pct) && pct >= 80) {
+    void Promise.all([
+      import('./account'),
+      import('@/lib/approvals/channels/alerts'),
+    ])
+      .then(async ([{ accountProjectsWhere }, { notifyQuotaWarning }]) => {
+        const projects = await prisma.project.findMany({
+          where: accountProjectsWhere(billingAccountId),
+          select: { id: true },
+        })
+        await Promise.all(
+          projects.map((p) =>
+            notifyQuotaWarning({
+              projectId: p.id,
+              resource,
+              percentUsed: pct,
+              currentValue: usedLabel,
+              limitValue: limitLabel,
+            }).catch(() => {}),
+          ),
+        )
+      })
+      .catch(() => {})
+  }
 }
 
 /**

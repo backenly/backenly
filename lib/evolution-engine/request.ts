@@ -185,6 +185,24 @@ export async function raiseRequest(projectId: string, evolution: EvolutionReques
     },
     select: { id: true },
   })
+  void (async () => {
+    const { notifyApprovalChannels } = await import('@/lib/approvals/channels/dispatcher')
+    const { consoleApprovalUrl } = await import('@/lib/approvals/channels/types')
+    const proj = await prisma.project.findUnique({ where: { id: projectId }, select: { name: true } })
+    await notifyApprovalChannels({
+      kind: 'architecture',
+      projectId,
+      projectName: proj?.name || projectId,
+      approvalId: row.id,
+      title: evolution.summary?.headline || `Architecture evolution: ${evolution.subject}`,
+      summary: evolution.summary?.headline || 'Rehearsed structural change waiting for approval.',
+      requestedBy: 'Architecture Evolution Engine',
+      riskLevel: 'medium',
+      digestOrVersion: evolution.planVersion,
+      handoverSupported: false,
+      consoleUrl: consoleApprovalUrl(projectId, 'architecture'),
+    })
+  })().catch(() => {})
   return row.id
 }
 

@@ -166,6 +166,8 @@ const publicApiRoutes = [
   '/api/auth/platform-github',
   '/api/auth/platform-providers',
   '/api/health',
+  '/api/integrations/approvals/slack',
+  '/api/integrations/approvals/discord',
   '/api/internal/',                 // Internal middleware-to-server endpoints
   '/api/v1/',                       // Project runtime API — API key auth
   '/api/v2/',                       // PostgREST-grammar data API — API key auth, served by the runtime
