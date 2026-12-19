@@ -127,7 +127,7 @@ async function signedUpload(key: string, bucketName: string, userToken?: string)
   const { POST } = await import('@/app/api/v1/[projectId]/storage/signed-upload/route')
   return answer(await POST(req({
     method: 'POST', path: `/api/v1/${projectId}/storage/signed-upload`, key, userToken,
-    json: { bucket: bucketName, filename: 'clip.mp4', contentType: 'video/mp4', contentLength: 10 },
+    json: { bucket: bucketName, filename: 'clip.png', contentType: 'image/png', contentLength: 10 },
   }), params()))
 }
 

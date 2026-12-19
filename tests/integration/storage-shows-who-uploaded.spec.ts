@@ -211,7 +211,7 @@ describe('every upload path records who sent the file', () => {
         new NextRequest(`http://localhost:3000/api/v1/${projectId}/storage/signed-upload`, {
           method: 'POST',
           headers: { 'content-type': 'application/json', 'x-api-key': serviceKey },
-          body: JSON.stringify({ filename: 'movie.mp4', contentType: 'video/mp4', contentLength: 2048, bucket: 'photos' }),
+          body: JSON.stringify({ filename: 'photo.png', contentType: 'image/png', contentLength: 2048, bucket: 'photos' }),
         }),
         { params: Promise.resolve({ projectId }) },
       )
