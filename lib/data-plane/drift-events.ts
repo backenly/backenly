@@ -123,6 +123,21 @@ export class DriftEventStore {
     return rows.map(asEvent)
   }
 
+  /**
+   * Whether one of these roles ran a schema change in the last `seconds`, by
+   * the database's own clock: a migration over it is probably still running.
+   * By role, because an event about a policy or a trigger names no project.
+   */
+  async ranWithin(roleNames: readonly string[], seconds: number): Promise<boolean> {
+    const [row] = await this.db.$queryRawUnsafe<Array<{ ran: boolean }>>(
+      `SELECT EXISTS (SELECT 1 FROM ${TABLE}
+                       WHERE "capturedAt" > (now() AT TIME ZONE 'UTC') - make_interval(secs => $2::int) AND "roleName" = ANY($1::text[])) AS ran`,
+      [...roleNames],
+      seconds,
+    )
+    return row?.ran === true
+  }
+
   /** How many of a project's events are pending. */
   async countPending(projectId: string): Promise<number> {
     const [row] = await this.db.$queryRawUnsafe<Array<{ n: number }>>(

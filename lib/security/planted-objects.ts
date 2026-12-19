@@ -163,6 +163,7 @@ function backenlyTrigger(name: string): { runs: (fn: string) => boolean; when: b
   if (name === 'backenly_realtime') return { runs: (fn) => fn === NOTIFY_FUNCTION_NAME, when: false }
   if (name === 'backenly_presence_notify') return { runs: (fn) => fn === PRESENCE_FUNCTION_NAME, when: false }
   if (name === CAPTURE_TRIGGER) return { runs: (fn) => fn === 'backenly_capture_webhook_event', when: false }
+  if (name === 'backenly_storage_guard') return { runs: (fn) => fn === name, when: false, table: 'storage_objects' }
   if (name.startsWith(DUAL_WRITE_PREFIX) || name.startsWith(DERIVED_PREFIX)) return { runs: (fn) => fn === name, when: false }
   if (name.startsWith(LADDER_OBJECT_PREFIX)) return { runs: (fn) => fn.startsWith(LADDER_OBJECT_PREFIX), when: true }
   return null

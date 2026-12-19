@@ -36,7 +36,10 @@
  * name, nor a table's grants on a view.
  *
  * Every grant the project made on its tables is gone too. A managed project's
- * are made again by the event trigger as each table appears, as always. A
+ * are made again by the event trigger as each table appears, as always, except
+ * those to roles of its own (lib/services/own-roles.ts), which only it knows:
+ * they are copied from the replaced schema, or each plugin that reads one of
+ * the project's tables would stop after a restore. A
  * customer-managed project's (lib/security/security-mode.ts) are copied from
  * the replaced schema, object by object and by name: tables, views, sequences,
  * their columns, and the schema itself. Default privileges are not copied: the
@@ -114,7 +117,9 @@ export interface RestoredAccess {
   problems: string[]
 }
 
-const PROJECT_LOGIN = /^bkn_(ro|rw|fn)_[0-9a-f]{12}$/
+const PROJECT_LOGIN = /^bkn_((ro|rw|fn)_[0-9a-f]{12}|role_[0-9a-f]{12}_[0-9a-f]{12})$/
+/** A role the project made itself (lib/services/own-roles.ts). */
+const OWN_ROLE = /^bkn_role_[0-9a-f]{12}_[0-9a-f]{12}$/
 
 const qi = (name: string): string => `"${name.replace(/"/g, '""')}"`
 const grantee = (name: string): string => (name === 'PUBLIC' ? 'PUBLIC' : qi(name))
@@ -329,7 +334,10 @@ export async function restoreAccess(
       }
     }
 
-    if (!customerManaged) return result
+    if (!customerManaged) {
+      if (captured) await giveOwnRolesBack(db, schema, captured, result)
+      return result
+    }
     if (!captured) {
       problems.push(`there was no schema to take grants from, so ${schema} has none of the grants its migrations made`)
       return result
@@ -379,4 +387,33 @@ export async function restoreAccess(
     problems.push(`grants and owners were not all put back: ${(err as Error)?.message ?? String(err)}`)
   }
   return result
+}
+
+/**
+ * A managed project's grants to roles of its own, on the restored schema, its
+ * relations and their columns, as the replaced schema had them. Only these, and
+ * only added: every other grant there is the platform's to make.
+ */
+async function giveOwnRolesBack(db: WorkspaceRawClient, schema: string, captured: AccessCapture, result: RestoredAccess): Promise<void> {
+  const give = async (object: string, acl: AclEntry[], what: string, column = ''): Promise<boolean> => {
+    const want = acl.filter((e) => OWN_ROLE.test(e.name))
+    let ok = want.length > 0
+    for (const s of aclStatements(object, [], want, column)) ok = (await exec(db, s, result.problems, what)) && ok
+    return ok
+  }
+  const kindOf = (k: string) => (k === 'p' ? 'r' : k)
+  const restored = new Map((await readRelations(db, schema)).map((r) => [r.name, r]))
+  await give(`SCHEMA ${qi(schema)}`, captured.schemaAcl, `grants on schema ${schema}`)
+  for (const from of captured.relations) {
+    const rel = restored.get(from.name)
+    // Same kind only, as below for a customer-managed project.
+    if (!rel || kindOf(rel.kind) !== kindOf(from.kind)) continue
+    const object = `${rel.kind === 'S' ? 'SEQUENCE' : 'TABLE'} ${qi(schema)}.${qi(rel.name)}`
+    if (await give(object, from.acl, `grants on ${rel.name}`)) result.relationGrantsCopied++
+  }
+  for (const want of captured.columns) {
+    const rel = restored.get(want.rel)
+    if (!rel || rel.kind === 'S') continue
+    if (await give(`TABLE ${qi(schema)}.${qi(want.rel)}`, want.acl, `grants on ${want.rel}.${want.col}`, qi(want.col))) result.columnGrantsCopied++
+  }
 }

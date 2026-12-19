@@ -5,8 +5,9 @@
  *
  * A bucket says who may upload into it (lib/storage/upload-access.ts): the
  * app's signed-in users, only those of them listed in a table the project
- * names (its admins, say), or only its server, with a service-role key. This
- * is where a person sees and changes it, beside the read rule
+ * names (its admins, say), only its server, with a service-role key, or, on a
+ * project whose migrations manage its security, whoever its own SQL policies
+ * let in. This is where a person sees and changes it, beside the read rule
  * (BucketPolicyDialog). It applies from the next upload, and the change is one
  * entry in History, which can put it back.
  */
@@ -29,16 +30,20 @@ import { UPLOAD_WORDS, uploadsOf } from './format'
 export function BucketUploadsDialog({
   bucketName,
   current,
+  ownPolicies,
   onClose,
   onSave,
 }: {
   bucketName: string
   current: string | null | undefined
+  /** True when this project's migrations manage its security, so its own policies can decide. */
+  ownPolicies: boolean
   onClose: () => void
   onSave: (uploads: UploadRule) => Promise<void>
 }) {
   const initial = uploadsOf(current)
   const initialList = uploadListOf(initial)
+  const options = UPLOAD_KINDS.filter((option) => option !== 'policies' || ownPolicies || initial === 'policies')
   const [kind, setKind] = useState<UploadKind>(uploadKindOf(initial))
   const [table, setTable] = useState(initialList?.table ?? '')
   const [column, setColumn] = useState(initialList?.column ?? '')
@@ -96,7 +101,7 @@ export function BucketUploadsDialog({
           Who can upload to {bucketName}
         </p>
         <div role="radiogroup" aria-labelledby={groupLabel} className="space-y-[12px]">
-          {UPLOAD_KINDS.map((option) => (
+          {options.map((option) => (
             <KitRadio
               key={option}
               name="bucket-uploads"
@@ -163,6 +168,18 @@ export function BucketUploadsDialog({
         {uploads && uploads !== initial && kind === 'server_only' && (
           <KitNote icon={AlertTriangle} tone="warn">
             Uploads from your app’s users are refused from then on, including ones already under way.
+          </KitNote>
+        )}
+        {uploads && uploads !== initial && kind === 'policies' && (
+          <KitNote icon={AlertTriangle} tone="warn">
+            Until storage_objects has INSERT and DELETE policies for them, your app’s users can’t add or delete files here. Your
+            server still can.
+          </KitNote>
+        )}
+        {kind === 'policies' && !ownPolicies && (
+          <KitNote icon={AlertTriangle} tone="warn">
+            Backenly manages this project’s security now, so your policies aren’t asked and your app’s users can’t add or delete
+            files here. Choose another rule to let them.
           </KitNote>
         )}
 

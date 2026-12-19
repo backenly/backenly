@@ -8,7 +8,9 @@ import { incrementStorageUsed } from '@/lib/services/storageQuota'
 import { storageService } from '@/lib/services/storage'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
 import { getS3Client, getS3Config, isS3Configured } from '@/lib/services/s3-config'
-import { confirmClaim, fileExistsError, mustNotOverwrite } from '@/lib/storage/object-claims'
+import { confirmClaim, fileExistsError, directMustNotOverwrite } from '@/lib/storage/object-claims'
+import { decidedByPolicies } from '@/lib/storage/upload-access'
+import { linkAfterUpload } from '@/lib/storage/sql-policies'
 import { recordStorageObject } from '@/lib/storage/object-metadata'
 import { withFileName } from '@/lib/storage/file-names'
 
@@ -63,7 +65,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
 
     const fileRecord = await prisma.storageFile.findFirst({
       where: { id: fileId, projectId: context.projectId },
-      include: { bucket: { select: { name: true, uploadPolicy: true, overwriteStrategy: true } } },
+      include: { bucket: { select: { id: true, name: true, accessPolicy: true, uploadPolicy: true, overwriteStrategy: true } } },
     })
 
     if (!fileRecord) {
@@ -101,7 +103,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
         id: fileRecord.id,
         name,
         path: fileRecord.path,
-        url,
+        url: await linkAfterUpload(context.projectId, fileRecord.bucket, context, fileRecord.id, url),
         size: Number(fileRecord.size),
         status: 'complete',
       })
@@ -109,9 +111,16 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
 
     // Confirming puts the file in its bucket, so the bucket's rule as it is now
     // decides who may: a bucket changed to server_only since the upload began
-    // takes it only from a service-role key. One already confirmed is answered
-    // above, as it was.
-    const uploadRuleCheck = await requireUploadRule(context, fileRecord.bucket)
+    // takes it only from a service-role key, and policies are asked again, so a
+    // reservation that ran out or a session that ended meanwhile is refused. One
+    // already confirmed is answered above, as it was.
+    const uploading = {
+      name,
+      size: fileRecord.size,
+      mimeType: fileRecord.mimeType,
+      checksumSha256: typeof meta.checksumSha256 === 'string' ? meta.checksumSha256 : null,
+    }
+    const uploadRuleCheck = await requireUploadRule(context, fileRecord.bucket, uploading)
     if (uploadRuleCheck) return uploadRuleCheck
 
     // What S3 itself has at the key: the object must be there, and its size,
@@ -119,6 +128,8 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     let size = fileRecord.size
     let etag: string | null = null
     let checksumSha256: string | null = typeof meta.checksumSha256 === 'string' ? meta.checksumSha256 : null
+    let mimeType = fileRecord.mimeType
+    const byPolicies = decidedByPolicies(fileRecord.bucket.uploadPolicy)
     const s3Key = typeof meta.s3Key === 'string' ? meta.s3Key : null
     if (s3Key && process.env.STORAGE_DRIVER === 's3' && isS3Configured()) {
       try {
@@ -129,12 +140,25 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
         if (typeof head.ContentLength === 'number') size = BigInt(head.ContentLength)
         etag = head.ETag ?? null
         checksumSha256 = head.ChecksumSHA256 ?? checksumSha256
+        // The link does not hold the PUT to a type. Where policies decide, the
+        // one the file was sent with is the one they are asked about, and recorded.
+        if (byPolicies && head.ContentType && head.ContentType.toLowerCase() !== (mimeType ?? '').toLowerCase()) mimeType = head.ContentType
       } catch (err: any) {
         if (err?.name === 'NotFound' || err?.$metadata?.httpStatusCode === 404) {
           return createErrorResponse(ErrorCodes.CONFLICT, 'Nothing has been uploaded to this link yet: PUT the file to uploadUrl first, then confirm.', 409)
         }
         console.warn('[ConfirmUpload] Could not read the object from S3:', err?.message)
+        if (byPolicies && !context.apiKey.serviceRole) {
+          return createErrorResponse(ErrorCodes.SERVICE_UNAVAILABLE, 'The file could not be read back just now, so it was not confirmed. Try again.', 503)
+        }
       }
+    }
+
+    // Another file than the one just asked about, by its size, its SHA-256 or its
+    // type: asked about that one.
+    if (byPolicies && (size !== uploading.size || checksumSha256 !== uploading.checksumSha256 || mimeType !== uploading.mimeType)) {
+      const refused = await requireUploadRule(context, fileRecord.bucket, { name, size, mimeType, checksumSha256 })
+      if (refused) return refused
     }
 
     // Marked complete. A name that must not be written over is checked and
@@ -143,9 +167,10 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     // another upload took the name meanwhile.
     const stored = {
       size,
+      mimeType,
       metadata: { ...meta, status: 'complete', url, ...(etag ? { etag } : {}), ...(checksumSha256 ? { checksumSha256 } : {}) },
     }
-    const kept = mustNotOverwrite(fileRecord.bucket, meta.exact === true)
+    const kept = directMustNotOverwrite(fileRecord.bucket, meta.exact === true)
       ? await confirmClaim(fileRecord.bucketId, fileRecord.name, fileRecord.id, stored)
       : (await prisma.storageFile.update({ where: { id: fileRecord.id }, data: stored }), true)
     if (!kept) {
@@ -170,7 +195,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       bucketName: fileRecord.bucket.name,
       path: name,
       size,
-      mimeType: fileRecord.mimeType,
+      mimeType,
       checksumSha256,
       etag,
       version: fileRecord.version,
@@ -189,7 +214,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       id: fileRecord.id,
       name,
       path: fileRecord.path,
-      url,
+      url: await linkAfterUpload(context.projectId, fileRecord.bucket, context, fileRecord.id, url),
       size: Number(size),
       status: 'complete',
       ...(checksumSha256 ? { checksumSha256 } : {}),

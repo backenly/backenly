@@ -335,6 +335,7 @@ export class S3StorageService implements StorageService {
         blockExecutables: true,
         maxFileSizeBytes: true,
         overwriteStrategy: true,
+        uploadPolicy: true,
       },
     })
 
@@ -421,13 +422,16 @@ export class S3StorageService implements StorageService {
     // ============ OVERWRITE STRATEGY HANDLING ============
     // A regional project's rows hold a stand-in for each name, so a name is
     // looked up by its stand-in (lib/storage/file-names.ts).
-    const existingFile = await prisma.storageFile.findFirst({
+    const settled = options.replaces !== undefined
+    const existingFile = options.replaces === null ? null : await prisma.storageFile.findFirst({
       where: {
         bucketId,
         name: await storedFileName(options.projectId, file.name),
         deletedAt: null,
-        // This upload's own tracking row is not another file.
-        ...(options.claimedBy ? { NOT: { id: options.claimedBy } } : {}),
+        ...(options.replaces
+          ? { id: options.replaces }
+          // This upload's own tracking row is not another file.
+          : options.claimedBy ? { NOT: { id: options.claimedBy } } : {}),
       },
     })
 
@@ -548,9 +552,9 @@ export class S3StorageService implements StorageService {
     storageFile = await prisma.$transaction(async (tx) => {
       // The name is claimed under its lock: of two uploads racing for it, one
       // writes its row and the other is refused.
-      if (noOverwrite) {
+      if (noOverwrite || settled) {
         await lockObjectName(tx, bucketId, stored.name)
-        if (await nameHeld(tx, bucketId, stored.name, options.claimedBy)) throw fileExistsError(finalFileName)
+        if (await nameHeld(tx, bucketId, stored.name, options.claimedBy, existingFile?.id)) throw fileExistsError(finalFileName)
       }
       // If strategy is 'replace', soft delete the existing file
       if (existingFile && bucket.overwriteStrategy === 'replace' && !noOverwrite) {
@@ -1144,8 +1148,8 @@ export class S3StorageService implements StorageService {
 
     // A file that was never to be written over does not come back over one
     // that took its name meanwhile (lib/storage/object-claims.ts).
-    const bucketOf = await prisma.storageBucket.findUnique({ where: { id: file.bucketId }, select: { overwriteStrategy: true } })
-    const guarded = mustNotOverwrite(bucketOf ?? {}, (file.metadata as { exact?: unknown } | null)?.exact === true)
+    const bucketOf = await prisma.storageBucket.findUnique({ where: { id: file.bucketId }, select: { overwriteStrategy: true, uploadPolicy: true } })
+    const guarded = mustNotOverwrite(bucketOf ?? { uploadPolicy: null }, (file.metadata as { exact?: unknown } | null)?.exact === true)
 
     await prisma.$transaction(async (tx) => {
       if (guarded) {

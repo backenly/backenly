@@ -859,6 +859,17 @@ tests/integration/pooler-auth.spec.ts
 # server binaries (PG_BINDIR); fails rather than skips in CI.
 tests/integration/pooler-logins.spec.ts
 
+# A project's own schemas and roles, made over its read-write login once an
+# admin allows schema changes (scripts/sql/own-roles.sql): the suite builds a
+# region as the two above do and takes a project through its life there. A role
+# made in one call signs in and is served by the pooler's lookup with exactly
+# the server's verifier, reaches its own schema and nothing else, and no name
+# or lock of one project's reaches another's. They stop for a pause, come back,
+# count towards the database size, are kept in snapshots and exports, keep
+# their grants through a restore, and go with the project. Needs PostgreSQL 16
+# server binaries (PG_BINDIR); fails rather than skips in CI.
+tests/integration/own-roles.spec.ts
+
 # ── Credential rotation ─────────────────────────────────────────────────────
 #
 # A rotation proven only by "the new password works" is not proven: the point of
@@ -2903,6 +2914,11 @@ tests/integration/email-codes.spec.ts
 # narrow EXECUTE, rollback, compare-and-set under FOR UPDATE). Needs a real
 # Postgres for the roles, policies, locks and the project's rows.
 tests/integration/rpc-endpoint.spec.ts
+# Which of several functions of one name a call means, as the gateway decides
+# it before sending the call and as a real PostgREST does (the binary the
+# PostgREST host suite runs). They must agree: wrong one way, a caller runs a
+# function it was refused; wrong the other way, an allowed call is refused.
+tests/integration/rpc-overloads-match-postgrest.spec.ts
 # Storage from the app's server: link lifetimes (60 s works at 59 s, not at
 # 61 s; longer only for a server key or the uploader), batch signing for
 # service-role keys only, no file written over a name another holds on the
@@ -3011,6 +3027,10 @@ tests/integration/storage-upload-answer-names.spec.ts
 # full quota 413 PLAN_LIMIT_EXCEEDED; the console's route checks what it is
 # sent. Real provisioned project, real executor; needs a real Postgres.
 tests/integration/storage-bucket-file-rules.spec.ts
+# Signed uploads enforce the bucket's allowedExtensions, allowedMimeTypes,
+# blockExecutables and maxFileSizeBytes, including application/octet-stream
+# uploads inferred from the filename extension. Real route, real Postgres.
+tests/integration/signed-upload-bucket-rules.spec.ts
 # The card of every call that waits for a person names what runs: the file and
 # its bucket, the env var's key, the provider, the end-user (looked up by id),
 # the table whose rules go, the frontend's origin, and why a function's delete
@@ -3161,3 +3181,21 @@ tests/integration/branch-copies-every-row.spec.ts
 # main's ids, and the branch's identity counters start level with main's, so
 # the first insert on the branch does not take a copied row's id.
 tests/integration/branch-copies-generated-columns.spec.ts
+# Supabase's SQL names in a project's own database: auth.uid(), auth.jwt(),
+# auth.users and auth.sessions run a migration written for Supabase over the
+# project's own read-write login, no API role reads the views, one person is
+# found through the table's index, and another users table can take its place.
+# A login reaches a table Backenly makes after it, with no sync in between, and
+# a function made over a login keeps reading everyone once the login is gone.
+# Roles, default privileges and row-level security are the property, so it
+# needs a real Postgres, in a database of its own, with an application role
+# that is not a superuser.
+tests/integration/auth-schema-names.spec.ts
+# A bucket whose uploads, reads and deletes the project's own row-level security
+# on storage_objects decides: policies written over the project's read-write
+# login, asked as real end users through the PostgREST host and the real
+# postgrest binary, at every way a file gets in or out and at each step of an
+# upload; nothing allowed when a policy fails or cannot be asked, and no row of
+# storage_objects written by hand. Needs a real Postgres with a database of its
+# own and an application role that is not a superuser, and PGRST_HOST_BINARY.
+tests/integration/storage-sql-policies.spec.ts

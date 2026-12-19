@@ -35,6 +35,12 @@
 #   - a login the server lets hold 2 connections is never locked out of one
 #     port by what it did on the other, and the server never holds more than
 #     its 2;
+#   - a role a project makes itself (scripts/sql/own-roles.sql) is served on
+#     both ports from the moment the statement that made it commits, with
+#     nothing told to the pooler; a wrong password, another project's database
+#     and a stopped role are refused; and an application that gives each of its
+#     plugins a role and a schema does the same here as on plain PostgreSQL,
+#     but for the statement that makes a role and the one that removes it;
 #   - extra_float_digits in options is ignored, search_path in options is
 #     applied, and any other setting in options is refused;
 #   - nothing the containers log contains a secret;
@@ -108,10 +114,13 @@ INACTIVE_PW="$(secret)"
 OTHER_PW="$(secret)"
 NEW_PW="$(secret)"
 LIMITED_PW="$(secret)"
+OWN_PW="$(secret)"
+REPORTS_PW="$(secret)"
 PROJECT_DB="p_$(openssl rand -hex 16)"
 OTHER_DB="p_$(openssl rand -hex 16)"
 NEW_DB="p_$(openssl rand -hex 16)"
 LIMITED_DB="p_$(openssl rand -hex 16)"
+OWN_DB="p_$(openssl rand -hex 16)"
 # Stands in for a region's own shared database, which any login may CONNECT to.
 SHARED_DB=backenly_regional
 REFRESH_SECONDS=2
@@ -188,13 +197,13 @@ db() {
 # Verifiers from lib/data-plane/scram.ts, one per line, in this order.
 mapfile -t V < <(
   PW_APP="$APP_PW" PW_AUTH="$AUTH_PW" PW_LOGIN="$LOGIN_PW" PW_ABSENT="$ABSENT_PW" PW_INACTIVE="$INACTIVE_PW" \
-  PW_OTHER="$OTHER_PW" PW_NEW="$NEW_PW" PW_LIMITED="$LIMITED_PW" \
+  PW_OTHER="$OTHER_PW" PW_NEW="$NEW_PW" PW_LIMITED="$LIMITED_PW" PW_OWN="$OWN_PW" \
     node_modules/.bin/tsx -e "
       const { scramSha256Verifier } = require('./lib/data-plane/scram');
-      for (const k of ['APP', 'AUTH', 'LOGIN', 'ABSENT', 'INACTIVE', 'OTHER', 'NEW', 'LIMITED']) console.log(scramSha256Verifier(process.env['PW_' + k]));
+      for (const k of ['APP', 'AUTH', 'LOGIN', 'ABSENT', 'INACTIVE', 'OTHER', 'NEW', 'LIMITED', 'OWN']) console.log(scramSha256Verifier(process.env['PW_' + k]));
     "
 )
-[ "${#V[@]}" -eq 8 ] || { echo "scram.ts did not produce eight verifiers"; exit 1; }
+[ "${#V[@]}" -eq 9 ] || { echo "scram.ts did not produce nine verifiers"; exit 1; }
 
 # An administrator like the RDS master, which is not a superuser.
 db postgres "$SUPER_PW" postgres -c "CREATE ROLE pooler_admin LOGIN CREATEROLE CREATEDB PASSWORD '$ADMIN_PW'"
@@ -382,18 +391,18 @@ SQL
 db backenly_app "$APP_PW" backenly_pooler -c \
   "INSERT INTO backenly_pooler.logins (rolname, verifier, database) VALUES ('bkn_ci_new', '${V[6]}', '$NEW_DB')"
 
-# until_through PORT EXPECTED-PATTERN DESCRIPTION: poll the new login through the pooler.
+# until_through PORT USER PASSWORD DATABASE EXPECTED-PATTERN DESCRIPTION: poll a login through the pooler.
 until_through() {
-  local port="$1" pattern="$2" description="$3" out=""
+  local port="$1" user="$2" password="$3" database="$4" pattern="$5" description="$6" out=""
   for _ in $(seq 1 $((REFRESH_SECONDS * 10 + 10))); do
-    out="$(via "$port" bkn_ci_new "$NEW_PW" "$NEW_DB" verify-full 'SELECT current_database()')" || true
+    out="$(via "$port" "$user" "$password" "$database" verify-full 'SELECT current_database()')" || true
     if grep -qE "$pattern" <<< "$out"; then ok "$description"; return 0; fi
     sleep 1
   done
   fail "$description: last answer $out"
 }
 for port in "$SESSION_PORT" "$TRANSACTION_PORT"; do
-  until_through "$port" "^$NEW_DB\$" "port $port serves the new project database"
+  until_through "$port" bkn_ci_new "$NEW_PW" "$NEW_DB" "^$NEW_DB\$" "port $port serves the new project database"
 done
 db backenly_app "$APP_PW" backenly_pooler -c \
   "UPDATE backenly_pooler.logins SET active = false, updated_at = now() WHERE rolname = 'bkn_ci_new'"
@@ -401,8 +410,260 @@ db backenly_app "$APP_PW" backenly_pooler -c \
 # for a database that is no longer on the list (the mock login fails as a
 # wrong password would), which shows the list itself changed.
 for port in "$SESSION_PORT" "$TRANSACTION_PORT"; do
-  until_through "$port" "authentication failed|no such database" \
+  until_through "$port" bkn_ci_new "$NEW_PW" "$NEW_DB" "authentication failed|no such database" \
     "port $port drops the database from its list once its last login is turned off"
+done
+
+# ── Roles a project makes itself ────────────────────────────────────────────
+# A project's own database as the regional procedure leaves one, as far as its
+# logins go: the same files, installed by the server's superuser because stock
+# PostgreSQL keeps event triggers for one. Then what the application does
+# for a project whose admin allows schema changes over its read-write login
+# (lib/services/direct-access.ts, lib/services/own-roles.ts). From there on
+# everything is that login's, through the pooler, and nothing is written to the
+# pooler's database: a role's verifier reaches it sealed, as the role's comment.
+echo "roles a project makes itself"
+OWN_ID="$(cat /proc/sys/kernel/random/uuid)"
+OWN_RW="bkn_rw_$(printf '%s' "$OWN_ID" | sha256sum | cut -c1-12)"
+db postgres "$SUPER_PW" postgres -c "CREATE DATABASE $OWN_DB"
+db postgres "$SUPER_PW" "$OWN_DB" -c "REVOKE ALL ON DATABASE $OWN_DB FROM PUBLIC" \
+  -c "GRANT CONNECT, TEMPORARY, CREATE ON DATABASE $OWN_DB TO backenly_app"
+for file in scripts/sql/dedicated-database.sql scripts/setup-direct-access.sql scripts/sql/schema-drift-events.sql scripts/sql/own-roles.sql; do
+  db postgres "$SUPER_PW" "$OWN_DB" -f "$file" >/dev/null 2>"$WORK/install.log" || { cat "$WORK/install.log"; exit 1; }
+done
+OWN_KEY="$(db backenly_app "$APP_PW" backenly_pooler -c "SELECT backenly_pooler.own_login_key('$OWN_DB')")"
+db backenly_app "$APP_PW" "$OWN_DB" >/dev/null <<SQL
+CREATE SCHEMA "workspace_$OWN_ID";
+SELECT public.backenly_direct_create_role('$OWN_RW', '${V[8]}', 'workspace_$OWN_ID', 'READ_WRITE');
+SELECT public.backenly_direct_set_connection_limit('$OWN_RW', 6);
+SELECT public.backenly_own_roles_configure('$OWN_KEY', 6, 20);
+SELECT public.backenly_direct_set_schema_changes('$OWN_RW', true);
+SELECT public.backenly_direct_sync_schema('workspace_$OWN_ID', NULL, '$OWN_RW', 'bkn_own_${OWN_RW#bkn_rw_}');
+SQL
+db backenly_app "$APP_PW" backenly_pooler -c \
+  "INSERT INTO backenly_pooler.logins (rolname, verifier, database) VALUES ('$OWN_RW', '${V[8]}', '$OWN_DB')"
+for port in "$SESSION_PORT" "$TRANSACTION_PORT"; do
+  until_through "$port" "$OWN_RW" "$OWN_PW" "$OWN_DB" "^$OWN_DB\$" "port $port serves the project’s read-write login"
+done
+
+REPORTS="$(via "$SESSION_PORT" "$OWN_RW" "$OWN_PW" "$OWN_DB" verify-full "SELECT backenly.create_role('reports', '$REPORTS_PW', 'reports')")" || true
+grep -qE '^bkn_role_[0-9a-f]{12}_[0-9a-f]{12}$' <<< "$REPORTS" || { echo "the read-write login could not make a role: $REPORTS"; exit 1; }
+for port in "$SESSION_PORT" "$TRANSACTION_PORT"; do
+  # Once, not polled: it must be served as soon as the statement that made it returned.
+  out="$(via "$port" "$REPORTS" "$REPORTS_PW" "$OWN_DB" verify-full "SELECT current_user || '|' || current_schema()")" || true
+  [ "$out" = "$REPORTS|reports" ] && ok "port $port serves a role the project just made, in its own schema" ||
+    fail "port $port does not serve a role the project just made: $out"
+  refused "with a wrong password it is refused" "authentication failed" "$port" "$REPORTS" "$(secret)" "$OWN_DB" verify-full 'SELECT 1'
+  refused "asking for another project's database it is refused" "no such user|authentication failed" \
+    "$port" "$REPORTS" "$REPORTS_PW" "$PROJECT_DB" verify-full 'SELECT 1'
+  refused "asking for the region's shared database it is refused" "authentication failed|no such database" \
+    "$port" "$REPORTS" "$REPORTS_PW" "$SHARED_DB" verify-full 'SELECT 1'
+  refused "a role of that form that does not exist is refused" "no such user|authentication failed" \
+    "$port" "${REPORTS%?????}00000" "$REPORTS_PW" "$OWN_DB" verify-full 'SELECT 1'
+done
+[ "$(db pooler_admin "$ADMIN_PW" backenly_pooler -c "SELECT count(*) FROM backenly_pooler.logins WHERE rolname LIKE 'bkn_role_%'")" = 0 ] &&
+  ok "with no row of it in the pooler’s database" || fail "a row of the role is in backenly_pooler.logins"
+
+# An application that gives each plugin a role and a schema of its own: the same
+# code against plain PostgreSQL as a superuser and against the project as its
+# read-write login, the two statements in ROLES apart.
+cat > "$WORK/plugins.cjs" <<'JS'
+const fs = require('fs')
+const { Client } = require('pg')
+const E = process.env
+const q = (name) => `"${name.replace(/"/g, '""')}"`
+const ROLES = {
+  postgres: {
+    make: async (db, name, password) => {
+      const { rowCount } = await db.query('SELECT 1 FROM pg_roles WHERE rolname = $1', [name])
+      await db.query(`${rowCount ? 'ALTER' : 'CREATE'} ROLE ${q(name)} LOGIN PASSWORD '${password}'`)
+      return name
+    },
+    drop: (db, name) => db.query(`DROP ROLE ${q(name)}`),
+  },
+  backenly: {
+    make: async (db, name, password) => (await db.query('SELECT backenly.create_role($1, $2) AS role', [name, password])).rows[0].role,
+    drop: (db, name) => db.query('SELECT backenly.drop_role($1)', [name]),
+  },
+}[E.P_ON]
+const steps = []
+const open = async (user, password, port) => {
+  const client = new Client({ host: 'localhost', port: Number(port), database: E.P_DB, user, password, ssl: { ca: fs.readFileSync(E.P_CA, 'utf8') } })
+  client.on('error', () => {})
+  await client.connect()
+  return client
+}
+/** What happened: the rows, or the error's class (a role's name differs, so no message). */
+const outcome = (work) => work.then((r) => (r && r.rows ? r.rows : 'ok'), (err) => `error ${err.code || err.message}`)
+const step = async (what, work) => steps.push([what, await outcome(work)])
+const as = async (plugin, sql, port = E.P_PORT_APP) => {
+  const client = await open(plugin.role, plugin.password, port)
+  try { return await client.query(sql) } finally { await client.end() }
+}
+
+async function install(core, plugin) {
+  await core.query('BEGIN')
+  plugin.role = await ROLES.make(core, plugin.name, plugin.password)
+  await core.query(`CREATE SCHEMA IF NOT EXISTS ${q(plugin.name)} AUTHORIZATION ${q(plugin.role)}`)
+  await core.query(`GRANT USAGE ON SCHEMA core TO ${q(plugin.role)}`)
+  await core.query(`GRANT SELECT ON core.traces TO ${q(plugin.role)}`)
+  await core.query('COMMIT')
+  // Its own migrations, over its own login.
+  const own = await open(plugin.role, plugin.password, E.P_PORT_MIGRATE)
+  await own.query(`CREATE TABLE IF NOT EXISTS ${q(plugin.name)}.migrations (version int PRIMARY KEY, at timestamptz NOT NULL DEFAULT now())`)
+  for (const [i, sql] of plugin.migrations.entries()) {
+    const { rowCount } = await own.query(`SELECT 1 FROM ${q(plugin.name)}.migrations WHERE version = $1`, [i + 1])
+    if (rowCount) continue
+    await own.query('BEGIN')
+    await own.query(sql)
+    await own.query(`INSERT INTO ${q(plugin.name)}.migrations (version) VALUES ($1)`, [i + 1])
+    await own.query('COMMIT')
+  }
+  await own.end()
+}
+
+;(async () => {
+  const core = await open(E.P_USER, E.P_PASSWORD, E.P_PORT_MIGRATE)
+  await core.query('CREATE SCHEMA IF NOT EXISTS core')
+  await core.query('CREATE TABLE IF NOT EXISTS core.traces (id serial PRIMARY KEY, model text NOT NULL, cost numeric NOT NULL)')
+  await core.query(`INSERT INTO core.traces (model, cost) VALUES ('a', 1.5), ('b', 2.25)`)
+  const slack = { name: 'plugin_slack', password: E.P_PW_1, migrations: [
+    `CREATE TABLE plugin_slack.alerts (id serial PRIMARY KEY, trace int REFERENCES core.traces (id), body text)`,
+  ] }
+  const evals = { name: 'plugin-evals', password: E.P_PW_2, migrations: [
+    `CREATE TYPE "plugin-evals".verdict AS ENUM ('pass', 'fail')`,
+    `CREATE TABLE "plugin-evals".runs (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), verdict "plugin-evals".verdict NOT NULL, at timestamptz NOT NULL DEFAULT now())`,
+    `CREATE INDEX runs_at ON "plugin-evals".runs (at DESC)`,
+    `CREATE FUNCTION "plugin-evals".passed() RETURNS bigint LANGUAGE sql STABLE AS $$ SELECT count(*) FROM "plugin-evals".runs WHERE verdict = 'pass' $$`,
+  ] }
+  await step('core lets plugins point at its traces', core.query('GRANT REFERENCES ON core.traces TO PUBLIC'))
+  await step('slack installs', install(core, slack))
+  await step('evals installs', install(core, evals))
+
+  await step('a plugin reads what core granted it', as(slack, 'SELECT model, cost::text FROM core.traces ORDER BY id'))
+  await step('and writes its own tables', as(slack, `INSERT INTO plugin_slack.alerts (trace, body) VALUES (1, 'over budget') RETURNING id, body`))
+  await step('its types, defaults and functions work', as(evals, `INSERT INTO "plugin-evals".runs (verdict) VALUES ('pass'), ('fail') RETURNING verdict::text`))
+  await step('through its function', as(evals, 'SELECT "plugin-evals".passed()::int AS n'))
+  await step('it may not write core’s', as(slack, 'DELETE FROM core.traces'))
+  await step('nor make a table there', as(slack, 'CREATE TABLE core.planted (id int)'))
+  await step('nor read another plugin’s', as(slack, 'SELECT * FROM "plugin-evals".runs'))
+  await step('nor change what it was given', as(slack, 'GRANT ALL ON core.traces TO PUBLIC').then(() => core.query(`SELECT has_table_privilege('public', 'core.traces', 'DELETE') AS d`)))
+  await step('nor make a role', as(slack, 'CREATE ROLE another'))
+  await step('core reads every plugin’s', core.query('SELECT body FROM plugin_slack.alerts UNION ALL SELECT verdict::text FROM "plugin-evals".runs ORDER BY 1'))
+  await step('core acts as a plugin', core.query(`SET ROLE ${q(slack.role)}`).then(() => core.query('INSERT INTO plugin_slack.alerts (body) VALUES (\'as the plugin\') RETURNING body')))
+  await core.query('RESET ROLE')
+
+  await step('an upgrade runs only what is new', (async () => {
+    slack.migrations.push('ALTER TABLE plugin_slack.alerts ADD COLUMN sent_at timestamptz')
+    await install(core, slack)
+    return as(slack, 'SELECT (SELECT count(*)::int FROM plugin_slack.migrations) AS migrations, count(sent_at)::int AS sent, count(*)::int AS alerts FROM plugin_slack.alerts')
+  })())
+  await step('a new password', (async () => {
+    const before = { ...slack }
+    slack.password = E.P_PW_3
+    await install(core, slack)
+    // Its words, not its code: PgBouncer answers every refusal of its own with 08P01.
+    steps.push(['the old one is refused', await as(before, 'SELECT 1').then(() => 'no', (err) => (/authentication failed/.test(err.message) ? 'yes' : err.message))])
+    return as(slack, 'SELECT count(*)::int AS alerts FROM plugin_slack.alerts', E.P_PORT_MIGRATE)
+  })())
+
+  await step('a role that owns a schema is not dropped', ROLES.drop(core, evals.name))
+  await step('evals is uninstalled', (async () => {
+    await core.query('DROP SCHEMA "plugin-evals" CASCADE')
+    await core.query(`REVOKE ALL ON core.traces FROM ${q(evals.role)}`)
+    await core.query(`REVOKE ALL ON SCHEMA core FROM ${q(evals.role)}`)
+    await ROLES.drop(core, evals.name)
+  })())
+  await step('its login is gone', core.query('SELECT count(*)::int AS n FROM pg_roles WHERE rolname = $1', [evals.role]))
+  await step('slack is not touched', as(slack, 'SELECT count(*)::int AS alerts FROM plugin_slack.alerts'))
+  await core.end()
+  for (const s of steps) console.log(JSON.stringify(s))
+})().catch((err) => {
+  for (const s of steps) console.log(JSON.stringify(s))
+  console.log(JSON.stringify(['stopped', err.code, err.message]))
+  process.exit(1)
+})
+JS
+PLUGIN_PWS=("$(secret)" "$(secret)" "$(secret)")
+# plugins ON MIGRATIONS-PORT APPLICATION-PORT DATABASE USER PASSWORD
+plugins() {
+  P_ON="$1" P_PORT_MIGRATE="$2" P_PORT_APP="$3" P_DB="$4" P_USER="$5" P_PASSWORD="$6" P_CA="$WORK/ca.pem" \
+    P_PW_1="${PLUGIN_PWS[0]}" P_PW_2="${PLUGIN_PWS[1]}" P_PW_3="${PLUGIN_PWS[2]}" NODE_PATH="$REPO/node_modules" node "$WORK/plugins.cjs" 2>&1
+}
+db postgres "$SUPER_PW" postgres -c "CREATE DATABASE plain_application"
+plugins postgres "$DBPORT" "$DBPORT" plain_application postgres "$SUPER_PW" > "$WORK/plain.txt" || fail "the application did not finish on plain PostgreSQL"
+plugins backenly "$SESSION_PORT" "$TRANSACTION_PORT" "$OWN_DB" "$OWN_RW" "$OWN_PW" > "$WORK/ours.txt" || fail "the application did not finish on Backenly"
+if diff "$WORK/plain.txt" "$WORK/ours.txt" > "$WORK/plugins.diff"; then
+  ok "an application that gives each plugin a role and a schema does the same here as on plain PostgreSQL, all $(wc -l < "$WORK/ours.txt") steps"
+else
+  fail "an application that gives each plugin a role and a schema does otherwise here than on plain PostgreSQL (<) :"
+  cat "$WORK/plugins.diff"
+fi
+
+# More roles than the pooler opens server connections to one database (10 a
+# port): on the transaction port all of them are served at once, a transaction
+# taking over a connection another role has finished with.
+cat > "$WORK/many.cjs" <<'JS'
+const fs = require('fs')
+const { Client } = require('pg')
+const E = process.env
+const open = async (user, password, port) => {
+  const client = new Client({ host: 'localhost', port: Number(port), database: E.P_DB, user, password, ssl: { ca: fs.readFileSync(E.P_CA, 'utf8') } })
+  client.on('error', () => {})
+  await client.connect()
+  return client
+}
+;(async () => {
+  const core = await open(E.P_USER, E.P_PASSWORD, E.P_PORT_MIGRATE)
+  const { rows } = await core.query(`SELECT backenly.create_role('many_' || n, $1) AS role FROM generate_series(1, 12) AS n`, [E.P_PW])
+  await core.end()
+  const clients = await Promise.all(rows.map(({ role }) => open(role, E.P_PW, E.P_PORT_APP)))
+  let transactions = 0
+  await Promise.all(clients.map(async (client) => {
+    for (let i = 0; i < 20; i++) {
+      await client.query('BEGIN')
+      await client.query('SELECT pg_sleep(0.01)')
+      await client.query('COMMIT')
+      transactions++
+    }
+  }))
+  await Promise.all(clients.map((client) => client.end()))
+  console.log(JSON.stringify({ roles: new Set(rows.map((r) => r.role)).size, transactions }))
+})().catch((err) => {
+  console.log(JSON.stringify({ error: err.message }))
+  process.exit(1)
+})
+JS
+out="$(P_PORT_MIGRATE="$SESSION_PORT" P_PORT_APP="$TRANSACTION_PORT" P_DB="$OWN_DB" P_USER="$OWN_RW" P_PASSWORD="$OWN_PW" P_PW="${PLUGIN_PWS[0]}" \
+  P_CA="$WORK/ca.pem" NODE_PATH="$REPO/node_modules" node "$WORK/many.cjs" 2>&1)" || true
+held_by_server="$(db pooler_admin "$ADMIN_PW" postgres -c "SELECT count(*) FROM pg_stat_activity WHERE datname = '$OWN_DB' AND usename LIKE 'bkn\_role\_%'")"
+[ "$out" = '{"roles":12,"transactions":240}' ] && [ "$held_by_server" -le 20 ] &&
+  ok "twelve roles at once on port $TRANSACTION_PORT are all served, over $held_by_server server connections" ||
+  fail "twelve roles at once on port $TRANSACTION_PORT were not all served: $out, $held_by_server server connections"
+
+# The project revokes the login Backenly made and its own go on being served,
+# its database still listed for them; a pause stops them, a resume brings them
+# back with the password they had.
+db backenly_app "$APP_PW" backenly_pooler -c "UPDATE backenly_pooler.logins SET active = false, updated_at = now() WHERE rolname = '$OWN_RW'"
+sleep $((REFRESH_SECONDS * 3))
+for port in "$SESSION_PORT" "$TRANSACTION_PORT"; do
+  refused "port $port refuses the read-write login once it is turned off" "no such user|authentication failed" \
+    "$port" "$OWN_RW" "$OWN_PW" "$OWN_DB" verify-full 'SELECT 1'
+  out="$(via "$port" "$REPORTS" "$REPORTS_PW" "$OWN_DB" verify-full 'SELECT 1')" || true
+  [ "$out" = 1 ] && ok "port $port still serves the project’s own role" || fail "port $port stopped serving the project’s own role: $out"
+done
+via "$SESSION_PORT" "$REPORTS" "$REPORTS_PW" "$OWN_DB" verify-full 'SELECT pg_sleep(30)' > "$WORK/held.txt" &
+held=$!
+sleep 1
+db backenly_app "$APP_PW" "$OWN_DB" -c 'SELECT public.backenly_own_roles_set_active(false)' >/dev/null
+for port in "$SESSION_PORT" "$TRANSACTION_PORT"; do
+  refused "port $port refuses it while the project is paused" "no such user|authentication failed|no such database" \
+    "$port" "$REPORTS" "$REPORTS_PW" "$OWN_DB" verify-full 'SELECT 1'
+done
+wait "$held" && fail "its open session outlived the pause" || ok "its open session ended with the pause"
+db backenly_app "$APP_PW" "$OWN_DB" -c 'SELECT public.backenly_own_roles_set_active(true)' >/dev/null
+for port in "$SESSION_PORT" "$TRANSACTION_PORT"; do
+  until_through "$port" "$REPORTS" "$REPORTS_PW" "$OWN_DB" "^$OWN_DB\$" "port $port serves it again, with the same password, once the project is resumed"
 done
 
 # ── Startup parameters ──────────────────────────────────────────────────────
@@ -551,7 +812,7 @@ for mode in session transaction; do
   grep -q "pooler: serving 3 project database(s)" <<< "$logs" && ok "$mode: the start listed the three project databases" ||
     fail "$mode: the project database list was not logged at start"
   found=0
-  for value in "$AUTH_PW" "$LOGIN_PW" "$LIMITED_PW" "$(sed -n 2p "$WORK/pooler.key")" "$(sed -n 2p "$WORK/pooler.pem")"; do
+  for value in "$AUTH_PW" "$LOGIN_PW" "$LIMITED_PW" "$OWN_PW" "$REPORTS_PW" "$OWN_KEY" "${PLUGIN_PWS[@]}" "$(sed -n 2p "$WORK/pooler.key")" "$(sed -n 2p "$WORK/pooler.pem")"; do
     if grep -qF -- "$value" <<< "$logs"; then found=1; fi
   done
   [ "$found" = 0 ] && ok "$mode: no secret in the logs" || fail "$mode: a secret value appears in the logs"

@@ -22,7 +22,7 @@
 import crypto from 'crypto'
 import { prisma } from '@/lib/db/prisma'
 import {
-  clearSessionCache,
+  forgetSessionsTables,
   ensureSessionsTable,
   revokeSession,
   startEndUserSession,
@@ -81,7 +81,7 @@ beforeAll(async () => {
 }, 60_000)
 
 afterAll(async () => {
-  clearSessionCache()
+  forgetSessionsTables()
   await prisma.$executeRawUnsafe(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {})
 }, 60_000)
 

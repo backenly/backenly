@@ -70,6 +70,16 @@ stays in force and the failure is logged on each attempt.
    the server connection with the keys the proof carried. This works because
    the server holds the identical verifier.
 
+A role a project makes itself (`scripts/sql/own-roles.sql`) has no row in
+`backenly_pooler.logins`: the statement that makes it runs in the project's own
+database, which cannot write to this one. Its verifier is computed there, sealed
+under a key only that database and `backenly_pooler` hold, and kept as the
+role's comment, in a catalog every database on the server shares.
+`backenly_pooler.lookup` opens it, so the role is served from the moment the
+statement commits, and `backenly_pooler.databases()` lists the project's
+database for as long as one such role can log in. `ALTER ROLE ... NOLOGIN`
+alone turns it off.
+
 Turning a login off: setting `active = false` stops new logins through the
 pooler immediately. A client already signed in keeps its keys, and in
 transaction mode PgBouncer reuses them to open new server connections, so the

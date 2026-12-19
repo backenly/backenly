@@ -16,7 +16,9 @@
  * own PostgreSQL login roles — `bkn_ro_<hex>`, `bkn_rw_<hex>`, `bkn_own_<hex>` —
  * derived deterministically from the project id. Every session opened with one
  * of those is unambiguously that project's: a psql window, a migration tool, a
- * TablePlus connection, a script.
+ * TablePlus connection, a script. So is one opened with a role the project made
+ * itself (bkn_role_, lib/services/own-roles.ts): only a database that holds one
+ * project can have them.
  *
  * So this probe asks a question the owner can answer: are YOUR connections
  * behaving? And the answer that matters is `idle in transaction`.
@@ -73,7 +75,7 @@ export const IDLE_TX_QUERY = `
     FROM pg_stat_activity
    WHERE datname = current_database()
      AND state = 'idle in transaction'
-     AND usename = ANY($1::text[])
+     AND (usename = ANY($1::text[]) OR usename ~ '^bkn_role_[0-9a-f]{12}_[0-9a-f]{12}$')
      AND EXTRACT(EPOCH FROM (now() - state_change)) >= $2
    GROUP BY usename`
 

@@ -3997,6 +3997,12 @@ function isPlatformKeptPolicy(p: LivePolicyRow): boolean {
     return p.permissive === 'PERMISSIVE' && p.cmd === 'ALL' && roles.length === 1 && /^bkn_rw_[0-9a-f]{12}$/.test(roles[0]) &&
       p.using === 'true' && p.withCheck === 'true'
   }
+  if (p.policyName === 'bkn_direct_owner') {
+    // completeLoginAccess, lib/services/direct-access.ts.
+    const own = `(CURRENT_USER = '${roles[0]}'::name)`
+    return p.permissive === 'PERMISSIVE' && p.cmd === 'ALL' && roles.length === 1 && /^bkn_own_[0-9a-f]{12}$/.test(roles[0]) &&
+      p.using === own && p.withCheck === own
+  }
   return false
 }
 

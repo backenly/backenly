@@ -14,6 +14,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { cdnServesPublicObjects } from '@/lib/storage/access-policy'
 import { withTenantIsolation, TenantIsolationError } from '@/lib/tenant/isolation'
 import { storageService } from '@/lib/services/storage'
+import { keepsStorageObjects } from '@/lib/storage/object-metadata'
 
 export async function GET(request: NextRequest) {
   try {
@@ -32,13 +33,16 @@ export async function GET(request: NextRequest) {
           // dashboard warns an operator before they rely on a control that a CDN
           // will keep serving around.
           cdnServesPublicObjects: cdnServesPublicObjects(),
+          // Whether a bucket can be given to the project's own SQL policies: only
+          // where its migrations manage its security (lib/storage/sql-policies.ts).
+          ownPolicies: await keepsStorageObjects(projectId),
           buckets: bucketsWithStatus.map(bucket => ({
             id: bucket.id,
             name: bucket.name,
             isPublic: bucket.isPublic,
             // What actually governs who may read this bucket's objects.
             accessPolicy: bucket.accessPolicy,
-            // Who may upload into it: 'signed_in', 'listed:<table>.<column>' or 'server_only'.
+            // Who may upload into it: 'signed_in', 'listed:<table>.<column>', 'server_only' or 'policies'.
             uploads: bucket.uploads,
             // Which files it takes: MIME types (`type/*` families; empty for any),
             // extensions from before, and the largest file (lib/storage/file-rules.ts).

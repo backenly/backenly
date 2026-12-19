@@ -30,6 +30,7 @@ import { PrismaClient } from '@prisma/client'
 import { randomUUID } from 'crypto'
 
 import { adoptExternalSchema } from '@/lib/autonomy/drift-watch'
+import { executeAction } from '@/lib/ai/minimal-executor'
 
 // The autonomous path now enforces the deployment's live-execution flag at the
 // mutation boundary. `runAutoFix` never checked it before — only `runReconciler`
@@ -170,6 +171,11 @@ describe('adoption reports what it actually achieved', () => {
     expect(r.adoptedEvents).toBe(0)
     expect(r.outcome).toBe('unverified')
     expect(r.reason).toMatch(/could not establish/i)
+
+    // And whoever asked is told that, not "No pending external schema changes", which is what this answered.
+    const told = await executeAction({ action: 'ADOPT_EXTERNAL_SCHEMA', params: {} } as any, projectId, undefined as any)
+    expect(told.success).toBe(false)
+    expect(told.message).toMatch(/^Nothing was adopted: could not establish.*still pending/)
   }, 300_000)
 
   it('marks them adopted when the reconciliation really completed', async () => {

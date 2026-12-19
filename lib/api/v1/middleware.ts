@@ -41,9 +41,11 @@ import {
   mayCreateByUploading,
   missingBucketRefusal,
   notListedRefusal,
+  policyRefusal,
   serverOnlyRefusal,
   uploadDecision,
 } from '@/lib/storage/upload-access'
+import { policyAllows, storagePolicyProblem } from '@/lib/storage/sql-policies'
 import { isListedUploader, type ListAnswer } from '@/lib/storage/upload-list'
 
 // Re-exported for existing importers; canonical home is lib/security/internal-origin.ts
@@ -779,17 +781,39 @@ export function requireStorageWriter(context: V1ApiContext): NextResponse | null
   )
 }
 
+/** A file as it is about to be stored. `replaces`: the id of the stored file it takes the place of, where it would. */
+export interface UploadingFile {
+  name: string
+  size: number | bigint
+  mimeType?: string | null
+  checksumSha256?: string | null
+  replaces?: string | null
+}
+
 /**
  * Whether the bucket takes this upload (lib/storage/upload-access.ts): a
  * service-role key may upload into any bucket; a signed-in end user into one
  * whose uploads are signed_in, and into one whose uploads name a list when the
- * list has a row for them (lib/storage/upload-list.ts). Asked after
- * requireStorageWriter, once the bucket is known, and again at every later
- * step of an upload, so the bucket's rule and its list as they are now decide.
+ * list has a row for them (lib/storage/upload-list.ts), and into one the
+ * project's own policies decide when they let this file in
+ * (lib/storage/sql-policies.ts). Asked after requireStorageWriter, once the
+ * bucket is known, and again at every later step of an upload, so the bucket's
+ * rule, its list and the policies as they are now decide.
+ *
+ * `file` is what is being uploaded, which only policies look at: the row it would
+ * have, as it is about to be stored, and the stored file it would replace. Every
+ * caller says it; a bucket they decide takes nothing from one that does not.
  */
 export async function requireUploadRule(
-  context: { projectId: string; endUserId?: string | null; apiKey: { serviceRole?: boolean | null } },
-  bucket: { name: string; uploadPolicy?: string | null },
+  context: {
+    projectId: string
+    endUserId?: string | null
+    endUserRole?: string | null
+    endUserClaims?: EndUserSqlClaims | null
+    apiKey: { serviceRole?: boolean | null }
+  },
+  bucket: { id: string; name: string; uploadPolicy?: string | null },
+  file: UploadingFile | null,
 ): Promise<NextResponse | null> {
   const decision = uploadDecision(bucket.uploadPolicy, context.apiKey)
   if (decision.may === true) return null
@@ -798,6 +822,32 @@ export async function requireUploadRule(
       bucket: bucket.name,
       uploads: 'server_only',
     })
+  }
+
+  if (decision.may === 'if_policies') {
+    const details = { bucket: bucket.name, uploads: 'policies' }
+    if (!file) return createErrorResponse('UPLOADS_NOT_ALLOWED', policyRefusal(bucket.name), 403, details)
+    try {
+      const row = {
+        bucketId: bucket.id,
+        bucketName: bucket.name,
+        path: file.name,
+        size: file.size,
+        mimeType: file.mimeType ?? null,
+        checksumSha256: file.checksumSha256 ?? null,
+        replaces: file.replaces ?? null,
+      }
+      const answer = await policyAllows(context.projectId, context, 'create', row)
+      // Taking the place of a stored file changes it too, as an upsert does.
+      const refused = !answer.allowed ? answer : file.replaces ? await policyAllows(context.projectId, context, 'replace', row) : null
+      return refused && !refused.allowed
+        ? createErrorResponse('UPLOADS_NOT_ALLOWED', policyRefusal(bucket.name, refused.said), 403, details)
+        : null
+    } catch (err) {
+      const problem = storagePolicyProblem(err)
+      if (!problem) throw err
+      return createErrorResponse(problem.code, problem.message, problem.status, details)
+    }
   }
 
   const { list } = decision

@@ -25,6 +25,7 @@ export type UploadRejectionCode =
   | 'FILE_EXISTS'
   | 'INVALID_OBJECT_NAME'
   | 'CHECKSUM_MISMATCH'
+  | 'PARTS_CHANGED'
 
 const STATUS: Record<UploadRejectionCode, 400 | 403 | 404 | 409 | 413> = {
   BUCKET_NOT_FOUND: 404,
@@ -39,6 +40,7 @@ const STATUS: Record<UploadRejectionCode, 400 | 403 | 404 | 409 | 413> = {
   FILE_EXISTS: 409,
   INVALID_OBJECT_NAME: 400,
   CHECKSUM_MISMATCH: 400,
+  PARTS_CHANGED: 409,
 }
 
 /** A refusal of the upload itself: the caller's to fix, never a server failure. */
@@ -97,6 +99,11 @@ export interface BucketUploadRules {
 export function uploadExtension(name: string): string {
   const base = path.basename(name)
   return base.includes('.') ? base.substring(base.lastIndexOf('.')).toLowerCase() : ''
+}
+
+/** Canonical MIME type for a known extension, used when a signed upload declares application/octet-stream. */
+export function inferredMimeForExtension(name: string): string | undefined {
+  return EXTENSION_MIME[uploadExtension(name)]?.[0]
 }
 
 /** Type and extension checks for one file against its bucket's rules. */

@@ -104,8 +104,8 @@ const CREATOR_STATEMENT_TIMEOUT_MS = 120_000
 /** The platform's roles a project database names in its grants (PROJECT_DATABASE_ACL_SQL). */
 const PLATFORM_ROLES = ['backenly_app', 'backenly_backup', 'backenly_authenticator'] as const
 
-/** A project's own logins: read-only, read-write and its functions'. */
-const PROJECT_LOGIN = /^bkn_(ro|rw|fn)_[0-9a-f]{12}$/
+/** A project's own logins: read-only, read-write, its functions', and the roles it made itself (lib/services/own-roles.ts). */
+const PROJECT_LOGIN = /^bkn_((ro|rw|fn)_[0-9a-f]{12}|role_[0-9a-f]{12}_[0-9a-f]{12})$/
 
 // ── The database creator ─────────────────────────────────────────────────────
 
@@ -643,6 +643,8 @@ async function loginsWithConnect(instance: WorkspaceRawClient, database: string)
  * that are answered in `left` and said; NOLOGIN still keeps them out.
  *
  * Giving it back: to each of the project's logins that can log in and lacks it.
+ * Not to the roles it made itself: public.backenly_own_roles_set_active gives
+ * them theirs, as the role that can take it again when one of them is dropped.
  */
 export async function setProjectDatabaseConnect(
   projectId: string,
