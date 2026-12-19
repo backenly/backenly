@@ -202,6 +202,17 @@ describe('POST /v1/{projectId}/storage/signed-upload bucket rules', () => {
     expect(res.body.data?.maxBytes).toBe(500 * 1024 * 1024)
   })
 
+  it('refuses a contentLength that is not a whole number of bytes with 400, not 500', async () => {
+    const res = await callSignedUpload({
+      bucket: 'images-only',
+      filename: 'photo.png',
+      contentType: 'image/png',
+      contentLength: 1.5,
+    })
+    expect(res.status).toBe(400)
+    expect(res.body.error?.code).toBe('BAD_REQUEST')
+  })
+
   it('accepts clip.mp4 with video/mp4 on a video/* bucket within size limit', async () => {
     const res = await callSignedUpload({
       bucket: 'videos-only',

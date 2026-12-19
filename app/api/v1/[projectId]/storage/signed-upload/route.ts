@@ -115,8 +115,10 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     if (!contentType || typeof contentType !== 'string') {
       return createErrorResponse(ErrorCodes.BAD_REQUEST, '"contentType" is required', 400)
     }
-    if (typeof contentLength !== 'number' || contentLength <= 0) {
-      return createErrorResponse(ErrorCodes.BAD_REQUEST, '"contentLength" must be a positive number', 400)
+    // A whole number of bytes: the bucket's size check below takes it as a
+    // BigInt, which throws on 1.5, and S3 signs it as the PUT's Content-Length.
+    if (typeof contentLength !== 'number' || !Number.isSafeInteger(contentLength) || contentLength <= 0) {
+      return createErrorResponse(ErrorCodes.BAD_REQUEST, '"contentLength" must be a positive whole number of bytes', 400)
     }
     if (contentLength > MAX_SIGNED_UPLOAD_BYTES) {
       const limitGB = (MAX_SIGNED_UPLOAD_BYTES / (1024 ** 3)).toFixed(1)
