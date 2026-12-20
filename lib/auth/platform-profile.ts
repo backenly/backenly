@@ -7,6 +7,7 @@
 
 import { prisma } from '@/lib/db/postgres'
 import { readAvatarUrl } from '@/lib/auth/avatar'
+import { githubAvatarUrlById } from '@/lib/auth/oauth/github-photo'
 import { getProjectResolver } from '@/lib/edition'
 
 /**
@@ -29,6 +30,7 @@ export async function platformProfile(userId: string) {
       email: true,
       name: true,
       provider: true,
+      providerId: true,
       emailVerified: true,
       // Drives the verification wall in the app shell. Only accounts flagged
       // untrusted at signup are walled, so the 21 pre-existing unverified
@@ -55,6 +57,11 @@ export async function platformProfile(userId: string) {
   })
   if (!userDetails) return null
 
+  const storedAvatarUrl = await readAvatarUrl(userDetails.id)
+  const avatarUrl =
+    storedAvatarUrl ??
+    (userDetails.provider === 'github' ? githubAvatarUrlById(userDetails.providerId) : null)
+
   const profile = {
     id: userDetails.id,
     email: userDetails.email,
@@ -71,9 +78,9 @@ export async function platformProfile(userId: string) {
     lastLogin: userDetails.lastLogin,
     tier: userDetails.tier,
     projectsCount: await openableProjectCount(userDetails.id),
-    // The Google account's own photo, or null: the console shows initials.
+    // The OAuth provider's photo, or null: the console shows initials.
     // Read apart from the user so a missing table cannot fail this request.
-    avatarUrl: await readAvatarUrl(userDetails.id),
+    avatarUrl,
   }
   return { profile, projects: userDetails.projects }
 }
