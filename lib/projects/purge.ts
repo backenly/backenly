@@ -16,7 +16,9 @@
  *                      The densest copy of a customer's data on the box.
  *   2. Storage objects — local `<STORAGE_DIR>/<projectId>/<bucket>/…`, or S3
  *                      keys under the `<projectId>/` prefix
- *                      (generateUniqueStoragePath in lib/storage/storage-lifecycle.ts).
+ *                      (generateUniqueStoragePath in lib/storage/storage-lifecycle.ts),
+ *                      and keys under `projects/<projectId>/`, where the signed
+ *                      and multipart upload routes write straight to S3.
  *
  * IDEMPOTENCE IS THE WHOLE DESIGN
  *
@@ -164,6 +166,27 @@ export function projectStoragePrefix(projectId: string): string {
   return `${projectId}/`
 }
 
+/**
+ * The S3 key prefix the direct-to-S3 upload routes write under:
+ * `projects/<uuid>/`.
+ *
+ * Signed upload (`storage/signed-upload`) and multipart upload
+ * (`storage/upload-multipart`) put objects at
+ * `projects/<projectId>/buckets/<bucket>/…`, outside `<projectId>/`. A purge of
+ * `<projectId>/` alone left every file uploaded those ways in the bucket after
+ * the project was deleted. Same guard as above: a validated UUID and a slash,
+ * so it matches one project's keys and no other's.
+ */
+export function projectDirectUploadPrefix(projectId: string): string {
+  assertValidProjectId(projectId)
+  return `projects/${projectId}/`
+}
+
+/** Every S3 prefix a project's files are kept under. */
+export function projectStoragePrefixes(projectId: string): string[] {
+  return [projectStoragePrefix(projectId), projectDirectUploadPrefix(projectId)]
+}
+
 // ─── Filesystem ──────────────────────────────────────────────────────────────
 
 /**
@@ -194,7 +217,8 @@ async function removeDirectory(root: string, target: string): Promise<PurgeResou
 // ─── S3 ──────────────────────────────────────────────────────────────────────
 
 /**
- * Delete every object under `<projectId>/`, paging until the prefix is empty.
+ * Delete every object under each of a project's prefixes (`<projectId>/` and
+ * `projects/<projectId>/`), paging until each prefix is empty.
  *
  * Imported lazily so the local driver never loads the AWS SDK, and so a
  * deployment without S3 configured does not pay for it.
@@ -203,9 +227,11 @@ async function purgeS3Prefix(
   projectId: string,
   region: CloudRegionId,
 ): Promise<{ status: PurgeResourceStatus; deleted: number }> {
-  const prefix = projectStoragePrefix(projectId)
-  if (!prefix || prefix === '/' || prefix.length < 2) {
-    throw new UnsafePurgeTargetError('computed storage prefix is too broad')
+  const prefixes = projectStoragePrefixes(projectId)
+  for (const prefix of prefixes) {
+    if (!prefix || prefix === '/' || prefix.length < 2) {
+      throw new UnsafePurgeTargetError('computed storage prefix is too broad')
+    }
   }
 
   const { isS3Configured, s3LocationFor } = await import('@/lib/services/s3-config')
@@ -217,35 +243,38 @@ async function purgeS3Prefix(
   const { client, bucket } = s3LocationFor(region)
 
   let deleted = 0
-  let continuationToken: string | undefined
 
-  do {
-    const listed = await client.send(
-      new ListObjectsV2Command({
-        Bucket: bucket,
-        Prefix: prefix,
-        ContinuationToken: continuationToken,
-      }),
-    )
+  for (const prefix of prefixes) {
+    let continuationToken: string | undefined
 
-    const keys = (listed.Contents ?? [])
-      .map((o) => o.Key)
-      .filter((k): k is string => typeof k === 'string' && k.startsWith(prefix))
-
-    if (keys.length > 0) {
-      // DeleteObjects caps at 1000 keys per call, which is also ListObjectsV2's
-      // default page size — so one page maps to at most one delete call.
-      await client.send(
-        new DeleteObjectsCommand({
+    do {
+      const listed = await client.send(
+        new ListObjectsV2Command({
           Bucket: bucket,
-          Delete: { Objects: keys.map((Key) => ({ Key })), Quiet: true },
+          Prefix: prefix,
+          ContinuationToken: continuationToken,
         }),
       )
-      deleted += keys.length
-    }
 
-    continuationToken = listed.IsTruncated ? listed.NextContinuationToken : undefined
-  } while (continuationToken)
+      const keys = (listed.Contents ?? [])
+        .map((o) => o.Key)
+        .filter((k): k is string => typeof k === 'string' && k.startsWith(prefix))
+
+      if (keys.length > 0) {
+        // DeleteObjects caps at 1000 keys per call, which is also ListObjectsV2's
+        // default page size — so one page maps to at most one delete call.
+        await client.send(
+          new DeleteObjectsCommand({
+            Bucket: bucket,
+            Delete: { Objects: keys.map((Key) => ({ Key })), Quiet: true },
+          }),
+        )
+        deleted += keys.length
+      }
+
+      continuationToken = listed.IsTruncated ? listed.NextContinuationToken : undefined
+    } while (continuationToken)
+  }
 
   return { status: deleted > 0 ? 'purged' : 'alreadyAbsent', deleted }
 }
