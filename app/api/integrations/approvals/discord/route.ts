@@ -10,7 +10,6 @@ import {
   getChannelSlashSummary,
 } from '@/lib/approvals/channels/dispatcher'
 import { formatHandoverReply } from '@/lib/approvals/channels/types'
-import { recordTestChannelAction } from '@/lib/approvals/channels/test-events'
 import {
   buildDiscordBranchesSlashResponse,
   buildDiscordHistorySlashResponse,
@@ -177,14 +176,6 @@ export async function POST(req: NextRequest) {
   }
 
   const actor = discordUser?.username ? `@${discordUser.username}` : backenlyUser.email
-  if (button.approvalId === 'test-card') {
-    recordTestChannelAction(button.projectId, {
-      channel: 'discord',
-      decision: button.decision,
-      actor,
-      at: new Date().toISOString(),
-    })
-  }
   const verb = button.decision === 'approve' ? 'Approved & Executed' : 'Dismissed'
   const durationNote = typeof result.durationMs === 'number' ? ` (${(result.durationMs / 1000).toFixed(2)}s)` : ''
 

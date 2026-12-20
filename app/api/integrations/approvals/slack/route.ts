@@ -9,7 +9,6 @@ import {
   getChannelHistorySummary,
   getChannelSlashSummary,
 } from '@/lib/approvals/channels/dispatcher'
-import { recordTestChannelAction } from '@/lib/approvals/channels/test-events'
 import {
   buildSlackBranchesSlashResponse,
   buildSlackHistorySlashResponse,
@@ -164,14 +163,6 @@ export async function POST(req: NextRequest) {
   }
 
   const actor = slackPayload.user?.username ? `@${slackPayload.user.username}` : email
-  if (button.approvalId === 'test-card') {
-    recordTestChannelAction(button.projectId, {
-      channel: 'slack',
-      decision: button.decision,
-      actor,
-      at: new Date().toISOString(),
-    })
-  }
   const verb = button.decision === 'approve' ? 'Approved & Executed' : 'Dismissed'
   const statusLine = `${verb} by ${actor} — ${result.message}`
 

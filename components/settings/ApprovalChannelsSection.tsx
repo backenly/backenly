@@ -6,13 +6,6 @@ import { KitButton, KitInput, KitSwitch } from '@/components/inspector/kit'
 import { Panel, Section } from '@/components/autonomy/rows'
 import { RefusedLine } from '@/components/console/states'
 
-interface TestChannelAction {
-  channel: 'slack' | 'discord'
-  decision: 'approve' | 'reject'
-  actor: string
-  at: string
-}
-
 interface ChannelConfig {
   slackEnabled: boolean
   slackChannelId: string
@@ -33,7 +26,6 @@ interface ChannelConfig {
   digestEnabled: boolean
   digestFrequency: 'weekly' | 'daily'
   lastDigestSentAt?: string | null
-  lastTestAction?: TestChannelAction | null
 }
 
 export function ApprovalChannelsSection({
@@ -49,7 +41,7 @@ export function ApprovalChannelsSection({
   const [discordBotToken, setDiscordBotToken] = useState('')
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState<'slack' | 'discord' | null>(null)
-  const [simulating, setSimulating] = useState<string | null>(null)
+  const [sendingDigest, setSendingDigest] = useState(false)
   const [status, setStatus] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [copied, setCopied] = useState<'slack' | 'discord' | null>(null)
@@ -57,26 +49,6 @@ export function ApprovalChannelsSection({
   const [discordHelpOpen, setDiscordHelpOpen] = useState(false)
   const [newDiscordId, setNewDiscordId] = useState('')
   const [newDiscordEmail, setNewDiscordEmail] = useState('')
-  const [pollingUntil, setPollingUntil] = useState<number>(0)
-
-  useEffect(() => {
-    if (!pollingUntil || Date.now() > pollingUntil) return
-    const timer = setInterval(() => {
-      if (Date.now() > pollingUntil) {
-        setPollingUntil(0)
-        return
-      }
-      fetch(`/api/projects/${projectId}/approval-channels`, { credentials: 'include' })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((d) => {
-          if (d?.lastTestAction) {
-            setCfg((prev) => (prev ? { ...prev, lastTestAction: d.lastTestAction } : d))
-          }
-        })
-        .catch(() => {})
-    }, 2000)
-    return () => clearInterval(timer)
-  }, [pollingUntil, projectId])
 
   useEffect(() => {
     let live = true
@@ -150,11 +122,8 @@ export function ApprovalChannelsSection({
     }
   }
 
-  const runSimulation = async (
-    action: 'send_digest' | 'simulate_quota' | 'simulate_deploy' | 'simulate_error_spike',
-    label: string,
-  ) => {
-    setSimulating(action)
+  const sendDigestNow = async () => {
+    setSendingDigest(true)
     setError(null)
     setStatus(null)
     try {
@@ -162,21 +131,19 @@ export function ApprovalChannelsSection({
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action }),
+        body: JSON.stringify({ action: 'send_digest' }),
       })
       const j = await res.json().catch(() => ({}))
       if (!res.ok) {
-        setError(j.error || `Could not simulate ${label}.`)
+        setError(j.error || 'Could not send digest.')
       } else {
-        setStatus(`${label} sent to enabled channels.`)
-        if (action === 'send_digest') {
-          setCfg((prev) => (prev ? { ...prev, lastDigestSentAt: new Date().toISOString() } : prev))
-        }
+        setStatus('Digest sent to enabled channels.')
+        setCfg((prev) => (prev ? { ...prev, lastDigestSentAt: new Date().toISOString() } : prev))
       }
     } catch {
-      setError(`Could not simulate ${label}.`)
+      setError('Could not send digest.')
     } finally {
-      setSimulating(null)
+      setSendingDigest(false)
     }
   }
 
@@ -196,9 +163,8 @@ export function ApprovalChannelsSection({
         setError(j.error || `Test ${channel} card failed.`)
       } else {
         setStatus(
-          `Test card sent to ${channel === 'slack' ? 'Slack' : 'Discord'}. Click Approve & Run or Dismiss there to test the callback.`,
+          `Test card sent to ${channel === 'slack' ? 'Slack' : 'Discord'}.`,
         )
-        setPollingUntil(Date.now() + 60_000)
       }
     } catch {
       setError('Could not send test card.')
@@ -599,24 +565,12 @@ export function ApprovalChannelsSection({
                   <p className="text-[12.5px] font-medium text-zinc-200">Quota warnings</p>
                   <p className="text-[11.5px] text-zinc-500">Alert at 80% / 100% of monthly limits</p>
                 </div>
-                <div className="flex items-center gap-2">
-                  {canAdminister && (
-                    <KitButton
-                      size="sm"
-                      loading={simulating === 'simulate_quota'}
-                      disabled={!cfg.slackEnabled && !cfg.discordEnabled}
-                      onClick={() => void runSimulation('simulate_quota', 'Quota warning simulation')}
-                    >
-                      Simulate
-                    </KitButton>
-                  )}
-                  <KitSwitch
-                    label="Quota warnings"
-                    checked={cfg.alertQuotaWarnings}
-                    onChange={(v) => setCfg((c) => (c ? { ...c, alertQuotaWarnings: v } : c))}
-                    disabled={!canAdminister}
-                  />
-                </div>
+                <KitSwitch
+                  label="Quota warnings"
+                  checked={cfg.alertQuotaWarnings}
+                  onChange={(v) => setCfg((c) => (c ? { ...c, alertQuotaWarnings: v } : c))}
+                  disabled={!canAdminister}
+                />
               </div>
 
               <div className="flex items-center justify-between gap-3 rounded-lg border border-white/[0.06] bg-white/[0.02] px-3 py-2.5">
@@ -624,24 +578,12 @@ export function ApprovalChannelsSection({
                   <p className="text-[12.5px] font-medium text-zinc-200">Deploy notifications</p>
                   <p className="text-[11.5px] text-zinc-500">Post when a new production version publishes</p>
                 </div>
-                <div className="flex items-center gap-2">
-                  {canAdminister && (
-                    <KitButton
-                      size="sm"
-                      loading={simulating === 'simulate_deploy'}
-                      disabled={!cfg.slackEnabled && !cfg.discordEnabled}
-                      onClick={() => void runSimulation('simulate_deploy', 'Deploy alert simulation')}
-                    >
-                      Simulate
-                    </KitButton>
-                  )}
-                  <KitSwitch
-                    label="Deploy notifications"
-                    checked={cfg.alertDeploys}
-                    onChange={(v) => setCfg((c) => (c ? { ...c, alertDeploys: v } : c))}
-                    disabled={!canAdminister}
-                  />
-                </div>
+                <KitSwitch
+                  label="Deploy notifications"
+                  checked={cfg.alertDeploys}
+                  onChange={(v) => setCfg((c) => (c ? { ...c, alertDeploys: v } : c))}
+                  disabled={!canAdminister}
+                />
               </div>
 
               <div className="flex items-center justify-between gap-3 rounded-lg border border-white/[0.06] bg-white/[0.02] px-3 py-2.5">
@@ -649,24 +591,12 @@ export function ApprovalChannelsSection({
                   <p className="text-[12.5px] font-medium text-zinc-200">Error / 5xx spikes</p>
                   <p className="text-[11.5px] text-zinc-500">Alert with a Handover to Agent button</p>
                 </div>
-                <div className="flex items-center gap-2">
-                  {canAdminister && (
-                    <KitButton
-                      size="sm"
-                      loading={simulating === 'simulate_error_spike'}
-                      disabled={!cfg.slackEnabled && !cfg.discordEnabled}
-                      onClick={() => void runSimulation('simulate_error_spike', '5xx spike simulation')}
-                    >
-                      Simulate
-                    </KitButton>
-                  )}
-                  <KitSwitch
-                    label="Error / 5xx spikes"
-                    checked={cfg.alertErrorSpikes}
-                    onChange={(v) => setCfg((c) => (c ? { ...c, alertErrorSpikes: v } : c))}
-                    disabled={!canAdminister}
-                  />
-                </div>
+                <KitSwitch
+                  label="Error / 5xx spikes"
+                  checked={cfg.alertErrorSpikes}
+                  onChange={(v) => setCfg((c) => (c ? { ...c, alertErrorSpikes: v } : c))}
+                  disabled={!canAdminister}
+                />
               </div>
 
               <div className="flex items-center justify-between gap-3 rounded-lg border border-white/[0.06] bg-white/[0.02] px-3 py-2.5">
@@ -721,28 +651,17 @@ export function ApprovalChannelsSection({
               {canAdminister && (
                 <KitButton
                   size="sm"
-                  loading={simulating === 'send_digest'}
+                  loading={sendingDigest}
                   disabled={!cfg.slackEnabled && !cfg.discordEnabled}
-                  onClick={() => void runSimulation('send_digest', 'Digest')}
+                  onClick={() => void sendDigestNow()}
                 >
-                  <Send className="h-3.5 w-3.5" /> Simulate digest
+                  <Send className="h-3.5 w-3.5" /> Send digest now
                 </KitButton>
               )}
             </div>
           </div>
 
           {/* Footer / Save */}
-          {cfg.lastTestAction && (
-            <div className="border-t border-white/[0.06] bg-white/[0.02] px-4 py-2.5 text-[12.5px] sm:px-5">
-              <span className={cfg.lastTestAction.decision === 'approve' ? 'text-emerald-400' : 'text-zinc-300'}>
-                {cfg.lastTestAction.decision === 'approve' ? '✓' : '✕'} Callback received from{' '}
-                <strong className="capitalize">{cfg.lastTestAction.channel}</strong>:{' '}
-                <strong>{cfg.lastTestAction.decision === 'approve' ? 'Approve & Run' : 'Dismiss'}</strong> by{' '}
-                <span className="font-mono">{cfg.lastTestAction.actor}</span> at{' '}
-                {new Date(cfg.lastTestAction.at).toLocaleTimeString()}
-              </span>
-            </div>
-          )}
           {canAdminister && (
             <div className="flex items-center justify-between gap-3 px-4 py-3 sm:px-5">
               <div className="text-[12.5px]">
