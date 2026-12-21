@@ -54,6 +54,11 @@
  * Every verb of database-access is ADMIN (the status carries passwords), and
  * so is a full backup (export/database). Everyone else gets one sentence, and
  * the shared-database note, which is about what they write.
+ *
+ * The note appears only once the server has said the project's database is
+ * shared: the logins' status says so to owners and admins, the project read
+ * to everyone. Until then (still loading, a failed load) it stays away, since
+ * on a project with a database of its own it would be false.
  */
 
 import { useCallback, useEffect, useState } from 'react'
@@ -243,7 +248,16 @@ const schemasNamed = (names: string[]) => `${names.length === 1 ? 'schema' : 'sc
 
 type Confirm = { kind: 'revoke' | 'rotate'; mode: Mode } | { kind: 'allow' } | { kind: 'removeRole'; role: OwnRole } | null
 
-export function DirectDatabasePanel({ projectId, region }: { projectId: string; region?: string | null }) {
+export function DirectDatabasePanel({
+  projectId,
+  region,
+  tenancy,
+}: {
+  projectId: string
+  region?: string | null
+  /** From the project read, which every member gets; the logins' status is for admins only. */
+  tenancy?: 'shared' | 'dedicated' | null
+}) {
   const role = useProjectRole(projectId)
   const [status, setStatus] = useState<Status | null>(null)
   const [load, setLoad] = useState<'loading' | 'ready' | 'error'>('loading')
@@ -352,9 +366,12 @@ export function DirectDatabasePanel({ projectId, region }: { projectId: string; 
     )
 
   const cityName = (findRegion(region) ?? findRegion(HOME_REGION))?.city ?? 'this region'
+  // What the server has said about where the data is. Null while nothing has
+  // said it yet, which is never read as shared.
+  const databaseTenancy = status?.tenancy ?? tenancy ?? null
   // About a database several projects share: a project with one of its own has
   // no such neighbours.
-  const sharedNote = CLOUD_CONTROL_PLANE && status?.tenancy !== 'dedicated' && (
+  const sharedNote = CLOUD_CONTROL_PLANE && databaseTenancy === 'shared' && (
     // PostgreSQL lets every login in a database read its catalogs, and nothing on a shared database can narrow that.
     <KitNote tone="warn" icon={AlertTriangle} title="Other projects can see your table definitions">
       Every project in {cityName}, from every account, shares one Postgres database, and any project&apos;s login can read its
@@ -708,7 +725,7 @@ export function DirectDatabasePanel({ projectId, region }: { projectId: string; 
         </Panel>
         {status?.available !== false && (
           <p className="mt-[10px] text-[12.5px] leading-[18px] text-faint">
-            Each login reaches only this project&apos;s {status?.tenancy === 'dedicated' ? 'database' : 'schema'}, over TLS
+            Each login reaches only this project&apos;s {databaseTenancy === 'dedicated' ? 'database' : 'schema'}, over TLS
             {typeof status?.connectionLimit === 'number' &&
               `, with up to ${status.connectionLimit} ${status.connectionLimit === 1 ? 'connection' : 'connections'} at once`}
             {/* What the number covers: the pooler's two ports each have a
