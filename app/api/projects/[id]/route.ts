@@ -55,6 +55,10 @@ const PROJECT_RESPONSE_SELECT = {
   pausedAt: true,
   // Where the project's data lives (lib/regions.ts); null is the home region.
   region: true,
+  // Whether that data is in its region's shared database or one of its own
+  // (lib/projects/database-tenancy.ts). Connect → Postgres warns about other
+  // projects only on a shared one, to everyone who opens it.
+  databaseTenancy: true,
   _count: { select: { tables: true, workspaces: true, aiFunctions: true } },
 } as const
 
