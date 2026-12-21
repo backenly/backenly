@@ -423,6 +423,28 @@ export async function createApprovalRequest(input: {
   // (AUT-08). Not awaited: a slow mail server must not hold the agent's answer.
   notifyOwnerOfRequest(row).catch(() => {})
 
+  // Also dispatch to configured Slack/Discord approval channels (non-blocking).
+  void (async () => {
+    const { notifyApprovalChannels } = await import('@/lib/approvals/channels/dispatcher')
+    const { consoleApprovalUrl } = await import('@/lib/approvals/channels/types')
+    const proj = await prisma.project.findUnique({ where: { id: input.projectId }, select: { name: true } })
+    const lines = card?.lines?.length ? card.lines.join('\n') : undefined
+    await notifyApprovalChannels({
+      kind: 'mcp',
+      projectId: input.projectId,
+      projectName: proj?.name || input.projectId,
+      approvalId: row.id,
+      title: `${danger.tool}: ${danger.target}`.slice(0, 120),
+      summary: card?.prose || message.slice(0, 1000),
+      sqlOrDetails: lines,
+      requestedBy: row.apiKeyId ? 'MCP Agent' : 'Backenly',
+      riskLevel: danger.reversible ? 'medium' : 'high',
+      digestOrVersion: shownDigest(row.id, danger.tool, request),
+      handoverSupported: true,
+      consoleUrl: consoleApprovalUrl(input.projectId, 'mcp'),
+    })
+  })().catch(() => {})
+
   return row
 }
 
@@ -777,6 +799,7 @@ export async function decideApproval(input: {
    * card is read from its region; checked for any request whenever it is given.
    */
   shownDigest?: string
+  via?: 'slack' | 'discord' | 'console'
 }): Promise<{
   ok: boolean
   status: string
@@ -973,7 +996,7 @@ type ApprovalAuditAction =
   | 'AGENT_APPROVAL_UNREADABLE_REFUSED'
 
 async function auditDecision(
-  input: { projectId: string; approverUserId: string; approvalId: string },
+  input: { projectId: string; approverUserId: string; approvalId: string; via?: 'slack' | 'discord' | 'console' },
   tool: string,
   target: string,
   action: ApprovalAuditAction,
@@ -987,7 +1010,13 @@ async function auditDecision(
       userId: input.approverUserId,
       action,
       type: 'mcp',
-      details: JSON.stringify({ approvalId: input.approvalId, tool, ...(quote ? { target } : {}), at: new Date().toISOString() }),
+      details: JSON.stringify({
+        approvalId: input.approvalId,
+        tool,
+        ...(quote ? { target } : {}),
+        ...(input.via ? { via: input.via } : {}),
+        at: new Date().toISOString(),
+      }),
       timestamp: new Date(),
     },
   }).catch(() => {})

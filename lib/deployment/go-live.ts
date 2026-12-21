@@ -271,8 +271,12 @@ export async function goLive(
         },
       })
 
-      return { publicUrl }
+      return { publicUrl, tablesUpdated: Object.keys(catalog.tables).length }
     })
+
+    void import('@/lib/approvals/channels/alerts').then(({ notifyDeployPublished }) =>
+      notifyDeployPublished({ projectId, version: 1, tablesUpdated: result.tablesUpdated }).catch(() => {}),
+    )
 
     return { kind: 'deployed', success: true, publicUrl: result.publicUrl, alreadyLive: false, version: 1 }
   } catch (err: any) {
@@ -411,8 +415,18 @@ export async function publishUpdate(
         },
       })
 
-      return { publicUrl, version: nextVersion, noChanges: false }
+      return { publicUrl, version: nextVersion, noChanges: false, tablesUpdated: Object.keys(catalog.tables).length }
     })
+
+    if (!result.noChanges) {
+      void import('@/lib/approvals/channels/alerts').then(({ notifyDeployPublished }) =>
+        notifyDeployPublished({
+          projectId,
+          version: result.version || 1,
+          tablesUpdated: result.tablesUpdated ?? 0,
+        }).catch(() => {}),
+      )
+    }
 
     return {
       kind: 'deployed',

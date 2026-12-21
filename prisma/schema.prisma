@@ -271,6 +271,7 @@ model Project {
   workspaceBackups       WorkspaceBackup[]
   healthFindings         HealthFinding[]
   agentApprovalRequests  AgentApprovalRequest[]
+  approvalChannel        ProjectApprovalChannel?
   shareTokens            ShareToken[]
   workspaceBranches      WorkspaceBranch[]
   autonomousActions      AutonomousAction[]
@@ -4450,4 +4451,34 @@ model MaintenanceStepExecution {
   @@index([backgroundJobId])
   @@index([rollbackStatus])
   @@map("maintenance_step_executions")
+}
+
+model ProjectApprovalChannel {
+  id                       String   @id @default(uuid())
+  projectId                String   @unique
+  slackEnabled             Boolean  @default(false)
+  slackChannelId           String?
+  slackHighRiskChannelId   String?
+  slackAutonomyChannelId   String?
+  slackBotTokenEnc         String?
+  slackSigningSecretEnc    String?
+  discordEnabled           Boolean  @default(false)
+  discordChannelId         String?
+  discordHighRiskChannelId String?
+  discordAutonomyChannelId String?
+  discordBotTokenEnc       String?
+  discordPublicKey         String?
+  discordUserMap           Json?
+  alertQuotaWarnings       Boolean  @default(true)
+  alertDeploys             Boolean  @default(false)
+  alertErrorSpikes         Boolean  @default(false)
+  digestEnabled            Boolean  @default(false)
+  digestFrequency          String   @default("weekly")
+  lastDigestSentAt         DateTime?
+  createdAt                DateTime @default(now())
+  updatedAt                DateTime @updatedAt
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@map("project_approval_channels")
 }
