@@ -15,7 +15,9 @@ import { promises as fs } from 'fs'
 import * as os from 'os'
 import {
   assertSafeChildPath,
+  projectDirectUploadPrefix,
   projectStoragePrefix,
+  projectStoragePrefixes,
   purgeProjectExternals,
   UnsafePurgeTargetError,
 } from '@/lib/projects/purge'
@@ -81,6 +83,30 @@ describe('projectStoragePrefix', () => {
     expect(() => projectStoragePrefix('')).toThrow(InvalidProjectIdError)
     expect(() => projectStoragePrefix('../')).toThrow(InvalidProjectIdError)
     expect(() => projectStoragePrefix('all')).toThrow(InvalidProjectIdError)
+  })
+})
+
+describe('projectDirectUploadPrefix', () => {
+  it('is where signed and multipart uploads write: projects/<id>/', () => {
+    expect(projectDirectUploadPrefix(PROJECT)).toBe(`projects/${PROJECT}/`)
+  })
+
+  it('never matches another project whose id shares a prefix', () => {
+    expect(`projects/${OTHER}/buckets/b/x`.startsWith(projectDirectUploadPrefix(PROJECT))).toBe(false)
+    expect(`projects/${PROJECT}x/buckets/b/x`.startsWith(projectDirectUploadPrefix(PROJECT))).toBe(false)
+  })
+
+  it('cannot be produced for a non-uuid', () => {
+    // '' would give 'projects//', and a bare 'projects/' prefix would match
+    // every project's direct uploads.
+    expect(() => projectDirectUploadPrefix('')).toThrow(InvalidProjectIdError)
+    expect(() => projectDirectUploadPrefix('../')).toThrow(InvalidProjectIdError)
+  })
+})
+
+describe('projectStoragePrefixes', () => {
+  it('covers both layouts a project has files under', () => {
+    expect(projectStoragePrefixes(PROJECT)).toEqual([`${PROJECT}/`, `projects/${PROJECT}/`])
   })
 })
 
