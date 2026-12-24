@@ -76,9 +76,40 @@ export function logsFor(logs: string[] | undefined, serviceRole: boolean): { log
   return serviceRole ? { logs: logs ?? [] } : {}
 }
 
+/** Standard response headers safe to pass through from a route module on Backenly's origin. */
+const SAFE_ANSWER_HEADERS = new Set([
+  'cache-control',
+  'content-disposition',
+  'etag',
+  'last-modified',
+  'vary',
+  'retry-after',
+  'link',
+])
+
 /**
- * The headers of a route module's answer that are passed on: its content type,
- * as dataAnswerType sends it (lib/security/data-answers.ts), and its caching.
+ * Only http(s) absolute URLs and single-leading-slash relative paths are passed
+ * through as Location; javascript:, data:, vbscript:, protocol-relative // and
+ * control characters are dropped.
+ */
+function safeLocationHeader(value: string): string | null {
+  const trimmed = value.trim()
+  if (!trimmed || /[\r\n\0]/.test(trimmed)) return null
+  if (trimmed.startsWith('/')) return /^\/[\\/]/.test(trimmed) ? null : trimmed
+  try {
+    const parsed = new URL(trimmed)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? trimmed : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The headers of a route module's answer that are passed on: its content type
+ * (through dataAnswerType in lib/security/data-answers.ts), safe standard
+ * response metadata, and validated Location redirects. Set-Cookie, CSP,
+ * X-Content-Type-Options, CORS and unlisted headers stay withheld because
+ * /fn/{name} shares Backenly's origin.
  */
 export function answerHeaders(headers: Record<string, string> | undefined): Record<string, string> {
   const out: Record<string, string> = {}
@@ -86,7 +117,10 @@ export function answerHeaders(headers: Record<string, string> | undefined): Reco
     const lower = name.toLowerCase()
     if (typeof value !== 'string') continue
     if (lower === 'content-type') out[lower] = dataAnswerType(value)
-    else if (lower === 'cache-control') out[lower] = value
+    else if (lower === 'location') {
+      const safe = safeLocationHeader(value)
+      if (safe !== null) out[lower] = safe
+    } else if (SAFE_ANSWER_HEADERS.has(lower)) out[lower] = value
   }
   return out
 }

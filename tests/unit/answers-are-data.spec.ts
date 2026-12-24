@@ -107,6 +107,51 @@ describe('the content type an answer on a data path is sent with', () => {
     })
     expect(answerHeaders({ 'content-type': 'application/json' })).toEqual({ 'content-type': 'application/json' })
   })
+
+  it('passes through safe HTTP response headers and drops unsafe or unlisted ones', () => {
+    expect(answerHeaders({
+      'Location': 'https://example.com/callback?ok=1',
+      'Content-Disposition': 'attachment; filename="export.csv"',
+      'ETag': '"v1"',
+      'Last-Modified': 'Tue, 15 Nov 1994 12:45:26 GMT',
+      'Vary': 'Accept-Encoding',
+      'Retry-After': '30',
+      'Link': '<https://example.com/next>; rel="next"',
+      'Set-Cookie': 'session=evil; Path=/',
+      'Content-Security-Policy': "default-src *",
+      'X-Content-Type-Options': 'nosniff',
+      'X-Custom-Header': 'drop-me',
+    })).toEqual({
+      'location': 'https://example.com/callback?ok=1',
+      'content-disposition': 'attachment; filename="export.csv"',
+      'etag': '"v1"',
+      'last-modified': 'Tue, 15 Nov 1994 12:45:26 GMT',
+      'vary': 'Accept-Encoding',
+      'retry-after': '30',
+      'link': '<https://example.com/next>; rel="next"',
+    })
+  })
+
+  it.each([
+    'https://example.com/callback',
+    'http://localhost:3000/done',
+    '/relative/path?x=1',
+  ])('keeps safe location %j', (loc) => {
+    expect(answerHeaders({ Location: loc })).toEqual({ location: loc })
+  })
+
+  it.each([
+    'javascript:alert(1)',
+    'JAVASCRIPT:alert(1)',
+    'data:text/html,<script>alert(1)</script>',
+    'vbscript:msgbox(1)',
+    '//evil.example/phish',
+    'ftp://example.com/file',
+    'not a url',
+    '/bad\r\npath',
+  ])('drops unsafe location %j', (loc) => {
+    expect(answerHeaders({ Location: loc })).toEqual({})
+  })
 })
 
 const FUNCTION_PATHS = [

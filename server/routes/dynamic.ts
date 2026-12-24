@@ -650,7 +650,7 @@ async function handleDynamicRequest(req: Request, res: Response) {
       const fwdHeaders = pickFnHeaders(h => req.headers[h])
 
       const { executeAiFunction } = await import('@/lib/services/ai-functions/executor')
-      const { answerHeaders, logsFor, runnerRefusal } = await import('@/lib/services/ai-functions/reply')
+      const { answerHeaders, logsFor, runnerRefusal, statusHasBody } = await import('@/lib/services/ai-functions/reply')
       const result = await executeAiFunction(fn.id, projectId!, {
         type: 'manual',
         data: eventData,
@@ -699,14 +699,22 @@ async function handleDynamicRequest(req: Request, res: Response) {
         return
       }
 
-      // A route module answers for itself: its status, its body and its
-      // content type, as it wrote them (lib/services/ai-functions/reply.ts).
-      // A Response's text, such as new Response('pong'), goes out as that text.
+      // A route module answers for itself: its status, its body and its safe
+      // headers, as it wrote them (lib/services/ai-functions/reply.ts).
+      // A Response's text, such as new Response('pong'), goes out as that text;
+      // bodiless statuses (204, 205, 304) and empty redirects send no body.
       if (result.answer) {
         const { status, body, headers, text } = result.answer
-        const out = markAsWritten(res).status(status >= 100 && status <= 599 ? status : 200).set(answerHeaders(headers))
-        if (text && typeof body === 'string') out.send(body)
-        else out.json(body ?? null)
+        const code = status >= 100 && status <= 599 ? status : 200
+        const safeHeaders = answerHeaders(headers)
+        const out = markAsWritten(res).status(code).set(safeHeaders)
+        if (!statusHasBody(code) || (body === null && !text && ((code >= 300 && code < 400) || !safeHeaders['content-type']))) {
+          out.end()
+        } else if (text && typeof body === 'string') {
+          out.send(body)
+        } else {
+          out.json(body ?? null)
+        }
         return
       }
 

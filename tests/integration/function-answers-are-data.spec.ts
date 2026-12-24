@@ -58,6 +58,9 @@ interface Answer {
   type: string | null
   nosniff: string | null
   policy: string | null
+  location: string | null
+  disposition: string | null
+  setCookie: string | null
   text: string
 }
 
@@ -66,12 +69,16 @@ async function call(base: string, path: string): Promise<Answer> {
     method: 'POST',
     headers: { 'x-api-key': apiKey, 'content-type': 'application/json' },
     body: JSON.stringify({}),
+    redirect: 'manual',
   })
   return {
     status: res.status,
     type: res.headers.get('content-type'),
     nosniff: res.headers.get('x-content-type-options'),
     policy: res.headers.get('content-security-policy'),
+    location: res.headers.get('location'),
+    disposition: res.headers.get('content-disposition'),
+    setCookie: res.headers.get('set-cookie'),
     text: await res.text(),
   }
 }
@@ -96,7 +103,16 @@ const FUNCTIONS: Record<string, string> = {
     import { NextResponse } from 'next/server'
     export async function POST() { return NextResponse.json({ ok: true }, { status: 201 }) }`,
   pong: `export async function POST() { return new Response('pong') }`,
-  table: `export async function POST() { return new Response('a,b\\n1,2', { headers: { 'content-type': 'text/csv' } }) }`,
+  table: `export async function POST() { return new Response('a,b\\n1,2', { headers: { 'content-type': 'text/csv', 'content-disposition': 'attachment; filename="export.csv"' } }) }`,
+  'next-redirect': `
+    import { NextResponse } from 'next/server'
+    export async function POST() { return NextResponse.redirect('https://example.com/callback') }`,
+  'web-redirect': `export async function POST() { return Response.redirect('https://example.com/callback', 302) }`,
+  'bad-redirect': `export async function POST() { return new Response(null, { status: 302, headers: { location: 'javascript:alert(1)' } }) }`,
+  'no-content': `export async function POST() { return new Response(null, { status: 204 }) }`,
+  'with-cookie': `
+    import { NextResponse } from 'next/server'
+    export async function POST() { return NextResponse.json({ ok: true }, { headers: { 'set-cookie': 'backenly_session=evil; Path=/' } }) }`,
 }
 
 beforeAll(async () => {
@@ -150,7 +166,7 @@ describe.each(['runtime', 'web server'])('an answer sent by the %s', (server) =>
     ['JavaScript', 'script', SCRIPT],
   ])('typed as %s is sent as text, with nosniff and the sandbox policy', async (_type, name, body) => {
     const answer = await fn(name)
-    expect(answer).toEqual({ status: 200, type: 'text/plain; charset=utf-8', nosniff: 'nosniff', policy: SANDBOX, text: body })
+    expect(answer).toMatchObject({ status: 200, type: 'text/plain; charset=utf-8', nosniff: 'nosniff', policy: SANDBOX, text: body })
   })
 
   it.each([
@@ -160,6 +176,28 @@ describe.each(['runtime', 'web server'])('an answer sent by the %s', (server) =>
     ['CSV', 'table', 200, 'text/csv; charset=utf-8', 'a,b\n1,2'],
   ])('typed as %s is sent as before', async (_type, name, status, type, text) => {
     expect(await fn(name)).toMatchObject({ status, type, text })
+  })
+
+  it('passes safe headers like Content-Disposition and Location, sends empty bodies for 204/3xx, and strips Set-Cookie and unsafe locations', async () => {
+    const csv = await fn('table')
+    expect(csv.disposition).toBe('attachment; filename="export.csv"')
+
+    const nextRedir = await fn('next-redirect')
+    expect(nextRedir).toMatchObject({ status: 307, location: 'https://example.com/callback', text: '' })
+    expect(nextRedir.type).toBeNull()
+
+    const webRedir = await fn('web-redirect')
+    expect(webRedir).toMatchObject({ status: 302, location: 'https://example.com/callback', text: '' })
+    expect(webRedir.type).toBeNull()
+
+    const badRedir = await fn('bad-redirect')
+    expect(badRedir).toMatchObject({ status: 302, location: null, text: '' })
+
+    const empty = await fn('no-content')
+    expect(empty).toMatchObject({ status: 204, text: '' })
+
+    const cookie = await fn('with-cookie')
+    expect(cookie).toMatchObject({ status: 200, setCookie: null, text: '{"ok":true}' })
   })
 
   it('carries nosniff and the sandbox policy on every answer on a function’s path, Backenly’s own included', async () => {
