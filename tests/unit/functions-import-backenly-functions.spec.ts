@@ -131,6 +131,110 @@ describe('a function written with the paths it imported before', () => {
     expect(returnValue).toEqual({ status: 202, body: { admin: true, helpers: ['function', 'function', 'function', 'function'] } })
     expect(headers).toEqual({ 'content-type': 'application/json' })
   })
+
+  it('supports new NextResponse(...) with custom content type and headers', async () => {
+    const res = await run(`
+      import { NextResponse } from 'next/server'
+      export async function POST() {
+        return new NextResponse('id,name\\n1,Ada', {
+          status: 200,
+          headers: { 'content-type': 'text/csv', 'content-disposition': 'attachment; filename="export.csv"' },
+        })
+      }
+    `)
+    expect(res.returnValue).toEqual({ status: 200, body: 'id,name\n1,Ada' })
+    expect(res.text).toBe(true)
+    expect(res.headers).toMatchObject({
+      'content-type': 'text/csv',
+      'content-disposition': 'attachment; filename="export.csv"',
+    })
+  })
+
+  it('supports new NextResponse(null, { status: 204 })', async () => {
+    const res = await run(`
+      import { NextResponse } from 'next/server'
+      export async function POST() {
+        return new NextResponse(null, { status: 204 })
+      }
+    `)
+    expect(res.returnValue).toEqual({ status: 204, body: null })
+    expect(res.text).toBeUndefined()
+  })
+
+  it('supports NextResponse.json with Headers instance and tuple arrays', async () => {
+    const fromHeaders = await run(`
+      import { NextResponse } from 'next/server'
+      export async function POST() {
+        const h = new Headers({ 'cache-control': 'no-store', etag: '"v1"' })
+        return NextResponse.json({ ok: true }, { status: 201, headers: h })
+      }
+    `)
+    expect(fromHeaders.returnValue).toEqual({ status: 201, body: { ok: true } })
+    expect(fromHeaders.headers).toMatchObject({ 'content-type': 'application/json', 'cache-control': 'no-store', etag: '"v1"' })
+
+    const fromTuples = await run(`
+      import { NextResponse } from 'next/server'
+      export async function POST() {
+        return NextResponse.json({ ok: true }, { headers: [['etag', '"v2"']] })
+      }
+    `)
+    expect(fromTuples.headers).toMatchObject({ 'content-type': 'application/json', etag: '"v2"' })
+  })
+
+  it('supports NextResponse.json(undefined) cleanly', async () => {
+    const res = await run(`
+      import { NextResponse } from 'next/server'
+      export async function POST() {
+        return NextResponse.json(undefined, { status: 200 })
+      }
+    `)
+    expect(res.returnValue).toEqual({ status: 200, body: null })
+    expect(res.headers).toMatchObject({ 'content-type': 'application/json' })
+  })
+
+  it('supports NextResponse.redirect and Response.redirect', async () => {
+    const def = await run(`
+      import { NextResponse } from 'next/server'
+      export async function POST() {
+        return NextResponse.redirect('https://example.com/done')
+      }
+    `)
+    expect(def.returnValue).toEqual({ status: 307, body: null })
+    expect(def.headers.location).toBe('https://example.com/done')
+
+    const custom = await run(`
+      import { NextResponse } from 'next/server'
+      export async function POST() {
+        return NextResponse.redirect(new URL('https://example.com/next'), { status: 302, headers: { 'cache-control': 'no-store' } })
+      }
+    `)
+    expect(custom.returnValue).toEqual({ status: 302, body: null })
+    expect(custom.headers).toMatchObject({ location: 'https://example.com/next', 'cache-control': 'no-store' })
+
+    const numStatus = await run(`
+      import { NextResponse } from 'next/server'
+      export async function POST() {
+        return NextResponse.redirect('https://example.com/moved', 301)
+      }
+    `)
+    expect(numStatus.returnValue).toEqual({ status: 301, body: null })
+    expect(numStatus.headers.location).toBe('https://example.com/moved')
+
+    const webRedirect = await run(`
+      export async function POST() {
+        return Response.redirect('https://example.com/web', 303)
+      }
+    `)
+    expect(webRedirect.returnValue).toEqual({ status: 303, body: null })
+    expect(webRedirect.headers.location).toBe('https://example.com/web')
+
+    await expect(run(`
+      import { NextResponse } from 'next/server'
+      export async function POST() {
+        return NextResponse.redirect('https://example.com/bad', 200)
+      }
+    `)).rejects.toThrow(/redirect status/i)
+  })
 })
 
 describe('what Backenly writes for a function', () => {
