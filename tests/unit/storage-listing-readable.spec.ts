@@ -8,7 +8,22 @@
  * policy, every kind of reader and every kind of file, so the two cannot drift.
  */
 import { ACCESS_POLICIES, mayRead, type Reader } from '@/lib/storage/access-policy'
-import { readableFilesWhere } from '@/lib/storage/file-listing'
+import { NOT_STORED_STATUSES, isStoredFileRow, readableFilesWhere } from '@/lib/storage/file-listing'
+
+describe('isStoredFileRow', () => {
+  it('excludes pending, uploading, aborted, failed, and conflict upload rows', () => {
+    for (const status of NOT_STORED_STATUSES) {
+      expect(isStoredFileRow({ status })).toBe(false)
+    }
+  })
+
+  it('includes completed and legacy rows without a status', () => {
+    expect(isStoredFileRow({ status: 'complete' })).toBe(true)
+    expect(isStoredFileRow({})).toBe(true)
+    expect(isStoredFileRow(null)).toBe(true)
+    expect(isStoredFileRow(undefined)).toBe(true)
+  })
+})
 
 const READERS: Reader[] = [
   { kind: 'anonymous' },

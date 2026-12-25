@@ -16,6 +16,7 @@
  */
 import { prisma } from '@/lib/db/prisma'
 import { recordUsage } from '@/lib/usage/ledger'
+import { NOT_STORED_STATUSES } from '@/lib/storage/file-listing'
 
 export async function measureFileBytes(projectIds: string[]): Promise<Map<string, bigint>> {
   const out = new Map<string, bigint>()
@@ -24,7 +25,9 @@ export async function measureFileBytes(projectIds: string[]): Promise<Map<string
   const rows = await prisma.$queryRaw<Array<{ projectId: string; bytes: bigint | null }>>`
     SELECT "projectId", COALESCE(SUM("size"), 0)::bigint AS bytes
     FROM "storage_files"
-    WHERE "deletedAt" IS NULL AND "projectId" = ANY(${projectIds}::text[])
+    WHERE "deletedAt" IS NULL
+      AND "projectId" = ANY(${projectIds}::text[])
+      AND ("metadata"->>'status' IS NULL OR NOT ("metadata"->>'status' = ANY(${[...NOT_STORED_STATUSES]}::text[])))
     GROUP BY "projectId"`
   for (const r of rows) out.set(r.projectId, BigInt(r.bytes ?? 0))
   return out

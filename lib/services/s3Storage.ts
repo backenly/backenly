@@ -34,7 +34,7 @@ import { prisma } from '@/lib/db'
 import crypto from 'crypto'
 import type { FileListFilter, StorageService, UploadOptions } from './storage'
 import type { Prisma } from '@prisma/client'
-import { STORED_FILES, likePattern } from '@/lib/storage/file-listing'
+import { STORED_FILES, isStoredFileRow, likePattern } from '@/lib/storage/file-listing'
 import { checksumOf, fileExistsError, lockObjectName, mustNotOverwrite, nameHeld } from '@/lib/storage/object-claims'
 import { markStorageObjectDeleted, markStorageObjectRestored, recordStorageObject, removeStorageObject } from '@/lib/storage/object-metadata'
 import { generateUniqueStoragePath, enforceStorageQuota as enforceStorageLifecycleQuota, generatePresignedUrlExpiry } from '@/lib/storage/storage-lifecycle'
@@ -913,14 +913,16 @@ export class S3StorageService implements StorageService {
         },
       })
 
-      await tx.project.update({
-        where: { id: projectId },
-        data: {
-          storageUsed: {
-            decrement: file.size,
+      if (isStoredFileRow(file.metadata)) {
+        await tx.project.update({
+          where: { id: projectId },
+          data: {
+            storageUsed: {
+              decrement: file.size,
+            },
           },
-        },
-      })
+        })
+      }
     })
 
     await markStorageObjectDeleted(projectId, fileId)

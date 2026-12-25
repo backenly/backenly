@@ -29,6 +29,14 @@ import { normalisePolicy, policyAllowsPublic, type Reader } from '@/lib/storage/
  */
 export const NOT_STORED_STATUSES = ['pending', 'uploading', 'aborted', 'failed', 'conflict'] as const
 
+const NOT_STORED_STATUS_SET = new Set<string>(NOT_STORED_STATUSES)
+
+/** Whether a StorageFile row's metadata represents a stored file (not in-flight or aborted). */
+export function isStoredFileRow(metadata: unknown): boolean {
+  const status = (metadata as { status?: unknown } | null)?.status
+  return typeof status !== 'string' || !NOT_STORED_STATUS_SET.has(status)
+}
+
 /**
  * Rows holding a stored file: no status at all (every form upload), or one
  * that is not in flight. A missing key reads as NULL in SQL, which a bare NOT

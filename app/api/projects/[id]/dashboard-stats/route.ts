@@ -28,6 +28,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { withProjectValidation } from '@/lib/middleware/projectValidation'
 import { prisma } from '@/lib/db/prisma'
 import { listTableStats, type TableStat as KernelTableStat } from '@/lib/services/workspace-table-stats'
+import { STORED_FILES } from '@/lib/storage/file-listing'
 import { introspectAuthUsersTable } from '@/lib/services/end-user-auth-table'
 import { CHECK_ACCOUNT_SQL } from '@/lib/services/check-accounts'
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
@@ -129,7 +130,7 @@ async function collectBucketStats(projectId: string): Promise<BucketStat[]> {
   const stats = await Promise.all(
     buckets.map(async (b): Promise<BucketStat> => {
       const agg = await prisma.storageFile.aggregate({
-        where: { bucketId: b.id, deletedAt: null },
+        where: { bucketId: b.id, deletedAt: null, AND: [STORED_FILES] },
         _sum: { size: true },
         _count: { _all: true },
       })

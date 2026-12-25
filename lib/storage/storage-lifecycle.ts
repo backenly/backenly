@@ -34,6 +34,8 @@ import { MAX_BUFFERED_UPLOAD_BYTES } from '@/lib/storage/upload-policy'
 import { heldInRegionWhere, serviceRegion } from '@/lib/data-plane/serving'
 import type { CloudRegionId } from '@/lib/regions'
 import { storageKeyExtension } from '@/lib/storage/object-name'
+import { STORED_FILES } from '@/lib/storage/file-listing'
+import { MULTIPART_UPLOAD_CLAIM_MS, SIGNED_UPLOAD_CLAIM_MS } from '@/lib/storage/object-claims'
 
 
 /**
@@ -148,6 +150,7 @@ export async function enforceStorageQuota(
     where: {
       projectId,
       deletedAt: null,
+      AND: [STORED_FILES],
     },
   })
   
@@ -206,6 +209,7 @@ export async function runLifecycleCleanup(
   options: {
     softDeleteRetentionDays?: number
     dryRun?: boolean
+    expireAbandoned?: boolean
     /**
      * The region whose projects keep their files in `bucketName`, this
      * process's by default. Only those projects' files are cleaned here
@@ -222,6 +226,7 @@ export async function runLifecycleCleanup(
 }> {
   const softDeleteRetentionDays = options.softDeleteRetentionDays || 7
   const dryRun = options.dryRun || false
+  const expireAbandoned = options.expireAbandoned ?? !dryRun
   const region = options.region ?? serviceRegion()
 
   const result = {
@@ -298,15 +303,13 @@ export async function runLifecycleCleanup(
     result.totalBytesFreed += orphanResult.bytesFreed
     result.errors.push(...orphanResult.errors)
 
-    // There is deliberately no third step. A `cleanIncompleteUploads` pass used
-    // to live here, described as "records >1 hour old without corresponding
-    // storage file" — but it never looked at storage. Its query was every
-    // non-deleted row older than one hour, `take: 100`, soft-deleted
-    // unconditionally: one hundred arbitrary LIVE files per run, fleet-wide,
-    // until nothing was left. The honest version of that job — a row whose
-    // object never arrived — is exactly the phantom branch of the orphan pass
-    // above, which decides from the real bucket listing. `deletedIncomplete`
-    // stays in the result shape for the cron route's report and is always 0.
+    // Soft-delete abandoned upload records whose pre-completion claim TTL has
+    // elapsed. Unlike the old cleanIncompleteUploads bug, expireAbandonedUploads
+    // only targets rows carrying an explicit incomplete status in metadata and
+    // never touches live/complete rows or legacy rows without a status.
+    if (expireAbandoned) {
+      result.deletedIncomplete = await expireAbandonedUploads(region)
+    }
 
     console.log(`[Lifecycle] Cleanup complete:`, result)
     
@@ -528,6 +531,7 @@ export async function getStorageHealth(
     where: {
       projectId,
       deletedAt: null,
+      AND: [STORED_FILES],
     },
   })
   
@@ -629,6 +633,49 @@ export function storagePurgeMode(raw: string | undefined = process.env.BACKENLY_
  * (lib/services/cron-runner.ts runRegionalSystemTasks). Only the S3 driver
  * keeps a bucket to sweep; `location` is the seam the tests inject through.
  */
+/** Grace window before aborted/failed/conflict upload records are soft-deleted. */
+export const TERMINAL_UPLOAD_GRACE_MS = 60 * 60 * 1000
+
+/**
+ * Soft-delete StorageFile rows for uploads whose pre-completion claim window
+ * expired or terminated without creating a stored object. Only rows carrying
+ * an explicit incomplete metadata status are eligible.
+ */
+export async function expireAbandonedUploads(
+  region: CloudRegionId,
+  now: Date = new Date(),
+): Promise<number> {
+  const pendingCutoff = new Date(now.getTime() - SIGNED_UPLOAD_CLAIM_MS)
+  const multipartCutoff = new Date(now.getTime() - MULTIPART_UPLOAD_CLAIM_MS)
+  const terminalCutoff = new Date(now.getTime() - TERMINAL_UPLOAD_GRACE_MS)
+
+  const expired = await prisma.storageFile.updateMany({
+    where: {
+      deletedAt: null,
+      project: heldInRegionWhere(region),
+      OR: [
+        {
+          metadata: { path: ['status'], equals: 'pending' },
+          createdAt: { lt: pendingCutoff },
+        },
+        {
+          metadata: { path: ['status'], equals: 'uploading' },
+          createdAt: { lt: multipartCutoff },
+        },
+        ...(['aborted', 'failed', 'conflict'] as const).map((status) => ({
+          metadata: { path: ['status'], equals: status },
+          createdAt: { lt: terminalCutoff },
+        })),
+      ],
+    },
+    data: {
+      deletedAt: now,
+    },
+  })
+
+  return expired.count
+}
+
 export async function sweepRegionStorage(
   region: CloudRegionId,
   options: { mode?: StoragePurgeMode; location?: { client: S3Client; bucket: string } } = {},
@@ -642,6 +689,7 @@ export async function sweepRegionStorage(
   const result = await runLifecycleCleanup(client, bucket, {
     softDeleteRetentionDays: STORAGE_SOFT_DELETE_RETENTION_DAYS,
     dryRun: mode !== 'enforce',
+    expireAbandoned: true,
     region,
   })
   console.log(

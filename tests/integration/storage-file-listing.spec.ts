@@ -181,3 +181,128 @@ describe('bucket counts', () => {
     expect((r as { message: string }).message).toContain(`**photos** — ${STORED_COUNT} files`)
   }, 60_000)
 })
+
+describe('metering, downloads, and automatic expiration of abandoned uploads (#596)', () => {
+  it('excludes pending and abandoned uploads from measureFileBytes usage metering', async () => {
+    const { measureFileBytes } = await import('@/lib/usage/file-storage')
+    // photos has (STORED.length + 1) stored 70-byte files + 4 unfinished 70-byte rows;
+    // mixed has 12 stored 70-byte files. Total stored = (11 + 12) * 70 = 1610 bytes.
+    const measured = await measureFileBytes([projectId])
+    expect(measured.get(projectId)).toBe(BigInt((STORED.length + 1 + 12) * 70))
+  }, 60_000)
+
+  it('returns 404 on metadata and download routes for unfinished uploads', async () => {
+    const pendingRow = await prisma.storageFile.findFirstOrThrow({
+      where: { projectId, bucketId: photosId, name: 'never-sent.png' },
+      select: { id: true },
+    })
+
+    const { GET: getV1File } = await import('@/app/api/v1/[projectId]/storage/files/[fileId]/route')
+    const v1Res = await getV1File(
+      new NextRequest(`http://test.local/api/v1/${projectId}/storage/files/${pendingRow.id}`, { headers: { 'x-api-key': serviceKey } }),
+      { params: Promise.resolve({ projectId, fileId: pendingRow.id }) },
+    )
+    expect(v1Res.status).toBe(404)
+
+    const { GET: downloadFile } = await import('@/app/api/storage/files/[fileId]/download/route')
+    const dlRes = await downloadFile(
+      new NextRequest(`http://test.local/api/storage/files/${pendingRow.id}/download`),
+      { params: Promise.resolve({ fileId: pendingRow.id }) },
+    )
+    expect(dlRes.status).toBe(404)
+  }, 60_000)
+
+  it('expires abandoned signed and multipart uploads automatically even in dry-run sweep mode', async () => {
+    const { SIGNED_UPLOAD_CLAIM_MS, MULTIPART_UPLOAD_CLAIM_MS } = await import('@/lib/storage/object-claims')
+    const { sweepRegionStorage, TERMINAL_UPLOAD_GRACE_MS } = await import('@/lib/storage/storage-lifecycle')
+    const { serviceRegion } = await import('@/lib/data-plane/serving')
+    const { POST: confirmUpload } = await import('@/app/api/v1/[projectId]/storage/confirm-upload/route')
+
+    const now = Date.now()
+    const stalePending = await prisma.storageFile.create({
+      data: {
+        bucketId: photosId,
+        projectId,
+        name: 'stale-pending.bin',
+        path: `projects/${projectId}/buckets/photos/${crypto.randomUUID()}/stale-pending.bin`,
+        size: BigInt(1024 * 1024 * 1024),
+        createdAt: new Date(now - SIGNED_UPLOAD_CLAIM_MS - 60_000),
+        metadata: { status: 'pending', uploadId: crypto.randomUUID() },
+      },
+    })
+    const freshPending = await prisma.storageFile.create({
+      data: {
+        bucketId: photosId,
+        projectId,
+        name: 'fresh-pending.bin',
+        path: `projects/${projectId}/buckets/photos/${crypto.randomUUID()}/fresh-pending.bin`,
+        size: BigInt(1024),
+        createdAt: new Date(now - 60_000),
+        metadata: { status: 'pending', uploadId: crypto.randomUUID() },
+      },
+    })
+    const staleMultipart = await prisma.storageFile.create({
+      data: {
+        bucketId: photosId,
+        projectId,
+        name: 'stale-multipart.bin',
+        path: `projects/${projectId}/buckets/photos/${crypto.randomUUID()}/stale-multipart.bin`,
+        size: BigInt(2 * 1024 * 1024),
+        createdAt: new Date(now - MULTIPART_UPLOAD_CLAIM_MS - 60_000),
+        metadata: { status: 'uploading', uploadId: crypto.randomUUID() },
+      },
+    })
+    const staleAborted = await prisma.storageFile.create({
+      data: {
+        bucketId: photosId,
+        projectId,
+        name: 'stale-aborted.bin',
+        path: `projects/${projectId}/buckets/photos/${crypto.randomUUID()}/stale-aborted.bin`,
+        size: BigInt(512),
+        createdAt: new Date(now - TERMINAL_UPLOAD_GRACE_MS - 60_000),
+        metadata: { status: 'aborted', uploadId: crypto.randomUUID() },
+      },
+    })
+    const oldComplete = await prisma.storageFile.create({
+      data: {
+        bucketId: photosId,
+        projectId,
+        name: 'old-complete.bin',
+        path: `projects/${projectId}/buckets/photos/${crypto.randomUUID()}/old-complete.bin`,
+        size: BigInt(512),
+        createdAt: new Date(now - 30 * 24 * 60 * 60 * 1000),
+        metadata: { status: 'complete' },
+      },
+    })
+
+    const fakeS3 = {
+      send: jest.fn().mockResolvedValue({ Contents: [], NextContinuationToken: undefined }),
+    } as any
+
+    const sweep = await sweepRegionStorage(serviceRegion(), { mode: 'dry-run', location: { client: fakeS3, bucket: 'test-bucket' } })
+    expect(sweep).not.toBeNull()
+    expect(sweep!.deletedIncomplete).toBeGreaterThanOrEqual(3)
+
+    const refreshed = await prisma.storageFile.findMany({
+      where: { id: { in: [stalePending.id, freshPending.id, staleMultipart.id, staleAborted.id, oldComplete.id] } },
+      select: { id: true, deletedAt: true },
+    })
+    const byId = new Map(refreshed.map((r) => [r.id, r]))
+    expect(byId.get(stalePending.id)?.deletedAt).not.toBeNull()
+    expect(byId.get(staleMultipart.id)?.deletedAt).not.toBeNull()
+    expect(byId.get(staleAborted.id)?.deletedAt).not.toBeNull()
+    expect(byId.get(freshPending.id)?.deletedAt).toBeNull()
+    expect(byId.get(oldComplete.id)?.deletedAt).toBeNull()
+
+    // An expired pending upload can no longer be confirmed.
+    const confirmRes = await confirmUpload(
+      new NextRequest(`http://test.local/api/v1/${projectId}/storage/confirm-upload`, {
+        method: 'POST',
+        headers: { 'x-api-key': serviceKey, 'content-type': 'application/json' },
+        body: JSON.stringify({ fileId: stalePending.id }),
+      }),
+      { params: Promise.resolve({ projectId }) },
+    )
+    expect(confirmRes.status).toBe(404)
+  }, 60_000)
+})

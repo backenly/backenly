@@ -210,7 +210,7 @@ async function forgetUpload(projectId: string, fileId: string, { completing = fa
 const findUpload = (projectId: string, uploadId: string) =>
   prisma.storageFile
     .findFirst({
-      where: { projectId, metadata: { path: ['uploadId'], equals: uploadId } },
+      where: { projectId, deletedAt: null, metadata: { path: ['uploadId'], equals: uploadId } },
       include: { bucket: { select: { id: true, name: true, accessPolicy: true, uploadPolicy: true, overwriteStrategy: true } } },
     })
     .catch(() => null)
