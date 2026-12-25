@@ -14,7 +14,7 @@ import { assertBucketAccepts, rulesOf, type FileRuleColumns, type FileRulesView 
 import { checksumOf, fileExistsError, lockObjectName, mustNotOverwrite, nameHeld } from '@/lib/storage/object-claims'
 import { markStorageObjectDeleted, markStorageObjectRestored, recordStorageObject, removeStorageObject } from '@/lib/storage/object-metadata'
 import { NEW_BUCKET_UPLOADS, uploadRuleOf, type UploadRule } from '@/lib/storage/upload-access'
-import { STORED_FILES, likePattern } from '@/lib/storage/file-listing'
+import { STORED_FILES, isStoredFileRow, likePattern } from '@/lib/storage/file-listing'
 import type { Prisma } from '@prisma/client'
 import { nameWithSuffix } from '@/lib/storage/object-name'
 
@@ -938,15 +938,17 @@ export class LocalStorageService implements StorageService {
         },
       })
 
-      // Decrement project storage usage (freed up for new uploads)
-      await tx.project.update({
-        where: { id: projectId },
-        data: {
-          storageUsed: {
-            decrement: file.size,
+      // Decrement project storage usage (freed up for new uploads), only for stored files
+      if (isStoredFileRow(file.metadata)) {
+        await tx.project.update({
+          where: { id: projectId },
+          data: {
+            storageUsed: {
+              decrement: file.size,
+            },
           },
-        },
-      })
+        })
+      }
     })
 
     await markStorageObjectDeleted(projectId, fileId)

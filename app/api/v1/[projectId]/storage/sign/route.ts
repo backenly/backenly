@@ -7,14 +7,12 @@ import { prisma } from '@/lib/db'
 import { storageService } from '@/lib/services/storage'
 import { isStorageUnavailable } from '@/lib/storage/errors'
 import { storedFileName, withFileNames } from '@/lib/storage/file-names'
+import { isStoredFileRow } from '@/lib/storage/file-listing'
 import { linkLifetime } from '@/lib/storage/link-lifetime'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
 
 /** The most files one call signs. */
 const MAX_FILES = 100
-
-/** A row that is no stored file yet, or never became one. */
-const NOT_STORED = new Set(['pending', 'uploading', 'aborted', 'failed', 'conflict'])
 
 /**
  * POST /v1/{projectId}/storage/sign   { fileIds?: string[], bucket?, paths?: string[], expiresIn? }
@@ -67,7 +65,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     const lifetime = linkLifetime(body?.expiresIn, true)
     if ('error' in lifetime) return createErrorResponse(ErrorCodes.BAD_REQUEST, lifetime.error, 400)
 
-    const stored = (row: { metadata: unknown }) => !NOT_STORED.has(String((row.metadata as { status?: unknown } | null)?.status ?? ''))
+    const stored = (row: { metadata: unknown }) => isStoredFileRow(row.metadata)
 
     // By id: the project's own live files.
     const byId = new Map<string, { id: string; name: string }>()

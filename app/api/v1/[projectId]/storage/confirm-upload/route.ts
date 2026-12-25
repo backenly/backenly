@@ -64,7 +64,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     }
 
     const fileRecord = await prisma.storageFile.findFirst({
-      where: { id: fileId, projectId: context.projectId },
+      where: { id: fileId, projectId: context.projectId, deletedAt: null },
       include: { bucket: { select: { id: true, name: true, accessPolicy: true, uploadPolicy: true, overwriteStrategy: true } } },
     })
 

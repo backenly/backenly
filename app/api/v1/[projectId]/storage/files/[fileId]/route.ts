@@ -11,6 +11,7 @@ import { withFileName } from '@/lib/storage/file-names'
 import { linkLifetime } from '@/lib/storage/link-lifetime'
 import { uploadRuleOf } from '@/lib/storage/upload-access'
 import { decideRead, policyAllows, storagePolicyProblem } from '@/lib/storage/sql-policies'
+import { STORED_FILES } from '@/lib/storage/file-listing'
 
 /**
  * GET /v1/{projectId}/storage/files/{fileId}[?expiresIn=seconds]
@@ -47,7 +48,7 @@ async function handleGET(
     // before every download. A 2 GB object cost 2 GB of server memory per
     // metadata request.
     const row = await prisma.storageFile.findFirst({
-      where: { id: params.fileId, projectId: context.projectId, deletedAt: null },
+      where: { id: params.fileId, projectId: context.projectId, deletedAt: null, AND: [STORED_FILES] },
       select: {
         name: true,
         path: true,

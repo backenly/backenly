@@ -26,6 +26,7 @@ import { servedHere } from '@/lib/data-plane/serving'
 import { refusalForState } from '@/lib/projects/serving-response'
 import { withV1ErrorShape } from '@/lib/traffic/recorded-v1'
 import { attachmentDisposition } from '@/lib/storage/name-headers'
+import { isStoredFileRow } from '@/lib/storage/file-listing'
 
 /**
  * GET /api/storage/files/{fileId}/download — stream the file bytes.
@@ -93,12 +94,13 @@ async function serve(request: NextRequest, props: { params: Promise<{ fileId: st
         isPublic: true,
         uploadedBy: true,
         deletedAt: true,
+        metadata: true,
         path: true,
         bucket: { select: { accessPolicy: true } },
       },
     })
 
-    if (!record || record.deletedAt) {
+    if (!record || record.deletedAt || !isStoredFileRow(record.metadata)) {
       return NextResponse.json({ error: 'File not found' }, { status: 404 })
     }
 
