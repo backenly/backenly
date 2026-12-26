@@ -543,6 +543,29 @@ describe('an event taken again after an interrupted drain', () => {
   }, 60_000)
 })
 
+describe('two retry runs at the same time', () => {
+  it.each([
+    ['a scheduled retry', { status: 'RETRYING', attemptCount: 1, nextRetryAt: new Date(Date.now() - 1_000) }],
+    ['an interrupted first attempt', { status: 'PENDING', createdAt: new Date(Date.now() - 11 * 60 * 1000) }],
+  ])('sends %s once', async (_name, state) => {
+    const hook = await createWebhook(projectId, 'row.inserted', receiver.url)
+    const log = await prisma.webhookLog.create({
+      data: {
+        webhookId: hook.id,
+        eventType: 'row.inserted',
+        payload: { event: 'row.inserted', timestamp: new Date().toISOString(), projectId, data: {} },
+        signature: 'unused',
+        ...state,
+      },
+    })
+
+    await Promise.all([retryFailedWebhooks(), retryFailedWebhooks()])
+
+    expect(receiver.received).toHaveLength(1)
+    expect((await prisma.webhookLog.findUnique({ where: { id: log.id } }))?.status).toBe('SUCCESS')
+  }, 60_000)
+})
+
 describe('egress: the destination is a security boundary', () => {
   it('refuses a link-local target EVEN with the private-egress hatch enabled', async () => {
     // The hatch is on for this whole describe via beforeEach. Cloud metadata is

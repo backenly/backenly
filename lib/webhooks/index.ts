@@ -33,6 +33,9 @@ import { claimFailureNotice, endFailureNotice } from './outage'
 const RETRY_DELAYS_MS = [0, 5_000, 30_000, 300_000, 1_800_000] as const
 const MAX_ATTEMPTS = RETRY_DELAYS_MS.length
 
+/** How long a retry run holds a delivery it is sending; well past the send timeout. */
+const RETRY_CLAIM_MS = 5 * 60 * 1000
+
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 export type { WebhookEventType }
@@ -434,6 +437,15 @@ export async function retryFailedWebhooks(): Promise<number> {
       }
 
       const nextAttempt = log.attemptCount + 1
+
+      // Take the delivery before sending it: a run beside this one may have
+      // picked the same row, and its late failure must not overwrite a success.
+      // Should this process die mid-send, the row is due again when the claim ends.
+      const claim = await prisma.webhookLog.updateMany({
+        where: { id: log.id, status: log.status, attemptCount: log.attemptCount, nextRetryAt: log.nextRetryAt },
+        data: { status: 'RETRYING', nextRetryAt: new Date(Date.now() + RETRY_CLAIM_MS) },
+      })
+      if (claim.count === 0) return
 
       const result = await deliverSingleAttempt(
         log.webhookId,

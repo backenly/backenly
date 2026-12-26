@@ -83,7 +83,7 @@ export default function ProjectConnectPage() {
     setTab(tabFrom(window.location.search))
   }, [])
 
-  // The project carries the API URL and the region the Postgres note names.
+  // The project carries the API URL, and the region and database the Postgres note is about.
   useEffect(() => {
     let cancelled = false
     getProject(projectId)
@@ -149,7 +149,11 @@ export default function ProjectConnectPage() {
           </div>
         )}
         {tab === 'postgres' && (
-          <DirectDatabasePanel projectId={projectId} region={load.state === 'ready' ? load.project.region ?? null : null} />
+          <DirectDatabasePanel
+            projectId={projectId}
+            region={load.state === 'ready' ? load.project.region ?? null : null}
+            tenancy={load.state === 'ready' ? load.project.databaseTenancy ?? null : null}
+          />
         )}
       </div>
     </div>

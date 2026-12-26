@@ -100,6 +100,9 @@ describe('GET /api/projects/[id]', () => {
     expect(body.data.id).toBe(projectId)
     expect(typeof body.data.storageLimit).toBe('number')
     expect(body.data.metrics.totalTables).toBe(0)
+    // Every member reads this, and Connect → Postgres warns about other
+    // projects only where it says the database is shared.
+    expect(body.data.databaseTenancy).toBe('shared')
 
     for (const field of SECRET_FIELDS) {
       expect(body.data[field]).toBeUndefined()

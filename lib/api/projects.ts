@@ -23,6 +23,8 @@ export interface Project {
   pausedAt?: Date | string | null
   /** The Backenly Cloud region holding the project's data (lib/regions.ts). Null is the home region. */
   region?: string | null
+  /** Whether that data is in its region's shared database or in one of its own (lib/projects/database-tenancy.ts). */
+  databaseTenancy?: 'shared' | 'dedicated'
   /**
    * When the project was last really used: runtime traffic, an MCP call, a
    * dashboard write, opening its console (lib/projects/activity.ts). Stamped at
