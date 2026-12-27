@@ -11,7 +11,13 @@
  * Both halves are asserted throughout: what is accepted, and what is refused.
  * A refusal-only suite passes when nothing works at all.
  */
-import { githubVerifiedEmail, googleVerifiedEmail } from '@/lib/auth/oauth/verified-email'
+import {
+  discordVerifiedEmail,
+  facebookEmail,
+  githubVerifiedEmail,
+  githubVerifiedEmails,
+  googleVerifiedEmail,
+} from '@/lib/auth/oauth/verified-email'
 
 describe('Google', () => {
   it('accepts a verified address from either userinfo shape', () => {
@@ -48,6 +54,21 @@ describe('GitHub', () => {
         { email: 'Ada@Example.com', primary: true, verified: true },
       ]),
     ).toBe('ada@example.com')
+  })
+
+  it('lists every verified address, the one shown on the profile first once the list says it is verified', () => {
+    const list = [
+      { email: 'other@example.com', primary: false, verified: true },
+      { email: 'primary@example.com', primary: true, verified: true },
+      { email: 'Shown@Example.com', primary: false, verified: true },
+      { email: 'claimed@example.com', primary: false, verified: false },
+    ]
+    expect(githubVerifiedEmails(list, 'shown@example.com')).toEqual(['shown@example.com', 'primary@example.com', 'other@example.com'])
+    // Never on the profile's word alone.
+    for (const shown of ['claimed@example.com', 'elsewhere@example.com', null, undefined]) {
+      expect(githubVerifiedEmails(list, shown)).toEqual(['primary@example.com', 'other@example.com', 'shown@example.com'])
+    }
+    expect(githubVerifiedEmails({ email: 'ada@example.com' }, 'ada@example.com')).toEqual([])
   })
 
   it('falls back to another verified address when the primary is not verified', () => {
@@ -121,5 +142,22 @@ describe('an OAuth sign-in cannot claim a self-hosted deployment', () => {
     expect(gate).toBeLessThan(create)
     // Exactly one create per callback, so "before the create" means all of them.
     expect(src.indexOf('prisma.user.create(', create + 1)).toBe(-1)
+  })
+})
+
+describe('Discord', () => {
+  it('accepts an address Discord verified, and only that', () => {
+    expect(discordVerifiedEmail({ email: 'Ada@Example.com', verified: true })).toBe('ada@example.com')
+    expect(discordVerifiedEmail({ email: 'ada@example.com', verified: false })).toBeNull()
+    expect(discordVerifiedEmail({ email: 'ada@example.com' })).toBeNull()
+    expect(discordVerifiedEmail({ email: null, verified: true })).toBeNull()
+  })
+})
+
+describe('Facebook', () => {
+  it('accepts the address it returns, and refuses a profile without one', () => {
+    expect(facebookEmail({ email: 'Ada@Example.com' })).toBe('ada@example.com')
+    expect(facebookEmail({ id: '1', name: 'Ada' })).toBeNull()
+    expect(facebookEmail(null)).toBeNull()
   })
 })

@@ -53,12 +53,39 @@ export function googleVerifiedEmail(profile: unknown): string | null {
  * always available.
  */
 export function githubVerifiedEmail(emails: unknown): string | null {
-  if (!Array.isArray(emails)) return null
+  return githubVerifiedEmails(emails)[0] ?? null
+}
+
+/**
+ * Every address in that list GitHub verified, the one to use first.
+ *
+ * `shown`, the address on the person's GitHub profile, comes before the primary
+ * when the list says it is verified: it is the one end users' accounts were
+ * matched by. The profile alone proves nothing.
+ */
+export function githubVerifiedEmails(emails: unknown, shown?: unknown): string[] {
+  if (!Array.isArray(emails)) return []
   const verified = emails.filter(e => {
     const entry = (e ?? {}) as Record<string, unknown>
     return isTrue(entry.verified) && normalize(entry.email) !== null
   }) as Array<Record<string, unknown>>
-  if (verified.length === 0) return null
-  const primary = verified.find(e => isTrue(e.primary))
-  return normalize((primary ?? verified[0]).email)
+  const rank = (e: Record<string, unknown>) => (normalize(e.email) === normalize(shown) ? 0 : isTrue(e.primary) ? 1 : 2)
+  return verified.sort((a, b) => rank(a) - rank(b)).map(e => normalize(e.email) as string)
+}
+
+/**
+ * Discord, from `GET /users/@me`. An account can hold an address nobody has
+ * confirmed; `verified` is Discord's word that this one was.
+ */
+export function discordVerifiedEmail(profile: unknown): string | null {
+  const p = (profile ?? {}) as Record<string, unknown>
+  return isTrue(p.verified) ? normalize(p.email) : null
+}
+
+/**
+ * Facebook, from `GET /me`. The Graph API has no verified flag: it leaves the
+ * field out when the account has no valid address, so an absent one is refused.
+ */
+export function facebookEmail(profile: unknown): string | null {
+  return normalize(((profile ?? {}) as Record<string, unknown>).email)
 }

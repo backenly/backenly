@@ -2914,6 +2914,7 @@ tests/integration/session-claims-at-every-door.spec.ts
 # and deletes accounts. Provisioned project, users table and sessions, so it
 # needs a real Postgres.
 tests/integration/closed-signup-admin-users.spec.ts
+tests/integration/end-user-oauth-verified-email.spec.ts
 # Six-digit email codes for an app's users: off until turned on; the same
 # answer for every address and mail only to one that may sign in, the code and
 # its link in one email read off a real SMTP server; one use, bound to its

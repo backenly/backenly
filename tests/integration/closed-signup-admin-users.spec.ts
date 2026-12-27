@@ -59,7 +59,7 @@ let schema: string
 let serviceKey: string
 let publicKey: string
 let realFetch: typeof fetch
-let providerProfile: { sub: string; email: string; name: string } | null = null
+let providerProfile: { sub: string; email: string; email_verified: boolean; name: string } | null = null
 let savedOauthKey: string | undefined
 let ip = 0
 const PASSWORD = 'Correct-Horse-9-staple'
@@ -283,7 +283,7 @@ describe('closed sign-up', () => {
 
   describe('OAuth', () => {
     const callback = async (email: string) => {
-      providerProfile = { sub: `google-${randomUUID()}`, email, name: 'OAuth Person' }
+      providerProfile = { sub: `google-${randomUUID()}`, email, email_verified: true, name: 'OAuth Person' }
       const { signState } = await import('@/server/routes/oauth')
       const project = await prisma.project.findUnique({ where: { id: projectId }, select: { jwtSecret: true } })
       const state = signState({ projectId, nonce: randomUUID(), iat: Date.now() } as any, project!.jwtSecret!)
