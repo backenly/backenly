@@ -152,7 +152,7 @@ let getProjectIdFromAuth: (req: any) => Promise<any>
 let savedOauthKey: string | undefined
 let realFetch: typeof fetch
 /** The profile the stubbed provider returns, set by each OAuth case. */
-let providerProfile: { sub: string; email: string; name: string } | null = null
+let providerProfile: { sub: string; email: string; email_verified: boolean; name: string } | null = null
 
 const tokenFor = (userId: string, email: string) =>
   jwt.sign({ userId, email, projectId, role: 'user', jti: randomUUID() }, jwtSecret, { algorithm: 'HS256', expiresIn: '1h' })
@@ -486,7 +486,7 @@ describe('C: accept-invite resolves its token through the shared check and reads
 describe('D: the sign-ins that issue a token to an existing user refuse a blocked one', () => {
   describe('OAuth callback', () => {
     const callback = async (email: string) => {
-      providerProfile = { sub: `google-${randomUUID()}`, email, name: 'OAuth User' }
+      providerProfile = { sub: `google-${randomUUID()}`, email, email_verified: true, name: 'OAuth User' }
       const { signState } = await import('@/server/routes/oauth')
       const state = signState({ projectId, nonce: randomUUID(), iat: Date.now() }, jwtSecret)
       const res = await realFetch(

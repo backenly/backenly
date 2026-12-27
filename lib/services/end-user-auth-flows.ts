@@ -84,7 +84,7 @@ export const VERIFY_BEFORE_SIGN_IN_MESSAGE = 'Account created. Check your inbox 
  * Whether the project requires a verified email at sign-in. Read where a
  * session would be issued or renewed for an unverified account.
  */
-async function requiresVerifiedEmail(projectId: string): Promise<boolean> {
+export async function requiresVerifiedEmail(projectId: string): Promise<boolean> {
   const { getAuthEmailContext } = await import('@/lib/services/end-user-auth-email')
   return (await getAuthEmailContext(projectId)).requireEmailVerification
 }

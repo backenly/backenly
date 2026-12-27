@@ -11,7 +11,12 @@
  * Both halves are asserted throughout: what is accepted, and what is refused.
  * A refusal-only suite passes when nothing works at all.
  */
-import { githubVerifiedEmail, googleVerifiedEmail } from '@/lib/auth/oauth/verified-email'
+import {
+  discordVerifiedEmail,
+  facebookEmail,
+  githubVerifiedEmail,
+  googleVerifiedEmail,
+} from '@/lib/auth/oauth/verified-email'
 
 describe('Google', () => {
   it('accepts a verified address from either userinfo shape', () => {
@@ -121,5 +126,22 @@ describe('an OAuth sign-in cannot claim a self-hosted deployment', () => {
     expect(gate).toBeLessThan(create)
     // Exactly one create per callback, so "before the create" means all of them.
     expect(src.indexOf('prisma.user.create(', create + 1)).toBe(-1)
+  })
+})
+
+describe('Discord', () => {
+  it('accepts an address Discord verified, and only that', () => {
+    expect(discordVerifiedEmail({ email: 'Ada@Example.com', verified: true })).toBe('ada@example.com')
+    expect(discordVerifiedEmail({ email: 'ada@example.com', verified: false })).toBeNull()
+    expect(discordVerifiedEmail({ email: 'ada@example.com' })).toBeNull()
+    expect(discordVerifiedEmail({ email: null, verified: true })).toBeNull()
+  })
+})
+
+describe('Facebook', () => {
+  it('accepts the address it returns, and refuses a profile without one', () => {
+    expect(facebookEmail({ email: 'Ada@Example.com' })).toBe('ada@example.com')
+    expect(facebookEmail({ id: '1', name: 'Ada' })).toBeNull()
+    expect(facebookEmail(null)).toBeNull()
   })
 })

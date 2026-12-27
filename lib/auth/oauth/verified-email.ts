@@ -62,3 +62,20 @@ export function githubVerifiedEmail(emails: unknown): string | null {
   const primary = verified.find(e => isTrue(e.primary))
   return normalize((primary ?? verified[0]).email)
 }
+
+/**
+ * Discord, from `GET /users/@me`. An account can hold an address nobody has
+ * confirmed; `verified` is Discord's word that this one was.
+ */
+export function discordVerifiedEmail(profile: unknown): string | null {
+  const p = (profile ?? {}) as Record<string, unknown>
+  return isTrue(p.verified) ? normalize(p.email) : null
+}
+
+/**
+ * Facebook, from `GET /me`. The Graph API has no verified flag: it leaves the
+ * field out when the account has no valid address, so an absent one is refused.
+ */
+export function facebookEmail(profile: unknown): string | null {
+  return normalize(((profile ?? {}) as Record<string, unknown>).email)
+}

@@ -24,6 +24,15 @@ import { startSessionFor } from '@/lib/auth/end-user-session'
 import { mainAuthEnvironment } from '@/lib/branches/auth-environment'
 import { clientIpFromNodeRequest } from '@/lib/security/client-ip'
 import { SIGNUP_CLOSED_CODE, SIGNUP_CLOSED_MESSAGE, signUpsAllowed } from '@/lib/services/end-user-signup-policy'
+import {
+  discordVerifiedEmail,
+  facebookEmail,
+  githubVerifiedEmail,
+  googleVerifiedEmail,
+} from '@/lib/auth/oauth/verified-email'
+import { requiresVerifiedEmail } from '@/lib/services/end-user-auth-flows'
+import { revokeUserSessions } from '@/lib/auth/end-user-sessions'
+import { hashPassword } from '@/lib/auth/password'
 
 /**
  * END-USER OAUTH RUNTIME (Express)
@@ -294,48 +303,57 @@ async function exchangeCodeForToken(
 
 interface ProviderUser {
   id: string
-  email: string
+  /** An address the provider says it verified, trimmed and in lower case; null when it gave none. */
+  email: string | null
   name: string
   avatarUrl?: string
 }
 
+/** A provider's answer, or an error naming its status: an error body is never read as a profile. */
+async function providerJson(provider: string, res: globalThis.Response): Promise<any> {
+  if (!res.ok) throw new Error(`${provider} refused the profile request (HTTP ${res.status})`)
+  return res.json()
+}
+
+/**
+ * The provider's profile of who signed in. The callback links accounts BY
+ * ADDRESS, so the address is only ever one the provider verified
+ * (lib/auth/oauth/verified-email.ts): any other would sign its claimant in to
+ * whichever account already holds it.
+ */
 async function fetchProviderUser(provider: string, accessToken: string): Promise<ProviderUser> {
   if (provider === 'google') {
     const res = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
       headers: { Authorization: `Bearer ${accessToken}` },
     })
-    const data: any = await res.json()
-    return { id: data.sub, email: data.email, name: data.name, avatarUrl: data.picture }
+    const data = await providerJson(provider, res)
+    return { id: data.sub, email: googleVerifiedEmail(data), name: data.name, avatarUrl: data.picture }
   }
   if (provider === 'github') {
     const userRes = await fetch('https://api.github.com/user', {
       headers: { Authorization: `Bearer ${accessToken}`, 'User-Agent': 'Backenly' },
     })
-    const user: any = await userRes.json()
-    let email = user.email
-    if (!email) {
-      const emailRes = await fetch('https://api.github.com/user/emails', {
-        headers: { Authorization: `Bearer ${accessToken}`, 'User-Agent': 'Backenly' },
-      })
-      const emails: Array<{ email: string; primary: boolean; verified: boolean }> = await emailRes.json() as any
-      const primary = emails.find(e => e.primary && e.verified) || emails[0]
-      email = primary?.email
-    }
-    if (!email) throw new Error('Could not retrieve email from GitHub. Make sure your GitHub account has a public or verified email.')
-    return { id: String(user.id), email, name: user.name || user.login, avatarUrl: user.avatar_url }
+    const user = await providerJson(provider, userRes)
+    // The profile's own address carries no verified flag; this list does. GitHub
+    // refuses it to an app without the user:email scope, which proves nothing.
+    const emailRes = await fetch('https://api.github.com/user/emails', {
+      headers: { Authorization: `Bearer ${accessToken}`, 'User-Agent': 'Backenly' },
+    })
+    const email = emailRes.ok ? githubVerifiedEmail(await emailRes.json()) : null
+    return { id: user.id, email, name: user.name || user.login, avatarUrl: user.avatar_url }
   }
   if (provider === 'discord') {
     const res = await fetch('https://discord.com/api/users/@me', {
       headers: { Authorization: `Bearer ${accessToken}` },
     })
-    const data: any = await res.json()
+    const data = await providerJson(provider, res)
     const avatar = data.avatar ? `https://cdn.discordapp.com/avatars/${data.id}/${data.avatar}.png` : undefined
-    return { id: data.id, email: data.email, name: data.global_name || data.username, avatarUrl: avatar }
+    return { id: data.id, email: discordVerifiedEmail(data), name: data.global_name || data.username, avatarUrl: avatar }
   }
   if (provider === 'facebook') {
     const res = await fetch(`https://graph.facebook.com/me?fields=id,name,email,picture&access_token=${accessToken}`)
-    const data: any = await res.json()
-    return { id: data.id, email: data.email, name: data.name, avatarUrl: data.picture?.data?.url }
+    const data = await providerJson(provider, res)
+    return { id: data.id, email: facebookEmail(data), name: data.name, avatarUrl: data.picture?.data?.url }
   }
   throw new Error(`Unsupported provider: ${provider}`)
 }
@@ -346,7 +364,7 @@ async function fetchProviderUser(provider: string, accessToken: string): Promise
  * table, which may not have the OAuth columns yet. No users table, or no
  * oauth_id column, is no account by that id.
  */
-async function oauthIdentityHasAccount(projectId: string, user: ProviderUser): Promise<boolean> {
+async function oauthIdentityHasAccount(projectId: string, provider: string, user: ProviderUser): Promise<boolean> {
   const schemaName = `workspace_${projectId}`
   // The address in any case: a team that created "ana@example.com" is not
   // refused because the provider spells it "Ana@Example.com".
@@ -369,8 +387,8 @@ async function oauthIdentityHasAccount(projectId: string, user: ProviderUser): P
       projectId,
       '',
       true,
-      `SELECT 1 AS found FROM "${schemaName}"."users" WHERE oauth_id = $1 LIMIT 1`,
-      [String(user.id)],
+      `SELECT 1 AS found FROM "${schemaName}"."users" WHERE oauth_id = $1 AND oauth_provider = $2 LIMIT 1`,
+      [String(user.id), provider],
     )
     return rows.length > 0
   } catch {
@@ -513,15 +531,25 @@ async function handleOAuthCallback(req: Request, res: Response) {
       return jsonError(res, 401, `Failed to exchange OAuth code: ${tokenData.error || 'unknown error'}`, 'UNAUTHORIZED')
     }
 
-    // 2. Fetch the provider profile. The address as every other sign-in keeps
-    // it: trimmed and in lower case.
+    // 2. Fetch the provider profile. Without an address the provider verified
+    // there is nobody to sign in, and no other address is taken in its place.
     const providerUser = await fetchProviderUser(provider, tokenData.access_token)
-    if (typeof providerUser.email === 'string') providerUser.email = providerUser.email.trim().toLowerCase()
+    if (!providerUser.id) throw new Error(`${provider} returned a profile with no id`)
+    providerUser.id = String(providerUser.id)
+    const email = providerUser.email
+    if (!email) {
+      return jsonError(
+        res,
+        403,
+        `${provider} did not confirm an email address for this account. Verify your email with ${provider}, allow this app to read it, and sign in again.`,
+        'EMAIL_NOT_VERIFIED',
+      )
+    }
 
     // The addresses of Backenly's own check accounts are signed up by its
     // signed probe only, which never signs in with a provider
     // (lib/services/check-accounts.ts).
-    if (isCheckAccountAddress(providerUser.email)) {
+    if (isCheckAccountAddress(email)) {
       return jsonError(res, 400, 'This email address is reserved. Sign in with another account.', 'VALIDATION_ERROR')
     }
 
@@ -530,12 +558,12 @@ async function handleOAuthCallback(req: Request, res: Response) {
     // does not, the users table is not touched. The person proved the identity
     // to the provider, so saying it has no account tells them nothing new.
     const closed = !(await signUpsAllowed(projectId))
-    if (closed && !(await oauthIdentityHasAccount(projectId, providerUser))) {
+    if (closed && !(await oauthIdentityHasAccount(projectId, provider, providerUser))) {
       return jsonError(res, 403, SIGNUP_CLOSED_MESSAGE, SIGNUP_CLOSED_CODE)
     }
 
     // 3. Bring the users table to the auth contract, then add OAuth columns.
-    const baseSchema = await ensureAuthUsersTable(projectId, { email: providerUser.email })
+    const baseSchema = await ensureAuthUsersTable(projectId, { email })
     const schemaName = baseSchema.schemaName
     // The project's database, in its region, where ensureAuthUsersTable just
     // brought the table to the contract.
@@ -568,13 +596,20 @@ async function handleOAuthCallback(req: Request, res: Response) {
 
     const schema = await introspectAuthUsersTable(projectId)
 
-    // 4. Upsert by oauth_id OR email — under service-role (RLS is forced).
+    const tracksVerification = schema.columns.has('email_verified')
+
+    // 4. Upsert by the provider's identity OR email — under service-role (RLS is
+    // forced). The id counts only with its provider, since two providers may use
+    // the same number, and is preferred when the address names another account.
     const existing = await executeWithUserContext<any>(
       projectId,
       '',
       true,
-      `SELECT id, email, name${schema.hasIsBlocked ? ', is_blocked' : ''} FROM "${schemaName}"."users" WHERE oauth_id = $1 OR LOWER(email) = LOWER($2) LIMIT 1`,
-      [providerUser.id, providerUser.email],
+      `SELECT id, email, name, COALESCE(oauth_id = $1 AND oauth_provider = $3, FALSE) AS same_identity${schema.hasIsBlocked ? ', is_blocked' : ''}${tracksVerification ? ', email_verified' : ''}
+         FROM "${schemaName}"."users"
+        WHERE (oauth_id = $1 AND oauth_provider = $3) OR LOWER(email) = LOWER($2)
+        ORDER BY same_identity DESC LIMIT 1`,
+      [providerUser.id, email, provider],
     )
 
     let userId: string
@@ -590,7 +625,22 @@ async function handleOAuthCallback(req: Request, res: Response) {
       userEmail = row.email
       userName = row.name
       const setParts = ['oauth_provider = $1', 'oauth_id = $2', 'avatar_url = COALESCE(avatar_url, $3)']
+      const values: unknown[] = [provider, providerUser.id, providerUser.avatarUrl || null, userId]
       if (schema.updatedAtColumn) setParts.push(`"${schema.updatedAtColumn}" = NOW()`)
+      // The provider proved this address, as a clicked link does, but only this
+      // one: an account found by its identity may hold another.
+      if (tracksVerification && row.email_verified !== true && String(userEmail).toLowerCase() === email) {
+        // Whoever signed up here never proved the address, and may not be its
+        // owner. Verifying the account must not let their password in, so where
+        // sign-in requires a verified email it stops working with their
+        // sessions; the owner can set one with /auth/forgot-password.
+        if (!row.same_identity && (await requiresVerifiedEmail(projectId))) {
+          await revokeUserSessions(db, schemaName, userId, { reason: 'email_ownership_proven' })
+          values.push(await hashPassword(crypto.randomBytes(32).toString('hex')))
+          setParts.push(`"${schema.passwordColumn}" = CASE WHEN "${schema.passwordColumn}" IS NULL THEN NULL ELSE $5 END`)
+        }
+        setParts.push('"email_verified" = TRUE')
+      }
       // The id bound as the column's own type: a bare $4 arrives as text, and
       // on a uuid `id` (the canonical shape) the link failed with 42883.
       await executeWithUserContext(
@@ -598,7 +648,7 @@ async function handleOAuthCallback(req: Request, res: Response) {
         '',
         true,
         `UPDATE "${schemaName}"."users" SET ${setParts.join(', ')} WHERE id = $4${userIdCast(schema)}`,
-        [provider, providerUser.id, providerUser.avatarUrl || null, userId],
+        values,
       )
     } else {
       // Never created while sign-up is closed, even if the account checked
@@ -611,16 +661,17 @@ async function handleOAuthCallback(req: Request, res: Response) {
       }
       const plan = await buildUserInsert(schema, {
         id: crypto.randomUUID(),
-        email: providerUser.email,
+        email,
         name: providerUser.name,
-        username: providerUser.email.split('@')[0],
+        username: email.split('@')[0],
+        email_verified: true,
         avatar_url: providerUser.avatarUrl || null,
         oauth_provider: provider,
         oauth_id: providerUser.id,
       })
       const createdRows = await executeWithUserContext<any>(projectId, '', true, plan.sql, plan.values)
       userId = String(createdRows[0]?.id)
-      userEmail = providerUser.email
+      userEmail = email
       userName = providerUser.name
       // A first OAuth sign-in IS a sign-up. auth.user.created fired only from
       // the password routes, so webhook subscribers never heard of OAuth users.
