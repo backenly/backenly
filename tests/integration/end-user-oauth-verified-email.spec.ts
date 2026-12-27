@@ -41,6 +41,7 @@ import { resolveEndUserFromToken } from '@/server/lib/end-user-identity'
 import { addEmailVerifiedColumn } from '@/lib/services/end-user-auth-flows'
 import { WorkspaceOAuthService } from '@/lib/services/workspaceOAuth'
 import { flushRecordedRequests } from '@/lib/traffic/request-recorder'
+import { AUTH_LIMITS } from '@/lib/security/auth-rate-limit'
 
 const PASSWORD = 'Correct-Horse-9-staple'
 const PROVIDERS = ['google', 'github', 'discord', 'facebook'] as const
@@ -88,14 +89,14 @@ function profile(provider: Provider, id: string, email: string, verified: boolea
   return { 'https://graph.facebook.com/me': { body: { id, name: 'P', ...(verified ? { email } : {}) } } }
 }
 
-async function callback(provider: Provider, given: typeof answers) {
+async function callback(provider: Provider, given: typeof answers, from?: string) {
   answers = given
   const state = signState({ projectId, nonce: randomUUID(), iat: Date.now() }, jwtSecret)
   const res = await realFetch(
     `${base}/api/v1/${projectId}/auth/${provider}/callback?code=provider-code&state=${encodeURIComponent(state)}`,
-    { redirect: 'manual' },
+    { redirect: 'manual', headers: from ? { 'x-forwarded-for': from } : {} },
   )
-  return { status: res.status, body: (await res.json().catch(() => ({}))) as any }
+  return { status: res.status, headers: res.headers, body: (await res.json().catch(() => ({}))) as any }
 }
 
 async function post(path: string, body: unknown, headers: Record<string, string> = {}) {
@@ -299,6 +300,22 @@ describe('linking an account whose address nobody had proven', () => {
     }
   }, 60_000)
 
+  it('leaves a password working where the table never recorded an answer, as sign-in does', async () => {
+    const email = address('unrecorded')
+    await signUp(email)
+    await prisma.$executeRawUnsafe(`ALTER TABLE "${schema}"."users" ALTER COLUMN email_verified DROP NOT NULL`)
+    await prisma.$executeRawUnsafe(`UPDATE "${schema}"."users" SET email_verified = NULL WHERE email = $1`, email)
+    await requireVerified(true)
+    try {
+      expect((await signIn(email)).status).toBe(200)
+      expect((await callback('google', profile('google', newId(), email, true))).status).toBe(200)
+      expect(await usersWith(email)).toEqual([expect.objectContaining({ email_verified: true })])
+      expect((await signIn(email)).status).toBe(200)
+    } finally {
+      await requireVerified(false)
+    }
+  }, 60_000)
+
   it('leaves the password of a verified account working', async () => {
     const email = address('own-password')
     await signUp(email)
@@ -311,3 +328,23 @@ describe('linking an account whose address nobody had proven', () => {
     }
   }, 60_000)
 })
+
+it('holds one address to the ceiling on callbacks, before the provider is asked anything', async () => {
+  const [busy, other] = ['203.0.113.77', '203.0.113.78']
+  const exchanges = () =>
+    (globalThis.fetch as unknown as jest.Mock).mock.calls.filter(([input]) => TOKEN_URLS.includes(String(input).split('?')[0])).length
+  // A callback with no code is refused at once, and counted like any other.
+  const url = `${base}/api/v1/${projectId}/auth/google/callback`
+  for (let sent = 0; sent < AUTH_LIMITS.oauthCallback.ip.limit; sent += 25) {
+    const batch = await Promise.all(Array.from({ length: 25 }, () => realFetch(url, { headers: { 'x-forwarded-for': busy } })))
+    expect(batch.map((r) => r.status)).toEqual(Array(25).fill(400))
+  }
+
+  const before = exchanges()
+  const refused = await callback('google', profile('google', newId(), address('busy'), true), busy)
+  expect(refused).toMatchObject({ status: 429, body: { success: false, code: 'RATE_LIMITED' } })
+  expect(Number(refused.headers.get('retry-after'))).toBeGreaterThan(0)
+  expect(exchanges()).toBe(before)
+
+  expect((await callback('google', profile('google', newId(), address('quiet'), true), other)).status).toBe(200)
+}, 60_000)

@@ -136,7 +136,8 @@ export const AUTH_LIMITS = {
   // Google and GitHub sign-in callbacks and Google One Tap, per provider.
   // The state is signed and only a sign-in the provider completed gets
   // anywhere, so this is not a guessing control: it is a ceiling on the token
-  // exchanges one address can start.
+  // exchanges one address can start. An app's own users' provider callbacks are
+  // held to it too, per project (server/routes/oauth.ts).
   oauthCallback: { ip: { limit: 300, windowMs: 15 * 60_000 } },
   // MCP dynamic client registration, POST /api/mcp/oauth/register. Each one
   // can cost a row. A room's agents register within minutes of each other,

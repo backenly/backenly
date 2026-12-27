@@ -1,4 +1,5 @@
 import { Router, Request, Response } from 'express'
+import rateLimit from 'express-rate-limit'
 import crypto from 'crypto'
 import { prisma } from '@/lib/db'
 import { projectApiOrigin, workspaceRawClient } from '@/lib/data-plane/regional'
@@ -33,6 +34,9 @@ import {
 import { requiresVerifiedEmail } from '@/lib/services/end-user-auth-flows'
 import { revokeUserSessions } from '@/lib/auth/end-user-sessions'
 import { hashPassword } from '@/lib/auth/password'
+import { AUTH_LIMITS } from '@/lib/security/auth-rate-limit'
+import { throttleDecision } from '@/lib/security/rate-limit-decision'
+import { platformLimiterStore } from '@/lib/security/shared-key-rate'
 
 /**
  * END-USER OAUTH RUNTIME (Express)
@@ -633,8 +637,10 @@ async function handleOAuthCallback(req: Request, res: Response) {
         // Whoever signed up here never proved the address, and may not be its
         // owner. Verifying the account must not let their password in, so where
         // sign-in requires a verified email it stops working with their
-        // sessions; the owner can set one with /auth/forgot-password.
-        if (!row.same_identity && (await requiresVerifiedEmail(projectId))) {
+        // sessions; the owner can set one with /auth/forgot-password. Only an
+        // explicit false, which is what sign-in refuses: a table that never
+        // recorded an answer has been letting that password in all along.
+        if (row.email_verified === false && !row.same_identity && (await requiresVerifiedEmail(projectId))) {
           await revokeUserSessions(db, schemaName, userId, { reason: 'email_ownership_proven' })
           values.push(await hashPassword(crypto.randomBytes(32).toString('hex')))
           setParts.push(`"${schema.passwordColumn}" = CASE WHEN "${schema.passwordColumn}" IS NULL THEN NULL ELSE $5 END`)
@@ -740,9 +746,42 @@ async function handleOAuthCallback(req: Request, res: Response) {
   }
 }
 
+/**
+ * Provider callbacks from one address, per project, held to the ceiling
+ * Backenly's own are (AUTH_LIMITS.oauthCallback): each can start a token
+ * exchange with the provider in the app's name. Counted in the platform's
+ * shared store, so every runtime process counts the same window. The address is
+ * lib/security/client-ip.ts's, never req.ip.
+ */
+const callbacksFromAnAddress = rateLimit({
+  windowMs: AUTH_LIMITS.oauthCallback.ip.windowMs,
+  limit: AUTH_LIMITS.oauthCallback.ip.limit,
+  keyGenerator: (req) => `end-user-oauth-cb:${req.params.projectId}:${clientIpFromNodeRequest(req) ?? 'unknown'}`,
+  store: platformLimiterStore(AUTH_LIMITS.oauthCallback.ip.limit, AUTH_LIMITS.oauthCallback.ip.windowMs),
+  standardHeaders: false,
+  legacyHeaders: false,
+  validate: { ip: false, trustProxy: false, xForwardedForHeader: false },
+  handler: (req, res) => {
+    const resetAt = (req as Request & { rateLimit?: { resetTime?: Date } }).rateLimit?.resetTime?.getTime()
+      ?? Date.now() + AUTH_LIMITS.oauthCallback.ip.windowMs
+    const d = throttleDecision(
+      {
+        allowed: false,
+        outcome: 'limit_exceeded',
+        remaining: 0,
+        resetAt,
+        retryAfter: Math.max(1, Math.ceil((resetAt - Date.now()) / 1000)),
+      },
+      'RATE_LIMITED',
+    )
+    res.set(d.headers)
+    jsonError(res, d.status, d.message, d.code)
+  },
+})
+
 // Callback registered before the bare provider route so the extra path segment
 // is matched unambiguously (Express distinguishes by segment count anyway).
-router.get('/:projectId/auth/:provider/callback', asyncRoute(handleOAuthCallback))
+router.get('/:projectId/auth/:provider/callback', asyncRoute(callbacksFromAnAddress), asyncRoute(handleOAuthCallback))
 router.get('/:projectId/auth/:provider', asyncRoute(handleOAuthInit))
 
 export default router
