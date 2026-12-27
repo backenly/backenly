@@ -38,6 +38,7 @@ tests/build-runs/build-run-service.test.ts
 tests/build-runs/hydration.test.ts
 tests/integration/mcp-oauth-flow.spec.ts
 tests/integration/mcp-oauth-consent.spec.ts
+tests/integration/mcp-oauth-runtime-parity.spec.ts
 tests/integration/mcp-direct-access-url.spec.ts
 
 # A project nothing outside can reach issues no login and shows no connection

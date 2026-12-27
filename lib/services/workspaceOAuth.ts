@@ -178,6 +178,32 @@ export class WorkspaceOAuthService {
   }
 
   /**
+   * Get workspace OAuth configuration without decrypting clientSecret.
+   * Used by the initiate redirect endpoint, which only needs clientId, scopes, and enabled.
+   */
+  static async getPublicConfig(
+    projectId: string,
+    provider: string
+  ): Promise<WorkspaceOAuthConfigListing | null> {
+    const config = await prisma.workspaceOAuthConfig.findUnique({
+      where: {
+        projectId_provider: {
+          projectId,
+          provider,
+        },
+      },
+    })
+
+    if (!config) return null
+
+    const { clientSecret, ...rest } = config
+    return {
+      ...rest,
+      clientSecretConfigured: Boolean(clientSecret),
+    }
+  }
+
+  /**
    * List all OAuth configurations for a workspace
    */
   static async listConfigs(projectId: string): Promise<WorkspaceOAuthConfigListing[]> {
