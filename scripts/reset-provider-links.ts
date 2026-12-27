@@ -5,58 +5,77 @@
  * never did (lib/services/end-user-provider-links.ts).
  *
  * A dry run unless --apply is given. The dry run changes nothing: it lists, per
- * project, how many accounts each provider is linked to. --apply signs those
- * accounts out and removes the links. It never changes, merges or deletes an
- * account or a password.
+ * project, how many accounts each provider is linked to. --apply ends those
+ * links and signs out those accounts, and everybody a provider signed in. It
+ * never merges or deletes an account, or changes a password.
  *
  *   npx tsx scripts/reset-provider-links.ts                     # dry run, every project
  *   npx tsx scripts/reset-provider-links.ts --project <uuid>    # dry run, one project
- *   npx tsx scripts/reset-provider-links.ts --apply             # sign out and unlink
+ *   npx tsx scripts/reset-provider-links.ts --apply             # end the links and sign out
  *
  * Run it once, after the version that reads the flag is live: the one before
- * would make such links again. Run it where the deployment's runtime runs, with
- * its environment: every project's users table is in its own region.
+ * would make such links again. And again after restoring a snapshot or a backup
+ * from before it, which brings the old links back. Deleted projects that can
+ * still be restored are included.
+ *
+ * Run it from a checkout of that version (the images carry no scripts/) with
+ * the runtime's environment: every project's users table is in its own region.
  */
+import { parseArgs } from 'node:util'
 import { prisma } from '@/lib/db'
-import { providerLinks, resetProviderLinks } from '@/lib/services/end-user-provider-links'
+import { sanitizeDiagnostic } from '@/lib/errors/diagnostic-sanitize'
+import { endProviderSessions, providerLinks, resetProviderLinks } from '@/lib/services/end-user-provider-links'
 
-function arg(name: string): string | null {
-  const at = process.argv.indexOf(name)
-  return at > -1 ? process.argv[at + 1] ?? null : null
-}
-
-const APPLY = process.argv.includes('--apply')
-const ONLY = arg('--project')
+/** Longer than a sign-in under way takes to start its session. */
+const SIGN_INS_UNDER_WAY_MS = 5_000
 
 async function main(): Promise<void> {
+  // Anything unknown, or --project without an id, stops here: read past, it
+  // would leave --apply to reset every project.
+  const { values } = parseArgs({ options: { project: { type: 'string' }, apply: { type: 'boolean', default: false } } })
+  const { project: only, apply } = values
   const projects = await prisma.project.findMany({
-    where: { deletedAt: null, ...(ONLY ? { id: ONLY } : {}) },
+    where: only === undefined ? {} : { id: only },
     select: { id: true },
     orderBy: { createdAt: 'asc' },
   })
-  if (ONLY && projects.length === 0) throw new Error(`No live project ${ONLY}.`)
+  if (only !== undefined && projects.length === 0) throw new Error(`There is no project "${only}".`)
 
-  const total = { linked: 0, signedOut: 0, unlinked: 0, failed: 0 }
-  console.log(APPLY ? 'Signing out linked accounts and removing the links.' : 'Dry run: nothing is changed. Pass --apply to sign out and unlink.')
+  const total = { linked: 0, signedOut: 0, unlinked: 0, sessions: 0, failed: 0 }
+  const failed = (what: string, reason: string) => {
+    total.failed++
+    console.log(`${what}  FAILED: ${reason}`)
+  }
+  console.log(apply ? 'Ending provider links and signing out.' : 'Dry run: nothing is changed. Pass --apply to end the links and sign out.')
   for (const { id } of projects) {
     try {
       const links = Object.entries(await providerLinks(id))
       if (links.length === 0) continue
       total.linked++
       console.log(`${id}  linked accounts: ${links.map(([provider, accounts]) => `${provider || 'no provider named'} ${accounts}`).join(', ')}`)
-      if (!APPLY) continue
-      const { signedOut, unlinked } = await resetProviderLinks(id)
-      total.signedOut += signedOut
-      total.unlinked += unlinked
-      console.log(`${id}  ${signedOut} signed out, ${unlinked} unlinked`)
-    } catch (error: any) {
-      total.failed++
-      console.log(`${id}  could not be read or changed: ${error?.message ?? error}`)
+      if (!apply) continue
+      const done = await resetProviderLinks(id)
+      total.signedOut += done.signedOut
+      total.unlinked += done.unlinked
+      console.log(`${id}  ${done.signedOut} signed out, ${done.unlinked} unlinked`)
+      for (const account of done.failed) failed(`${id}  account ${account.id} is still linked`, account.reason)
+    } catch (error) {
+      failed(id, sanitizeDiagnostic(error))
+    }
+  }
+  if (apply) {
+    await new Promise((resolve) => setTimeout(resolve, SIGN_INS_UNDER_WAY_MS))
+    for (const { id } of projects) {
+      try {
+        total.sessions += await endProviderSessions(id)
+      } catch (error) {
+        failed(id, sanitizeDiagnostic(error))
+      }
     }
   }
   console.log(
-    `\n${projects.length} project(s), ${total.linked} with linked accounts: ` +
-      `${total.signedOut} account(s) signed out, ${total.unlinked} unlinked, ${total.failed} project(s) failed.`,
+    `\n${projects.length} project(s), ${total.linked} with linked accounts: ${total.signedOut} account(s) signed out, ` +
+      `${total.unlinked} unlinked, ${total.sessions} other provider session(s) ended, ${total.failed} failure(s).`,
   )
   if (total.failed > 0) process.exitCode = 1
 }

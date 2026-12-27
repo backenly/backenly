@@ -33,7 +33,6 @@ import {
 } from '@/lib/auth/oauth/verified-email'
 import { requiresVerifiedEmail } from '@/lib/services/end-user-auth-flows'
 import { revokeUserSessions } from '@/lib/auth/end-user-sessions'
-import { hashPassword } from '@/lib/auth/password'
 import { AUTH_LIMITS } from '@/lib/security/auth-rate-limit'
 import { throttleDecision } from '@/lib/security/rate-limit-decision'
 import { platformLimiterStore } from '@/lib/security/shared-key-rate'
@@ -376,23 +375,22 @@ async function fetchProviderUser(provider: string, accessToken: string): Promise
 
 /**
  * Whether a provider identity already has an account: the match the callback's
- * sign-in makes (the provider's id, or the address), read without changing the
- * table, which may not have the OAuth columns yet. No users table, or no
- * oauth_id column, is no account by that id.
+ * sign-in makes (the provider's id, or an address it verified), read without
+ * changing the table, which may not have the OAuth columns yet. No users table,
+ * or no oauth_id column, is no account by that id.
  */
 async function oauthIdentityHasAccount(projectId: string, provider: string, user: ProviderUser): Promise<boolean> {
   const schemaName = `workspace_${projectId}`
   // The address in any case: a team that created "ana@example.com" is not
   // refused because the provider spells it "Ana@Example.com".
-  const [email] = user.emails
-  if (email) {
+  if (user.emails.length > 0) {
     try {
       const byEmail = await executeWithUserContext<{ found: number }>(
         projectId,
         '',
         true,
-        `SELECT 1 AS found FROM "${schemaName}"."users" WHERE LOWER(email) = LOWER($1) LIMIT 1`,
-        [email],
+        `SELECT 1 AS found FROM "${schemaName}"."users" WHERE LOWER(email) = ANY($1::text[]) LIMIT 1`,
+        [user.emails],
       )
       if (byEmail.length > 0) return true
     } catch {
@@ -581,7 +579,7 @@ async function handleOAuthCallback(req: Request, res: Response) {
     // The addresses of Backenly's own check accounts are signed up by its
     // signed probe only, which never signs in with a provider
     // (lib/services/check-accounts.ts).
-    if (isCheckAccountAddress(email)) {
+    if (providerUser.emails.some(isCheckAccountAddress)) {
       return jsonError(res, 400, 'This email address is reserved. Sign in with another account.', 'VALIDATION_ERROR')
     }
 
@@ -637,26 +635,28 @@ async function handleOAuthCallback(req: Request, res: Response) {
 
     // 4. Upsert by the provider's identity OR email — under service-role (RLS is
     // forced). The id counts only with its provider, since two providers may use
-    // the same number, and is preferred when the address names another account.
-    // Between two that hold one identity, the one with the address; between two
-    // whose addresses differ only in capitals, the exact one, as sign-in does.
+    // the same number, and is preferred when an address names another account.
+    // Every address the provider verified names one, the first of them before
+    // the rest: an account made under one that is not first any more is still
+    // this person's. Between two whose addresses differ only in capitals, the
+    // exact one, as sign-in does.
     const matches = await executeWithUserContext<any>(
       projectId,
       '',
       true,
-      `SELECT id, email, name, COALESCE(oauth_id = $1 AND oauth_provider = $3, FALSE) AS same_identity${schema.hasIsBlocked ? ', is_blocked' : ''}${schema.columns.has('email_verified') ? ', email_verified' : ''}
+      `SELECT id, email, name, COALESCE(oauth_id = $1 AND oauth_provider = $3, FALSE) AS same_identity,
+              COALESCE(LOWER(email) = ANY($2::text[]), FALSE) AS proven${schema.hasIsBlocked ? ', is_blocked' : ''}${schema.columns.has('email_verified') ? ', email_verified' : ''}
          FROM "${schemaName}"."users"
-        WHERE (oauth_id = $1 AND oauth_provider = $3) OR LOWER(email) = LOWER($2)
-        ORDER BY same_identity DESC, LOWER(email) = LOWER($2) DESC NULLS LAST, email = $2 DESC NULLS LAST, id LIMIT 10`,
-      [providerUser.id, email, provider],
+        WHERE (oauth_id = $1 AND oauth_provider = $3) OR LOWER(email) = ANY($2::text[])
+        ORDER BY same_identity DESC, array_position($2::text[], LOWER(email)) NULLS LAST, email = LOWER(email) DESC NULLS LAST, id LIMIT 10`,
+      [providerUser.id, providerUser.emails, provider],
     )
-    // The provider proves an account's address as a clicked link does, but only
-    // the addresses it verified: an account found by its identity may hold another.
-    const proven = (match: any) => providerUser.emails.includes(String(match.email ?? '').toLowerCase())
     // While sign-in requires a verified email, an account whose address nobody
     // has verified gets no session here either, as sign-in and refresh answer.
+    // The provider proves an address as a clicked link does, but only those it
+    // verified: an account found by its identity may hold another.
     const mustVerify = matches.some((match) => match.email_verified === false) && (await requiresVerifiedEmail(projectId))
-    const row = matches.find((match) => !mustVerify || match.email_verified !== false || proven(match))
+    const row = matches.find((match) => !mustVerify || match.email_verified !== false || match.proven)
     // A suspended account is refused before it is linked or signed in, with
     // the answer sign-in and refresh give it.
     if ((row ?? matches[0])?.is_blocked) return jsonError(res, 403, 'This account has been suspended.', 'FORBIDDEN')
@@ -684,17 +684,17 @@ async function handleOAuthCallback(req: Request, res: Response) {
       // it would replace one its owner had just linked in its place.
       if (!row.same_identity) setParts.push(`oauth_provider = ${bind(provider)}`, `oauth_id = ${bind(providerUser.id)}`)
       if (schema.updatedAtColumn) setParts.push(`"${schema.updatedAtColumn}" = NOW()`)
-      if (tracksVerification && row.email_verified !== true && proven(row)) {
+      if (tracksVerification && row.email_verified !== true && row.proven) {
         // Whoever set this account's password never proved the address, and may
         // not be its owner. While a verified email is required that password was
         // refused, and verifying the account must not let it in: it goes, with
         // any session, and the owner can set one with /auth/forgot-password.
         // Everywhere else it has been signing its owner in all along, and stays.
         if (mustVerify && row.email_verified === false) {
-          for (const column of schema.columnMeta.filter((c) => ['password', 'password_hash'].includes(c.column_name))) {
-            // Where the table allows no empty password, one nobody knows.
-            const none = column.is_nullable === 'YES' ? 'NULL' : bind(await hashPassword(crypto.randomBytes(32).toString('hex')))
-            setParts.push(`"${column.column_name}" = ${none}`)
+          for (const column of schema.columnMeta) {
+            if (!['password', 'password_hash'].includes(column.column_name) || column.is_generated === 'ALWAYS') continue
+            // Sign-in reads an empty one as no password too.
+            setParts.push(`"${column.column_name}" = ${column.is_nullable === 'YES' ? 'NULL' : "''"}`)
           }
           await revokeUserSessions(db, schemaName, userId, { reason: 'email_ownership_proven' })
         }

@@ -602,6 +602,25 @@ export async function revokeUserSessions(
   return revoked
 }
 
+/** Revoke every live session `method` started, whoever it signed in. The number revoked: none where no session was ever started. */
+export async function revokeSessionsStartedBy(
+  db: WorkspaceRawClient,
+  schemaName: string,
+  method: AuthMethod,
+  reason: string,
+): Promise<number> {
+  const [table] = await db.$queryRawUnsafe<Array<{ there: boolean }>>(`SELECT to_regclass($1) IS NOT NULL AS there`, qs(schemaName))
+  if (!table?.there) return 0
+  const rows = await db.$queryRawUnsafe<Array<{ id: string }>>(
+    `UPDATE ${qs(schemaName)} SET revoked_at = now(), revoked_reason = $2
+      WHERE revoked_at IS NULL AND amr @> jsonb_build_array(jsonb_build_object('method', $1::text))
+      RETURNING id::text AS id`,
+    method,
+    reason,
+  )
+  return rows.length
+}
+
 /** When the user's tokens from before sessions stopped working, in seconds; null when they never did. */
 async function readCutoff(db: WorkspaceRawClient, schemaName: string, userId: string): Promise<number | null> {
   try {

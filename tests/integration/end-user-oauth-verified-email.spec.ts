@@ -33,7 +33,7 @@ import '@/tests/helpers/real-web-standard'
 import http from 'http'
 import type { AddressInfo } from 'net'
 import crypto, { randomUUID } from 'crypto'
-import { execFileSync } from 'child_process'
+import { spawnSync } from 'child_process'
 
 import app from '@/server/app'
 import { signState } from '@/server/routes/oauth'
@@ -118,12 +118,9 @@ const usersWith = (email: string) =>
     `SELECT id::text AS id, oauth_id, email_verified FROM "${schema}"."users" WHERE LOWER(email) = LOWER($1)`,
     email,
   )
-const requireVerified = (required: boolean) =>
-  prisma.projectAuthConfig.upsert({
-    where: { projectId },
-    create: { projectId, requireEmailVerification: required },
-    update: { requireEmailVerification: required },
-  })
+const setAuthConfig = (data: { requireEmailVerification?: boolean; signUpMode?: string }) =>
+  prisma.projectAuthConfig.upsert({ where: { projectId }, create: { projectId, ...data }, update: data })
+const requireVerified = (required: boolean) => setAuthConfig({ requireEmailVerification: required })
 
 const setUser = (email: string, set: string) => prisma.$executeRawUnsafe(`UPDATE "${schema}"."users" SET ${set} WHERE email = $1`, email)
 
@@ -260,6 +257,28 @@ describe('GitHub', () => {
       },
     })
     expect(r).toMatchObject({ status: 200, body: { user: { id, email: shown } } })
+  }, 60_000)
+
+  it.each(['open', 'closed'])('finds an account by any address it verified, the first of them before the rest (sign-up %s)', async (signUpMode) => {
+    const [first, second] = [address('gh-first'), address('gh-second')]
+    const secondId = await signUp(second)
+    const person = () => ({
+      'https://api.github.com/user': { body: { id: Number(newId()), login: 'p', email: null } },
+      'https://api.github.com/user/emails': {
+        body: [
+          { email: second, primary: false, verified: true },
+          { email: first, primary: true, verified: true },
+        ],
+      },
+    })
+    await setAuthConfig({ signUpMode })
+    try {
+      expect(await callback('github', person())).toMatchObject({ status: 200, body: { user: { id: secondId } } })
+    } finally {
+      await setAuthConfig({ signUpMode: 'open' })
+    }
+    const firstId = await signUp(first)
+    expect(await callback('github', person())).toMatchObject({ status: 200, body: { user: { id: firstId } } })
   }, 60_000)
 
   it('does not read an outage of its address list as an unverified address', async () => {
@@ -456,8 +475,10 @@ describe('signing in to an account whose address nobody had proven', () => {
   it.each([
     ['TEXT', 'password_hash = password, password = NULL'],
     ["TEXT NOT NULL DEFAULT ''", 'password_hash = password, password = NULL'],
-    // Not a column a password can be in, or be replaced in.
-    ['BYTEA', 'password_hash = NULL'],
+    // Not columns a password can be in, or be replaced in.
+    ["VARCHAR(32) NOT NULL DEFAULT ''", 'oauth_id = NULL'],
+    ['BYTEA', 'oauth_id = NULL'],
+    ['TEXT GENERATED ALWAYS AS (password) STORED', 'oauth_id = NULL'],
   ])('ends the password whichever column holds it (password_hash %s)', async (definition, held) => {
     const email = address('second-column')
     await signUp(email)
@@ -533,47 +554,100 @@ describe('a table that keeps something else in email_verified', () => {
 })
 
 describe('links made while an unverified address was enough', () => {
-  it('are removed and signed out, and their owners link again by an address the provider verified', async () => {
-    const victim = address('linked-by-another')
-    const victimId = await signUp(victim)
+  /** An account somebody else's Discord identity is linked to, and the session that identity has. */
+  const intrudedOn = async (label: string) => {
+    const email = address(label)
+    const id = await signUp(email)
     const intruder = newId()
-    await setUser(victim, `oauth_provider = 'discord', oauth_id = '${intruder}'`)
-    const intrusion = await callback('discord', profile('discord', intruder, victim, false))
-    expect(intrusion.body.user.id).toBe(victimId)
+    await setUser(email, `oauth_provider = 'discord', oauth_id = '${intruder}'`)
+    const enter = () => callback('discord', profile('discord', intruder, email, false))
+    const entered = await enter()
+    expect(entered.body.user.id).toBe(id)
+    return { email, id, intruder, enter, session: entered.body.token as string }
+  }
+  const signedIn = async (token: string) => (await resolveEndUserFromToken(projectId, token)) !== null
+  const linkOf = (email: string) =>
+    prisma.$queryRawUnsafe(`SELECT oauth_provider, oauth_id FROM "${schema}"."users" WHERE email = $1`, email)
+  const script = (...args: string[]) =>
+    spawnSync(process.execPath, [require.resolve('tsx/cli'), '--tsconfig', 'tsconfig.json', 'scripts/reset-provider-links.ts', ...args], {
+      env: process.env,
+      encoding: 'utf8',
+    })
+
+  it('are ended and signed out, and their owners link again by an address the provider verified', async () => {
+    const victim = await intrudedOn('linked-by-another')
     const onFacebook = newId()
     const facebook = await callback('facebook', profile('facebook', onFacebook, address('on-facebook'), true))
     const unlinked = address('never-linked')
     await signUp(unlinked)
     const passwordSession = (await signIn(unlinked)).body.data.token
-    const before = await providerLinks(projectId)
-    expect(before).toMatchObject({ discord: expect.any(Number), facebook: expect.any(Number) })
+    const { facebook: kept, ...before } = await providerLinks(projectId)
+    const ended = Object.values(before).reduce((sum, n) => sum + n, 0)
 
-    const done = await resetProviderLinks(projectId)
+    expect(await resetProviderLinks(projectId)).toEqual({ signedOut: ended + kept, unlinked: ended, failed: [] })
 
-    const linked = Object.values(before).reduce((sum, n) => sum + n, 0)
-    expect(done).toEqual({ signedOut: linked, unlinked: linked - before.facebook })
-    expect(await providerLinks(projectId)).toEqual({ facebook: before.facebook })
-    expect(await resolveEndUserFromToken(projectId, intrusion.body.token)).toBeNull()
-    expect((await callback('discord', profile('discord', intruder, victim, false))).status).toBe(403)
+    expect(await providerLinks(projectId)).toEqual({ facebook: kept })
+    // The account still names its provider, as the console and the admin API show it.
+    expect(await linkOf(victim.email)).toEqual([{ oauth_provider: 'discord', oauth_id: `reset:${victim.intruder}` }])
+    expect(await signedIn(victim.session)).toBe(false)
+    expect((await victim.enter()).status).toBe(403)
     // The account, its password and everyone else's session stay.
-    expect((await signIn(victim)).status).toBe(200)
-    expect((await callback('google', profile('google', newId(), victim, true))).body.user.id).toBe(victimId)
-    expect((await callback('facebook', profile('facebook', onFacebook, victim, false))).body.user.id).toBe(facebook.body.user.id)
-    await expect(resolveEndUserFromToken(projectId, passwordSession)).resolves.toMatchObject({ email: unlinked })
+    expect((await signIn(victim.email)).status).toBe(200)
+    expect((await callback('google', profile('google', newId(), victim.email, true))).body.user.id).toBe(victim.id)
+    expect((await callback('facebook', profile('facebook', onFacebook, victim.email, false))).body.user.id).toBe(facebook.body.user.id)
+    expect(await signedIn(passwordSession)).toBe(true)
   }, 120_000)
 
-  it('are only counted by the script unless it is told to apply', async () => {
-    await callback('google', profile('google', newId(), address('counted'), true))
+  it("are ended whatever the table's own rules allow, and one account that cannot change holds up no other", async () => {
+    const table = `"${schema}"."users"`
+    const [noPassword, refused, last] = [await intrudedOn('no-password'), await intrudedOn('refused'), await intrudedOn('last')]
+    await setUser(noPassword.email, 'password = NULL')
+    await prisma.$executeRawUnsafe(`ALTER TABLE ${table} ADD CONSTRAINT has_login CHECK (password IS NOT NULL OR oauth_id IS NOT NULL) NOT VALID`)
+    await prisma.$executeRawUnsafe(`ALTER TABLE ${table} ADD CONSTRAINT own_rule CHECK (email NOT LIKE 'refused-%') NOT VALID`)
+    try {
+      const done = await resetProviderLinks(projectId)
+      expect(done.failed).toEqual([{ id: refused.id, reason: expect.stringContaining('own_rule') }])
+      expect(await providerLinks(projectId)).toMatchObject({ discord: 1 })
+    } finally {
+      await prisma.$executeRawUnsafe(`ALTER TABLE ${table} DROP CONSTRAINT has_login, DROP CONSTRAINT own_rule`)
+    }
+    for (const account of [noPassword, refused, last]) expect(await signedIn(account.session)).toBe(false)
+    expect((await noPassword.enter()).status).toBe(403)
+    expect((await last.enter()).status).toBe(403)
+    await resetProviderLinks(projectId)
+    expect((await refused.enter()).status).toBe(403)
+  }, 120_000)
+
+  it('are ended by the script only when told to, for the project it is given', async () => {
+    const linked = await intrudedOn('counted')
+    // Its owner removed this link by hand, and left the session it had started.
+    const byHand = await intrudedOn('by-hand')
+    await setUser(byHand.email, 'oauth_provider = NULL, oauth_id = NULL')
+    const owner = (await signIn(byHand.email)).body.data.token
     const before = await providerLinks(projectId)
-    const run = (...args: string[]) =>
-      execFileSync(process.execPath, [require.resolve('tsx/cli'), '--tsconfig', 'tsconfig.json', 'scripts/reset-provider-links.ts', '--project', projectId, ...args], {
-        env: process.env,
-        encoding: 'utf8',
-      })
-    expect(run()).toMatch(new RegExp(`Dry run: nothing is changed[^]*${projectId}  linked accounts: .*google ${before.google}`))
+
+    const dryRun = script(`--project=${projectId}`)
+    expect(dryRun.stdout).toMatch(new RegExp(`Dry run: nothing is changed[^]*${projectId}  linked accounts: .*discord ${before.discord}[^]*\\n1 project`))
+    // Read past, any of these would reset every project.
+    for (const args of [['--project'], ['--project', ''], ['--projct', projectId], [projectId]]) {
+      expect(script('--apply', ...args).status).toBe(1)
+    }
     expect(await providerLinks(projectId)).toEqual(before)
-    expect(run('--apply')).toContain(`${before.google} unlinked, 0 project(s) failed`)
+    expect([await signedIn(linked.session), await signedIn(byHand.session)]).toEqual([true, true])
+
+    // A deleted project can be restored, with its links.
+    await prisma.project.update({ where: { id: projectId }, data: { deletedAt: new Date() } })
+    try {
+      const applied = script(`--project=${projectId}`, '--apply')
+      expect({ status: applied.status, stdout: applied.stdout }).toEqual({
+        status: 0,
+        stdout: expect.stringMatching(/\n1 project\(s\), 1 with linked accounts: .* 0 failure\(s\)\./),
+      })
+    } finally {
+      await prisma.project.update({ where: { id: projectId }, data: { deletedAt: null } })
+    }
     expect(await providerLinks(projectId)).toEqual({ facebook: before.facebook })
+    expect([await signedIn(linked.session), await signedIn(byHand.session), await signedIn(owner)]).toEqual([false, false, true])
   }, 120_000)
 })
 
