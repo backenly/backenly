@@ -392,7 +392,7 @@ async function handleOAuthInit(req: Request, res: Response) {
   }
 
   const [config, project] = await Promise.all([
-    WorkspaceOAuthService.getConfig(projectId, provider).catch(() => null),
+    WorkspaceOAuthService.getPublicConfig(projectId, provider),
     prisma.project.findUnique({ where: { id: projectId }, select: { jwtSecret: true } }),
   ])
   if (!config || !config.enabled || !config.clientId) {
@@ -473,9 +473,13 @@ async function handleOAuthCallback(req: Request, res: Response) {
     return jsonError(res, 400, 'Missing code or state parameter', 'VALIDATION_ERROR')
   }
 
+  let configError: unknown = null
   const [project, config] = await Promise.all([
     prisma.project.findUnique({ where: { id: projectId } }),
-    WorkspaceOAuthService.getConfig(projectId, provider).catch(() => null),
+    WorkspaceOAuthService.getConfig(projectId, provider).catch((err) => {
+      configError = err
+      return null
+    }),
   ])
 
   if (!project) return jsonError(res, 404, 'Project not found', 'NOT_FOUND')
@@ -497,6 +501,15 @@ async function handleOAuthCallback(req: Request, res: Response) {
       401,
       'Invalid or expired state parameter — restart the sign-in flow.',
       'UNAUTHORIZED',
+    )
+  }
+  if (configError) {
+    console.error(`[OAuth] Failed to load ${provider} configuration for project ${projectId}:`, sanitizeDiagnostic(configError))
+    return jsonError(
+      res,
+      503,
+      `${provider} authentication is temporarily unavailable due to a server configuration error.`,
+      'INTERNAL_ERROR',
     )
   }
   if (!config || !config.enabled || !config.clientId || !config.clientSecret) {

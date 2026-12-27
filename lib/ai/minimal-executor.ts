@@ -8630,11 +8630,13 @@ async function executeAddProvider(params: any, projectId: string): Promise<Execu
   // always decrypts, so a plaintext secret causes a decrypt error that is
   // silently swallowed by fetchEnabledProviders — leaving the Auth page stuck
   // showing "Enable →" even after credentials were saved (Issue 25).
+  const redirectUri = `${apiOrigin}/api/v1/${projectId}/auth/${providerName}/callback`
   const { WorkspaceOAuthService } = await import('@/lib/services/workspaceOAuth')
   await WorkspaceOAuthService.upsertConfig(projectId, {
     provider: providerName,
     clientId,
     clientSecret,
+    redirectUri,
     enabled: true,
     scopes: PROVIDER_DEFAULT_SCOPES[providerName] || [],
   })
@@ -8702,7 +8704,6 @@ async function executeAddProvider(params: any, projectId: string): Promise<Execu
   }
 
   const displayName = providerName.charAt(0).toUpperCase() + providerName.slice(1)
-  const redirectUri = `${apiOrigin}/api/v1/${projectId}/auth/${providerName}/callback`
 
   return {
     success: true,
