@@ -21,13 +21,13 @@
  */
 
 import { Router, Request, Response, NextFunction } from 'express'
-import { v1AuthMiddleware } from '../lib/auth'
+import { v1AuthMiddleware, v1EndUserMiddleware } from '../lib/auth'
 import { listenerHub } from '@/lib/realtime/listener-hub'
 import { redeemRealtimeTicketParam } from '@/lib/realtime/ticket-auth'
 import { createVisibleEventQueue, realtimeRefusal, type RealtimeChange, type RealtimeSubscriber } from '@/lib/realtime/visibility'
 import { mintSseTicket, SSE_TICKET_TTL_SECONDS } from '@/lib/realtime/sse-ticket'
 import { resolveJwtSecret } from '@/lib/services/jwtSecretManager'
-import { prisma } from '@/lib/db/prisma'
+import { authorizingProject } from '@/lib/auth-projection/read'
 import { getProjectServingState, pausedAnswer, pausedMessage } from '@/lib/projects/serving-state'
 import { asyncRoute } from '../lib/async-route'
 import { LOCKED_MESSAGE } from '../lib/serving-gate'
@@ -46,7 +46,12 @@ const router = Router()
  */
 async function realtimeAuth(req: Request, res: Response, next: NextFunction) {
   const ticket = typeof req.query.ticket === 'string' ? req.query.ticket : ''
-  if (!ticket) return v1AuthMiddleware(req, res, next)
+  if (!ticket) {
+    let authed = false
+    await v1AuthMiddleware(req, res, () => { authed = true })
+    if (!authed) return
+    return v1EndUserMiddleware(req, res, next)
+  }
 
   const redeemed = await redeemRealtimeTicketParam(req.params.projectId, ticket)
   // `=== false` narrows under `strict: false`; `!redeemed.ok` does not.
@@ -67,13 +72,13 @@ async function realtimeAuth(req: Request, res: Response, next: NextFunction) {
 /** Who the stream is opened as: the ticket's identity, or the key's and its end user's. */
 function subscriberFor(req: Request, res: Response): RealtimeSubscriber {
   if (res.locals.realtimeSubscriber) return res.locals.realtimeSubscriber as RealtimeSubscriber
-  const ctx = (req as any).v1Context ?? {}
+  const ctx = req.v1Context
   return {
     projectId: req.params.projectId,
-    endUserId: ctx.endUserId ?? null,
-    endUserRole: ctx.endUserRole ?? null,
-    endUserClaims: ctx.endUserClaims ?? null,
-    serviceRole: !!ctx.apiKey?.serviceRole,
+    endUserId: ctx?.endUserId ?? null,
+    endUserRole: ctx?.endUserRole ?? null,
+    endUserClaims: ctx?.endUserClaims ?? null,
+    serviceRole: !!ctx?.apiKey?.serviceRole,
   }
 }
 
@@ -201,11 +206,9 @@ router.get('/:projectId/realtime', asyncRoute(realtimeAuth), asyncRoute(async (r
  * before anything reaches a query string. Mirrors
  * app/api/v1/[projectId]/realtime/ticket/route.ts; nginx serves this one in prod.
  */
-router.post('/:projectId/realtime/ticket', asyncRoute(v1AuthMiddleware), asyncRoute(async (req: Request, res: Response) => {
+router.post('/:projectId/realtime/ticket', asyncRoute(v1AuthMiddleware), asyncRoute(v1EndUserMiddleware), asyncRoute(async (req: Request, res: Response) => {
   const { projectId } = req.params
-  const project = await prisma.project
-    .findUnique({ where: { id: projectId }, select: { jwtSecret: true } })
-    .catch(() => null)
+  const project = await authorizingProject(projectId).catch(() => null)
 
   if (!project?.jwtSecret) {
     res.status(409).json({
@@ -218,14 +221,14 @@ router.post('/:projectId/realtime/ticket', asyncRoute(v1AuthMiddleware), asyncRo
     return
   }
 
-  const ctx = (req as any).v1Context ?? {}
+  const ctx = req.v1Context
   const minted = await mintSseTicket(resolveJwtSecret(project.jwtSecret), {
     projectId,
-    keyId: ctx.apiKey?.id ?? null,
-    endUserId: ctx.endUserId ?? null,
-    endUserRole: ctx.endUserRole ?? null,
-    endUserClaims: ctx.endUserClaims ?? null,
-    serviceRole: !!ctx.apiKey?.serviceRole,
+    keyId: ctx?.apiKey?.id ?? null,
+    endUserId: ctx?.endUserId ?? null,
+    endUserRole: ctx?.endUserRole ?? null,
+    endUserClaims: ctx?.endUserClaims ?? null,
+    serviceRole: !!ctx?.apiKey?.serviceRole,
   })
 
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private')
@@ -233,7 +236,7 @@ router.post('/:projectId/realtime/ticket', asyncRoute(v1AuthMiddleware), asyncRo
     ticket: minted.ticket,
     expiresIn: minted.expiresIn,
     singleUse: minted.singleUse,
-    endUserId: ctx.endUserId ?? null,
+    endUserId: ctx?.endUserId ?? null,
     connect: `GET /api/v1/${projectId}/realtime?ticket=<ticket>`,
     ...(minted.singleUse
       ? {}
