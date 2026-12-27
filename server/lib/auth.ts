@@ -35,9 +35,22 @@ import {
 import { MCP_KEY_HINT, MCP_KEY_IN_APP, isMcpCredential, mcpKeyRefusalMessage } from '@/lib/security/key-placement'
 import { ADMIN_KEY_IN_BROWSER, adminKeyInBrowser, isRlsBoundAdminKey } from '@/lib/security/admin-key-placement'
 import { touchProjectActivity } from '@/lib/projects/activity'
+import { endUserBearerToken } from '@/lib/security/end-user-bearer'
+import { carriesInternalToken } from '@/lib/security/platform-probe'
+import {
+  invalidTokenChallenge,
+  presentedUserToken,
+  type UserTokenRejection,
+} from '@/lib/security/user-token-rejection'
+import { endUserSqlClaims, type EndUserSqlClaims } from '@/lib/services/rls-session'
+import { resolveEndUserFromToken } from './end-user-identity'
+import { headerValue } from './header-value'
 
 export interface V1ApiContext {
   projectId: string
+  endUserId?: string | null
+  endUserRole?: string | null
+  endUserClaims?: EndUserSqlClaims | null
   apiKey: {
     id: string
     userId: string
@@ -499,6 +512,68 @@ export async function v1AuthMiddleware(req: Request, res: Response, next: NextFu
  */
 export async function v1PresenceAuthMiddleware(req: Request, res: Response, next: NextFunction) {
   return v1AuthMiddleware(req, res, next, false)
+}
+
+/**
+ * Resolve optional end-user identity from `X-User-Token` or
+ * `Authorization: Bearer <endUserJwt>` (never from URL query parameters) after
+ * `v1AuthMiddleware`, populating `endUserId`, `endUserRole`, and `endUserClaims`
+ * on `req.v1Context` to match Next's `v1ApiMiddleware`.
+ */
+export async function v1EndUserMiddleware(req: Request, res: Response, next: NextFunction) {
+  const ctx = req.v1Context
+  if (!ctx || ctx.apiKey.serviceRole) {
+    next()
+    return
+  }
+
+  const userToken =
+    presentedUserToken(headerValue(req.headers['x-user-token'])) ??
+    endUserBearerToken(headerValue(req.headers['authorization']))
+  if (!userToken) {
+    next()
+    return
+  }
+
+  const sessionRefusal: { message: string | null } = { message: null }
+  const tokenRefusal: { rejection: UserTokenRejection | null } = { rejection: null }
+  const endUser = await resolveEndUserFromToken(ctx.projectId, userToken, null, {
+    carriesProbeToken: carriesInternalToken({
+      headers: { get: (name: string) => headerValue(req.headers[name.toLowerCase()]) },
+    }),
+    onSessionRefused: (message) => { sessionRefusal.message = message },
+    onTokenRejected: (rejection) => { tokenRefusal.rejection = rejection },
+  })
+
+  if (sessionRefusal.message) {
+    sendError(res, ErrorCodes.UNAUTHORIZED, sessionRefusal.message, 401)
+    return
+  }
+
+  if (endUser === 'blocked') {
+    sendError(res, ErrorCodes.FORBIDDEN, 'This account has been blocked by the project owner.', 403)
+    return
+  }
+
+  if (!endUser) {
+    if (tokenRefusal.rejection) {
+      res.setHeader('WWW-Authenticate', invalidTokenChallenge(tokenRefusal.rejection.error))
+      sendError(res, tokenRefusal.rejection.code, tokenRefusal.rejection.error, 401, {
+        hint: tokenRefusal.rejection.hint,
+      })
+      return
+    }
+    next()
+    return
+  }
+
+  ctx.endUserId = endUser.userId
+  ctx.endUserRole = endUser.role
+  ctx.endUserClaims = endUserSqlClaims(
+    { email: endUser.email, iat: endUser.iat, exp: endUser.exp },
+    endUser.session ?? null,
+  )
+  next()
 }
 
 // ── Permission helpers ─────────────────────────────────────────────────────────
