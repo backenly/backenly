@@ -13,6 +13,7 @@ import { whereConditions } from '@/lib/api/v1/where'
 import type { QueryContext } from '@/lib/db/query-errors'
 import { columnTypes } from '@/lib/mcp/runtime-db'
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
+import { endUserSqlClaims, type EndUserSqlClaims } from '@/lib/services/rls-session'
 import { LegacyDataRefusedError, legacyDataRefusal, unforcedTableRefusal } from '@/lib/api/v1/customer-managed-data'
 import { resolveEndUserFromToken } from '../lib/end-user-identity'
 import { invalidTokenChallenge, presentedUserToken, type UserTokenRejection } from '@/lib/security/user-token-rejection'
@@ -29,6 +30,8 @@ interface RlsIdentity {
   userId: string
   isServiceRole: boolean
   role: string
+  /** The rest of what the user's verified token tells SQL: address, session and token times (lib/services/rls-session.ts). */
+  endUserClaims?: EndUserSqlClaims | null
   /** The token belonged to a user the owner blocked — the request must 403. */
   blocked?: boolean
   /** The token's session was signed out, ended or replaced — the request must 401, saying this. */
@@ -66,7 +69,17 @@ async function resolveRlsIdentity(req: Request, projectId: string, serviceRole: 
   // A blocked user gets the promised 403, never a silent downgrade to the
   // anonymous identity — public-readable tables would still serve them.
   if (endUser === 'blocked') return { userId: '', isServiceRole: false, role: 'user', blocked: true }
-  if (endUser) return { userId: endUser.userId, isServiceRole: false, role: endUser.role }
+  // The session goes with the user, as from every other data door: a policy
+  // that asks whether it is live (backenly_session_is_live) refused every
+  // signed-in user here while these claims were left out (#1122).
+  if (endUser) {
+    return {
+      userId: endUser.userId,
+      isServiceRole: false,
+      role: endUser.role,
+      endUserClaims: endUserSqlClaims(endUser, endUser.session ?? null),
+    }
+  }
   // A token was sent and is not a session of this project: 401, as on every
   // data door (lib/security/user-token-rejection.ts), never the anonymous identity.
   if (tokenRefusal.rejection) return { userId: '', isServiceRole: false, role: 'user', tokenRejected: tokenRefusal.rejection }
@@ -251,8 +264,8 @@ router.post('/:projectId/database/query', asyncRoute(v1AuthMiddleware), asyncRou
     const dataSql  = `SELECT *${plan.cursorSelect ? `, ${plan.cursorSelect}` : ''} FROM "${schemaName}"."${tableName}" ${pageWhere} ${plan.orderByClause} LIMIT ${plan.fetch} OFFSET ${plan.offset}`
 
     const [countResult, read] = await Promise.all([
-      executeWithUserContext<{ count: number }>(ctx.projectId, rls.userId, rls.isServiceRole, countSql, bound.values.slice(0, plan.countValues), rls.role),
-      executeWithUserContext<any>(ctx.projectId, rls.userId, rls.isServiceRole, dataSql, bound.values, rls.role),
+      executeWithUserContext<{ count: number }>(ctx.projectId, rls.userId, rls.isServiceRole, countSql, bound.values.slice(0, plan.countValues), rls.role, rls.endUserClaims ?? null),
+      executeWithUserContext<any>(ctx.projectId, rls.userId, rls.isServiceRole, dataSql, bound.values, rls.role, rls.endUserClaims ?? null),
     ])
     const { rows, hasMore, nextCursor } = finishPage(read, plan, limit)
 
@@ -338,7 +351,7 @@ router.post('/:projectId/database/insert', asyncRoute(v1AuthMiddleware), asyncRo
     // Every row in one transaction: all of them, or none (lib/api/v1/insert-rows.ts).
     const plan = insertPlan(schemaName, tableName, rows, types)
     refusal = plan.context
-    inserted.push(...(await executeInsertPlan(ctx.projectId, { userId: rls.userId, isServiceRole: rls.isServiceRole, userRole: rls.role }, plan)))
+    inserted.push(...(await executeInsertPlan(ctx.projectId, { userId: rls.userId, isServiceRole: rls.isServiceRole, userRole: rls.role, endUser: rls.endUserClaims ?? null }, plan)))
 
     // Non-blocking triggers + AI functions
     if (inserted.length > 0) {
@@ -431,7 +444,7 @@ router.post('/:projectId/database/update', asyncRoute(v1AuthMiddleware), asyncRo
     }
 
     const sql = `UPDATE "${schemaName}"."${tableName}" SET ${setParts.join(', ')} ${whereClause} RETURNING *`
-    const result = await executeWithUserContext<any>(ctx.projectId, rls.userId, rls.isServiceRole, sql, bound.values, rls.role)
+    const result = await executeWithUserContext<any>(ctx.projectId, rls.userId, rls.isServiceRole, sql, bound.values, rls.role, rls.endUserClaims ?? null)
 
     if (result.length > 0) {
       const { fireTriggers } = await import('@/lib/services/trigger-service')
@@ -513,7 +526,7 @@ router.post('/:projectId/database/delete', asyncRoute(v1AuthMiddleware), asyncRo
     }
 
     const sql = `DELETE FROM "${schemaName}"."${tableName}" ${whereClause} RETURNING *`
-    const result = await executeWithUserContext<any>(ctx.projectId, rls.userId, rls.isServiceRole, sql, bound.values, rls.role)
+    const result = await executeWithUserContext<any>(ctx.projectId, rls.userId, rls.isServiceRole, sql, bound.values, rls.role, rls.endUserClaims ?? null)
 
     if (result.length > 0) {
       const { fireTriggers } = await import('@/lib/services/trigger-service')

@@ -18,7 +18,8 @@
  *
  * All related loads run through executeWithUserContext so own_rows / RLS
  * policies apply to included rows exactly as they would to a direct query —
- * a user who can't read a row directly can't read it via include either.
+ * a user who can't read a row directly can't read it via include either, and
+ * one who can, by a policy that reads their session, reads it here too.
  * That holds only where the related table forces row-level security, since
  * the load runs as the table's owner: a related table whose row-level security
  * is on but not forced is refused to every key but a service-role one, as the
@@ -29,12 +30,15 @@
 import { LegacyDataRefusedError, unforcedTableRefusal } from '@/lib/api/v1/customer-managed-data'
 import { workspaceRawClient } from '@/lib/data-plane/regional'
 import { foreignKeysSql, type ForeignKeyRow } from '@/lib/db/foreign-keys'
+import type { EndUserSqlClaims } from '@/lib/services/rls-session'
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
 
 export interface RlsIdentity {
   userId: string
   isServiceRole: boolean
   role: string
+  /** The rest of what the caller's verified token tells SQL (lib/services/rls-session.ts). */
+  endUserClaims?: EndUserSqlClaims | null
 }
 
 export interface FkEdge {
@@ -285,7 +289,7 @@ export async function applyIncludes(opts: {
         `LIMIT ${MAX_RELATED_ROWS - related.length}`
       const batch = await executeWithUserContext<any>(
         projectId,
-        rls.userId, rls.isServiceRole, sql, bound.values, rls.role,
+        rls.userId, rls.isServiceRole, sql, bound.values, rls.role, rls.endUserClaims ?? null,
       )
       related.push(...batch)
     }
