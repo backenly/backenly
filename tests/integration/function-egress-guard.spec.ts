@@ -40,6 +40,7 @@ let server: http.Server
 let loopbackUrl = ''
 let hits = 0
 let lastReq: { method: string; auth: string | undefined; body: string } | null = null
+let methodsSeen: string[] = []
 
 // The handler catches, so the assertion reads data instead of depending on
 // throw semantics: reached=true carries the loopback server's answer.
@@ -94,6 +95,7 @@ beforeAll(async () => {
     let body = ''
     req.on('data', (c) => { body += c })
     req.on('end', () => {
+      methodsSeen.push(req.method ?? '')
       lastReq = { method: req.method ?? '', auth: req.headers.authorization as string | undefined, body }
       res.setHeader('content-type', 'application/json')
       res.end(JSON.stringify({ secret: 'loopback-only' }))
@@ -139,6 +141,51 @@ describe('the self-host escape hatch and the call shape still work', () => {
       expect(hits).toBe(1)
       // method, headers and body crossed the wrapper intact
       expect(lastReq).toMatchObject({ method: 'POST', auth: 'Bearer probe', body: JSON.stringify({ probe: true }) })
+    } finally {
+      delete process.env.BACKENLY_FUNCTION_EGRESS_ALLOW_PRIVATE
+    }
+  }, 60_000)
+
+  it('fetch(url) without init.method inside a POST handler sends GET, not FALSE or POST', async () => {
+    process.env.BACKENLY_FUNCTION_EGRESS_ALLOW_PRIVATE = 'true'
+    try {
+      hits = 0
+      lastReq = null
+      methodsSeen = []
+      const mod = `
+import { Response } from '@backenly/functions'
+export async function POST() {
+  const resDefault = await fetch('${loopbackUrl}')
+  const defaultData = await resDefault.json()
+  const resExplicit = await fetch('${loopbackUrl}', { method: 'GET' })
+  const resWithHeadersOnly = await fetch('${loopbackUrl}', { headers: { 'x-probe': '1' } })
+  const resRequest = await fetch(new Request('${loopbackUrl}', { method: 'PUT' }))
+  return Response.json({
+    defaultStatus: resDefault.status,
+    defaultData,
+    explicitStatus: resExplicit.status,
+    headersOnlyStatus: resWithHeadersOnly.status,
+    requestStatus: resRequest.status,
+  })
+}
+`
+      const result = await executeRouteModuleFunction(
+        mod,
+        projectId,
+        { type: 'manual', data: {} },
+        'POST /fn/fetch-default-method',
+        { testRun: true },
+      )
+      expect(result.returnValue.status).toBe(200)
+      expect(result.returnValue.body).toEqual({
+        defaultStatus: 200,
+        defaultData: { secret: 'loopback-only' },
+        explicitStatus: 200,
+        headersOnlyStatus: 200,
+        requestStatus: 200,
+      })
+      expect(hits).toBe(4)
+      expect(methodsSeen).toEqual(['GET', 'GET', 'GET', 'PUT'])
     } finally {
       delete process.env.BACKENLY_FUNCTION_EGRESS_ALLOW_PRIVATE
     }
