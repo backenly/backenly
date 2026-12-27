@@ -15,6 +15,7 @@ import {
   discordVerifiedEmail,
   facebookEmail,
   githubVerifiedEmail,
+  githubVerifiedEmails,
   googleVerifiedEmail,
 } from '@/lib/auth/oauth/verified-email'
 
@@ -55,17 +56,19 @@ describe('GitHub', () => {
     ).toBe('ada@example.com')
   })
 
-  it('prefers the address shown on the profile, once the list says it is verified', () => {
+  it('lists every verified address, the one shown on the profile first once the list says it is verified', () => {
     const list = [
+      { email: 'other@example.com', primary: false, verified: true },
       { email: 'primary@example.com', primary: true, verified: true },
       { email: 'Shown@Example.com', primary: false, verified: true },
       { email: 'claimed@example.com', primary: false, verified: false },
     ]
-    expect(githubVerifiedEmail(list, 'shown@example.com')).toBe('shown@example.com')
+    expect(githubVerifiedEmails(list, 'shown@example.com')).toEqual(['shown@example.com', 'primary@example.com', 'other@example.com'])
     // Never on the profile's word alone.
     for (const shown of ['claimed@example.com', 'elsewhere@example.com', null, undefined]) {
-      expect(githubVerifiedEmail(list, shown)).toBe('primary@example.com')
+      expect(githubVerifiedEmails(list, shown)).toEqual(['primary@example.com', 'other@example.com', 'shown@example.com'])
     }
+    expect(githubVerifiedEmails({ email: 'ada@example.com' }, 'ada@example.com')).toEqual([])
   })
 
   it('falls back to another verified address when the primary is not verified', () => {

@@ -51,21 +51,26 @@ export function googleVerifiedEmail(profile: unknown): string | null {
  * an account whose primary is unverified can still sign in with an address it
  * has proven. `user:email` is always in the requested scope, so this list is
  * always available.
- *
- * `shown`, the address on the person's GitHub profile, comes first when the list
- * says it is verified: it is the one an app's own accounts were matched by.
  */
-export function githubVerifiedEmail(emails: unknown, shown?: unknown): string | null {
-  if (!Array.isArray(emails)) return null
+export function githubVerifiedEmail(emails: unknown): string | null {
+  return githubVerifiedEmails(emails)[0] ?? null
+}
+
+/**
+ * Every address in that list GitHub verified, the one to use first.
+ *
+ * `shown`, the address on the person's GitHub profile, comes before the primary
+ * when the list says it is verified: it is the one end users' accounts were
+ * matched by. The profile alone proves nothing.
+ */
+export function githubVerifiedEmails(emails: unknown, shown?: unknown): string[] {
+  if (!Array.isArray(emails)) return []
   const verified = emails.filter(e => {
     const entry = (e ?? {}) as Record<string, unknown>
     return isTrue(entry.verified) && normalize(entry.email) !== null
   }) as Array<Record<string, unknown>>
-  if (verified.length === 0) return null
-  const profile = normalize(shown)
-  const chosen =
-    (profile && verified.find(e => normalize(e.email) === profile)) || verified.find(e => isTrue(e.primary)) || verified[0]
-  return normalize(chosen.email)
+  const rank = (e: Record<string, unknown>) => (normalize(e.email) === normalize(shown) ? 0 : isTrue(e.primary) ? 1 : 2)
+  return verified.sort((a, b) => rank(a) - rank(b)).map(e => normalize(e.email) as string)
 }
 
 /**

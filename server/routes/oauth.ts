@@ -28,7 +28,7 @@ import { SIGNUP_CLOSED_CODE, SIGNUP_CLOSED_MESSAGE, signUpsAllowed } from '@/lib
 import {
   discordVerifiedEmail,
   facebookEmail,
-  githubVerifiedEmail,
+  githubVerifiedEmails,
   googleVerifiedEmail,
 } from '@/lib/auth/oauth/verified-email'
 import { requiresVerifiedEmail } from '@/lib/services/end-user-auth-flows'
@@ -315,8 +315,8 @@ async function exchangeCodeForToken(
 
 interface ProviderUser {
   id: string
-  /** An address the provider says it verified, trimmed and in lower case; null when it gave none. */
-  email: string | null
+  /** The addresses the provider says it verified, trimmed and in lower case, the one to use first; empty when it gave none. */
+  emails: string[]
   name: string
   avatarUrl?: string
 }
@@ -331,16 +331,17 @@ async function providerJson(provider: string, res: globalThis.Response): Promise
  * The provider's profile of who signed in. The callback links accounts BY
  * ADDRESS, so the address is only ever one the provider verified
  * (lib/auth/oauth/verified-email.ts): any other would sign its claimant in to
- * whichever account already holds it. Without one it is null, and only an
- * account that already holds this identity can sign in.
+ * whichever account already holds it. Without one, only an account already
+ * linked to this identity can sign in.
  */
 async function fetchProviderUser(provider: string, accessToken: string): Promise<ProviderUser> {
+  const only = (email: string | null) => (email ? [email] : [])
   if (provider === 'google') {
     const res = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
       headers: { Authorization: `Bearer ${accessToken}` },
     })
     const data = await providerJson(provider, res)
-    return { id: data.sub, email: googleVerifiedEmail(data), name: data.name, avatarUrl: data.picture }
+    return { id: data.sub, emails: only(googleVerifiedEmail(data)), name: data.name, avatarUrl: data.picture }
   }
   if (provider === 'github') {
     const userRes = await fetch('https://api.github.com/user', {
@@ -354,8 +355,8 @@ async function fetchProviderUser(provider: string, accessToken: string): Promise
       headers: { Authorization: `Bearer ${accessToken}`, 'User-Agent': 'Backenly' },
     })
     const unreadable = emailRes.status === 403 || emailRes.status === 404
-    const email = unreadable ? null : githubVerifiedEmail(await providerJson(provider, emailRes), user.email)
-    return { id: user.id, email, name: user.name || user.login, avatarUrl: user.avatar_url }
+    const emails = unreadable ? [] : githubVerifiedEmails(await providerJson(provider, emailRes), user.email)
+    return { id: user.id, emails, name: user.name || user.login, avatarUrl: user.avatar_url }
   }
   if (provider === 'discord') {
     const res = await fetch('https://discord.com/api/users/@me', {
@@ -363,12 +364,12 @@ async function fetchProviderUser(provider: string, accessToken: string): Promise
     })
     const data = await providerJson(provider, res)
     const avatar = data.avatar ? `https://cdn.discordapp.com/avatars/${data.id}/${data.avatar}.png` : undefined
-    return { id: data.id, email: discordVerifiedEmail(data), name: data.global_name || data.username, avatarUrl: avatar }
+    return { id: data.id, emails: only(discordVerifiedEmail(data)), name: data.global_name || data.username, avatarUrl: avatar }
   }
   if (provider === 'facebook') {
     const res = await fetch(`https://graph.facebook.com/me?fields=id,name,email,picture&access_token=${accessToken}`)
     const data = await providerJson(provider, res)
-    return { id: data.id, email: facebookEmail(data), name: data.name, avatarUrl: data.picture?.data?.url }
+    return { id: data.id, emails: only(facebookEmail(data)), name: data.name, avatarUrl: data.picture?.data?.url }
   }
   throw new Error(`Unsupported provider: ${provider}`)
 }
@@ -383,14 +384,15 @@ async function oauthIdentityHasAccount(projectId: string, provider: string, user
   const schemaName = `workspace_${projectId}`
   // The address in any case: a team that created "ana@example.com" is not
   // refused because the provider spells it "Ana@Example.com".
-  if (user.email) {
+  const [email] = user.emails
+  if (email) {
     try {
       const byEmail = await executeWithUserContext<{ found: number }>(
         projectId,
         '',
         true,
         `SELECT 1 AS found FROM "${schemaName}"."users" WHERE LOWER(email) = LOWER($1) LIMIT 1`,
-        [user.email],
+        [email],
       )
       if (byEmail.length > 0) return true
     } catch {
@@ -562,17 +564,17 @@ async function handleOAuthCallback(req: Request, res: Response) {
       return jsonError(res, 401, `Failed to exchange OAuth code: ${tokenData.error || 'unknown error'}`, 'UNAUTHORIZED')
     }
 
-    // 2. Fetch the provider profile. Its address is one the provider verified,
-    // or null: no other is taken in its place.
+    // 2. Fetch the provider profile. Its addresses are the ones the provider
+    // verified: no other is taken in their place.
     const providerUser = await fetchProviderUser(provider, tokenData.access_token)
     if (!providerUser.id) throw new Error(`${provider} returned a profile with no id`)
     providerUser.id = String(providerUser.id)
-    const email = providerUser.email
+    const email = providerUser.emails.at(0) ?? null
     const refuseUnconfirmed = () =>
       jsonError(
         res,
         403,
-        `${provider} did not confirm this account's email address. Verify the address, allow this app to read it, and sign in again.`,
+        `${provider} did not confirm an email address for this account. Verify your email with ${provider}, allow this app to read it, and sign in again.`,
         'EMAIL_NOT_VERIFIED',
       )
 
@@ -638,33 +640,40 @@ async function handleOAuthCallback(req: Request, res: Response) {
     // the same number, and is preferred when the address names another account.
     // Between two that hold one identity, the one with the address; between two
     // whose addresses differ only in capitals, the exact one, as sign-in does.
-    const existing = await executeWithUserContext<any>(
+    const matches = await executeWithUserContext<any>(
       projectId,
       '',
       true,
-      `SELECT id, email, name,
-              COALESCE(oauth_id = $1 AND oauth_provider = $3, FALSE) AS same_identity,
-              COALESCE(LOWER(email) = LOWER($2), FALSE) AS same_address${schema.hasIsBlocked ? ', is_blocked' : ''}${schema.columns.has('email_verified') ? ', email_verified' : ''}
+      `SELECT id, email, name, COALESCE(oauth_id = $1 AND oauth_provider = $3, FALSE) AS same_identity${schema.hasIsBlocked ? ', is_blocked' : ''}${schema.columns.has('email_verified') ? ', email_verified' : ''}
          FROM "${schemaName}"."users"
         WHERE (oauth_id = $1 AND oauth_provider = $3) OR LOWER(email) = LOWER($2)
-        ORDER BY same_identity DESC, same_address DESC, COALESCE(email = $2, FALSE) DESC LIMIT 1`,
+        ORDER BY same_identity DESC, LOWER(email) = LOWER($2) DESC NULLS LAST, email = $2 DESC NULLS LAST, id LIMIT 10`,
       [providerUser.id, email, provider],
     )
+    // The provider proves an account's address as a clicked link does, but only
+    // the addresses it verified: an account found by its identity may hold another.
+    const proven = (match: any) => providerUser.emails.includes(String(match.email ?? '').toLowerCase())
+    // While sign-in requires a verified email, an account whose address nobody
+    // has verified gets no session here either, as sign-in and refresh answer.
+    const mustVerify = matches.some((match) => match.email_verified === false) && (await requiresVerifiedEmail(projectId))
+    const row = matches.find((match) => !mustVerify || match.email_verified !== false || proven(match))
+    // A suspended account is refused before it is linked or signed in, with
+    // the answer sign-in and refresh give it.
+    if ((row ?? matches[0])?.is_blocked) return jsonError(res, 403, 'This account has been suspended.', 'FORBIDDEN')
+    if (matches.length > 0 && !row) {
+      return jsonError(
+        res,
+        403,
+        "This account's email address has not been verified. Ask for a new verification email, follow its link, and sign in again.",
+        'EMAIL_NOT_VERIFIED',
+      )
+    }
 
     let userId: string
     let userEmail: string
     let userName: string
 
-    if (existing.length > 0) {
-      const row = existing[0]
-      // A suspended account is refused before it is linked or signed in, with
-      // the answer sign-in and refresh give it.
-      if (row.is_blocked) return jsonError(res, 403, 'This account has been suspended.', 'FORBIDDEN')
-      // While sign-in requires a verified email, an account whose address nobody
-      // has verified gets no session here either, as sign-in and refresh answer.
-      if (row.email_verified === false && !row.same_address && (await requiresVerifiedEmail(projectId))) {
-        return refuseUnconfirmed()
-      }
+    if (row) {
       userId = String(row.id)
       userEmail = row.email
       userName = row.name
@@ -675,21 +684,17 @@ async function handleOAuthCallback(req: Request, res: Response) {
       // it would replace one its owner had just linked in its place.
       if (!row.same_identity) setParts.push(`oauth_provider = ${bind(provider)}`, `oauth_id = ${bind(providerUser.id)}`)
       if (schema.updatedAtColumn) setParts.push(`"${schema.updatedAtColumn}" = NOW()`)
-      // The provider proved this address, as a clicked link does, but only this
-      // one: an account found by its identity may hold another.
-      if (tracksVerification && row.same_address && row.email_verified !== true) {
-        // Recorded as unverified: whoever set this password or holds a session
-        // here never proved the address, and may not be its owner. Verifying the
-        // account must let neither in, so both end first, whichever way the
-        // account was linked before; the owner can set a password with
-        // /auth/forgot-password. An account that never recorded an answer keeps
-        // its password, which has been signing it in all along.
-        if (row.email_verified === false) {
-          // Hashed first, so nothing slow comes between ending the sessions and
-          // the update that keeps new ones out.
-          const unusable = bind(await hashPassword(crypto.randomBytes(32).toString('hex')))
-          for (const column of ['password', 'password_hash'].filter((c) => schema.columns.has(c))) {
-            setParts.push(`"${column}" = CASE WHEN "${column}" IS NULL THEN NULL ELSE ${unusable} END`)
+      if (tracksVerification && row.email_verified !== true && proven(row)) {
+        // Whoever set this account's password never proved the address, and may
+        // not be its owner. While a verified email is required that password was
+        // refused, and verifying the account must not let it in: it goes, with
+        // any session, and the owner can set one with /auth/forgot-password.
+        // Everywhere else it has been signing its owner in all along, and stays.
+        if (mustVerify && row.email_verified === false) {
+          for (const column of schema.columnMeta.filter((c) => ['password', 'password_hash'].includes(c.column_name))) {
+            // Where the table allows no empty password, one nobody knows.
+            const none = column.is_nullable === 'YES' ? 'NULL' : bind(await hashPassword(crypto.randomBytes(32).toString('hex')))
+            setParts.push(`"${column.column_name}" = ${none}`)
           }
           await revokeUserSessions(db, schemaName, userId, { reason: 'email_ownership_proven' })
         }
