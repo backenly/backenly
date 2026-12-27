@@ -111,6 +111,25 @@ describe('route-module runner invocation contract', () => {
     const { returnValue } = await run(code, { title: 'hello' }, 'POST /fn/test')
     expect(returnValue.body.got).toBe('hello')
   })
+
+  test('atob and btoa globals are available in the route-module sandbox', async () => {
+    const code = `
+      import { Response } from '@backenly/functions'
+      export async function POST() {
+        const encoded = btoa('hello:backenly')
+        const decoded = atob(encoded)
+        return Response.json({ hasAtob: typeof atob, hasBtoa: typeof btoa, encoded, decoded })
+      }
+    `
+    const { returnValue } = await run(code, {}, 'POST /fn/test')
+    expect(returnValue.status).toBe(200)
+    expect(returnValue.body).toEqual({
+      hasAtob: 'function',
+      hasBtoa: 'function',
+      encoded: 'aGVsbG86YmFja2VubHk=',
+      decoded: 'hello:backenly',
+    })
+  })
 })
 
 describe('validateRouteModule creation gate', () => {
