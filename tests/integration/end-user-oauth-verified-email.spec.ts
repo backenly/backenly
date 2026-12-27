@@ -4,9 +4,10 @@
  *
  * The callback links accounts by address. An address the provider never
  * verified would sign its claimant in to whichever account already holds it, so
- * it is refused before anything is read or written. An address it did verify
- * counts as verified here too, so the session can be refreshed on a project
- * that requires a verified email.
+ * it counts as no address: without a verified one, a person signs in only to
+ * the account their provider identity is already linked to. An address the
+ * provider did verify counts as verified here too, and whoever held the account
+ * without proving it no longer does.
  *
  * A real provisioned project and the runtime app (server/app.ts) against real
  * PostgreSQL. The providers' own endpoints are the only thing stubbed.
@@ -197,6 +198,18 @@ describe.each(PROVIDERS)('%s', (provider) => {
     expect(await usersWith(stranger)).toHaveLength(0)
   }, 60_000)
 
+  it('signs a returning person in to their own account without a verified address, and links nothing by the one it claims', async () => {
+    const id = newId()
+    const email = address(`${provider}-returning`)
+    const first = await callback(provider, profile(provider, id, email, true))
+    const victim = address(`${provider}-claimed`)
+    await signUp(victim)
+    const again = await callback(provider, profile(provider, id, victim, false))
+    expect(again.status).toBe(200)
+    expect(again.body.user).toMatchObject({ id: first.body.user.id, email })
+    expect(await usersWith(victim)).toEqual([expect.objectContaining({ oauth_id: null })])
+  }, 60_000)
+
   it('signs up a verified address as verified, and refreshes its session where that is required', async () => {
     const email = address(`${provider}-new`)
     const r = await callback(provider, profile(provider, newId(), email.toUpperCase(), true))
@@ -230,12 +243,62 @@ describe('GitHub', () => {
     expect(r.body.user.email).toBe(own)
   }, 60_000)
 
+  it('takes the address shown on the profile once the list says it is verified', async () => {
+    const shown = address('gh-public')
+    const id = await signUp(shown)
+    const r = await callback('github', {
+      'https://api.github.com/user': { body: { id: Number(newId()), login: 'p', email: shown } },
+      'https://api.github.com/user/emails': {
+        body: [
+          { email: address('gh-primary'), primary: true, verified: true },
+          { email: shown, primary: false, verified: true },
+        ],
+      },
+    })
+    expect(r).toMatchObject({ status: 200, body: { user: { id, email: shown } } })
+  }, 60_000)
+
+  it('does not read an outage of its address list as an unverified address', async () => {
+    const r = await callback('github', {
+      'https://api.github.com/user': { body: { id: Number(newId()), login: 'p', email: address('gh-outage') } },
+      'https://api.github.com/user/emails': { status: 502, body: { message: 'Bad Gateway' } },
+    })
+    expect(r.status).toBe(500)
+    expect(r.body.code).not.toBe('EMAIL_NOT_VERIFIED')
+  }, 60_000)
+
   it('refuses when it will not list the addresses', async () => {
     const r = await callback('github', {
       'https://api.github.com/user': { body: { id: 77_002, login: 'p', email: address('gh-noscope') } },
       'https://api.github.com/user/emails': { status: 404, body: { message: 'Not Found' } },
     })
     expect(r).toMatchObject({ status: 403, body: { code: 'EMAIL_NOT_VERIFIED' } })
+  }, 60_000)
+})
+
+describe('the address is asked for whatever scopes the project set', () => {
+  it.each<[Provider, string[], string]>([
+    ['google', ['openid'], 'openid email'],
+    ['github', ['read:user'], 'read:user user:email'],
+    ['discord', ['identify'], 'identify email'],
+    ['facebook', ['public_profile'], 'public_profile,email'],
+    // Scopes that already cover it are sent as they are, and so are the defaults.
+    ['google', ['https://www.googleapis.com/auth/userinfo.email'], 'https://www.googleapis.com/auth/userinfo.email'],
+    ['github', ['repo', 'user'], 'repo user'],
+    ['google', [], 'openid email profile'],
+    ['github', [], 'read:user user:email'],
+    ['discord', [], 'identify email'],
+    ['facebook', [], 'email,public_profile'],
+  ])('%s with %j', async (provider, scopes, asked) => {
+    const config = { provider, clientId: 'client', clientSecret: 'secret' }
+    await WorkspaceOAuthService.upsertConfig(projectId, { ...config, scopes })
+    try {
+      const res = await realFetch(`${base}/api/v1/${projectId}/auth/${provider}`, { redirect: 'manual' })
+      expect(res.status).toBe(302)
+      expect(new URL(res.headers.get('location')!).searchParams.get('scope')).toBe(asked)
+    } finally {
+      await WorkspaceOAuthService.upsertConfig(projectId, config)
+    }
   }, 60_000)
 })
 
@@ -268,6 +331,38 @@ describe('which account signs in', () => {
     expect(again.body.user.id).not.toBe(otherId)
   }, 60_000)
 
+  it('signs an identity two accounts hold in to the one with its address', async () => {
+    const id = newId()
+    const emails = [address('twin-a'), address('twin-b')]
+    for (const email of emails) {
+      await signUp(email)
+      await prisma.$executeRawUnsafe(
+        `UPDATE "${schema}"."users" SET oauth_provider = 'google', oauth_id = $1 WHERE email = $2`, id, email)
+    }
+    for (const email of [...emails, ...emails]) {
+      expect((await callback('google', profile('google', id, email, true))).body.user.email).toBe(email)
+    }
+  }, 60_000)
+
+  it('where a verified email is required, signs nobody in to an account whose address is not', async () => {
+    const id = newId()
+    const email = address('unproven')
+    await callback('google', profile('google', id, email, true))
+    await prisma.$executeRawUnsafe(`UPDATE "${schema}"."users" SET email_verified = FALSE WHERE email = $1`, email)
+    await requireVerified(true)
+    try {
+      // Neither no address nor another one proves this account's.
+      for (const given of [profile('google', id, email, false), profile('google', id, address('another'), true)]) {
+        const refused = await callback('google', given)
+        expect(refused).toMatchObject({ status: 403, body: { code: 'EMAIL_NOT_VERIFIED' } })
+        expect(refused.body.token).toBeUndefined()
+      }
+      expect((await callback('google', profile('google', id, email, true))).status).toBe(200)
+    } finally {
+      await requireVerified(false)
+    }
+  }, 60_000)
+
   it("does not verify an account's address from an identity that proved a different one", async () => {
     const id = newId()
     const email = address('changed')
@@ -279,16 +374,27 @@ describe('which account signs in', () => {
 })
 
 describe('linking an account whose address nobody had proven', () => {
-  it('where a verified email is required, its password and sessions stop working', async () => {
+  it.each([
+    { required: true, linked: false },
+    { required: true, linked: true },
+    { required: false, linked: false },
+    { required: false, linked: true },
+  ])('ends its password and sessions (verified email required: $required, linked before: $linked)', async ({ required, linked }) => {
     const email = address('squatted')
     const id = await signUp(email)
     const before = await signIn(email)
     expect(before.status).toBe(200)
+    const identity = newId()
     await prisma.$executeRawUnsafe(`UPDATE "${schema}"."users" SET email_verified = FALSE WHERE email = $1`, email)
-    await requireVerified(true)
+    if (linked) {
+      // As sign-ins before #1123 left it: the owner's identity, on an account still unverified.
+      await prisma.$executeRawUnsafe(
+        `UPDATE "${schema}"."users" SET oauth_provider = 'google', oauth_id = $1 WHERE email = $2`, identity, email)
+    }
+    await requireVerified(required)
     try {
-      expect((await signIn(email)).status).toBe(403)
-      const owner = await callback('google', profile('google', newId(), email, true))
+      expect((await signIn(email)).status).toBe(required ? 403 : 200)
+      const owner = await callback('google', profile('google', identity, email, true))
       expect(owner.status).toBe(200)
       expect(owner.body.user.id).toBe(id)
       expect(await usersWith(email)).toEqual([expect.objectContaining({ email_verified: true })])
@@ -297,6 +403,21 @@ describe('linking an account whose address nobody had proven', () => {
       await expect(resolveEndUserFromToken(projectId, owner.body.token)).resolves.toMatchObject({ userId: id })
     } finally {
       await requireVerified(false)
+    }
+  }, 60_000)
+
+  it('ends a password held in either column sign-in reads', async () => {
+    const email = address('second-column')
+    await signUp(email)
+    await prisma.$executeRawUnsafe(`ALTER TABLE "${schema}"."users" ADD COLUMN password_hash TEXT`)
+    try {
+      await prisma.$executeRawUnsafe(
+        `UPDATE "${schema}"."users" SET password_hash = password, password = NULL, email_verified = FALSE WHERE email = $1`, email)
+      expect((await signIn(email)).status).toBe(200)
+      expect((await callback('google', profile('google', newId(), email, true))).status).toBe(200)
+      expect((await signIn(email)).status).toBe(401)
+    } finally {
+      await prisma.$executeRawUnsafe(`ALTER TABLE "${schema}"."users" DROP COLUMN password_hash`)
     }
   }, 60_000)
 
@@ -325,6 +446,34 @@ describe('linking an account whose address nobody had proven', () => {
       expect((await signIn(email)).status).toBe(200)
     } finally {
       await requireVerified(false)
+    }
+  }, 60_000)
+})
+
+describe('a table that keeps something else in email_verified', () => {
+  it.each([
+    ['the time it was verified', 'TIMESTAMPTZ', null],
+    ['an answer it computes', 'BOOLEAN GENERATED ALWAYS AS (is_blocked) STORED', 'false'],
+  ])('still signs its people in, and leaves %s alone', async (_what, definition, kept) => {
+    const table = `"${schema}"."users"`
+    const email = address('own-column')
+    const id = await signUp(email)
+    const identity = newId()
+    await prisma.$executeRawUnsafe(`ALTER TABLE ${table} RENAME COLUMN email_verified TO email_verified_kept`)
+    await prisma.$executeRawUnsafe(`ALTER TABLE ${table} ADD COLUMN email_verified ${definition}`)
+    try {
+      // Linked by the address, then found by the identity.
+      for (const _time of ['first', 'second']) {
+        const r = await callback('google', profile('google', identity, email, true))
+        expect(r).toMatchObject({ status: 200, body: { user: { id } } })
+        // As text: a query already run keeps the column's old type.
+        const row = await prisma.$queryRawUnsafe(
+          `SELECT oauth_id, email_verified::text AS kept FROM ${table} WHERE email = $1`, email)
+        expect(row).toEqual([{ oauth_id: identity, kept }])
+      }
+    } finally {
+      await prisma.$executeRawUnsafe(`ALTER TABLE ${table} DROP COLUMN email_verified`)
+      await prisma.$executeRawUnsafe(`ALTER TABLE ${table} RENAME COLUMN email_verified_kept TO email_verified`)
     }
   }, 60_000)
 })

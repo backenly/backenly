@@ -46,6 +46,8 @@ export interface AuthUsersColumn {
   data_type: string
   is_nullable: string
   column_default: string | null
+  /** 'ALWAYS' for a generated column, which refuses every write. */
+  is_generated: string
 }
 
 /** Resolved description of a project's live `users` table. */
@@ -311,7 +313,7 @@ export async function endUserEmailTaken(
 /** Read the current column list of `workspace_{projectId}.users`. */
 async function introspectColumns(db: WorkspaceRawClient, schemaName: string): Promise<AuthUsersColumn[]> {
   return db.$queryRawUnsafe<AuthUsersColumn[]>(
-    `SELECT column_name, data_type, is_nullable, column_default
+    `SELECT column_name, data_type, is_nullable, column_default, is_generated
        FROM information_schema.columns
       WHERE table_schema = $1 AND table_name = 'users'
       ORDER BY ordinal_position`,

@@ -51,16 +51,21 @@ export function googleVerifiedEmail(profile: unknown): string | null {
  * an account whose primary is unverified can still sign in with an address it
  * has proven. `user:email` is always in the requested scope, so this list is
  * always available.
+ *
+ * `shown`, the address on the person's GitHub profile, comes first when the list
+ * says it is verified: it is the one an app's own accounts were matched by.
  */
-export function githubVerifiedEmail(emails: unknown): string | null {
+export function githubVerifiedEmail(emails: unknown, shown?: unknown): string | null {
   if (!Array.isArray(emails)) return null
   const verified = emails.filter(e => {
     const entry = (e ?? {}) as Record<string, unknown>
     return isTrue(entry.verified) && normalize(entry.email) !== null
   }) as Array<Record<string, unknown>>
   if (verified.length === 0) return null
-  const primary = verified.find(e => isTrue(e.primary))
-  return normalize((primary ?? verified[0]).email)
+  const profile = normalize(shown)
+  const chosen =
+    (profile && verified.find(e => normalize(e.email) === profile)) || verified.find(e => isTrue(e.primary)) || verified[0]
+  return normalize(chosen.email)
 }
 
 /**

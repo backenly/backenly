@@ -55,6 +55,19 @@ describe('GitHub', () => {
     ).toBe('ada@example.com')
   })
 
+  it('prefers the address shown on the profile, once the list says it is verified', () => {
+    const list = [
+      { email: 'primary@example.com', primary: true, verified: true },
+      { email: 'Shown@Example.com', primary: false, verified: true },
+      { email: 'claimed@example.com', primary: false, verified: false },
+    ]
+    expect(githubVerifiedEmail(list, 'shown@example.com')).toBe('shown@example.com')
+    // Never on the profile's word alone.
+    for (const shown of ['claimed@example.com', 'elsewhere@example.com', null, undefined]) {
+      expect(githubVerifiedEmail(list, shown)).toBe('primary@example.com')
+    }
+  })
+
   it('falls back to another verified address when the primary is not verified', () => {
     expect(
       githubVerifiedEmail([

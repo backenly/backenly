@@ -77,6 +77,14 @@ const PROVIDER_DEFAULT_SCOPES: Record<string, string> = {
   facebook: 'email,public_profile',
 }
 
+/** Scopes that let the callback read a person's address. The first is asked for when a project's own scopes have none of them. */
+const PROVIDER_EMAIL_SCOPES: Record<string, string[]> = {
+  google: ['email', 'https://www.googleapis.com/auth/userinfo.email'],
+  github: ['user:email', 'user'],
+  discord: ['email'],
+  facebook: ['email'],
+}
+
 function jsonError(res: Response, status: number, error: string, code = 'ERROR') {
   res.status(status).json({ success: false, error, code })
 }
@@ -323,7 +331,8 @@ async function providerJson(provider: string, res: globalThis.Response): Promise
  * The provider's profile of who signed in. The callback links accounts BY
  * ADDRESS, so the address is only ever one the provider verified
  * (lib/auth/oauth/verified-email.ts): any other would sign its claimant in to
- * whichever account already holds it.
+ * whichever account already holds it. Without one it is null, and only an
+ * account that already holds this identity can sign in.
  */
 async function fetchProviderUser(provider: string, accessToken: string): Promise<ProviderUser> {
   if (provider === 'google') {
@@ -339,11 +348,13 @@ async function fetchProviderUser(provider: string, accessToken: string): Promise
     })
     const user = await providerJson(provider, userRes)
     // The profile's own address carries no verified flag; this list does. GitHub
-    // refuses it to an app without the user:email scope, which proves nothing.
+    // answers 403 or 404 to an app that may not read it, which proves nothing.
+    // Any other refusal is GitHub's own, and says nothing about the person.
     const emailRes = await fetch('https://api.github.com/user/emails', {
       headers: { Authorization: `Bearer ${accessToken}`, 'User-Agent': 'Backenly' },
     })
-    const email = emailRes.ok ? githubVerifiedEmail(await emailRes.json()) : null
+    const unreadable = emailRes.status === 403 || emailRes.status === 404
+    const email = unreadable ? null : githubVerifiedEmail(await providerJson(provider, emailRes), user.email)
     return { id: user.id, email, name: user.name || user.login, avatarUrl: user.avatar_url }
   }
   if (provider === 'discord') {
@@ -461,10 +472,13 @@ async function handleOAuthInit(req: Request, res: Response) {
   authUrl.searchParams.set('redirect_uri', redirectUri)
   authUrl.searchParams.set('state', state)
   authUrl.searchParams.set('response_type', 'code')
-  const scopes = config.scopes && config.scopes.length > 0
-    ? config.scopes.join(provider === 'facebook' ? ',' : ' ')
-    : PROVIDER_DEFAULT_SCOPES[provider]
-  authUrl.searchParams.set('scope', scopes)
+  const separator = provider === 'facebook' ? ',' : ' '
+  const scopes = config.scopes && config.scopes.length > 0 ? [...config.scopes] : PROVIDER_DEFAULT_SCOPES[provider].split(separator)
+  // Nobody new signs in without an address the provider verified, so the
+  // permission to read it is asked for whatever scopes the project set.
+  const emailScopes = PROVIDER_EMAIL_SCOPES[provider]
+  if (!emailScopes.some((scope) => scopes.includes(scope))) scopes.push(emailScopes[0])
+  authUrl.searchParams.set('scope', scopes.join(separator))
   if (provider === 'google') {
     authUrl.searchParams.set('access_type', 'offline')
     authUrl.searchParams.set('prompt', 'consent')
@@ -535,20 +549,19 @@ async function handleOAuthCallback(req: Request, res: Response) {
       return jsonError(res, 401, `Failed to exchange OAuth code: ${tokenData.error || 'unknown error'}`, 'UNAUTHORIZED')
     }
 
-    // 2. Fetch the provider profile. Without an address the provider verified
-    // there is nobody to sign in, and no other address is taken in its place.
+    // 2. Fetch the provider profile. Its address is one the provider verified,
+    // or null: no other is taken in its place.
     const providerUser = await fetchProviderUser(provider, tokenData.access_token)
     if (!providerUser.id) throw new Error(`${provider} returned a profile with no id`)
     providerUser.id = String(providerUser.id)
     const email = providerUser.email
-    if (!email) {
-      return jsonError(
+    const refuseUnconfirmed = () =>
+      jsonError(
         res,
         403,
-        `${provider} did not confirm an email address for this account. Verify your email with ${provider}, allow this app to read it, and sign in again.`,
+        `${provider} did not confirm this account's email address. Verify the address, allow this app to read it, and sign in again.`,
         'EMAIL_NOT_VERIFIED',
       )
-    }
 
     // The addresses of Backenly's own check accounts are signed up by its
     // signed probe only, which never signs in with a provider
@@ -561,9 +574,10 @@ async function handleOAuthCallback(req: Request, res: Response) {
     // only an identity that already has an account signs in, and for one that
     // does not, the users table is not touched. The person proved the identity
     // to the provider, so saying it has no account tells them nothing new.
+    // The same for an identity without a verified address, on any project.
     const closed = !(await signUpsAllowed(projectId))
-    if (closed && !(await oauthIdentityHasAccount(projectId, provider, providerUser))) {
-      return jsonError(res, 403, SIGNUP_CLOSED_MESSAGE, SIGNUP_CLOSED_CODE)
+    if ((closed || !email) && !(await oauthIdentityHasAccount(projectId, provider, providerUser))) {
+      return email ? jsonError(res, 403, SIGNUP_CLOSED_MESSAGE, SIGNUP_CLOSED_CODE) : refuseUnconfirmed()
     }
 
     // 3. Bring the users table to the auth contract, then add OAuth columns.
@@ -600,19 +614,27 @@ async function handleOAuthCallback(req: Request, res: Response) {
 
     const schema = await introspectAuthUsersTable(projectId)
 
-    const tracksVerification = schema.columns.has('email_verified')
+    // Whether an answer can be recorded here. A table brought from elsewhere
+    // may hold a time in this column, or compute it: neither is written.
+    const tracksVerification = schema.columnMeta.some(
+      (c) => c.column_name === 'email_verified' && c.data_type === 'boolean' && c.is_generated !== 'ALWAYS',
+    )
 
     // 4. Upsert by the provider's identity OR email — under service-role (RLS is
     // forced). The id counts only with its provider, since two providers may use
     // the same number, and is preferred when the address names another account.
+    // Between two that hold one identity, the one with the address; between two
+    // whose addresses differ only in capitals, the exact one, as sign-in does.
     const existing = await executeWithUserContext<any>(
       projectId,
       '',
       true,
-      `SELECT id, email, name, COALESCE(oauth_id = $1 AND oauth_provider = $3, FALSE) AS same_identity${schema.hasIsBlocked ? ', is_blocked' : ''}${tracksVerification ? ', email_verified' : ''}
+      `SELECT id, email, name,
+              COALESCE(oauth_id = $1 AND oauth_provider = $3, FALSE) AS same_identity,
+              COALESCE(LOWER(email) = LOWER($2), FALSE) AS same_address${schema.hasIsBlocked ? ', is_blocked' : ''}${schema.columns.has('email_verified') ? ', email_verified' : ''}
          FROM "${schemaName}"."users"
         WHERE (oauth_id = $1 AND oauth_provider = $3) OR LOWER(email) = LOWER($2)
-        ORDER BY same_identity DESC LIMIT 1`,
+        ORDER BY same_identity DESC, same_address DESC, COALESCE(email = $2, FALSE) DESC LIMIT 1`,
       [providerUser.id, email, provider],
     )
 
@@ -625,40 +647,54 @@ async function handleOAuthCallback(req: Request, res: Response) {
       // A suspended account is refused before it is linked or signed in, with
       // the answer sign-in and refresh give it.
       if (row.is_blocked) return jsonError(res, 403, 'This account has been suspended.', 'FORBIDDEN')
+      // While sign-in requires a verified email, an account whose address nobody
+      // has verified gets no session here either, as sign-in and refresh answer.
+      if (row.email_verified === false && !row.same_address && (await requiresVerifiedEmail(projectId))) {
+        return refuseUnconfirmed()
+      }
       userId = String(row.id)
       userEmail = row.email
       userName = row.name
-      const setParts = ['oauth_provider = $1', 'oauth_id = $2', 'avatar_url = COALESCE(avatar_url, $3)']
-      const values: unknown[] = [provider, providerUser.id, providerUser.avatarUrl || null, userId]
+      const values: unknown[] = []
+      const bind = (value: unknown) => `$${values.push(value)}`
+      const setParts = [`avatar_url = COALESCE(avatar_url, ${bind(providerUser.avatarUrl || null)})`]
+      // An identity the account already has is not written again: written late,
+      // it would replace one its owner had just linked in its place.
+      if (!row.same_identity) setParts.push(`oauth_provider = ${bind(provider)}`, `oauth_id = ${bind(providerUser.id)}`)
       if (schema.updatedAtColumn) setParts.push(`"${schema.updatedAtColumn}" = NOW()`)
       // The provider proved this address, as a clicked link does, but only this
       // one: an account found by its identity may hold another.
-      if (tracksVerification && row.email_verified !== true && String(userEmail).toLowerCase() === email) {
-        // Whoever signed up here never proved the address, and may not be its
-        // owner. Verifying the account must not let their password in, so where
-        // sign-in requires a verified email it stops working with their
-        // sessions; the owner can set one with /auth/forgot-password. Only an
-        // explicit false, which is what sign-in refuses: a table that never
-        // recorded an answer has been letting that password in all along.
-        if (row.email_verified === false && !row.same_identity && (await requiresVerifiedEmail(projectId))) {
+      if (tracksVerification && row.same_address && row.email_verified !== true) {
+        // Recorded as unverified: whoever set this password or holds a session
+        // here never proved the address, and may not be its owner. Verifying the
+        // account must let neither in, so both end first, whichever way the
+        // account was linked before; the owner can set a password with
+        // /auth/forgot-password. An account that never recorded an answer keeps
+        // its password, which has been signing it in all along.
+        if (row.email_verified === false) {
+          // Hashed first, so nothing slow comes between ending the sessions and
+          // the update that keeps new ones out.
+          const unusable = bind(await hashPassword(crypto.randomBytes(32).toString('hex')))
+          for (const column of ['password', 'password_hash'].filter((c) => schema.columns.has(c))) {
+            setParts.push(`"${column}" = CASE WHEN "${column}" IS NULL THEN NULL ELSE ${unusable} END`)
+          }
           await revokeUserSessions(db, schemaName, userId, { reason: 'email_ownership_proven' })
-          values.push(await hashPassword(crypto.randomBytes(32).toString('hex')))
-          setParts.push(`"${schema.passwordColumn}" = CASE WHEN "${schema.passwordColumn}" IS NULL THEN NULL ELSE $5 END`)
         }
         setParts.push('"email_verified" = TRUE')
       }
-      // The id bound as the column's own type: a bare $4 arrives as text, and
+      // The id bound as the column's own type: a bare one arrives as text, and
       // on a uuid `id` (the canonical shape) the link failed with 42883.
       await executeWithUserContext(
         projectId,
         '',
         true,
-        `UPDATE "${schemaName}"."users" SET ${setParts.join(', ')} WHERE id = $4${userIdCast(schema)}`,
+        `UPDATE "${schemaName}"."users" SET ${setParts.join(', ')} WHERE id = ${bind(userId)}${userIdCast(schema)}`,
         values,
       )
     } else {
       // Never created while sign-up is closed, even if the account checked
       // above went away in between.
+      if (!email) return refuseUnconfirmed()
       if (closed) return jsonError(res, 403, SIGNUP_CLOSED_MESSAGE, SIGNUP_CLOSED_CODE)
       // New OAuth end-user → subject to the project's MAU cap.
       const mau = await canAcceptNewEndUser(projectId)
