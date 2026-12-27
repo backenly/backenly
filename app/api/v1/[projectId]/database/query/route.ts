@@ -304,7 +304,12 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
         tableName,
         rows,
         include,
-        rls: { userId: context.endUserId ?? '', isServiceRole: context.apiKey.serviceRole, role: context.endUserRole ?? 'user' },
+        rls: {
+          userId: context.endUserId ?? '',
+          isServiceRole: context.apiKey.serviceRole,
+          role: context.endUserRole ?? 'user',
+          endUserClaims: context.endUserClaims ?? null,
+        },
       })
     }
 

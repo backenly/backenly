@@ -45,6 +45,7 @@ import {
   mcpKeyRefusalMessage,
 } from '@/lib/security/key-placement'
 import { endUserBearerToken } from '@/lib/security/end-user-bearer'
+import { endUserSqlClaims, type EndUserSqlClaims } from '@/lib/services/rls-session'
 import {
   invalidTokenChallenge,
   isUserTokenRefusal,
@@ -78,6 +79,8 @@ interface AuthResolution {
   endUserId?: string
   /** What the runtime verified about that end user (address, role, session), for the claims SQL reads. */
   endUser?: { email: string | null; role: string; session: EndUserIdentity['session'] } | null
+  /** The same, with the token's own times, for SQL run here rather than through PostgREST: a function's ctx.db. */
+  endUserClaims?: EndUserSqlClaims | null
   isServiceRole?: boolean
   userRole?: string
   /**
@@ -261,6 +264,7 @@ export async function getProjectIdFromAuth(
     // branch token sent with a main key.
     let endUserId: string | undefined
     let endUserVerified: { email: string | null; role: string; session: EndUserIdentity['session'] } | null = null
+    let endUserClaims: EndUserSqlClaims | null = null
     let userRole: string | undefined
     if (!key.serviceRole) {
       // An empty X-User-Token, or "null" or "undefined", is no token at all.
@@ -294,6 +298,7 @@ export async function getProjectIdFromAuth(
         endUserId = endUser.userId
         userRole = endUser.role
         endUserVerified = { email: endUser.email ?? null, role: endUser.role, session: endUser.session ?? null }
+        endUserClaims = endUserSqlClaims(endUser, endUser.session ?? null)
       } else if (userToken) {
         const other = await crossEnvironmentUserToken(key.projectId, userToken, branch)
         if (other) {
@@ -345,6 +350,7 @@ export async function getProjectIdFromAuth(
       userId: key.userId,
       endUserId,
       endUser: endUserVerified,
+      endUserClaims,
       isServiceRole: !!key.serviceRole,
       userRole,
       branchSchema: key.branch?.schemaName,
@@ -497,7 +503,7 @@ async function handleDynamicRequest(req: Request, res: Response) {
     return
   }
 
-  const { projectId, keyId, userId, endUserId, endUser, isServiceRole, userRole, branchSchema, branchName } = authResult
+  const { projectId, keyId, userId, endUserId, endUser, endUserClaims, isServiceRole, userRole, branchSchema, branchName } = authResult
 
   // The project served here is the KEY's, which the URL-keyed serving gate
   // never saw when the path is the legacy `/api/v1/{table}` form. Judge it now
@@ -657,9 +663,12 @@ async function handleDynamicRequest(req: Request, res: Response) {
       }, {
         // Match the Next.js path: pass the resolved RLS identity so functions
         // that touch workspace tables honour own_rows for end-users while
-        // service-role callers retain full access.
+        // service-role callers retain full access. With the caller's session,
+        // as there: without it ctx.db was refused every table whose policy
+        // asks for a live one (#1122).
         endUserId,
         endUserRole: userRole,
+        endUserClaims: endUserClaims ?? null,
         serviceRole: isServiceRole,
         // Recorded as an HTTP call, which it is; the event keeps type 'manual'.
         trigger: 'http',
