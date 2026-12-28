@@ -27,7 +27,7 @@
  */
 
 import { createHash } from 'crypto'
-import type { Prisma } from '@prisma/client'
+import { Prisma } from '@prisma/client'
 import { prisma } from '@/lib/db/prisma'
 import { UploadRejectedError } from '@/lib/storage/upload-policy'
 import { decidedByPolicies } from '@/lib/storage/upload-access'
@@ -145,6 +145,14 @@ export async function createClaimedRow<T>(
   })
 }
 
+/** An upload no call has completed yet. A row with no status is let in by name: a bare NOT drops it, its key reading as NULL. */
+export const NOT_COMPLETE = {
+  OR: [
+    { metadata: { path: ['status'], equals: Prisma.DbNull } },
+    { NOT: { metadata: { path: ['status'], equals: 'complete' } } },
+  ],
+} satisfies Prisma.StorageFileWhereInput
+
 /**
  * At the end of an upload that claimed its name: under the name's lock,
  * whether it still holds it and, if so, its row written as stored (`data`),
@@ -156,18 +164,21 @@ export async function createClaimedRow<T>(
  * uploads whose claims both ran out would each find the other's claim expired
  * and both be stored under one name. Here the second to take the lock finds
  * the first already stored.
+ *
+ * False too when the row was completed or deleted meanwhile, so an upload
+ * confirmed twice at once is stored, and counted, once.
  */
 export async function confirmClaim(
   bucketId: string,
   storedName: string,
   rowId: string,
-  data: Prisma.StorageFileUpdateInput,
+  data: Prisma.StorageFileUpdateManyMutationInput,
 ): Promise<boolean> {
   return prisma.$transaction(async (tx) => {
     await lockObjectName(tx, bucketId, storedName)
     if (await nameHeld(tx, bucketId, storedName, rowId)) return false
-    await tx.storageFile.update({ where: { id: rowId }, data })
-    return true
+    const stored = await tx.storageFile.updateMany({ where: { id: rowId, deletedAt: null, ...NOT_COMPLETE }, data })
+    return stored.count > 0
   })
 }
 
