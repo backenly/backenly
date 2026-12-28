@@ -17,7 +17,7 @@
  *  - Without the supervisor, functions fail closed (FunctionRunnerUnavailableError)
  *
  * Context API available to generated functions:
- *  ctx.db.query(table, where?, opts?) → Promise<rows[]>  (where: equality, ANDed; opts: { limit ≤ 1000, default 100, offset, orderBy })
+ *  ctx.db.query(table, where?, opts?) → Promise<rows[]>  (where: equality, null = IS NULL, ANDed; opts: { limit ≤ 1000, default 100, offset, orderBy })
  *  ctx.db.insert(table, data)         → Promise<row>
  *  ctx.db.update(table, where, data)  → Promise<rows[]>
  *  ctx.db.delete(table, where)        → Promise<void>
@@ -224,8 +224,9 @@ function plainName(name: unknown, what: string): string {
 
 /**
  * The columns of a ctx.db `where`, which matches by equality: each a plain name
- * with a value. An undefined value is refused rather than compared as NULL,
- * which matches nothing and so hid the caller's mistake.
+ * with a value. A null value is a real request, for the rows where the column
+ * IS NULL (whereCondition). An undefined value is the caller's mistake, and is
+ * refused rather than read as null.
  */
 function whereColumns(where: unknown, what: string): string[] {
   if (where === undefined || where === null) return []
@@ -238,6 +239,29 @@ function whereColumns(where: unknown, what: string): string[] {
     if (value === undefined) throw new Error(`${what}: the value for "${column}" in where is undefined`)
     return column
   })
+}
+
+/**
+ * The SQL of a ctx.db `where` and the values it binds, numbered after the
+ * `bound` parameters the statement already has. A null is IS NULL, as in the
+ * MCP database filter (lib/mcp/runtime-db.ts), and binds nothing: "col" = NULL
+ * is never true, so such a call matched no row and still reported success.
+ */
+function whereCondition(
+  columns: string[],
+  where: Record<string, any>,
+  types: Awaited<ReturnType<typeof columnTypes>>,
+  bound = 0,
+): { sql: string; values: unknown[] } {
+  const values: unknown[] = []
+  const sql = columns
+    .map((c) => {
+      if (where[c] === null) return `"${c}" IS NULL`
+      values.push(coerceValue(types.get(c), where[c]))
+      return `"${c}" = ${dbCast(types.get(c), where[c], bound + values.length)}`
+    })
+    .join(' AND ')
+  return { sql, values }
 }
 
 function buildDbProxy(projectId: string, caller: FunctionCallerContext = {}) {
@@ -272,13 +296,13 @@ function buildDbProxy(projectId: string, caller: FunctionCallerContext = {}) {
       const page = `${queryOrderBy(opts?.orderBy)}LIMIT ${limit} OFFSET ${offset}`
       if (where && keys.length > 0) {
         const types = await columnTypes(projectId, schemaName, safeName)
-        const conditions = keys.map((c, i) => `"${c}" = ${dbCast(types.get(c), where[c], i + 1)}`).join(' AND ')
+        const condition = whereCondition(keys, where, types)
         return executeWithUserContext<any>(
           projectId,
           endUserId,
           serviceRole,
-          `SELECT * FROM "${schemaName}"."${safeName}" WHERE ${conditions} ${page}`,
-          keys.map((c) => coerceValue(types.get(c), where[c])),
+          `SELECT * FROM "${schemaName}"."${safeName}" WHERE ${condition.sql} ${page}`,
+          condition.values,
           endUserRole,
           endUserClaims,
         )
@@ -324,15 +348,15 @@ function buildDbProxy(projectId: string, caller: FunctionCallerContext = {}) {
       if (whereCols.length === 0) throw new Error('WHERE clause required for update')
       const types = await columnTypes(projectId, schemaName, safeName)
       const setClause = setCols.map((c, i) => `"${c}" = ${dbCast(types.get(c), data[c], i + 1)}`).join(', ')
-      const whereClause = whereCols.map((c, i) => `"${c}" = ${dbCast(types.get(c), where[c], setCols.length + i + 1)}`).join(' AND ')
+      const condition = whereCondition(whereCols, where, types, setCols.length)
       return executeWithUserContext<any>(
         projectId,
         endUserId,
         serviceRole,
-        `UPDATE "${schemaName}"."${safeName}" SET ${setClause} WHERE ${whereClause} RETURNING *`,
+        `UPDATE "${schemaName}"."${safeName}" SET ${setClause} WHERE ${condition.sql} RETURNING *`,
         [
           ...setCols.map(c => coerceValue(types.get(c), data[c])),
-          ...whereCols.map(c => coerceValue(types.get(c), where[c])),
+          ...condition.values,
         ],
         endUserRole,
         endUserClaims,
@@ -345,13 +369,13 @@ function buildDbProxy(projectId: string, caller: FunctionCallerContext = {}) {
       const cols = whereColumns(where, 'ctx.db.delete')
       if (cols.length === 0) throw new Error('WHERE clause required for delete')
       const types = await columnTypes(projectId, schemaName, safeName)
-      const conditions = cols.map((c, i) => `"${c}" = ${dbCast(types.get(c), where[c], i + 1)}`).join(' AND ')
+      const condition = whereCondition(cols, where, types)
       await executeWithUserContext<any>(
         projectId,
         endUserId,
         serviceRole,
-        `DELETE FROM "${schemaName}"."${safeName}" WHERE ${conditions}`,
-        cols.map(c => coerceValue(types.get(c), where[c])),
+        `DELETE FROM "${schemaName}"."${safeName}" WHERE ${condition.sql}`,
+        condition.values,
         endUserRole,
         endUserClaims,
       )

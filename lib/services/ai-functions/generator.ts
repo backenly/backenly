@@ -153,6 +153,7 @@ The function receives two arguments:
   ctx   — execution context with these APIs:
 
 ctx.db.query(table, where?, opts?)  → Promise<rows[]>       — rows matching where (each key = value, ANDed; no ranges or LIKE).
+                                                              A null value in where means IS NULL, e.g. { accepted_at: null }; the same in update and delete.
                                                               Returns at most opts.limit rows (default 100, max 1000), in no particular order
                                                               unless opts.orderBy is given, e.g. { id: 'asc' }. To act on every matching row,
                                                               page with opts.offset under one fixed opts.orderBy, collect the ids, then act.
@@ -266,6 +267,7 @@ export async function generateFixedFunctionCode(
 
 AVAILABLE APIs (same as before):
 ctx.db.query(table, where?, { limit, offset, orderBy }?) / ctx.db.insert(table, data) / ctx.db.update(table, where, data) / ctx.db.delete(table, where)
+  — where matches by equality; a null value in where means IS NULL
 ctx.http.get(url, headers?) / ctx.http.post(url, body, headers?)
 ctx.log(...args)
 ctx.integrations.* — see the connected-integration surface below (only those methods exist)
