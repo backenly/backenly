@@ -3219,3 +3219,5 @@ tests/integration/auth-schema-names.spec.ts
 tests/integration/storage-sql-policies.spec.ts
 # confirm-upload re-checks quota, bucket size/type rules, and deletes refused S3 objects.
 tests/integration/storage-confirm-upload-checks.spec.ts
+# Deleting a file twice, via duplicate bulk IDs, concurrent v1 DELETE, or bucket deletion decrements Project.storageUsed once.
+tests/integration/storage-delete-quota.spec.ts
