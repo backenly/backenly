@@ -3217,3 +3217,5 @@ tests/integration/auth-schema-names.spec.ts
 # storage_objects written by hand. Needs a real Postgres with a database of its
 # own and an application role that is not a superuser, and PGRST_HOST_BINARY.
 tests/integration/storage-sql-policies.spec.ts
+# confirm-upload re-checks quota, bucket size/type rules, and deletes refused S3 objects.
+tests/integration/storage-confirm-upload-checks.spec.ts

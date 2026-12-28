@@ -758,21 +758,33 @@ suite('storage policies', () => {
     it('asks about the type a signed upload was really sent with, and records that one', async () => {
       const { POST: sign } = await import('@/app/api/v1/[projectId]/storage/signed-upload/route')
       const { POST: confirm } = await import('@/app/api/v1/[projectId]/storage/confirm-upload/route')
-      let type = 'text/html'
-      await onS3({ HeadObject: () => ({ ContentLength: 5, ContentType: type }) }, async () => {
-        const signed = await answer((await sign(
-          req({ method: 'POST', path: `${STORAGE}/signed-upload`, ...credentials(ana), json: { bucket: 'photos', path: ana.id, filename: 'typed.png', contentType: 'image/png', contentLength: 5 } }),
-          params(),
-        )) as Response)
-        const { fileId } = signed.body.data
-        const finish = async () => (await confirm(req({ method: 'POST', path: `${STORAGE}/confirm-upload`, ...credentials(ana), json: { fileId } }), params())).status
-        await alsoChecking(`mime_type LIKE 'image/%'`, async () => {
-          expect(await finish()).toBe(403)
-          type = 'image/webp'
-          expect(await finish()).toBe(200)
-        })
-        expect(await asSuper(`SELECT mime_type FROM "${schema}".storage_objects WHERE id = '${fileId}'`)).toEqual([{ mime_type: 'image/webp' }])
+      const photos = await prisma.storageBucket.findFirstOrThrow({
+        where: { projectId, name: 'photos' },
+        select: { id: true, allowedExtensions: true, allowedMimeTypes: true },
       })
+      let type = 'text/html'
+      await prisma.storageBucket.update({ where: { id: photos.id }, data: { allowedExtensions: [], allowedMimeTypes: [] } })
+      try {
+        await onS3({ HeadObject: () => ({ ContentLength: 5, ContentType: type }) }, async () => {
+          const signed = await answer((await sign(
+            req({ method: 'POST', path: `${STORAGE}/signed-upload`, ...credentials(ana), json: { bucket: 'photos', path: ana.id, filename: 'typed.img', contentType: 'image/png', contentLength: 5 } }),
+            params(),
+          )) as Response)
+          const { fileId } = signed.body.data
+          const finish = async () => (await confirm(req({ method: 'POST', path: `${STORAGE}/confirm-upload`, ...credentials(ana), json: { fileId } }), params())).status
+          await alsoChecking(`mime_type LIKE 'image/%'`, async () => {
+            expect(await finish()).toBe(403)
+            type = 'image/webp'
+            expect(await finish()).toBe(200)
+          })
+          expect(await asSuper(`SELECT mime_type FROM "${schema}".storage_objects WHERE id = '${fileId}'`)).toEqual([{ mime_type: 'image/webp' }])
+        })
+      } finally {
+        await prisma.storageBucket.update({
+          where: { id: photos.id },
+          data: { allowedExtensions: photos.allowedExtensions, allowedMimeTypes: photos.allowedMimeTypes },
+        })
+      }
     })
 
     it('hands the uploader a link only to a file their SELECT policy shows, however it was uploaded and however often they ask', async () => {
