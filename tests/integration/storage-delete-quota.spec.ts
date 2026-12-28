@@ -179,8 +179,31 @@ describe('storage deletion quota accounting (#1128)', () => {
       )
 
     const [res1, res2] = await Promise.all([callV1Delete(), callV1Delete()])
-    expect([res1.status, res2.status]).toEqual([200, 200])
+    // The one that looks the file up after the other has deleted it is told there is none.
+    const statuses = [res1.status, res2.status].sort()
+    expect(statuses[0]).toBe(200)
+    expect([200, 404]).toContain(statuses[1])
     expect(await storageUsedOf()).toBe(fileB.size)
+  }, 60_000)
+
+  it('gives back the stored size of an upload confirmed while its delete was starting', async () => {
+    const [upload, other] = await seedStoredFiles([1000, 400])
+    await prisma.storageFile.update({ where: { id: upload.id }, data: { size: BigInt(10), metadata: { status: 'pending' } } })
+
+    // The delete looks the row up while it is pending; it is confirmed before the delete claims it.
+    const look = prisma.storageFile.findUnique.bind(prisma.storageFile)
+    const spy = jest.spyOn(prisma.storageFile, 'findUnique').mockImplementationOnce((async (args: any) => {
+      const row = await look(args)
+      await prisma.storageFile.update({ where: { id: upload.id }, data: { size: BigInt(1000), metadata: { status: 'complete' } } })
+      return row
+    }) as any)
+    try {
+      await new LocalStorageService().deleteFile(upload.id, projectId)
+      expect(spy).toHaveBeenCalled()
+    } finally {
+      spy.mockRestore()
+    }
+    expect(await storageUsedOf()).toBe(other.size)
   }, 60_000)
 
   it('does not re-decrement storageUsed for already soft-deleted files when deleting a local bucket', async () => {

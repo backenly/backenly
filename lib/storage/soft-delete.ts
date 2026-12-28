@@ -26,7 +26,7 @@ export async function softDeleteStorageFile(
 
   const file = await prisma.storageFile.findUnique({
     where: { id: fileId },
-    select: { id: true, projectId: true, name: true, path: true, size: true, metadata: true },
+    select: { projectId: true, name: true, path: true },
   })
 
   if (!file) {
@@ -50,12 +50,18 @@ export async function softDeleteStorageFile(
       return false
     }
 
-    if (isStoredFileRow(file.metadata)) {
+    // Read once the row is claimed: an upload confirmed since the look above is
+    // a stored file now, at the size storage reported.
+    const row = await tx.storageFile.findUniqueOrThrow({
+      where: { id: fileId },
+      select: { size: true, metadata: true },
+    })
+    if (isStoredFileRow(row.metadata)) {
       const updated = await tx.project.update({
         where: { id: projectId },
         data: {
           storageUsed: {
-            decrement: file.size,
+            decrement: row.size,
           },
         },
         select: { storageUsed: true },
