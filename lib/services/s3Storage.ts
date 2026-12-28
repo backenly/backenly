@@ -35,6 +35,7 @@ import crypto from 'crypto'
 import type { FileListFilter, StorageService, UploadOptions } from './storage'
 import type { Prisma } from '@prisma/client'
 import { STORED_FILES, isStoredFileRow, likePattern } from '@/lib/storage/file-listing'
+import { softDeleteStorageFile, softDeleteStorageFiles } from '@/lib/storage/soft-delete'
 import { checksumOf, fileExistsError, lockObjectName, mustNotOverwrite, nameHeld } from '@/lib/storage/object-claims'
 import { markStorageObjectDeleted, markStorageObjectRestored, recordStorageObject, removeStorageObject } from '@/lib/storage/object-metadata'
 import { generateUniqueStoragePath, enforceStorageQuota as enforceStorageLifecycleQuota, generatePresignedUrlExpiry } from '@/lib/storage/storage-lifecycle'
@@ -887,55 +888,15 @@ export class S3StorageService implements StorageService {
   }
 
   async deleteFile(fileId: string, projectId: string, deletedBy?: string) {
-    if (!projectId) {
-      throw new Error('Project ID is required for tenant isolation')
+    const result = await softDeleteStorageFile(fileId, projectId, deletedBy)
+    if (result.deleted) {
+      console.log(`[S3Storage] Soft deleted: ${result.name} (S3 key: ${result.path})`)
     }
-
-    const file = await prisma.storageFile.findUnique({
-      where: { id: fileId },
-    })
-
-    if (!file) {
-      throw new Error('File not found')
-    }
-
-    if (file.projectId !== projectId) {
-      throw new Error('File does not belong to this project')
-    }
-
-    // Soft delete
-    await prisma.$transaction(async (tx) => {
-      await tx.storageFile.update({
-        where: { id: fileId },
-        data: {
-          deletedAt: new Date(),
-          deletedBy: deletedBy || null,
-        },
-      })
-
-      if (isStoredFileRow(file.metadata)) {
-        await tx.project.update({
-          where: { id: projectId },
-          data: {
-            storageUsed: {
-              decrement: file.size,
-            },
-          },
-        })
-      }
-    })
-
-    await markStorageObjectDeleted(projectId, fileId)
-    console.log(`[S3Storage] Soft deleted: ${file.name} (S3 key: ${file.path})`)
     // Note: Physical S3 deletion happens via cleanup job
   }
 
   async deleteFiles(fileIds: string[], projectId: string) {
-    if (!projectId) {
-      throw new Error('Project ID is required for tenant isolation')
-    }
-
-    await Promise.all(fileIds.map((id) => this.deleteFile(id, projectId)))
+    await softDeleteStorageFiles(fileIds, projectId, (id, pid) => this.deleteFile(id, pid))
   }
 
   async getBucketStats(bucketId: string, projectId: string) {

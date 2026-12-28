@@ -14,7 +14,8 @@ import { assertBucketAccepts, rulesOf, type FileRuleColumns, type FileRulesView 
 import { checksumOf, fileExistsError, lockObjectName, mustNotOverwrite, nameHeld } from '@/lib/storage/object-claims'
 import { markStorageObjectDeleted, markStorageObjectRestored, recordStorageObject, removeStorageObject } from '@/lib/storage/object-metadata'
 import { NEW_BUCKET_UPLOADS, uploadRuleOf, type UploadRule } from '@/lib/storage/upload-access'
-import { STORED_FILES, isStoredFileRow, likePattern } from '@/lib/storage/file-listing'
+import { STORED_FILES, likePattern } from '@/lib/storage/file-listing'
+import { softDeleteStorageFile, softDeleteStorageFiles } from '@/lib/storage/soft-delete'
 import type { Prisma } from '@prisma/client'
 import { nameWithSuffix } from '@/lib/storage/object-name'
 
@@ -278,7 +279,7 @@ export class LocalStorageService implements StorageService {
 
     const bucket = await prisma.storageBucket.findUnique({
       where: { id: bucketId },
-      include: { files: true },
+      include: { files: { where: { deletedAt: null } } },
     })
 
     if (!bucket) {
@@ -910,59 +911,11 @@ export class LocalStorageService implements StorageService {
   }
 
   async deleteFile(fileId: string, projectId: string, deletedBy?: string) {
-    if (!projectId) {
-      throw new Error('Project ID is required for tenant isolation')
-    }
-
-    const file = await prisma.storageFile.findUnique({
-      where: { id: fileId },
-    })
-
-    if (!file) {
-      throw new Error('File not found')
-    }
-
-    // Validate tenant ownership
-    if (file.projectId !== projectId) {
-      throw new Error('File does not belong to this project')
-    }
-
-    // P1: SOFT DELETE - Mark as deleted instead of removing immediately
-    await prisma.$transaction(async (tx) => {
-      // Update file record with soft delete timestamp
-      await tx.storageFile.update({
-        where: { id: fileId },
-        data: {
-          deletedAt: new Date(),
-          deletedBy: deletedBy || null,
-        },
-      })
-
-      // Decrement project storage usage (freed up for new uploads), only for stored files
-      if (isStoredFileRow(file.metadata)) {
-        await tx.project.update({
-          where: { id: projectId },
-          data: {
-            storageUsed: {
-              decrement: file.size,
-            },
-          },
-        })
-      }
-    })
-
-    await markStorageObjectDeleted(projectId, fileId)
-
-    // Note: Physical file deletion happens via background cleanup job
-    // Files stay on disk for X days (configurable) for safety/recovery
+    await softDeleteStorageFile(fileId, projectId, deletedBy)
   }
 
   async deleteFiles(fileIds: string[], projectId: string) {
-    if (!projectId) {
-      throw new Error('Project ID is required for tenant isolation')
-    }
-
-    await Promise.all(fileIds.map((id) => this.deleteFile(id, projectId)))
+    await softDeleteStorageFiles(fileIds, projectId, (id, pid) => this.deleteFile(id, pid))
   }
 
   async getBucketStats(bucketId: string, projectId: string) {
