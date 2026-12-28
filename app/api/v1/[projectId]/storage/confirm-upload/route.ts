@@ -8,7 +8,7 @@ import { assertQuotaAvailable, incrementStorageUsed, QuotaExceededError } from '
 import { storageService } from '@/lib/services/storage'
 import { recordedV1 } from '@/lib/traffic/recorded-v1'
 import { getS3Client, getS3Config, isS3Configured } from '@/lib/services/s3-config'
-import { confirmClaim, fileExistsError, directMustNotOverwrite } from '@/lib/storage/object-claims'
+import { NOT_COMPLETE, confirmClaim, fileExistsError, directMustNotOverwrite } from '@/lib/storage/object-claims'
 import { decidedByPolicies } from '@/lib/storage/upload-access'
 import { assertBucketAccepts, MAX_RULE_FILE_BYTES, uploadRefusalCode } from '@/lib/storage/file-rules'
 import { inferredMimeForExtension, isUploadRejected } from '@/lib/storage/upload-policy'
@@ -28,17 +28,25 @@ async function deleteS3Object(s3Key: string | null): Promise<void> {
     .catch((err: any) => console.warn('[ConfirmUpload] Could not remove the object of a refused upload:', err?.message))
 }
 
+/**
+ * Retire a refused upload and remove its object. The row is claimed first, and
+ * only while it is not complete: a second confirm of the same upload can be
+ * refused for the space the first one just took, and must not delete the file
+ * the first one stored. False when there was nothing left to retire.
+ */
 async function rejectUploadedObject(
   fileRecord: { id: string; metadata: unknown },
   s3Key: string | null,
-  status: 'rejected' | 'conflict',
-): Promise<void> {
+  status: 'failed' | 'conflict',
+): Promise<boolean> {
   const meta = (fileRecord.metadata && typeof fileRecord.metadata === 'object' ? fileRecord.metadata : {}) as Record<string, unknown>
-  await prisma.storageFile.update({
-    where: { id: fileRecord.id },
+  const retired = await prisma.storageFile.updateMany({
+    where: { id: fileRecord.id, deletedAt: null, ...NOT_COMPLETE },
     data: { deletedAt: new Date(), metadata: { ...meta, status } },
   })
+  if (retired.count === 0) return false
   await deleteS3Object(s3Key)
+  return true
 }
 
 function enforceSignedSizeLimit(sizeBytes: bigint, maxFileSizeBytes: bigint | null | undefined) {
@@ -185,6 +193,26 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     const uploadRuleCheck = await requireUploadRule(context, fileRecord.bucket, uploading)
     if (uploadRuleCheck) return uploadRuleCheck
 
+    // The answer when another call settled this upload first: the stored file,
+    // or not found when it was refused or deleted.
+    const settledAnswer = async () => {
+      const latest = await prisma.storageFile.findFirst({
+        where: { id: fileRecord.id, deletedAt: null },
+        select: { size: true, metadata: true },
+      })
+      if ((latest?.metadata as { status?: string } | null)?.status !== 'complete') {
+        return createErrorResponse(ErrorCodes.NOT_FOUND, 'File record not found', 404)
+      }
+      return createSuccessResponse({
+        id: fileRecord.id,
+        name,
+        path: fileRecord.path,
+        url: await linkAfterUpload(context.projectId, fileRecord.bucket, context, fileRecord.id, url),
+        size: Number(latest!.size),
+        status: 'complete',
+      })
+    }
+
     // What S3 itself has at the key: the object must be there, and its size,
     // ETag and SHA-256 are recorded from it, not from what the signer was told.
     let size = fileRecord.size
@@ -225,8 +253,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     // (or updated bucket rules) before confirming or metering usage.
     const sizeRefusal = enforceSignedSizeLimit(size, fileRecord.bucket.maxFileSizeBytes)
     if (sizeRefusal) {
-      await rejectUploadedObject(fileRecord, s3Key, 'rejected')
-      return sizeRefusal
+      return (await rejectUploadedObject(fileRecord, s3Key, 'failed')) ? sizeRefusal : settledAnswer()
     }
 
     if (hasS3Object) {
@@ -239,7 +266,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
         assertBucketAccepts(fileRecord.bucket, { name, mimeType: effectiveMimeType })
       } catch (err: any) {
         if (isUploadRejected(err)) {
-          await rejectUploadedObject(fileRecord, s3Key, 'rejected')
+          if (!(await rejectUploadedObject(fileRecord, s3Key, 'failed'))) return settledAnswer()
           return createErrorResponse(uploadRefusalCode(err), err.message, err.status, { reason: err.code })
         }
         throw err
@@ -252,7 +279,7 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       await assertQuotaAvailable(context.projectId, size)
     } catch (err: any) {
       if (err instanceof QuotaExceededError) {
-        await rejectUploadedObject(fileRecord, s3Key, 'rejected')
+        if (!(await rejectUploadedObject(fileRecord, s3Key, 'failed'))) return settledAnswer()
         return createErrorResponse(ErrorCodes.PLAN_LIMIT_EXCEEDED, err.message, 413)
       }
       throw err
@@ -263,8 +290,9 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
     if (byPolicies && (size !== uploading.size || checksumSha256 !== uploading.checksumSha256 || mimeType !== uploading.mimeType)) {
       const refused = await requireUploadRule(context, fileRecord.bucket, { name, size, mimeType, checksumSha256 })
       if (refused) {
-        await deleteS3Object(s3Key)
-        return refused
+        // One that could not be decided just now keeps its object, to be confirmed again.
+        if (refused.status >= 500) return refused
+        return (await rejectUploadedObject(fileRecord, s3Key, 'failed')) ? refused : settledAnswer()
       }
     }
 
@@ -277,32 +305,17 @@ async function handlePOST(request: NextRequest, props: { params: Promise<{ proje
       mimeType,
       metadata: { ...meta, status: 'complete', url, ...(etag ? { etag } : {}), ...(checksumSha256 ? { checksumSha256 } : {}) },
     }
-    let kept = true
     if (directMustNotOverwrite(fileRecord.bucket, meta.exact === true)) {
-      kept = await confirmClaim(fileRecord.bucketId, fileRecord.name, fileRecord.id, stored)
+      if (!(await confirmClaim(fileRecord.bucketId, fileRecord.name, fileRecord.id, stored))) {
+        if (!(await rejectUploadedObject(fileRecord, s3Key, 'conflict'))) return settledAnswer()
+        return createErrorResponse(ErrorCodes.CONFLICT, fileExistsError(name).message, 409)
+      }
     } else {
       const claim = await prisma.storageFile.updateMany({
-        where: { id: fileRecord.id, deletedAt: null, NOT: { metadata: { path: ['status'], equals: 'complete' } } },
+        where: { id: fileRecord.id, deletedAt: null, ...NOT_COMPLETE },
         data: stored,
       })
-      if (claim.count === 0) {
-        const latest = await prisma.storageFile.findFirst({ where: { id: fileRecord.id, deletedAt: null }, select: { size: true, metadata: true } })
-        if ((latest?.metadata as { status?: string } | null)?.status === 'complete') {
-          return createSuccessResponse({
-            id: fileRecord.id,
-            name,
-            path: fileRecord.path,
-            url: await linkAfterUpload(context.projectId, fileRecord.bucket, context, fileRecord.id, url),
-            size: Number(latest!.size),
-            status: 'complete',
-          })
-        }
-        return createErrorResponse(ErrorCodes.NOT_FOUND, 'File record not found', 404)
-      }
-    }
-    if (!kept) {
-      await rejectUploadedObject(fileRecord, s3Key, 'conflict')
-      return createErrorResponse(ErrorCodes.CONFLICT, fileExistsError(name).message, 409)
+      if (claim.count === 0) return settledAnswer()
     }
 
     // Its record in the project's own database, for a customer-managed project,

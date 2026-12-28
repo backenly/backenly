@@ -116,7 +116,7 @@ async function callConfirmUpload(fileId: string) {
 }
 
 async function withS3Head<T>(
-  headHandler: (input: any) => Record<string, unknown>,
+  headHandler: (input: any) => Record<string, unknown> | Promise<Record<string, unknown>>,
   fn: () => Promise<T>,
 ) {
   const { S3Client } = await import('@aws-sdk/client-s3')
@@ -181,7 +181,7 @@ describe('POST /storage/confirm-upload quota and bucket-rule enforcement (#1126)
     })
     expect(deletedKeys).toEqual([secondRow.path])
     expect(secondRow.deletedAt).not.toBeNull()
-    expect((secondRow.metadata as any)?.status).toBe('rejected')
+    expect((secondRow.metadata as any)?.status).toBe('failed')
 
     const project = await prisma.project.findUniqueOrThrow({
       where: { id: projectId },
@@ -217,7 +217,7 @@ describe('POST /storage/confirm-upload quota and bucket-rule enforcement (#1126)
     })
     expect(deletedKeys).toEqual([row.path])
     expect(row.deletedAt).not.toBeNull()
-    expect((row.metadata as any)?.status).toBe('rejected')
+    expect((row.metadata as any)?.status).toBe('failed')
 
     const project = await prisma.project.findUniqueOrThrow({
       where: { id: projectId },
@@ -258,7 +258,7 @@ describe('POST /storage/confirm-upload quota and bucket-rule enforcement (#1126)
     })
     expect(deletedKeys).toEqual([row.path])
     expect(row.deletedAt).not.toBeNull()
-    expect((row.metadata as any)?.status).toBe('rejected')
+    expect((row.metadata as any)?.status).toBe('failed')
   }, 60_000)
 
   it('re-checks updated bucket rules before confirming a previously signed upload', async () => {
@@ -299,7 +299,50 @@ describe('POST /storage/confirm-upload quota and bucket-rule enforcement (#1126)
     })
     expect(deletedKeys).toEqual([row.path])
     expect(row.deletedAt).not.toBeNull()
-    expect((row.metadata as any)?.status).toBe('rejected')
+    expect((row.metadata as any)?.status).toBe('failed')
+  }, 60_000)
+
+  // The second confirm read the upload as pending, and the first finishes
+  // while it is asking S3: the order that used to delete the stored file.
+  it.each([
+    { exact: false, limit: 1000, why: 'its own bytes would no longer fit' },
+    { exact: false, limit: 5000, why: 'there is room for it' },
+    { exact: true, limit: 5000, why: 'it claimed its name' },
+  ])('stores and counts an upload confirmed twice at once a single time when $why', async ({ exact, limit }) => {
+    await prisma.storageBucket.create({
+      data: { projectId, name: 'twice', maxFileSizeBytes: BigInt(1024 * 1024) },
+    })
+    mockedLimit.mockResolvedValue(BigInt(limit))
+    const signed = await callSignedUpload({
+      bucket: 'twice',
+      filename: 'once.png',
+      contentType: 'image/png',
+      contentLength: 600,
+      ...(exact ? { exact: true } : {}),
+    })
+    expect(signed.status).toBe(200)
+    const { fileId } = signed.body.data
+
+    let first: Awaited<ReturnType<typeof callConfirmUpload>> | undefined
+    let asked = 0
+    const { result: second, deletedKeys } = await withS3Head(
+      async () => {
+        if (asked++ === 0) first = await callConfirmUpload(fileId)
+        return { ContentLength: 600, ContentType: 'image/png', ETag: '"e"' }
+      },
+      () => callConfirmUpload(fileId),
+    )
+
+    expect(asked).toBe(2)
+    expect(first?.status).toBe(200)
+    expect(second.status).toBe(200)
+    expect(second.body.data).toMatchObject({ id: fileId, size: 600, status: 'complete' })
+    expect(deletedKeys).toEqual([])
+    const row = await prisma.storageFile.findUniqueOrThrow({ where: { id: fileId }, select: { deletedAt: true, metadata: true } })
+    expect(row.deletedAt).toBeNull()
+    expect((row.metadata as any)?.status).toBe('complete')
+    const project = await prisma.project.findUniqueOrThrow({ where: { id: projectId }, select: { storageUsed: true } })
+    expect(project.storageUsed).toBe(BigInt(600))
   }, 60_000)
 
   it('confirms valid signed upload within quota and bucket rules and updates storageUsed', async () => {

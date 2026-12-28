@@ -735,7 +735,7 @@ suite('storage policies', () => {
         expect((await ask(ben.id)).status).toBe(403)
         const signed = await ask(ana.id)
         expect(signed.status).toBe(200)
-        const { fileId } = signed.body.data
+        let fileId: string = signed.body.data.fileId
 
         await withoutInsert(async () => {
           const refused = await finish(fileId)
@@ -747,7 +747,10 @@ suite('storage policies', () => {
           bytes = 500
           expect((await finish(fileId)).status).toBe(403)
           expect(await isRecorded(fileId)).toBe(false)
+          // What was sent is refused for good and removed: the file is sent again.
           bytes = 5
+          expect((await finish(fileId)).status).toBe(404)
+          fileId = (await ask(ana.id)).body.data.fileId
           expect((await finish(fileId)).status).toBe(200)
         })
         expect(await isRecorded(fileId)).toBe(true)
@@ -766,15 +769,16 @@ suite('storage policies', () => {
       await prisma.storageBucket.update({ where: { id: photos.id }, data: { allowedExtensions: [], allowedMimeTypes: [] } })
       try {
         await onS3({ HeadObject: () => ({ ContentLength: 5, ContentType: type }) }, async () => {
-          const signed = await answer((await sign(
+          const start = async (): Promise<string> => (await answer((await sign(
             req({ method: 'POST', path: `${STORAGE}/signed-upload`, ...credentials(ana), json: { bucket: 'photos', path: ana.id, filename: 'typed.img', contentType: 'image/png', contentLength: 5 } }),
             params(),
-          )) as Response)
-          const { fileId } = signed.body.data
+          )) as Response)).body.data.fileId
+          let fileId = await start()
           const finish = async () => (await confirm(req({ method: 'POST', path: `${STORAGE}/confirm-upload`, ...credentials(ana), json: { fileId } }), params())).status
           await alsoChecking(`mime_type LIKE 'image/%'`, async () => {
             expect(await finish()).toBe(403)
             type = 'image/webp'
+            fileId = await start()
             expect(await finish()).toBe(200)
           })
           expect(await asSuper(`SELECT mime_type FROM "${schema}".storage_objects WHERE id = '${fileId}'`)).toEqual([{ mime_type: 'image/webp' }])
