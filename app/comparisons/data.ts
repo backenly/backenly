@@ -45,6 +45,8 @@
  * branch cap ("up to five active", lib/branches/engine.ts).
  */
 
+import { migrationPublished } from '@/components/migrate/flag'
+
 /**
  * A statement about a competitor that can be checked against a primary source.
  *
@@ -112,6 +114,9 @@ export type ComparisonData = {
   faq: { q: string; a: string }[]
   facts: ExternalFact[]
 }
+
+/** The migration guide, where the build publishes it: nothing links to a page that answers 404 (components/migrate/flag.ts). */
+const MIGRATION_GUIDE = migrationPublished() ? { href: '/migrate', label: 'Read the migration guide' } : undefined
 
 const LIST: ComparisonData[] = [
   // ───────────────────────────────────────────────────────────────────────────
@@ -259,15 +264,16 @@ const LIST: ComparisonData[] = [
     ],
     migration: {
       heading: 'Moving from Supabase',
-      body: "Backenly's SDK has a Supabase-compatible entry point, so most supabase-js query code works unchanged. Data moves with pg_dump, since both sides are plain PostgreSQL.",
+      body: "On Backenly Cloud, an import copies your tables, rows, users with their passwords, and files into a new project, and only reads the old one. Backenly's SDK has a Supabase-compatible entry point, so most supabase-js query code works unchanged.",
       carries: ['Filters and ordering', 'Related rows in one request', 'Upsert', 'Exact counts', '{ data, error } results', 'rpc() to your own SQL functions'],
       limits: [
-        'There is no migration service. Nothing here is done for you, on any plan.',
-        'rpc() works once RPC is turned on in the project\'s settings. It is off by default.',
-        'Row-level security policies are rewritten, not converted.',
+        'There is no migration service. Pointing your app at Backenly and the cutover are your work, on every plan.',
+        'Common row-level security policies are translated and wait for your approval. The rest you write again.',
+        'SQL functions and Edge Functions are not copied. rpc() works once you create the function again and turn RPC on in the project\'s settings.',
+        'One import moves up to 5 GB of rows, within your plan\'s storage. Files over 100 MB stay behind.',
         "Auth and storage are Backenly's own. Common calls work; check anything Supabase-specific.",
-        'Moving the data and running the cutover are your work.',
       ],
+      link: MIGRATION_GUIDE,
     },
     chooseBackenlyWhen: [
       'Nobody on the team wants to own migrations, access rules and incident response.',
@@ -285,7 +291,7 @@ const LIST: ComparisonData[] = [
     faq: [
       {
         q: 'Do Backenly and Supabase use the same query syntax?',
-        a: 'For the common path, yes. Both serve tables through PostgREST, so filters, ordering, related rows, upserts and exact counts work the same way. rpc() does not carry over, because Backenly has no SQL-function endpoint.',
+        a: 'For the common path, yes. Both serve tables through PostgREST, so filters, ordering, related rows, upserts and exact counts work the same way. rpc() calls your own SQL functions once RPC is turned on in the project\'s settings.',
       },
       {
         q: 'Is Backenly cheaper than Supabase?',
@@ -483,14 +489,16 @@ const LIST: ComparisonData[] = [
     ],
     migration: {
       heading: 'Moving from Firestore',
-      body: 'There is no automatic path. Turning documents into tables is design work only your team can do. The destination is plain PostgreSQL, so any later move is a pg_dump.',
+      body: 'On Backenly Cloud, an import turns each collection into a table, brings your users with their passwords and your files, and only reads the old project. The destination is plain PostgreSQL, so any later move is a pg_dump.',
       limits: [
-        'There is no import tool or migration service, on any plan.',
-        'Remodeling documents into tables is design work you own.',
+        'There is no migration service. Replacing your app\'s Firebase calls and the cutover are your work, on every plan.',
+        'Each collection becomes one table. Remodeling those into related tables is design work you own.',
         'Security Rules do not convert to row-level security. They are rewritten.',
+        'Cloud Functions and Realtime Database data are not copied. Neither are files over 100 MB.',
         'Backenly has no offline layer, so an offline-first app needs rethinking.',
         'Crashlytics, Analytics and Cloud Messaging have no Backenly equivalent. Keep them or replace them.',
       ],
+      link: MIGRATION_GUIDE,
     },
     chooseBackenlyWhen: [
       'Your data has relationships, and you want joins, foreign keys and transactions.',
