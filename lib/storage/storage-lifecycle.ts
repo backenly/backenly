@@ -467,7 +467,7 @@ export async function detectAndCleanOrphans(
     const phantoms = (
       await prisma.storageFile.findMany({
         where: { deletedAt: null, createdAt: { lt: phantomCutoff }, project: heldInRegionWhere(region) },
-        select: { id: true, path: true },
+        select: { id: true, path: true, projectId: true },
       })
     ).filter(f => !s3Files.has(f.path))
 
@@ -475,16 +475,14 @@ export async function detectAndCleanOrphans(
       console.log(`[Orphan Detection] Found ${phantoms.length} phantom files (DB records without S3 objects)`)
 
       if (!dryRun) {
-        // Soft delete phantom files
-        await prisma.storageFile.updateMany({
-          where: {
-            id: { in: phantoms.map(p => p.id) },
-            deletedAt: null,
-          },
-          data: {
-            deletedAt: new Date(),
-          },
-        })
+        const { softDeleteStorageFile } = await import('@/lib/storage/soft-delete')
+        for (const phantom of phantoms) {
+          try {
+            await softDeleteStorageFile(phantom.id, phantom.projectId)
+          } catch (error) {
+            result.errors.push(`Failed to soft-delete phantom ${phantom.id}: ${error}`)
+          }
+        }
       }
     }
     

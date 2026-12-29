@@ -3221,3 +3221,5 @@ tests/integration/storage-sql-policies.spec.ts
 tests/integration/storage-confirm-upload-checks.spec.ts
 # Deleting a file twice, via duplicate bulk IDs, concurrent v1 DELETE, or bucket deletion decrements Project.storageUsed once.
 tests/integration/storage-delete-quota.spec.ts
+# detectAndCleanOrphans routes phantom soft-deletes through softDeleteStorageFile so stored files decrement Project.storageUsed (#1135).
+tests/integration/storage-orphan-phantom-quota.spec.ts
