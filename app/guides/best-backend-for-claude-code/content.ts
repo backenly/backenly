@@ -34,7 +34,7 @@ export const DESCRIPTION =
   'What to check before Claude Code changes your production backend, and what Supabase, Neon, Convex, Appwrite, Firebase, InsForge and Backenly each document.'
 
 /** The last real edit of this guide. Sitemap lastmod and the article's dateModified. */
-export const GUIDE_UPDATED = '2026-11-30'
+export const GUIDE_UPDATED = '2026-12-29'
 
 /** The day every vendor page below was read. Re-read them, and move this, when the guide is next revised. */
 export const ACCESSED = '2026-11-30'
@@ -200,6 +200,7 @@ export const SOURCES = {
   backenlyDocs: { url: backenlyFile('app/docs/content.ts'), label: 'app/docs/content.ts' },
   backenlyPricing: { url: backenlyFile('app/pricing/data.ts'), label: 'app/pricing/data.ts' },
   backenlyComparisons: { url: backenlyFile('app/comparisons/data.ts'), label: 'app/comparisons/data.ts' },
+  backenlyMigrate: { url: backenlyFile('app/migrate/content.ts'), label: 'app/migrate/content.ts' },
   backenlyPackages: { url: `${GITHUB}/tree/main/packages`, label: 'packages/' },
 } as const satisfies Record<string, { url: string; label: string }>
 
@@ -669,8 +670,8 @@ export const ALTERNATIVES: Alternative[] = [
         'Supabase’s MCP server works on it as it is, with project scoping and a read-only mode, and its tools also cover Edge Functions and account management.',
       ),
       claim(
-        'backenlyComparisons',
-        'Moving to Backenly means a `pg_dump` of the data and rewriting your row-level security policies, and there is no migration service to do it for you.',
+        'backenlyMigrate',
+        'On Backenly Cloud, an import copies its tables, rows, users and files into a new project and translates common row-level security policies for you to approve. Its functions stay behind, and moving your app over is your work.',
       ),
     ],
   },

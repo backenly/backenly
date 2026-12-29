@@ -30,12 +30,14 @@
  *   - the new project's name starts as the source's name or ref and the
  *     organization is the one you import into, so neither is promised to
  *     carry over.
+ * 2026-12-29: rpc() works on Backenly (lib/postgrest/rpc.ts), so the line that
+ * said it does not became what a moved project has to do for it.
  */
 
 import type { SourceId } from '@/components/migrate/sources'
 
 export const GUIDE_PATH = '/migrate'
-export const GUIDE_UPDATED = '2026-11-21'
+export const GUIDE_UPDATED = '2026-12-29'
 
 export const TITLE = 'Move from Supabase or Firebase'
 export const DESCRIPTION =
@@ -137,7 +139,7 @@ export const SUPABASE_NOTES = [
   'A table named users becomes profiles, because Backenly keeps your app’s users in its own users table.',
   'Enums arrive as text, and arrays stay arrays. The review lists the columns that change type before anything moves.',
   'Foreign keys are created with their tables. A key rows cannot satisfy while they arrive, such as one from a table to itself, is added once the rows are in.',
-  'Calls to rpc() do not work on Backenly. Your agent moves that logic into Backenly functions.',
+  'Database functions stay behind. Create them again over your project’s database connection and turn RPC on in its settings, and rpc() calls work.',
 ]
 
 export const FIREBASE_NEEDS = [
@@ -176,6 +178,6 @@ export const FAQ = [
   },
   {
     q: 'Can my coding agent do the rest?',
-    a: 'Yes. Connect Claude Code, Cursor or Codex over MCP and ask it to rebuild what stayed behind and to point your app at Backenly. Each change it makes to the backend is planned, checked and can be undone.',
+    a: 'Yes. Connect Claude Code, Cursor or Codex over MCP and ask it to rebuild what stayed behind and to point your app at Backenly. Each change it makes to the backend is planned, checked and recorded in History.',
   },
 ]

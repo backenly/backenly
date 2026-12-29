@@ -35,6 +35,7 @@ import { middleware } from '@/middleware'
 import { GET as robotsTxt } from '@/app/robots.txt/route'
 import { AI_CRAWLERS, CONTENT_SIGNAL, DISALLOWED, renderRobotsTxt, robotsGroups } from '@/lib/seo/robots'
 import sitemap from '@/app/sitemap'
+import * as migrationGuide from '@/app/migrate/content'
 import { COMPARISON_SLUGS } from '@/app/comparisons/data'
 import { DOC_SLUGS, DOCS_UPDATED } from '@/app/docs/content'
 import { FEATURE_SLUGS } from '@/app/features/data'
@@ -206,6 +207,21 @@ describe('sitemap.xml', () => {
     for (const guide of [safeChangesGuide, bestBackendGuide, rollbackGuide]) {
       const entry = entries.find((e) => e.url === `${SITE_URL}${guide.GUIDE_PATH}`)
       expect(entry?.lastModified).toBe(guide.GUIDE_UPDATED)
+    }
+  })
+
+  it('lists the migration guide only where the build publishes it', () => {
+    // Anywhere else /migrate answers 404 (components/migrate/flag.ts).
+    const before = process.env.NEXT_PUBLIC_MIGRATION
+    const guide = () => sitemap().find((e) => e.url === `${SITE_URL}/migrate`)
+    try {
+      delete process.env.NEXT_PUBLIC_MIGRATION
+      expect(guide()).toBeUndefined()
+      process.env.NEXT_PUBLIC_MIGRATION = 'published'
+      expect(guide()?.lastModified).toBe(migrationGuide.GUIDE_UPDATED)
+    } finally {
+      if (before === undefined) delete process.env.NEXT_PUBLIC_MIGRATION
+      else process.env.NEXT_PUBLIC_MIGRATION = before
     }
   })
 

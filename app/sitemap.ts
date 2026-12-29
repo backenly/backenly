@@ -9,6 +9,8 @@ import * as bestBackendGuide from './guides/best-backend-for-claude-code/content
 import * as rollbackGuide from './guides/roll-back-ai-agent-database-changes/content'
 import { AGENT_SLUGS, AGENTS_UPDATED } from './agents/data'
 import { CHANGELOG_UPDATED } from './changelog/entries'
+import * as migrationGuide from './migrate/content'
+import { migrationPublished } from '@/components/migrate/flag'
 
 /**
  * Every indexable page, and when its content last changed where that is known.
@@ -65,10 +67,15 @@ export default function sitemap(): MetadataRoute.Sitemap {
 
   // ── Guides ────────────────────────────────────────────────────────────────
   //
-  // Each guide is dated from the last real edit its own content records.
-  const guides: MetadataRoute.Sitemap = [safeChangesGuide, bestBackendGuide, rollbackGuide].map((guide) =>
-    page(guide.GUIDE_PATH, guide.GUIDE_UPDATED),
-  )
+  // Each guide is dated from the last real edit its own content records. The
+  // migration guide is listed only where the build publishes it, like its link
+  // in the menu: anywhere else /migrate answers 404.
+  const guides: MetadataRoute.Sitemap = [
+    safeChangesGuide,
+    bestBackendGuide,
+    rollbackGuide,
+    ...(migrationPublished() ? [migrationGuide] : []),
+  ].map((guide) => page(guide.GUIDE_PATH, guide.GUIDE_UPDATED))
 
   // ── Agents ────────────────────────────────────────────────────────────────
   //
