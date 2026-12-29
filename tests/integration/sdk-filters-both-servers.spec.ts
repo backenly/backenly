@@ -347,35 +347,42 @@ describe.each([
   })
 })
 
-describe('the Next delete route on a table with deleted_at and no "updatedAt"', () => {
-  it('soft-deletes the row instead of failing on the missing column', async () => {
+describe.each([
+  ['the Next routes', () => NEXT],
+  ['the runtime', () => runtime],
+])('%s on tables with deleted_at', (_label, base) => {
+  beforeEach(() => {
+    globalThis.fetch = base() === NEXT ? nextFetch : realFetch
+  })
+  afterEach(() => {
+    globalThis.fetch = realFetch
+  })
+
+  it('soft-deletes without "updatedAt" and excludes soft-deleted rows from select() and count()', async () => {
     await prisma.$executeRawUnsafe(`TRUNCATE "${schema()}".notes`)
     await prisma.$executeRawUnsafe(`INSERT INTO "${schema()}".notes (title) VALUES ('keep'), ('drop')`)
-    globalThis.fetch = nextFetch
-    try {
-      expect(await sdk(NEXT).from('notes').delete().eq('title', 'drop').execute()).toEqual({ success: true, deleted: 1 })
-    } finally {
-      globalThis.fetch = realFetch
-    }
+    expect(await sdk(base()).from('notes').delete().eq('title', 'drop').execute()).toEqual({ success: true, deleted: 1 })
     expect(
       await prisma.$queryRawUnsafe(`SELECT title, deleted_at IS NOT NULL AS deleted FROM "${schema()}".notes ORDER BY title`),
     ).toEqual([{ title: 'drop', deleted: true }, { title: 'keep', deleted: false }])
+
+    const list = await sdk(base()).from<{ title: string }>('notes').select()
+    expect(list.data.map((r) => r.title)).toEqual(['keep'])
+    expect(await (sdk(base()) as any).notes.count()).toBe(1)
+    expect(await sdk(base()).from('notes').delete().eq('title', 'drop').execute()).toEqual({ success: true, deleted: 0 })
   })
 
   it('still stamps "updatedAt" on a table that has it, as every table Backenly creates does', async () => {
     await prisma.$executeRawUnsafe(`TRUNCATE "${schema()}".stamped`)
     await prisma.$executeRawUnsafe(`INSERT INTO "${schema()}".stamped (title) VALUES ('keep'), ('drop')`)
-    globalThis.fetch = nextFetch
-    try {
-      expect(await sdk(NEXT).from('stamped').delete().eq('title', 'drop').execute()).toEqual({ success: true, deleted: 1 })
-    } finally {
-      globalThis.fetch = realFetch
-    }
+    expect(await sdk(base()).from('stamped').delete().eq('title', 'drop').execute()).toEqual({ success: true, deleted: 1 })
     expect(
       await prisma.$queryRawUnsafe(
         `SELECT title, deleted_at IS NOT NULL AS deleted, "updatedAt" IS NOT NULL AS stamped FROM "${schema()}".stamped ORDER BY title`,
       ),
     ).toEqual([{ title: 'drop', deleted: true, stamped: true }, { title: 'keep', deleted: false, stamped: false }])
+    const list = await sdk(base()).from<{ title: string }>('stamped').select()
+    expect(list.data.map((r) => r.title)).toEqual(['keep'])
   })
 })
 
