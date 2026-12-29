@@ -89,6 +89,9 @@ import { workspaceRawClient } from '@/lib/data-plane/regional'
 import { ensureAuthUsersTable } from '@/lib/services/end-user-auth-table'
 import { executeWithUserContext } from '@/lib/services/workspace-rls'
 import { hashApiKey, resolveEndUserFromToken } from '@/server/lib/end-user-identity'
+import { startSessionFor } from '@/lib/auth/end-user-session'
+import { mainAuthEnvironment } from '@/lib/branches/auth-environment'
+import { resolveJwtSecret } from '@/lib/services/jwtSecretManager'
 import { v1ApiMiddleware } from '@/lib/api/v1/middleware'
 import {
   ensureEmailVerifiedColumn,
@@ -577,14 +580,37 @@ describe('D: the sign-ins that issue a token to an existing user refuse a blocke
       expect(await usedAt(token)).toBeNull()
     }, 60_000)
 
-    it('resets an unblocked user and signs them in with a token that resolves to them', async () => {
+    it('resets an unblocked user, revokes prior sessions, preserves role, and signs them in with a new token', async () => {
       const before = await passwordOf(allowedId)
+      const { token: priorToken } = await startSessionFor({
+        projectId,
+        env: mainAuthEnvironment(projectId),
+        projectSecret: resolveJwtSecret(jwtSecret),
+        user: { id: allowedId, email: ALLOWED, role: 'admin' },
+        method: 'password',
+      })
+      await prisma.$executeRawUnsafe(`ALTER TABLE "${schemaName}"."users" ADD COLUMN IF NOT EXISTS "role" TEXT DEFAULT 'user'`)
+      await prisma.$executeRawUnsafe(`UPDATE "${schemaName}"."users" SET "role" = 'admin' WHERE id = $1::uuid`, allowedId)
+
       const token = await resetLink(ALLOWED)
       const out = await resetEndUserPassword(projectId, token, 'a-new-password-1')
       expect(out.status).toBe(200)
-      await expect(resolveEndUserFromToken(projectId, out.body.data.token)).resolves.toMatchObject({ userId: allowedId })
+      await expect(resolveEndUserFromToken(projectId, out.body.data.token)).resolves.toMatchObject({
+        userId: allowedId,
+        role: 'admin',
+      })
+      const priorRefused = await new Promise<string | null>((resolve) =>
+        resolveEndUserFromToken(projectId, priorToken, null, { onSessionRefused: resolve }).then((u) => {
+          if (u) resolve(null)
+        }),
+      )
+      expect(priorRefused).toBeTruthy()
       expect(await passwordOf(allowedId)).not.toBe(before)
       expect(await usedAt(token)).not.toBeNull()
+
+      // Keep subsequent suites (E) testing pre-session tokens isolated from this user's cutoff.
+      await prisma.$executeRawUnsafe(`DELETE FROM "${schemaName}"."_session_cutoffs" WHERE user_id = $1`, allowedId)
+      await prisma.$executeRawUnsafe(`UPDATE "${schemaName}"."users" SET "role" = 'user' WHERE id = $1::uuid`, allowedId)
     }, 60_000)
   })
 })
