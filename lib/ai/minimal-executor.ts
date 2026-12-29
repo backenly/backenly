@@ -14466,7 +14466,7 @@ async function executeGenerateRestrictedEndpoint(params: any, projectId: string)
  *  1. Project jwtSecret exists (generates one if missing)
  *  2. workspace users table exists (bootstraps it if missing)
  *  3. Auth enabled in BackendGraph
- *  4. OAuth provider credentials valid (re-saves if stale)
+ *  4. OAuth provider config (populates missing redirectUri on enabled configs)
  *
  * params: { issue?: string, provider?: string }
  */
@@ -14478,6 +14478,21 @@ async function executeFixAuth(params: any, projectId: string): Promise<Execution
 
   try {
     const { prisma } = await import('@/lib/db')
+
+    const fillMissingRedirectUri = async (cfg: { id: string; provider: string; redirectUri: string | null }): Promise<boolean> => {
+      if (cfg.redirectUri?.trim()) return false
+      const { projectApiOrigin } = await import('@/lib/data-plane/regional')
+      const homeOrigin = process.env.NEXT_PUBLIC_APP_URL || process.env.NEXTAUTH_URL || 'https://backenly.com'
+      const apiOrigin = (await projectApiOrigin(projectId, homeOrigin)).replace(/\/+$/, '')
+      const redirectUri = `${apiOrigin}/api/v1/${projectId}/auth/${cfg.provider}/callback`
+      // history: GOVERNED_ACTIONS (FIX_AUTH)
+      await prisma.workspaceOAuthConfig.update({
+        where: { id: cfg.id },
+        data: { redirectUri },
+      })
+      fixes.push(`Set missing OAuth redirect URI for "${cfg.provider}" to ${redirectUri}`)
+      return true
+    }
 
     // ── 1. Ensure jwtSecret ──────────────────────────────────────────────────
     const project = await prisma.project.findUnique({
@@ -14541,16 +14556,26 @@ async function executeFixAuth(params: any, projectId: string): Promise<Execution
       fixes.push('Recreated missing workspace users table — end-user auth now has a place to store accounts')
     }
 
-    // ── 4. OAuth provider re-check ────────────────────────────────────────────
+    // ── 4. OAuth provider config & missing redirect URI repair ────────────────
     if (provider) {
+      const normalizedProvider = String(provider).trim().toLowerCase()
       const cfg = await prisma.workspaceOAuthConfig?.findFirst?.({
-        where: { projectId, provider: provider.toLowerCase() },
+        where: { projectId, provider: normalizedProvider },
       }).catch(() => null)
 
       if (!cfg) {
         warnings.push(`No OAuth config found for "${provider}". Use ADD_PROVIDER with your client ID and secret to configure it.`)
-      } else {
+      } else if (!(await fillMissingRedirectUri(cfg))) {
         warnings.push(`OAuth config for "${provider}" exists. If it's still not working, delete and re-add it via "Add ${provider} OAuth with clientId=... clientSecret=..."`)
+      }
+    } else if (issue === 'oauth_redirect_uri_missing') {
+      const enabledConfigs = await prisma.workspaceOAuthConfig?.findMany?.({
+        where: { projectId, enabled: true },
+        select: { id: true, provider: true, redirectUri: true },
+      }).catch(() => [] as Array<{ id: string; provider: string; redirectUri: string | null }>)
+
+      for (const cfg of enabledConfigs ?? []) {
+        await fillMissingRedirectUri(cfg)
       }
     }
 
