@@ -215,6 +215,9 @@ __tests__/hooks/useUserSession.test.ts
 
 # Cookie consent (lib/consent.ts, components/site/ConsentGate.tsx): jsdom, no database.
 __tests__/consent/consent-gate.test.tsx
+# The human check beside the signup, contact and startup forms (TurnstileWidget): a blocked,
+# hanging or failing check says so and can be tried again. jsdom, no database.
+__tests__/site/turnstile-widget.test.tsx
 # Product analytics (lib/product-analytics): the tracking plan, redaction, route templates and
 # failure reasons (pure), and the consent gate, identity, error-text policy and friction
 # watchers under jsdom. No database.
