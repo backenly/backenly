@@ -198,10 +198,12 @@ describe('FN-14: ctx.db.query pages explicitly', () => {
     expect(docs).toContain('`ctx.db.query(table, where?, { limit, offset, orderBy }?)`')
     expect(docs).toContain('default 100, at most 1000')
     expect(docs).toContain('`where` matches by equality')
+    expect(docs).toContain('A `null` value in `where` means `IS NULL`')
     expect(docs).toContain('page with `offset` under one fixed `orderBy`')
     const prompt = fs.readFileSync(path.join(ROOT, 'lib', 'services', 'ai-functions', 'generator.ts'), 'utf8')
     expect(prompt).toContain('Returns at most opts.limit rows (default 100, max 1000)')
     expect(prompt).toContain('page with opts.offset under one fixed opts.orderBy')
+    expect(prompt).toContain('A null value in where means IS NULL')
   })
 })
 
@@ -249,5 +251,68 @@ describe('ctx.db uses every name and condition as written, or refuses', () => {
     ])
     expect(out.success).toBe(true)
     expect(out.returnValue).toEqual({ first: 1, back: 1, label: 'renamed-2' })
+  }, 120_000)
+})
+
+// A null in a where was compared as "column" = NULL, which is never true, so
+// "expire the invites nobody accepted" reported success and touched no row
+// (#602). The null key comes first in each where: it binds no parameter, so the
+// keys after it must still be numbered with the values that are bound.
+describe('ctx.db reads a null in where as IS NULL', () => {
+  async function run(name: string, lines: string[]) {
+    const fn = await prisma.aiFunction.create({
+      data: { projectId, name, description: name, triggerType: 'manual', status: 'active', generatedCode: lines.join('\n') },
+      select: { id: true },
+    })
+    return executeAiFunction(fn.id, projectId, { type: 'manual', data: {} }, { selfHeal: false })
+  }
+  const invites = () =>
+    prisma.$queryRawUnsafe<Array<{ id: number; accepted: boolean; note: string | null }>>(
+      `SELECT id, accepted_at IS NOT NULL AS accepted, note FROM "workspace_${projectId}"."invites" ORDER BY id`,
+    )
+
+  beforeEach(async () => {
+    await prisma.$executeRawUnsafe(`DROP TABLE IF EXISTS "workspace_${projectId}"."invites"`)
+    await prisma.$executeRawUnsafe(
+      `CREATE TABLE "workspace_${projectId}"."invites" (id int PRIMARY KEY, team_id int NOT NULL, accepted_at timestamptz, note text)`,
+    )
+    await prisma.$executeRawUnsafe(
+      `INSERT INTO "workspace_${projectId}"."invites" VALUES (1, 7, NULL, 'a'), (2, 7, now(), 'b'), (3, 8, NULL, 'c'), (4, 7, NULL, 'd')`,
+    )
+  }, 60_000)
+
+  it('query returns the rows whose column is null, alone and with other keys', async () => {
+    const out = await run('null-query', [
+      "const ids = async (where) => (await ctx.db.query('invites', where, { orderBy: { id: 'asc' } })).map((r) => r.id)",
+      'return {',
+      '  alone: await ids({ accepted_at: null }),',
+      '  first: await ids({ accepted_at: null, team_id: 7 }),',
+      "  between: await ids({ team_id: 7, accepted_at: null, note: 'd' }),",
+      '}',
+    ])
+    expect(out.error).toBeFalsy()
+    expect(out.returnValue).toEqual({ alone: [1, 3, 4], first: [1, 4], between: [4] })
+  }, 120_000)
+
+  it('update changes only the rows whose column is null, and a null in the data still writes NULL', async () => {
+    const out = await run('null-update', [
+      "const expired = await ctx.db.update('invites', { accepted_at: null, team_id: 7 }, { note: 'expired' })",
+      "const cleared = await ctx.db.update('invites', { id: 2 }, { accepted_at: null, note: null })",
+      'return { expired: expired.map((r) => r.id).sort(), cleared: cleared.map((r) => r.id) }',
+    ])
+    expect(out.error).toBeFalsy()
+    expect(out.returnValue).toEqual({ expired: [1, 4], cleared: [2] })
+    expect(await invites()).toEqual([
+      { id: 1, accepted: false, note: 'expired' },
+      { id: 2, accepted: false, note: null },
+      { id: 3, accepted: false, note: 'c' },
+      { id: 4, accepted: false, note: 'expired' },
+    ])
+  }, 120_000)
+
+  it('delete removes only the rows whose column is null', async () => {
+    const out = await run('null-delete', ["await ctx.db.delete('invites', { accepted_at: null, team_id: 7 })"])
+    expect(out.error).toBeFalsy()
+    expect((await invites()).map((r) => r.id)).toEqual([2, 3])
   }, 120_000)
 })
