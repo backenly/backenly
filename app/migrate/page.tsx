@@ -177,15 +177,16 @@ const AFTER: CellItem[] = [
     body: (
       <>
         From Supabase, most supabase-js code keeps working: import <Code>createClient</Code> from <Code>@backenly/sdk/supabase</Code>{' '}
-        instead, and pass it your Backenly project URL and key. Calls to <Code>rpc()</Code> are the exception. From Firebase, the
-        app’s SDK calls change; your coding agent can make that change for you.
+        instead, and pass it your Backenly project URL and key. Calls to <Code>rpc()</Code> work once the function exists on Backenly
+        and RPC is on in the project’s settings. From Firebase, the app’s SDK calls change; your coding agent can make that change
+        for you.
       </>
     ),
   },
   {
     icon: Bot,
     title: 'Rebuild what stayed behind',
-    body: 'Connect your agent over MCP and ask it to rebuild your Edge Functions or Cloud Functions as Backenly functions. Each change it makes is planned, checked and can be undone.',
+    body: 'Connect your agent over MCP and ask it to rebuild your Edge Functions or Cloud Functions as Backenly functions. Each change it makes is planned, checked and recorded in History.',
   },
   {
     icon: RefreshCw,

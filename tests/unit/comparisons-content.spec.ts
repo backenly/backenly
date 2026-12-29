@@ -165,6 +165,53 @@ describe('the comparison set', () => {
     expect(migration!.limits.length).toBeGreaterThanOrEqual(2)
     expect(migration!.limits.join(' ').toLowerCase()).toContain('no migration service')
   })
+
+  it('says what the import does wherever moving in is described', () => {
+    // What shipped until 2026-12-29: "There is no import tool", beside a menu
+    // that links to the guide for one. The import covers these sources, so
+    // their pages say so; Convex has no importer, so its page does not.
+    const registry = read('lib/import/registry.ts')
+    for (const source of ['supabase', 'firebase', 'postgres']) expect(registry).toMatch(new RegExp(`\\b${source}`, 'i'))
+    for (const slug of ['backenly-vs-supabase', 'backenly-vs-firebase']) {
+      expect([slug, COMPARISONS[slug].migration!.body]).toEqual([slug, expect.stringContaining('an import')])
+    }
+    expect(SWITCHING_COSTS.find((c) => c.item === 'Moving the data')!.detail).toContain('an import')
+    expect(ALT_FAQ.find((f) => /migration service/.test(f.q))!.a).toContain('there is an import')
+    const corpus = [JSON.stringify(COMPARISON_LIST), JSON.stringify(require('@/app/alternatives/data'))].join(' ')
+    expect(corpus).not.toMatch(/no import tool/i)
+  })
+
+  it('links the migration guide only where the build publishes it', () => {
+    // Unpublished, /migrate answers 404 (components/migrate/flag.ts).
+    const linkWhen = (value: string | undefined) => {
+      const before = process.env.NEXT_PUBLIC_MIGRATION
+      if (value === undefined) delete process.env.NEXT_PUBLIC_MIGRATION
+      else process.env.NEXT_PUBLIC_MIGRATION = value
+      try {
+        let href: string | undefined
+        jest.isolateModules(() => {
+          href = require('@/app/comparisons/data').COMPARISONS['backenly-vs-supabase'].migration.link?.href
+        })
+        return href
+      } finally {
+        if (before === undefined) delete process.env.NEXT_PUBLIC_MIGRATION
+        else process.env.NEXT_PUBLIC_MIGRATION = before
+      }
+    }
+    expect(linkWhen('published')).toBe('/migrate')
+    expect(linkWhen(undefined)).toBeUndefined()
+  })
+
+  it('does not deny the /rpc endpoint the gateway serves', () => {
+    expect(read('lib/postgrest/rpc.ts')).toContain('Forwarded to PostgREST\'s /rpc/{fn}')
+    const corpus = [
+      JSON.stringify(COMPARISON_LIST),
+      JSON.stringify(require('@/app/alternatives/data')),
+      JSON.stringify(require('@/app/migrate/content')),
+      read('app/migrate/page.tsx'),
+    ].join(' ')
+    expect(corpus).not.toMatch(/no SQL-function endpoint|rpc\(\) (do|does) not/i)
+  })
 })
 
 describe('numbers stated in copy are tied to their source', () => {

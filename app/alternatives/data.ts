@@ -121,10 +121,6 @@ export const NOT_FOR: { title: string; body: string }[] = [
     body: 'There is no offline storage or sync. Firebase is built for that.',
   },
   {
-    title: 'Stored procedures over the API',
-    body: 'There is no SQL-function endpoint, so rpc() calls move into functions.',
-  },
-  {
     title: 'A preview environment per pull request',
     body: 'Branches cover data and the REST API but are not wired into git. Auth, functions and storage stay on main.',
   },
@@ -160,15 +156,15 @@ export const DO_NOT_SWITCH: { title: string; body: string }[] = [
 export const SWITCHING_COSTS: SwitchingCost[] = [
   {
     item: 'Moving the data',
-    detail: 'Yours to do: pg_dump between Postgres platforms, or remodeling from a document store. There is no import tool or migration service.',
+    detail: 'On Backenly Cloud an import copies tables and rows from Supabase, Firebase or any Postgres, and users and files from Supabase and Firebase. From anywhere else, it is yours to move.',
   },
   {
-    item: 'Rewriting access rules',
-    detail: 'Policies are not converted. Row-level security is rewritten for Backenly, and Firebase Security Rules do not convert to it at all.',
+    item: 'Access rules',
+    detail: 'Common row-level security policies are translated and wait for your approval. The rest you write again, and Firebase Security Rules do not convert at all.',
   },
   {
     item: 'Moving SQL functions',
-    detail: 'rpc() calls become event, HTTP or scheduled functions. That is code to write, not a setting.',
+    detail: 'The import leaves them behind. Create them again over the project\'s database connection and turn RPC on in its settings, and rpc() calls work.',
   },
   {
     item: 'Checking auth and storage calls',
@@ -192,7 +188,7 @@ export const FAQ: { q: string; a: string }[] = [
   },
   {
     q: 'Is there a migration service?',
-    a: 'No. A compatibility layer keeps most supabase-js query code working, and pg_dump moves the data, since both sides are PostgreSQL. Moving the data, rewriting policies and the cutover are yours on every plan.',
+    a: 'No, but there is an import. On Backenly Cloud it copies a Supabase, Firebase or Postgres project into a new one and only reads the original. Pointing your app at Backenly and the cutover are yours on every plan. A compatibility layer keeps most supabase-js query code working.',
   },
   {
     q: 'Can I try it without committing?',
@@ -216,7 +212,7 @@ export const ALTERNATIVES_PAGE = {
   },
   switching: {
     title: 'What switching costs',
-    body: 'Most of it is your work.',
+    body: 'The import copies the data. The rest is your work.',
     link: { href: '/comparisons/backenly-vs-supabase', label: 'Moving from Supabase, in detail' },
   },
   faq: { title: 'Questions about switching', close: 'Anything else, ask the people who built it.' },
