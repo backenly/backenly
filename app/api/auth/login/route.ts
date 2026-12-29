@@ -134,11 +134,7 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    // 5. Verify password
-    const isValid = await verifyPassword(password, user.password)
-
-    if (!isValid) {
-      // Increment per-account failed attempt counter
+    const recordFailedAttempt = async (reason: string) => {
       const newCount = user.failedLoginAttempts + 1
       const shouldLock = newCount >= MAX_ACCOUNT_ATTEMPTS
 
@@ -164,7 +160,7 @@ export async function POST(request: NextRequest) {
           userEmail: user.email,
           ip: ip === 'unknown' ? null : ip,
           summary: `Account locked after ${MAX_ACCOUNT_ATTEMPTS} failed logins: ${user.email}`,
-          detail: { ip, surface: 'login', email: user.email },
+          detail: { ip, surface: 'login', email: user.email, reason },
         }).catch(() => {})
       }
 
@@ -172,8 +168,17 @@ export async function POST(request: NextRequest) {
         event: 'login',
         userId: user.id,
         success: false,
-        metadata: { email, reason: 'Invalid password', attempt: newCount, locked: shouldLock },
+        metadata: { email, reason, attempt: newCount, locked: shouldLock },
       })
+
+      return { newCount, shouldLock }
+    }
+
+    // 5. Verify password
+    const isValid = await verifyPassword(password, user.password)
+
+    if (!isValid) {
+      const { newCount, shouldLock } = await recordFailedAttempt('Invalid password')
 
       return NextResponse.json(
         {
@@ -215,8 +220,15 @@ export async function POST(request: NextRequest) {
         })()
 
         if (!matchingCode) {
+          const { newCount, shouldLock } = await recordFailedAttempt('Invalid 2FA code')
           return NextResponse.json(
-            { error: 'Invalid two-factor authentication code', code: 'TOTP_INVALID' },
+            {
+              error: 'Invalid two-factor authentication code',
+              code: 'TOTP_INVALID',
+              ...(shouldLock
+                ? { detail: 'Account locked due to too many failed attempts. Check your email for an unlock link.' }
+                : { attemptsRemaining: MAX_ACCOUNT_ATTEMPTS - newCount }),
+            },
             { status: 401 }
           )
         }

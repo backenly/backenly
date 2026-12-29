@@ -3221,3 +3221,5 @@ tests/integration/storage-sql-policies.spec.ts
 tests/integration/storage-confirm-upload-checks.spec.ts
 # Deleting a file twice, via duplicate bulk IDs, concurrent v1 DELETE, or bucket deletion decrements Project.storageUsed once.
 tests/integration/storage-delete-quota.spec.ts
+# Platform login counts invalid 2FA attempts toward per-account failedLoginAttempts / lockedUntil (#1134).
+tests/integration/platform-login-2fa-lockout.spec.ts
