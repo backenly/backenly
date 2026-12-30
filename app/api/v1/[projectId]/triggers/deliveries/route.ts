@@ -43,11 +43,12 @@ async function handleGET(req: NextRequest, props: { params: Promise<{ projectId:
   }
 
   const status = req.nextUrl.searchParams.get('status') as 'SUCCESS' | 'FAILED' | 'DEAD' | null
-  const limit = parseInt(req.nextUrl.searchParams.get('limit') ?? '50', 10)
+  const rawLimit = Number.parseInt(req.nextUrl.searchParams.get('limit') ?? '', 10)
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 200) : 50
 
   const logs = await listDeliveryLogs(params.projectId, {
     status: status ?? undefined,
-    limit: Math.min(limit, 200),
+    limit,
   })
 
   return NextResponse.json({ deliveries: logs })
