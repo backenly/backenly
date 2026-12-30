@@ -916,8 +916,11 @@ export async function resetEndUserPassword(
 
     // Fetch the user — service-role since the caller is not yet authenticated.
     // The address the reset was stored for, whatever its capitals.
+    const userCols = ['"id"', '"email"', '"name"']
+    if (usersSchema.hasRole) userCols.push('"role"')
+    if (usersSchema.hasIsBlocked) userCols.push('"is_blocked"')
     const user = (
-      await resolveEndUserByEmail<any>(projectId, schemaName, reset.email, `"id", "email", "name"${usersSchema.hasIsBlocked ? ', "is_blocked"' : ''}`).catch(
+      await resolveEndUserByEmail<any>(projectId, schemaName, reset.email, userCols.join(', ')).catch(
         () => null,
       )
     )?.user
@@ -958,13 +961,17 @@ export async function resetEndUserPassword(
       reset.id,
     )
 
+    // Revoke all existing sessions and pre-session tokens so compromised
+    // sessions cannot survive a password reset.
+    await revokeUserSessions(db, schemaName, String(user.id), { reason: 'password_reset' })
+
     // A session of its own whose sign-in method says how: an emailed reset
     // link, Supabase's 'recovery'.
     const { token: newToken } = await startSessionFor({
       projectId,
       env: mainAuthEnvironment(projectId),
       projectSecret: resolveJwtSecret(project.jwtSecret!),
-      user: { id: user.id, email: user.email, role: 'user' },
+      user: { id: user.id, email: user.email, role: user.role },
       method: 'recovery',
     })
 
