@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db'
 import { verifyToken } from '@/lib/auth/jwt'
 import { canAccessProject } from '@/lib/edition/guard'
+import { parsePositiveIntParam } from '@/lib/validation/pagination'
 
 /**
  * GET /api/projects/:projectId/audit-logs
@@ -25,7 +26,7 @@ export async function GET(request: NextRequest, props: { params: Promise<{ id: s
 
     const { id: projectId } = params
     const { searchParams } = new URL(request.url)
-    const limit = parseInt(searchParams.get('limit') || '50')
+    const limit = parsePositiveIntParam(searchParams.get('limit'), 50, 200)
     const action = searchParams.get('action')
 
     // Verify project ownership

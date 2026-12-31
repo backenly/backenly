@@ -3,10 +3,11 @@ export const dynamic = 'force-dynamic'
 import { NextRequest, NextResponse } from 'next/server'
 import { withTenantIsolation, TenantIsolationError } from '@/lib/tenant/isolation'
 import { z } from 'zod'
+import { MAX_SAFE_PAGE, parsePositiveIntParam } from '@/lib/validation/pagination'
 
 const querySchema = z.object({
-  page: z.string().optional().transform((val) => (val ? parseInt(val, 10) : 1)),
-  limit: z.string().optional().transform((val) => (val ? parseInt(val, 10) : 50)),
+  page: z.string().optional().transform((val) => parsePositiveIntParam(val, 1, MAX_SAFE_PAGE)),
+  limit: z.string().optional().transform((val) => parsePositiveIntParam(val, 50, 100)),
   type: z.enum(['api', 'auth', 'database', 'function', 'system', 'all']).optional(),
   severity: z.enum(['error', 'warning', 'info', 'debug', 'all']).optional(),
   service: z.string().optional(),

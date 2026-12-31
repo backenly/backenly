@@ -6,10 +6,11 @@ import { prisma } from '@/lib/db'
 import { z } from 'zod'
 import { runSecurityScan, createSecurityIssues } from '@/lib/services/securityScanner'
 import { canAccessProject, canWriteProject } from '@/lib/edition/guard'
+import { MAX_SAFE_PAGE, parsePositiveIntParam } from '@/lib/validation/pagination'
 
 const querySchema = z.object({
-  page: z.string().optional().transform((val) => (val ? parseInt(val, 10) : 1)),
-  limit: z.string().optional().transform((val) => (val ? parseInt(val, 10) : 50)),
+  page: z.string().optional().transform((val) => parsePositiveIntParam(val, 1, MAX_SAFE_PAGE)),
+  limit: z.string().optional().transform((val) => parsePositiveIntParam(val, 50, 100)),
   scanType: z.string().optional(),
   status: z.string().optional(),
   projectId: z.string().optional(),

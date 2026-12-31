@@ -18,6 +18,7 @@ import { withProjectValidation } from '@/lib/middleware/projectValidation'
 import { buildTimeline, buildMutationTimeline } from '@/lib/ai/execution-tracer'
 import { getCacheStats } from '@/lib/ai/cost-governor'
 import { prisma } from '@/lib/db/prisma'
+import { parsePositiveIntParam } from '@/lib/validation/pagination'
 
 export async function GET(
   request: NextRequest,
@@ -26,7 +27,7 @@ export async function GET(
   const params = await props.params
   return withProjectValidation<any>(request, async (validated) => {
     const url = request.nextUrl
-    const limit = Math.min(parseInt(url.searchParams.get('limit') ?? '100', 10), 500)
+    const limit = parsePositiveIntParam(url.searchParams.get('limit'), 100, 500)
     const typesParam = url.searchParams.get('types')
     const sinceParam = url.searchParams.get('since')
     const view = url.searchParams.get('view')

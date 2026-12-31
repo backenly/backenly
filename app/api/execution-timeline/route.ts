@@ -19,6 +19,7 @@ import { authenticateRequest } from '@/lib/auth/middleware'
 import { canAccessProject } from '@/lib/edition/guard'
 import { getTimeline, getExecutionSummary } from '@/lib/ai/execution-timeline'
 import { ERROR_TAXONOMY } from '@/lib/errors/taxonomy'
+import { parsePositiveIntParam } from '@/lib/validation/pagination'
 
 export async function GET(request: NextRequest) {
   try {
@@ -30,7 +31,7 @@ export async function GET(request: NextRequest) {
     const { searchParams } = new URL(request.url)
     const projectId   = searchParams.get('projectId')
     const executionId = searchParams.get('executionId') ?? undefined
-    const limit       = Math.min(parseInt(searchParams.get('limit') ?? '50', 10), 200)
+    const limit       = parsePositiveIntParam(searchParams.get('limit'), 50, 200)
 
     if (!projectId) {
       return NextResponse.json({ error: 'projectId is required' }, { status: 400 })
