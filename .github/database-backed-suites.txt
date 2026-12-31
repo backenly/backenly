@@ -1414,6 +1414,7 @@ tests/integration/readiness-reads-reuse-verification.spec.ts
 # property, so it needs a real Postgres (production, 2026-12-01).
 tests/integration/readiness-checks-hold-one-connection.spec.ts
 tests/integration/security-scans-need-a-project.spec.ts
+tests/integration/security-attacks-and-stats-need-a-project.spec.ts
 # Connection health counts the last day in the database: bootstraps per
 # origin, key failures per origin, kind and key shape, probes without an
 # origin, the platform's own origins left out, nothing capped at 5,000. Real
