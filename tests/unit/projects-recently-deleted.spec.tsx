@@ -29,8 +29,10 @@ const project = (id: string, name: string) => ({
   metrics: { totalFunctions: 0, totalTables: 0, totalWorkspaces: 1, storageUsed: '0' },
 })
 
+const currentYear = new Date().getUTCFullYear()
+
 let live = [project('p1', 'todo-list')]
-let deleted = [{ id: 'p2', name: 'shop-staging', organizationId: null, deletedAt: '2026-11-17T10:00:00.000Z', purgeAfter: '2026-11-24T10:00:00.000Z' }]
+let deleted = [{ id: 'p2', name: 'shop-staging', organizationId: null, deletedAt: `${currentYear}-11-17T10:00:00.000Z`, purgeAfter: `${currentYear}-11-24T10:00:00.000Z` }]
 let undeleteAnswer: { status: number; body: unknown } = { status: 200, body: { success: true } }
 const posted: string[] = []
 
@@ -40,7 +42,7 @@ function json(status: number, body: unknown) {
 
 beforeEach(() => {
   live = [project('p1', 'todo-list')]
-  deleted = [{ id: 'p2', name: 'shop-staging', organizationId: null, deletedAt: '2026-11-17T10:00:00.000Z', purgeAfter: '2026-11-24T10:00:00.000Z' }]
+  deleted = [{ id: 'p2', name: 'shop-staging', organizationId: null, deletedAt: `${currentYear}-11-17T10:00:00.000Z`, purgeAfter: `${currentYear}-11-24T10:00:00.000Z` }]
   undeleteAnswer = { status: 200, body: { success: true } }
   posted.length = 0
   global.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
