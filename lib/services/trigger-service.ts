@@ -19,6 +19,22 @@ import { workspaceRawClient } from '@/lib/data-plane/regional'
 import { REGIONAL_BODY_RETENTION_DAYS, failureWithoutReply, regionalBodiesFor, type RegionalBodies } from '@/lib/data-plane/regional-bodies'
 import * as Sentry from '@sentry/nextjs'
 import crypto from 'crypto'
+import { SAFE_IDENT } from '@/lib/db/sql-expression'
+import { quoteIdent } from '@/lib/security/workspace-schema'
+
+export class TriggerValidationError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'TriggerValidationError'
+  }
+}
+
+function assertSafeIdent(name: unknown, label: string): string {
+  if (typeof name !== 'string' || !SAFE_IDENT.test(name)) {
+    throw new TriggerValidationError(`Invalid ${label} identifier`)
+  }
+  return name
+}
 
 // ── One change, one delivery ─────────────────────────────────────────────────
 // Every call to fireTriggers is one committed row change: the /database insert,
@@ -488,12 +504,15 @@ async function executeInsertRow(
     throw new Error('No fields to insert — check fieldMappings and staticFields')
   }
 
-  const columns = Object.keys(targetRow).map(k => `"${k}"`).join(', ')
-  const placeholders = Object.keys(targetRow).map((_, i) => `$${i + 1}`).join(', ')
+  const schemaIdent = quoteIdent(postgresSchema)
+  const tableIdent = quoteIdent(assertSafeIdent(trigger.targetTable, 'targetTable'))
+  const colNames = Object.keys(targetRow).map((k) => quoteIdent(assertSafeIdent(k, 'column')))
+  const columns = colNames.join(', ')
+  const placeholders = colNames.map((_, i) => `$${i + 1}`).join(', ')
   const values = Object.values(targetRow)
 
   const sql = `
-    INSERT INTO "${postgresSchema}"."${trigger.targetTable}" (${columns})
+    INSERT INTO ${schemaIdent}.${tableIdent} (${columns})
     VALUES (${placeholders})
   `
 
@@ -530,17 +549,22 @@ async function executeUpdateRow(
     throw new Error('update_row trigger requires staticFields (the values to SET)')
   }
 
+  const schemaIdent = quoteIdent(postgresSchema)
+  const tableIdent = quoteIdent(assertSafeIdent(trigger.targetTable, 'targetTable'))
+
   let paramIdx = 1
   const setValues: any[] = []
   const setClauses = Object.entries(staticFields).map(([col, val]) => {
+    const colIdent = quoteIdent(assertSafeIdent(col, 'column'))
     setValues.push(val)
-    return `"${col}" = $${paramIdx++}`
+    return `${colIdent} = $${paramIdx++}`
   })
 
   const whereValues: any[] = []
   const whereClauses = Object.entries(fieldMappings).map(([sourceField, targetField]) => {
+    const fieldIdent = quoteIdent(assertSafeIdent(targetField, 'column'))
     whereValues.push(event.data[sourceField])
-    return `"${targetField}" = $${paramIdx++}`
+    return `${fieldIdent} = $${paramIdx++}`
   })
 
   if (whereClauses.length === 0) {
@@ -548,7 +572,7 @@ async function executeUpdateRow(
   }
 
   const sql = `
-    UPDATE "${postgresSchema}"."${trigger.targetTable}"
+    UPDATE ${schemaIdent}.${tableIdent}
     SET ${setClauses.join(', ')}
     WHERE ${whereClauses.join(' AND ')}
   `
@@ -585,15 +609,19 @@ async function executeDeleteRows(
     throw new Error('delete_rows trigger requires fieldMappings to identify target rows')
   }
 
+  const schemaIdent = quoteIdent(postgresSchema)
+  const tableIdent = quoteIdent(assertSafeIdent(trigger.targetTable, 'targetTable'))
+
   let paramIdx = 1
   const values: any[] = []
   const whereClauses = Object.entries(fieldMappings).map(([sourceField, targetField]) => {
+    const fieldIdent = quoteIdent(assertSafeIdent(targetField, 'column'))
     values.push(event.data[sourceField])
-    return `"${targetField}" = $${paramIdx++}`
+    return `${fieldIdent} = $${paramIdx++}`
   })
 
   const sql = `
-    DELETE FROM "${postgresSchema}"."${trigger.targetTable}"
+    DELETE FROM ${schemaIdent}.${tableIdent}
     WHERE ${whereClauses.join(' AND ')}
   `
 
@@ -635,6 +663,20 @@ export async function createTrigger(
   if (params.webhookUrl) {
     const { assertAllowedUrl } = await import('@/lib/security/outbound-guard')
     assertAllowedUrl(params.webhookUrl, 'webhook')
+  }
+
+  if (params.targetTable !== undefined) {
+    assertSafeIdent(params.targetTable, 'targetTable')
+  }
+  if (params.fieldMappings) {
+    for (const targetField of Object.values(params.fieldMappings)) {
+      assertSafeIdent(targetField, 'fieldMappings target column')
+    }
+  }
+  if (params.staticFields) {
+    for (const col of Object.keys(params.staticFields)) {
+      assertSafeIdent(col, 'staticFields column')
+    }
   }
 
   // One governed change, in the project's history (lib/changes/resources/webhooks.ts).
