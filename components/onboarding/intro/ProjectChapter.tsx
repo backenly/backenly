@@ -8,21 +8,27 @@
  *   Name your first project.                 ┌ Next, on your project page ─────────────────┐
  *   A project is the backend for one app.    │ ◐ Create the project                        │
  *   Project name  [my-app                 ]  │   This step                                 │
- *   Region        [Mumbai         ap-south-1]│ ○ Connect your agent                        │
- *   Free includes 1 project. It pauses …     │   Make a key, then run this. …              │
- *   Already on Supabase, …? Import it        │   [npx @backenly/mcp-server init]           │
- *                                            │ ○ Ask it to build                           │
- *                                            │ ○ Approve the merge                         │
+ *   Organization  [Acme                   ]  │ ○ Connect your agent                        │
+ *   Region        [Mumbai         ap-south-1]│   Run this, then approve it in your browser │
+ *   Free includes 1 project. It pauses …     │   [claude mcp add … backenly …/api/mcp]     │
+ *   ☐ Let the first build go live            │ ○ Ask it to build                           │
+ *   Already on Supabase, …? Import it        │ ○ Approve the merge  (or: It goes live)     │
  *                                            │   Then Backenly keeps it healthy, …         │
  *                                            └─────────────────────────────────────────────┘
  *
+ * Organization is asked only of an account that has none yet, already filled
+ * in, so a first project takes one screen (the Cloud overlay's /app/start
+ * draws this chapter on its own page). "Let the first build go live" is the
+ * person's yes to one migration on the empty project (lib/branches/
+ * first-build.ts); it is never ticked for them.
+ *
  * The road ahead is Overview's own "Your first build" rows, in their row
  * style, so the next action is visible before the project exists: the person
- * sees the connect command and the first request before they create. It is a
+ * sees the connect command, the same one that page leads with, and the first
+ * request before they create. It is a
  * map, so it does not move, with one exception: on a created project (201),
  * "Create the project" turns ◐ → ✓ as the page navigates, never before it.
- * It has no copy button: the key the command asks for is made on the next
- * page, which the row says.
+ * It has no copy button: the next page has it, where the command can be run.
  *
  * Regions: only the ones that are open, as this deployment serves them (GET
  * /api/regions). One open region is a read-only field ("Mumbai  ap-south-1");
@@ -36,13 +42,13 @@
  * instead, with Open projects. Importing is one quiet line (founder rule 5).
  */
 
-import { useEffect, useId } from 'react'
+import { useEffect, useId, type ReactNode } from 'react'
 import { AlertTriangle } from 'lucide-react'
 import { KitInput, KitNote, StatusGlyph } from '@/components/inspector/kit'
-import { FOCUS_INSET } from '@/components/console/tokens'
+import { FOCUS, FOCUS_INSET } from '@/components/console/tokens'
 import { useRegionsAsServed } from '@/components/projects/NewProjectDialog'
 import type { CloudRegionId } from '@/lib/regions'
-import { signInWorksHere } from '@/components/connect/AgentInstallGuide'
+import { AGENTS, KEY_PLACEHOLDER, transportsOf, variantOf } from '@/components/connect/AgentInstallGuide'
 import { ImportLine } from './ImportLine'
 import { HEADLINE, SENTENCE } from './type'
 
@@ -68,7 +74,20 @@ export interface ProjectChapterProps {
   limit: { title: string; sentence: string }
   /** On Free: how many projects it includes, said with the pause beside the form. Null on other plans. */
   freeProjects: number | null
+  /** The plan in the page's own words (a startup pass and its date), in place of the line about Free. */
+  planNote?: string | null
+  /** For an account with no organization yet: the one this project will be in. */
+  organization?: { name: string; onName: (name: string) => void } | null
+  /** Letting the agent's first build go live without a merge; absent where production is not protected. */
+  firstBuild?: { allowed: boolean; onAllowed: (allowed: boolean) => void } | null
+  /** The form's own buttons, on a page with no rail. */
+  actions?: ReactNode
 }
+
+/** The yes to a first build without a merge, in the same words here and on the project page. */
+export const FIRST_BUILD_LABEL = 'Let my agent put the first build live'
+export const FIRST_BUILD_NOTE =
+  'Once, while the project is empty. It is still checked, recorded in History and can be rolled back. After that, changes wait for your approval.'
 
 const LABEL = 'block text-[14px] font-medium leading-[20px] text-zinc-100'
 const NOTE = 'text-[14px] leading-[20px] text-zinc-400 [text-wrap:pretty]'
@@ -104,13 +123,31 @@ export function ProjectChapter(props: ProjectChapterProps) {
         {variant === 'create' && <CreateForm {...props} />}
       </div>
 
-      {road && <RoadAhead created={created} />}
+      {road && <RoadAhead created={created} goesLive={props.firstBuild?.allowed === true} />}
     </div>
   )
 }
 
-function CreateForm({ formId, name, onName, region, onRegion, creating, error, onSubmit, importHref, freeProjects }: ProjectChapterProps) {
+function CreateForm({
+  formId,
+  name,
+  onName,
+  region,
+  onRegion,
+  creating,
+  error,
+  onSubmit,
+  importHref,
+  freeProjects,
+  planNote = null,
+  organization = null,
+  firstBuild = null,
+  actions = null,
+}: ProjectChapterProps) {
   const nameId = useId()
+  const orgId = useId()
+  const orgHintId = useId()
+  const firstBuildId = useId()
   const regionLabelId = useId()
   const regionHintId = useId()
   // Only the regions this deployment serves as open; the others are not shown.
@@ -150,6 +187,26 @@ function CreateForm({ formId, name, onName, region, onRegion, creating, error, o
             spellCheck={false}
           />
         </div>
+        {organization && (
+          <div>
+            <label htmlFor={orgId} className={LABEL}>
+              Organization
+            </label>
+            <p id={orgHintId} className={`mt-[2px] ${NOTE}`}>
+              Holds your projects and your team. You can rename it later.
+            </p>
+            <KitInput
+              id={orgId}
+              aria-describedby={orgHintId}
+              className="mt-[8px] !h-[40px] !text-[16px] sm:!text-[15px]"
+              value={organization.name}
+              onChange={(e) => organization.onName(e.target.value)}
+              maxLength={80}
+              disabled={creating}
+              autoComplete="organization"
+            />
+          </div>
+        )}
         <div>
           <p id={regionLabelId} className={LABEL}>
             Region
@@ -212,19 +269,39 @@ function CreateForm({ formId, name, onName, region, onRegion, creating, error, o
               </div>
             )}
           </div>
-          {freeProjects !== null && (
+          {planNote ? (
+            <p className={`mt-[8px] ${NOTE}`}>{planNote}</p>
+          ) : freeProjects !== null ? (
             <p className={`mt-[8px] ${NOTE}`}>
               Free includes {freeProjects.toLocaleString('en-US')} project{freeProjects === 1 ? '' : 's'}. It pauses after 14
               days without use.
             </p>
-          )}
+          ) : null}
         </div>
+
+        {firstBuild && (
+          <label htmlFor={firstBuildId} className="flex cursor-pointer items-start gap-[12px]">
+            <input
+              id={firstBuildId}
+              type="checkbox"
+              checked={firstBuild.allowed}
+              disabled={creating}
+              onChange={(e) => firstBuild.onAllowed(e.target.checked)}
+              className={`mt-[3px] h-[16px] w-[16px] flex-shrink-0 accent-white ${FOCUS}`}
+            />
+            <span className="min-w-0">
+              <span className={LABEL}>{FIRST_BUILD_LABEL}</span>
+              <span className={`mt-[2px] block ${NOTE}`}>{FIRST_BUILD_NOTE}</span>
+            </span>
+          </label>
+        )}
 
         {error && (
           <KitNote icon={AlertTriangle} tone="danger">
             {error}
           </KitNote>
         )}
+        {actions}
       </form>
 
       {importHref && <ImportLine href={importHref} large className="mt-[20px]" />}
@@ -251,12 +328,18 @@ function RowGlyph({ state, label }: { state: 'busy' | 'done' | 'idle'; label: st
 /**
  * Overview's own next steps (WorkspaceSetup's stage rows: Connect your agent,
  * Ask it to build, Approve the merge), shown before the project exists. The
- * command is the real one (packages/mcp-server init.ts: it asks for the key,
- * checks it and prints the config for the agent); the request is the first
- * one Overview offers to copy (WorkspaceSetup FIRST_REQUEST).
+ * command is the one that page leads with (AgentInstallGuide), so a person
+ * meets one way to connect, not two: it said `npx … init` here and `claude mcp
+ * add` there. The request is the first one Overview offers to copy
+ * (WorkspaceSetup FIRST_REQUEST).
  */
-function RoadAhead({ created }: { created: boolean }) {
+function RoadAhead({ created, goesLive }: { created: boolean; goesLive: boolean }) {
   const titleId = useId()
+  const lead = AGENTS[0]
+  const transport = transportsOf(lead)[0]
+  const signIn = transport === 'browser'
+  // With no sign-in here the command carries a key, which is made on the next page.
+  const command = signIn ? variantOf(lead, transport).build('', KEY_PLACEHOLDER) : 'npx @backenly/mcp-server init'
   return (
     <section aria-labelledby={titleId} className="min-w-0 self-start overflow-hidden rounded-[10px] border border-white/[0.08] bg-[#0f1012]">
       <h2
@@ -285,17 +368,18 @@ function RoadAhead({ created }: { created: boolean }) {
           <RowGlyph state="idle" label="Not yet" />
           <div className="min-w-0">
             <p className={`${ROW_TITLE} text-zinc-200`}>Connect your agent</p>
-            {/* As the project page will: Claude Code leads with the browser sign-in where it can finish (#933). */}
             <p className={ROW_NOTE}>
-              {signInWorksHere()
-                ? 'Claude Code signs in through your browser. Other agents: make a key, then run this.'
+              {signIn
+                ? 'In Claude Code, run this and approve it in your browser.'
                 : 'Make a key, then run this. It asks for the key and prints the line to add to your agent.'}
             </p>
             <code className="mt-[10px] block rounded-[7px] border border-white/[0.08] bg-[#08090a] px-[14px] py-[10px] font-mono text-[14px] leading-[22px] text-zinc-200 [overflow-wrap:anywhere]">
-              npx @backenly/mcp-server init
+              {command}
             </code>
             <p className={`${ROW_NOTE} !mt-[8px]`}>
-              {signInWorksHere() ? 'Works with Cursor, Codex and any agent that supports MCP.' : 'Works with Claude Code, Cursor, Codex and any agent that supports MCP.'}
+              {signIn
+                ? 'Cursor, Codex and any other agent that supports MCP connect with a key from the same page.'
+                : 'Works with Claude Code, Cursor, Codex and any agent that supports MCP.'}
             </p>
           </div>
         </li>
@@ -312,8 +396,10 @@ function RoadAhead({ created }: { created: boolean }) {
         <li className={`${ROW} border-t border-white/[0.06]`}>
           <RowGlyph state="idle" label="Not yet" />
           <div className="min-w-0">
-            <p className={`${ROW_TITLE} text-zinc-200`}>Approve the merge</p>
-            <p className={ROW_NOTE}>Read what it will change, then make it live.</p>
+            <p className={`${ROW_TITLE} text-zinc-200`}>{goesLive ? 'Send it a first request' : 'Approve the merge'}</p>
+            <p className={ROW_NOTE}>
+              {goesLive ? 'The build goes live by itself. Your API address and a test request are on the page.' : 'Read what it will change, then make it live.'}
+            </p>
           </div>
         </li>
       </ol>

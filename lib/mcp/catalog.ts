@@ -832,7 +832,8 @@ export function buildDispatchable(): McpToolDescriptor[] {
       'lone DROP TABLE), a column, a constraint or a unique index, or changing a type, waits for a person (status ' +
       '"awaiting_approval"; poll ' +
       'check_approval). With branchId it changes that preview branch only, an extension excepted; protected ' +
-      'production refuses a migration without a branchId (BRANCH_REQUIRED). Rows: db_insert / db_update / ' +
+      'production refuses a migration without a branchId (BRANCH_REQUIRED), except the one first build a person ' +
+      'let you put live on an empty project. Rows: db_insert / db_update / ' +
       `db_delete. ${docsPointer('database')}`,
     inputSchema: {
       type: 'object',

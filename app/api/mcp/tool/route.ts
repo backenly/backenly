@@ -47,6 +47,7 @@ import { readPublicDoc as readPublicFile } from '@/lib/mcp/public-docs'
 import { approvalNeededFor, readOnlyView, resolveDomainAction, type DomainResolution } from '@/lib/mcp/domains'
 import { refuseOtherProject, refuseUnknownArguments } from '@/lib/mcp/tool-arguments'
 import { withChangeAttribution } from '@/lib/changes/ledger'
+import { claimFirstBuild, firstBuildState, settlingFirstBuild } from '@/lib/branches/first-build'
 
 /**
  * Tools on this route that are model work from their first step, refused up
@@ -507,15 +508,24 @@ async function handleCall(request: NextRequest, auth: McpGuardAuth, startedAt: n
       }
       if (asked.drop) return withCors(await parkTableDrop(auth, asked.drop, startedAt))
       const { isProductionProtected, branchRequired } = await import('@/lib/branches/protection')
-      if (await isProductionProtected(auth.projectId)) {
-        const refusal = branchRequired('This migration')
+      // An empty project's first build, when a person let it go live without a
+      // merge: taken here for this one migration, and settled below whatever
+      // happens to it (lib/branches/first-build.ts).
+      const gated = await isProductionProtected(auth.projectId)
+      const firstBuild = gated && (await claimFirstBuild(auth.projectId))
+      if (gated && !firstBuild) {
+        const refusal = branchRequired('This migration', {
+          firstBuildOffered: (await firstBuildState(auth.projectId)) === 'offered',
+        })
         recordMcpCall({ ...auth, endpoint: ENDPOINT, startedAt }, { statusCode: 403, tool, error: refusal.code })
         return withCors(NextResponse.json({ ok: false, ...refusal, applied: [] }, { status: 403 }))
       }
-      outcome = await applyMigrationToMain(auth.projectId, auth.userId, sql, {
+      const migrate = () => applyMigrationToMain(auth.projectId, auth.userId, sql, {
         agentSurface: true,
+        firstBuild,
         workspaceSchema: workspaceSchemaName(auth.projectId),
       })
+      outcome = firstBuild ? await settlingFirstBuild(auth.projectId, migrate) : await migrate()
       // A step a person reviews first: the migration waits for them, exactly as sent.
       if (!outcome.ok && (outcome as { code?: string }).code === 'NEEDS_REVIEW') {
         return withCors(await parkMigration(auth, sql, outcome as MigrationNeedsReview, startedAt))

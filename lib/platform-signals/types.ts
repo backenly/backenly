@@ -84,9 +84,15 @@ export interface SignupAdmission {
 export type ProductEventType =
   | 'signup'
   | 'project_created'
+  /** A create that was refused or failed, and why: the only trace of a person stopped there. */
+  | 'project_create_failed'
+  /** The screen where a person lets a coding agent reach a project was opened. */
+  | 'agent_consent_opened'
   | 'backend_generated'
   | 'frontend_connected'
   | 'deployed'
+  /** The project's own API answered a request with a 2xx for the first time. */
+  | 'first_api_success'
   | 'external_usage_started'
   | 'ai_prompt'
   | 'api_call'

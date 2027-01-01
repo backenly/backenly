@@ -20,6 +20,7 @@ import { mcpGuard, recordMcpCall } from '@/lib/mcp/guard'
 import { buildCatalog } from '@/lib/mcp/catalog'
 import { corsHeaders, optionsResponse } from '@/lib/mcp/cors'
 import { prisma } from '@/lib/db/prisma'
+import { firstBuildAuthorized } from '@/lib/branches/first-build'
 import { buildMcpInstructions, MCP_RESOURCES } from '@/lib/mcp/protocol/shared'
 
 const MANIFEST_VERSION = '1.1.0'
@@ -60,7 +61,11 @@ export async function GET(request: NextRequest) {
       }, {}),
     },
     tools,
-    instructions: buildMcpInstructions(project?.name ?? auth.projectId, tools.length, { readOnly: auth.readOnly, via: auth.via }),
+    instructions: buildMcpInstructions(project?.name ?? auth.projectId, tools.length, {
+      readOnly: auth.readOnly,
+      via: auth.via,
+      firstBuild: !auth.readOnly && (await firstBuildAuthorized(auth.projectId).catch(() => false)),
+    }),
     resources: MCP_RESOURCES,
   }
 
