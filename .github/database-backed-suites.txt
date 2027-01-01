@@ -571,6 +571,11 @@ __tests__/auth/email-code-routes.test.ts
 # is still stopped.
 __tests__/auth/shared-address-room.test.ts
 
+# Platform sign-in counts wrong two-factor codes toward the account lockout,
+# checks at most five attempts however they arrive, and gives the password-only
+# first half of a two-factor sign-in its attempt back (#1134).
+tests/integration/platform-login-2fa-lockout.spec.ts
+
 # Signing out ends this browser's sessions from any state: live, access expired
 # with a live refresh cookie, cookie-only, Bearer and cookie drifted apart, or
 # already signed out. It ends only what the request presents, refuses

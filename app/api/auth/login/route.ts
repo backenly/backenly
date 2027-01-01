@@ -21,9 +21,9 @@ const loginSchema = z.object({
 })
 
 // The budgets for many people behind one address, and why they count
-// failures: lib/security/platform-auth-limits.ts. One account's password is
-// guarded by the account lockout below, whichever addresses the guesses come
-// from.
+// failures: lib/security/platform-auth-limits.ts. One account's password and
+// codes are guarded by the account lockout below, whichever addresses the
+// guesses come from.
 
 // ── Account-level lockout constants ──────────────────────────────────────────
 const MAX_ACCOUNT_ATTEMPTS = 5
@@ -49,6 +49,19 @@ function tooManyAttempts(ip: string, result: RateLimitResult, budget: 'attempts'
   return NextResponse.json(
     { error: d.status === 429 ? 'Too many login attempts. Please try again later.' : d.message, code: d.code },
     { status: d.status, headers: d.headers }
+  )
+}
+
+/** The answer while an account is locked, with the time left on the lock. */
+function accountLocked(lockedUntil: Date): NextResponse {
+  const remainingMin = Math.ceil((lockedUntil.getTime() - Date.now()) / 60000)
+  return NextResponse.json(
+    {
+      error: `Account temporarily locked due to too many failed login attempts. Try again in ${remainingMin} minute${remainingMin === 1 ? '' : 's'}, or check your email for an unlock link.`,
+      code: 'ACCOUNT_LOCKED',
+      lockedUntil: lockedUntil.toISOString(),
+    },
+    { status: 423 }
   )
 }
 
@@ -105,18 +118,7 @@ export async function POST(request: NextRequest) {
     }
 
     // 3. Account lockout check (#69)
-    if (user.lockedUntil && user.lockedUntil > new Date()) {
-      const remainingMs = user.lockedUntil.getTime() - Date.now()
-      const remainingMin = Math.ceil(remainingMs / 60000)
-      return NextResponse.json(
-        {
-          error: `Account temporarily locked due to too many failed login attempts. Try again in ${remainingMin} minute${remainingMin === 1 ? '' : 's'}, or check your email for an unlock link.`,
-          code: 'ACCOUNT_LOCKED',
-          lockedUntil: user.lockedUntil.toISOString(),
-        },
-        { status: 423 }
-      )
-    }
+    if (user.lockedUntil && user.lockedUntil > new Date()) return accountLocked(user.lockedUntil)
 
     // 4. An account with no password can't use password login. Google and
     // GitHub signups have none; so does an account Backenly Cloud's founders
@@ -134,24 +136,27 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    // 5. Verify password
-    const isValid = await verifyPassword(password, user.password)
+    // 5. Spend one of the account's attempts before the password or a code is
+    // checked, the order the address budget above uses, and in one statement,
+    // so attempts that arrive together are each counted. The last one locks
+    // the account as it is spent; signing in clears the count and the lock.
+    const spentAt = new Date()
+    const lockedUntil = new Date(spentAt.getTime() + ACCOUNT_LOCK_DURATION_MS)
+    const [spent] = await prisma.$queryRaw<Array<{ failedLoginAttempts: number }>>`
+      UPDATE "users"
+         SET "failedLoginAttempts" = CASE WHEN "failedLoginAttempts" + 1 < ${MAX_ACCOUNT_ATTEMPTS} THEN "failedLoginAttempts" + 1 ELSE 0 END,
+             "lockedUntil" = CASE WHEN "failedLoginAttempts" + 1 < ${MAX_ACCOUNT_ATTEMPTS} THEN "lockedUntil" ELSE (${lockedUntil}::timestamptz AT TIME ZONE 'UTC') END,
+             "updatedAt" = (${spentAt}::timestamptz AT TIME ZONE 'UTC')
+       WHERE "id" = ${user.id}
+         AND ("lockedUntil" IS NULL OR "lockedUntil" <= (${spentAt}::timestamptz AT TIME ZONE 'UTC'))
+      RETURNING "failedLoginAttempts"`
+    // Another attempt locked the account after it was read above.
+    if (!spent) return accountLocked(lockedUntil)
+    // The count starts again at the lock, so zero means this attempt locked it.
+    const shouldLock = spent.failedLoginAttempts === 0
+    const newCount = shouldLock ? MAX_ACCOUNT_ATTEMPTS : spent.failedLoginAttempts
 
-    if (!isValid) {
-      // Increment per-account failed attempt counter
-      const newCount = user.failedLoginAttempts + 1
-      const shouldLock = newCount >= MAX_ACCOUNT_ATTEMPTS
-
-      const updateData: Record<string, unknown> = { failedLoginAttempts: newCount }
-      const lockedUntil = new Date(Date.now() + ACCOUNT_LOCK_DURATION_MS)
-      if (shouldLock) {
-        updateData.lockedUntil = lockedUntil
-        // Reset count after locking so the next lock window starts fresh
-        updateData.failedLoginAttempts = 0
-      }
-
-      await prisma.user.update({ where: { id: user.id }, data: updateData })
-
+    const recordFailedAttempt = async (reason: string) => {
       if (shouldLock) {
         // Tell the owner when the lock they are under ends (fire and forget: a
         // failed send must not change the response). The row's previous
@@ -164,7 +169,7 @@ export async function POST(request: NextRequest) {
           userEmail: user.email,
           ip: ip === 'unknown' ? null : ip,
           summary: `Account locked after ${MAX_ACCOUNT_ATTEMPTS} failed logins: ${user.email}`,
-          detail: { ip, surface: 'login', email: user.email },
+          detail: { ip, surface: 'login', email: user.email, reason },
         }).catch(() => {})
       }
 
@@ -172,8 +177,15 @@ export async function POST(request: NextRequest) {
         event: 'login',
         userId: user.id,
         success: false,
-        metadata: { email, reason: 'Invalid password', attempt: newCount, locked: shouldLock },
+        metadata: { email, reason, attempt: newCount, locked: shouldLock },
       })
+    }
+
+    // 6. Verify password
+    const isValid = await verifyPassword(password, user.password)
+
+    if (!isValid) {
+      await recordFailedAttempt('Invalid password')
 
       return NextResponse.json(
         {
@@ -186,11 +198,18 @@ export async function POST(request: NextRequest) {
       )
     }
 
-    // 6. 2FA check — if user has 2FA enabled, require TOTP code (#71)
+    // 7. 2FA check — if user has 2FA enabled, require TOTP code (#71)
     if (user.twoFactorEnabled) {
       if (!totpCode) {
         // The password is right and no code was tried: the first half of a
-        // two-factor sign-in, not a guess.
+        // two-factor sign-in, not a guess. Its own attempt goes back, and the
+        // wrong codes already counted stay counted.
+        await prisma.user.updateMany({
+          where: shouldLock ? { id: user.id, lockedUntil } : { id: user.id, failedLoginAttempts: { gt: 0 } },
+          data: shouldLock
+            ? { failedLoginAttempts: newCount - 1, lockedUntil: null }
+            : { failedLoginAttempts: { decrement: 1 } },
+        })
         await attempt.succeeded()
         return NextResponse.json(
           { error: 'Two-factor authentication code required', code: 'TOTP_REQUIRED' },
@@ -215,8 +234,15 @@ export async function POST(request: NextRequest) {
         })()
 
         if (!matchingCode) {
+          await recordFailedAttempt('Invalid 2FA code')
           return NextResponse.json(
-            { error: 'Invalid two-factor authentication code', code: 'TOTP_INVALID' },
+            {
+              error: 'Invalid two-factor authentication code',
+              code: 'TOTP_INVALID',
+              ...(shouldLock
+                ? { detail: 'Account locked due to too many failed attempts. Check your email for an unlock link.' }
+                : { attemptsRemaining: MAX_ACCOUNT_ATTEMPTS - newCount }),
+            },
             { status: 401 }
           )
         }
@@ -229,7 +255,7 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // 7. Successful login — reset lockout counters
+    // 8. Successful login — reset lockout counters
     const now = new Date()
     await prisma.user.update({
       where: { id: user.id },
@@ -243,7 +269,7 @@ export async function POST(request: NextRequest) {
 
     await attempt.succeeded()
 
-    // 8. Create session with refresh token
+    // 9. Create session with refresh token
     const { token, refreshToken, sessionId } = await createSession(
       user.id,
       user.email,
