@@ -10,9 +10,10 @@
  * room on the plan: a full-viewport layer over the Projects page with five
  * screens, Welcome, Build, Approve, Check and Create, where the first project
  * is created (a name, the open region, one Create project; importing one
- * quiet link) beside the road ahead. Creating, or closing it with ×, records
- * the answer (tours id `start-choice`) and it is never asked again; Skip intro
- * jumps to Create and records nothing. Nobody is asked who cannot create there or
+ * quiet link) beside the road ahead. The first run opens on Create, the one
+ * screen it needs (2027-01-01); the others are a Back away. Creating, or
+ * closing it with ×, records the answer (tours id `start-choice`) and it is
+ * never asked again; Skip intro jumps to Create and records nothing. Nobody is asked who cannot create there or
  * where the plan has no room. `?intro=` opens it again for anyone, and people
  * who already have a project end it on "Back to projects".
  */
@@ -124,12 +125,32 @@ beforeEach(() => {
   mockTrack.mockClear()
 })
 
-it('opens the introduction for an owner of an empty organization, on Welcome, over the page', async () => {
+const openAt = (step: string, more = '') => {
+  mockSearch = `intro=${step}${more}`
+  window.history.replaceState(null, '', `/app/org/org-x?${mockSearch}`)
+}
+
+it('opens for an owner of an empty organization on Create, over the page: one screen to a project', async () => {
   stub()
   await renderPage()
   const layer = intro()
   expect(layer).toBeInTheDocument()
   expect(layer).toHaveAttribute('aria-modal', 'true')
+  expect(within(layer!).getByRole('heading', { level: 1, name: 'Name your first project.' })).toBeInTheDocument()
+  // The first run does not close on Escape: closing it answers it for good.
+  await act(async () => {
+    fireEvent.keyDown(document, { key: 'Escape' })
+  })
+  expect(intro()).toBeInTheDocument()
+  expect(posted).toEqual([])
+  expect(mockTrack).toHaveBeenCalledWith('Onboarding Step Viewed', { step: 'create' })
+})
+
+it('Welcome is still the first of its screens', async () => {
+  openAt('welcome')
+  stub()
+  await renderPage()
+  const layer = intro()
   expect(
     within(layer!).getByRole('heading', { level: 1, name: 'Your agent builds the backend. Backenly keeps it healthy.' })
   ).toBeInTheDocument()
@@ -149,15 +170,11 @@ it('opens the introduction for an owner of an empty organization, on Welcome, ov
   expect(within(rail).getAllByText('Welcome')[0].closest('li')).toHaveAttribute('aria-current', 'step')
   expect(within(layer!).getByRole('button', { name: 'Skip intro' })).toBeInTheDocument()
   expect(within(layer!).getByRole('button', { name: 'Continue' })).toBeEnabled()
-  // The first run does not close on Escape: closing it answers it for good.
-  await act(async () => {
-    fireEvent.keyDown(document, { key: 'Escape' })
-  })
-  expect(intro()).toBeInTheDocument()
   expect(posted).toEqual([])
 })
 
 it('walks Welcome, Build, Approve, Check, then Create, one history entry per screen', async () => {
+  openAt('welcome')
   stub()
   const pushes = jest.spyOn(window.history, 'pushState')
   const { id } = await renderPage()
@@ -229,6 +246,7 @@ it('?intro=project, the round-2 name, still opens Create', async () => {
 })
 
 it('Skip intro goes to Create and records nothing', async () => {
+  openAt('welcome')
   stub()
   await renderPage()
   await press('Skip intro')
@@ -239,16 +257,67 @@ it('Skip intro goes to Create and records nothing', async () => {
 it('creating the project records the answer and opens the new project, as the first run', async () => {
   stub()
   await renderPage()
-  await press('Skip intro')
   await act(async () => {
     fireEvent.change(screen.getByLabelText('Project name'), { target: { value: 'task-tracker' } })
   })
   await press('Create project')
   expect(created).toEqual([expect.objectContaining({ name: 'task-tracker', region: 'ap-south-1' })])
+  // Nothing went live ahead of an approval that nobody gave.
+  expect(created[0]).not.toHaveProperty('authorizeFirstBuild')
   expect(posted).toEqual([{ tourId: 'start-choice' }])
   expect(mockRouter.push).toHaveBeenCalledWith('/app/projects/p-new')
   expect(mockTrack).toHaveBeenCalledWith('Project Create Started', { placement: 'first-run' })
   expect(mockTrack).toHaveBeenCalledWith('Project Created', expect.objectContaining({ project_id: 'p-new' }))
+  expect(mockTrack).toHaveBeenCalledWith('Onboarding Step Completed', { step: 'create', seconds: expect.any(Number) })
+})
+
+describe('letting the first build go live', () => {
+  const box = () => within(intro()!).getByRole('checkbox', { name: /Let my agent put the first build live/ })
+
+  it('is offered unticked, says what stays as it was, and is sent only when the person ticks it', async () => {
+    stub()
+    await renderPage()
+    expect(box()).not.toBeChecked()
+    expect(box().closest('label')).toHaveTextContent('recorded in History and can be rolled back. After that, changes wait for your approval.')
+    expect(within(intro()!).getByText('Approve the merge')).toBeInTheDocument()
+
+    await act(async () => {
+      fireEvent.click(box())
+      fireEvent.change(screen.getByLabelText('Project name'), { target: { value: 'task-tracker' } })
+    })
+    // The road ahead follows the answer.
+    expect(within(intro()!).queryByText('Approve the merge')).toBeNull()
+    await press('Create project')
+    expect(created).toEqual([expect.objectContaining({ name: 'task-tracker', authorizeFirstBuild: true })])
+  })
+})
+
+describe('a create that began in an agent’s sign-in', () => {
+  const create = async () => {
+    await act(async () => {
+      fireEvent.change(screen.getByLabelText('Project name'), { target: { value: 'task-tracker' } })
+    })
+    await press('Create project')
+  }
+
+  it('goes back to the approval screen once the project exists', async () => {
+    openAt('create', `&next=${encodeURIComponent('/mcp/authorize?req=abc.def')}`)
+    stub()
+    await renderPage()
+    await create()
+    expect(mockRouter.push).toHaveBeenCalledWith('/mcp/authorize?req=abc.def')
+  })
+
+  it.each(['https://evil.example/mcp/authorize?req=x', '//evil.example', '/app/settings', '/mcp/authorize/../../auth/logout?req=x'])(
+    'CONTROL: does not follow %s',
+    async (next) => {
+      openAt('create', `&next=${encodeURIComponent(next)}`)
+      stub()
+      await renderPage()
+      await create()
+      expect(mockRouter.push).toHaveBeenCalledWith('/app/projects/p-new')
+    },
+  )
 })
 
 it('closing it is an answer: recorded, and not asked again on the next visit', async () => {
@@ -279,7 +348,6 @@ it.each([
 it('without the import API, Create has no import link', async () => {
   stub({ importApi: false })
   await renderPage()
-  await press('Skip intro')
   expect(screen.getByLabelText('Project name')).toBeInTheDocument()
   expect(screen.queryByRole('link', { name: 'Import it' })).toBeNull()
 })

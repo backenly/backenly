@@ -16,8 +16,10 @@
  *
  * The first run is the existing question (useStartChoice, tour id
  * `start-choice`): asked of an owner or admin of an organization with no
- * projects and room on the plan. Closing the introduction answers it;
- * Skip intro does not (it goes to Create).
+ * projects and room on the plan. It opens on Create, the one screen a new
+ * person has to fill in; the four before it are a Back away, and under Help,
+ * so nothing stands between signing in and a project. Closing the
+ * introduction answers it.
  */
 
 import { useCallback, useState } from 'react'
@@ -48,13 +50,19 @@ export function useIntro({ enabled, firstRun }: { enabled: boolean; firstRun: { 
   const fromUrl = enabled ? parseIntroStep(params?.get('intro')) : null
   const [step, setStep] = useState<IntroStep | null>(fromUrl)
   // Follow the URL when it changes from outside (set while rendering, React's pattern for derived state).
+  const { ask, answer } = firstRun
   const [seen, setSeen] = useState<IntroStep | null>(fromUrl)
   if (fromUrl !== seen) {
     setSeen(fromUrl)
-    setStep(fromUrl)
+    setStep(fromUrl ?? (ask ? 'create' : null))
   }
-
-  const { ask, answer } = firstRun
+  // The first run opens on Create. It is held as a screen of its own, not read off `ask`, so answering
+  // by creating the project leaves it up until the page goes to that project.
+  const [asked, setAsked] = useState(false)
+  if (ask !== asked) {
+    setAsked(ask)
+    if (ask && step === null) setStep('create')
+  }
 
   const go = useCallback((next: IntroStep) => {
     setStep(next)
@@ -68,7 +76,7 @@ export function useIntro({ enabled, firstRun }: { enabled: boolean; firstRun: { 
   }, [ask, answer])
 
   return {
-    open: enabled && (step !== null || ask),
+    open: enabled && step !== null,
     step: step ?? 'welcome',
     mode: ask ? 'first-run' : 'replay',
     go,

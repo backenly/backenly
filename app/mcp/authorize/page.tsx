@@ -15,11 +15,15 @@ export const dynamic = 'force-dynamic'
  * component (./ConsentForm) only so it can submit with fetch and navigate to the
  * MCP client's callback, which a form-redirect cannot do under the CSP.
  *
- * Read only is selected to start. An agent that only needs to read should not
- * be the one that has to ask for less, and the safer default is the one a user
- * clicking through without reading ends up with. Read and write sits beside it
- * as an option of its own (ConsentForm), so choosing it is never a matter of
- * parsing a double negative.
+ * Nothing is selected to start: the person says which access, in two options
+ * side by side (ConsentForm), and Approve waits for that answer. Read only used
+ * to be selected, so a person setting up an agent to build clicked Approve and
+ * got one that could change nothing; selecting Read and write instead would
+ * hand out write access nobody chose.
+ *
+ * With no project to connect, it links to making one and that page comes back
+ * here (lib/onboarding/after-create.ts), so an agent's sign-in started first
+ * is not a dead end.
  */
 
 import type { Metadata } from 'next'
@@ -30,6 +34,9 @@ import { verifyToken } from '@/lib/auth/jwt'
 import { getProjectResolver } from '@/lib/edition'
 import { CONFIRM_TYP, REQ_TYP, signAuthzToken, verifyAuthzToken } from '@/lib/mcp/oauth-authz'
 import { SCOPE_WRITE } from '@/lib/mcp/oauth'
+import { recordProductEvent } from '@/lib/platform-signals'
+import { createProjectFirstPath } from '@/lib/onboarding/after-create'
+import { CLOUD_CONTROL_PLANE } from '@cloud/control-plane'
 import ConsentForm from './ConsentForm'
 
 export const metadata: Metadata = {
@@ -107,12 +114,24 @@ export default async function McpAuthorizePage(
     )
   }
 
+  recordProductEvent({ type: 'agent_consent_opened', userId: uid!, metadata: { client: client.clientName, projects: projects.length } })
+
   if (projects.length === 0) {
     return (
       <Shell title="No projects yet">
         <p style={{ color: '#9a9aa2', margin: 0 }}>
-          Create a project in Backenly first, then connect your MCP host to it.
+          {CLOUD_CONTROL_PLANE
+            ? `${client.clientName} connects to a project, and you have none yet. Create one and you come back here to approve the connection.`
+            : 'Create a project in Backenly first, then connect your MCP host to it.'}
         </p>
+        {CLOUD_CONTROL_PLANE && (
+          <a
+            href={createProjectFirstPath(reqToken)}
+            style={{ display: 'block', marginTop: '1.25rem', background: '#e6e6e6', color: '#101116', borderRadius: 8, padding: '.65rem', fontWeight: 600, textAlign: 'center', textDecoration: 'none' }}
+          >
+            Create a project
+          </a>
+        )}
       </Shell>
     )
   }

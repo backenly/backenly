@@ -97,6 +97,56 @@ export interface UpdateProjectData {
   apiUrlProd?: string | null
 }
 
+/** A refused or failed creation: the server's status and code, and a message worth showing when there is one. */
+export class CreateProjectError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string | undefined,
+    /** The server's own sentence, or null when it gave none a person should read. */
+    readonly said: string | null,
+    readonly body: { error?: string; currentPlan?: string } = {},
+  ) {
+    super(said ?? 'Failed to create project')
+    this.name = 'CreateProjectError'
+  }
+  /** The plan has no room: the page says the limit rather than an error. */
+  get limit(): boolean {
+    return this.status === 403 && (!this.code || this.code === 'PLAN_LIMIT_EXCEEDED')
+  }
+}
+
+/** POST /api/projects, as every create form sends it. Returns the new project's id. */
+export async function requestProject(input: {
+  name: string
+  userId: string
+  organizationId?: string | null
+  region?: string | null
+  /** The person let the agent's first build go live without a merge (lib/branches/first-build.ts). */
+  authorizeFirstBuild?: boolean
+}): Promise<string> {
+  const response = await fetch('/api/projects', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({
+      name: input.name,
+      userId: input.userId,
+      ...(input.organizationId ? { organizationId: input.organizationId } : {}),
+      ...(input.region ? { region: input.region } : {}),
+      ...(input.authorizeFirstBuild ? { authorizeFirstBuild: true } : {}),
+    }),
+  })
+  const body = await response.json().catch(() => ({}))
+  if (!response.ok) {
+    // A refusal, and a region that is not open, come with a sentence worth showing.
+    const said = response.status === 403 ? body.error || 'You cannot create projects here.' : response.status === 400 && body.code ? body.error ?? null : null
+    throw new CreateProjectError(response.status, body.code, said, body)
+  }
+  const id = body.project?.id || body.data?.id || body.id
+  if (!id) throw new CreateProjectError(response.status, undefined, null, body)
+  return id
+}
+
 // Memory cache for project lists, one entry per organization filter, so one
 // team's list can never be served for another's.
 const listCache = new Map<string, { data: Project[]; time: number }>()

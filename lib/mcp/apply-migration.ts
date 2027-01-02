@@ -638,6 +638,8 @@ export async function applyMigrationToMain(
   sql: string,
   opts: {
     agentSurface?: boolean
+    /** The project's first build, which a person let go live without a merge (lib/branches/first-build.ts). */
+    firstBuild?: boolean
     workspaceSchema: string
     /**
      * A merge a person approved: the endpoints Backenly generates that each
@@ -706,6 +708,7 @@ export async function applyMigrationToMain(
       destructiveConfirmed: false,
       mcpOwnerConfirmed: true,
       agentSurface: opts.agentSurface === true,
+      firstBuild: opts.firstBuild === true,
       // The parser produced this exact action. On failure, return the source
       // statement to the migration caller rather than model-replanning it.
       allowReplan: false,
