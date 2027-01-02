@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express'
 import { carriesInternalToken } from '@/lib/security/platform-probe'
 import { headerValue } from '../lib/header-value'
 import { prisma } from '@/lib/db'
+import { workspaceRawClient } from '@/lib/data-plane/regional'
 import { v1AuthMiddleware, checkPermission, checkCapability } from '../lib/auth'
 import { sendError, sendSuccess, ErrorCodes } from '../lib/response'
 import { z } from 'zod'
@@ -240,6 +241,21 @@ router.post('/:projectId/database/query', asyncRoute(v1AuthMiddleware), asyncRou
     const bound = typedParams(types)
     refusal = bound.context(tableName)
     const conditions = whereConditions(where, bound, types)
+
+    // Auto-exclude soft-deleted rows (tables with deleted_at column) unless caller explicitly filters on it
+    const callerFilteredDeletedAt = conditions.some(p => p.includes('"deleted_at"'))
+    if (!callerFilteredDeletedAt) {
+      const db = await workspaceRawClient(ctx.projectId)
+      const hasSoftDelete = await db.$queryRawUnsafe<{ count: number }[]>(
+        `SELECT COUNT(*)::int AS count FROM information_schema.columns
+         WHERE table_schema = $1 AND table_name = $2 AND column_name = 'deleted_at'`,
+        schemaName, tableName,
+      ).then(r => Number(r[0]?.count ?? 0) > 0).catch(() => false)
+      if (hasSoftDelete) {
+        conditions.push('deleted_at IS NULL')
+      }
+    }
+
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : ''
 
     const requestedOrder: Array<[string, Direction]> = Object.entries(orderBy ?? {})
@@ -525,8 +541,25 @@ router.post('/:projectId/database/delete', asyncRoute(v1AuthMiddleware), asyncRo
       return
     }
 
-    const sql = `DELETE FROM "${schemaName}"."${tableName}" ${whereClause} RETURNING *`
-    const result = await executeWithUserContext<any>(ctx.projectId, rls.userId, rls.isServiceRole, sql, bound.values, rls.role, rls.endUserClaims ?? null)
+    const db = await workspaceRawClient(ctx.projectId)
+    const softColumns = await db.$queryRawUnsafe<{ column_name: string }[]>(
+      `SELECT column_name FROM information_schema.columns
+       WHERE table_schema = $1 AND table_name = $2 AND column_name IN ('deleted_at', 'updatedAt')`,
+      schemaName, tableName,
+    ).then(r => new Set(r.map(c => c.column_name))).catch(() => new Set<string>())
+    const hasSoftDelete = softColumns.has('deleted_at')
+
+    let result: any[]
+    if (hasSoftDelete) {
+      const touch = softColumns.has('updatedAt') ? ', "updatedAt" = NOW()' : ''
+      const softSql = `UPDATE "${schemaName}"."${tableName}"
+                       SET deleted_at = NOW()${touch}
+                       ${whereClause} AND deleted_at IS NULL RETURNING *`
+      result = await executeWithUserContext<any>(ctx.projectId, rls.userId, rls.isServiceRole, softSql, bound.values, rls.role, rls.endUserClaims ?? null)
+    } else {
+      const hardSql = `DELETE FROM "${schemaName}"."${tableName}" ${whereClause} RETURNING *`
+      result = await executeWithUserContext<any>(ctx.projectId, rls.userId, rls.isServiceRole, hardSql, bound.values, rls.role, rls.endUserClaims ?? null)
+    }
 
     if (result.length > 0) {
       const { fireTriggers } = await import('@/lib/services/trigger-service')
