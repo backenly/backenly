@@ -11,6 +11,7 @@
  *   │     Adarsh, approving Claude Code's request   Database   #3             │
  *   └──────────────────────────────────────────────────────────────────────────┘
  *   Open in History
+ *   Your API is live: its address, and a real request to it (FirstBuildRequest)
  *   (the loop, beside it from 1280px and under it below; then Done)
  *
  * Every value is read: the row is GET /changes?limit=1, as History draws it
@@ -27,6 +28,7 @@ import { ChangeRow } from '@/components/changes/ChangeRow'
 import { FOCUS } from '@/components/console/tokens'
 import type { ChangeSummary } from '@/lib/changes/history'
 import { Arrive } from './FirstBuildRow'
+import { FirstBuildRequest } from './FirstBuildRequest'
 
 /** The end's heading: what went live (round3-A §3). */
 export function endHeading(tableCount: number): string {
@@ -100,6 +102,8 @@ export function FirstBuildEnd({
             </Link>
           </p>
         </div>
+
+        {tables.length > 0 && <FirstBuildRequest projectId={projectId} table={tables[0]} />}
       </section>
     </Arrive>
   )

@@ -13,10 +13,12 @@ import { ClientKeysPanel } from '@/components/hub/ClientKeysPanel'
 
 jest.mock('next/navigation', () => ({ useParams: () => ({ id: 'p1' }) }))
 
+const nextYear = new Date().getUTCFullYear() + 1
+
 const key = (id: string, name: string, branch: { id: string; name: string; status: string } | null) => ({
   id, name, key: 'proj_live_ab12…', keyPrefix: 'proj_live_ab12', kind: 'publishable', role: 'client',
   permissions: ['read', 'write'], capabilities: [], serviceRole: false, branchId: branch?.id ?? null, branch,
-  projectId: 'p1', lastUsed: null, createdAt: '2026-11-09T10:00:00.000Z', expiresAt: '2027-02-07T10:00:00.000Z',
+  projectId: 'p1', lastUsed: null, createdAt: '2026-11-09T10:00:00.000Z', expiresAt: `${nextYear}-02-07T10:00:00.000Z`,
   rateLimit: 1000, rateLimitWindow: 3600, clientWindow: { limit: 300, windowSeconds: 10, perAddress: true },
   requestCount: 0, resetAt: null,
 })
@@ -40,7 +42,7 @@ it('lists live keys as rows and says a closed branch’s keys on one line', asyn
   render(<ClientKeysPanel />)
   await act(async () => { for (let i = 0; i < 10; i++) await Promise.resolve() })
   const row = (name: string) => screen.getByText(name).closest('li') as HTMLElement
-  expect(row('staging key')).toHaveTextContent('2027')
+  expect(row('staging key')).toHaveTextContent(String(nextYear))
   // The ended key is not a row among the live ones, and its far-off expiry is not shown.
   expect(screen.queryAllByRole('listitem').map((li) => li.textContent)).toEqual([expect.stringContaining('staging key')])
   expect(screen.getByText(/1 preview key ended with its branch: scratch key \(discarded\)\. They no longer answer\./)).toBeInTheDocument()

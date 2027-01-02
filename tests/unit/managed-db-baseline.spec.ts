@@ -146,6 +146,7 @@ const FORWARD_MIGRATIONS = [
   '20261216180000_project_approval_channels',
   '20261217191500_approval_channel_routing',
   '20261218141000_approval_channel_alerts_digest',
+  '20270101180000_first_build_grants',
 ]
 
 describe('the assembled migration workspace', () => {

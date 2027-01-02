@@ -272,6 +272,7 @@ model Project {
   healthFindings         HealthFinding[]
   agentApprovalRequests  AgentApprovalRequest[]
   approvalChannel        ProjectApprovalChannel?
+  firstBuildGrant        FirstBuildGrant?
   shareTokens            ShareToken[]
   workspaceBranches      WorkspaceBranch[]
   autonomousActions      AutonomousAction[]
@@ -4455,6 +4456,27 @@ model MaintenanceStepExecution {
 
 // A project's Slack and Discord channels: where its approval cards, alerts and
 // digest are posted (lib/approvals/channels).
+// A person's yes to one thing: a new project's first build going to production
+// without a merge, while the project is empty (lib/branches/first-build.ts).
+// One row a project, used once.
+model FirstBuildGrant {
+  projectId      String    @id
+  authorizedById String
+  authorizedAt   DateTime  @default(now())
+  status         String    @default("authorized") // authorized | building | retry | done
+  // The first attempt that changed anything: the window for finishing it runs from here.
+  startedAt      DateTime?
+  attemptedAt    DateTime?
+  finishedAt     DateTime?
+  // The governed change the first build became (History).
+  changeId       String?
+  // The tables it made: the only ones whose first access rules go with it.
+  tables         String[]  @default([])
+  project        Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@map("first_build_grants")
+}
+
 model ProjectApprovalChannel {
   id                       String    @id @default(uuid())
   projectId                String    @unique

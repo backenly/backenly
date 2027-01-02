@@ -59,7 +59,11 @@ jobs:
       - name: Generate Prisma client
         run: npx prisma generate
 
+      # Checking this tree takes about 2.4 GB and Node stops at about 2.1 GB here
+      # unless it is told otherwise, so the same commit passed or died by luck.
       - name: Typecheck
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
         run: npx tsc --noEmit -p tsconfig.json
 
       # CONTRIBUTING.md and README.md both tell contributors to run this before
@@ -529,6 +533,8 @@ jobs:
       - run: npx prisma generate
 
       - name: Typecheck
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
         run: npx tsc --noEmit -p tsconfig.json
 
       # The flagship proof. No edition, no overlay, no private repository.

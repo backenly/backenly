@@ -17,6 +17,8 @@
  *   GET /branches              preview branches (404 CLOUD_ONLY_FEATURE self-hosted)
  *   GET /agent-approvals       the agent's merge request (tool merge_branch)
  *   GET /state hasContent      something built on production (direct builds)
+ *   GET /first-build           whether the first build may go live without a
+ *                              merge, and whether it has (lib/branches/first-build.ts)
  */
 
 // ── Shapes ────────────────────────────────────────────────────────────────────
@@ -52,9 +54,20 @@ export interface ApprovalLite {
 /**
  * How the agent's tables reach production.
  *   branch  protected production (Cloud): a preview branch, then a merge a person approves
+ *   first   protected production, and a person let this first build go live: one
+ *           migration onto the empty project, then `branch` like any other
  *   direct  self-hosted, or protection off: straight onto the project
  */
-export type BuildMode = 'branch' | 'direct'
+export type BuildMode = 'branch' | 'first' | 'direct'
+
+/** GET /first-build's answer (lib/branches/first-build.ts FirstBuildState). */
+export type FirstBuildGrantState = 'unavailable' | 'offered' | 'authorized' | 'building' | 'done'
+
+/** The mode a project builds in, from what it is and whether its first build was let through. */
+export function buildModeOf(base: 'branch' | 'direct', grant: FirstBuildGrantState | null): BuildMode {
+  if (base === 'direct') return 'direct'
+  return grant === 'authorized' || grant === 'building' || grant === 'done' ? 'first' : 'branch'
+}
 
 export type StageId = 'connect' | 'build' | 'approve' | 'end'
 
@@ -79,6 +92,8 @@ export interface StageInput {
   connected: boolean
   /** GET /state: something is built on production. */
   hasContent: boolean
+  /** GET /first-build, read where production is protected. */
+  grant?: FirstBuildGrantState | null
   branches: readonly BranchLite[] | null
   approvals: readonly ApprovalLite[] | null
   /** The merge was approved on this page and ran. */
@@ -184,9 +199,11 @@ export function firstBuildStage(input: StageInput): StagePlan {
   const branch = (asked ? branches.find((b) => b.name === asked) : null) ?? active[0] ?? mergedBranch
   const others = newest(approvals.filter((a) => a.status === 'pending' && a.id !== pending?.id))
 
-  if (input.mode === 'direct') {
-    const current: StageId = input.hasContent ? 'end' : input.connected || !input.mayConnect ? 'build' : 'connect'
-    const evidence = input.hasContent
+  if (input.mode !== 'branch') {
+    // A first build is over when its migration is, not at the first thing on production: sign-in may be on before any table.
+    const ended = input.mode === 'first' ? input.grant === 'done' : input.hasContent
+    const evidence = ended || (input.mode === 'first' && input.grant === 'building')
+    const current: StageId = ended ? 'end' : input.connected || evidence || !input.mayConnect ? 'build' : 'connect'
     return {
       current,
       rows: {
