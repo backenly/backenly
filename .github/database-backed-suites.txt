@@ -3231,3 +3231,5 @@ tests/integration/storage-sql-policies.spec.ts
 tests/integration/storage-confirm-upload-checks.spec.ts
 # Deleting a file twice, via duplicate bulk IDs, concurrent v1 DELETE, or bucket deletion decrements Project.storageUsed once.
 tests/integration/storage-delete-quota.spec.ts
+# FIX_AUTH populates missing redirectUri on WorkspaceOAuthConfig so Approve & fix passes post-fix re-check (#1136).
+tests/integration/autonomy-oauth-redirect-fix.spec.ts
