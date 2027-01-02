@@ -57,7 +57,7 @@ export function publicResources(): Array<Omit<McpResourceDescriptor, 'tool'>> {
 export function buildMcpInstructions(
   projectLabel: string,
   toolCount: number | null,
-  caller: { readOnly?: boolean; via?: 'oauth' | 'key' } = {},
+  caller: { readOnly?: boolean; via?: 'oauth' | 'key'; firstBuild?: boolean } = {},
 ): string {
   const project = projectLabel ? `"${projectLabel}"` : 'this project'
   const via = toolCount ? `${toolCount} Backenly tools` : 'Backenly’s governed tools'
@@ -85,6 +85,13 @@ export function buildMcpInstructions(
     `  row-level security on every table. Then a storage bucket for each kind of upload, and auth and`,
     `  realtime where the features need them. On a protected production, apply it on a preview branch`,
     `  and merge it; a person approves the merge.`,
+    ...(caller.firstBuild
+      ? [
+          `- ${project} is empty, and its owner has let your first build go live: send the whole data model`,
+          `  as one apply_migration WITHOUT a branchId, then those tables' rules with set_rls. This holds for`,
+          `  one migration. After it, changes go through a preview branch and a merge as above.`,
+        ]
+      : []),
     `- A response that carries \`next\` did not finish the request: make that call to carry it on.`,
     `- Your connection key (mcp_live_…) drives these tools only; the runtime API refuses it. Never`,
     `  put it in app code or an app's env. An app's key comes from connect { action: "create_api_key" }:`,
@@ -97,9 +104,8 @@ export function buildMcpInstructions(
 /**
  * How a person gives a read-only OAuth connection write access, step by step,
  * in the words the consent screen (app/mcp/authorize/ConsentForm.tsx) and the
- * agents list use. Read only is that screen's default, so a person who just
- * clicks Approve gets a read-only agent; this is what the agent tells them, in
- * its read-only brief and when a write is refused (lib/mcp/guard.ts).
+ * agents list use. This is what the agent tells them, in its read-only brief
+ * and when a write is refused (lib/mcp/guard.ts).
  */
 export const READ_WRITE_BY_SIGNING_IN_AGAIN =
   'a project admin signs in from the agent again and chooses "Read and write" on the Backenly approval screen ' +
@@ -110,8 +116,7 @@ export const READ_WRITE_BY_SIGNING_IN_AGAIN =
  * The brief for a read-only connection: what it can read, and how a person
  * gives it write access. It used to get the read-write brief, which told the
  * agent to build with apply_migration, set_rls and db_*, tools a read-only
- * connection does not have; and read-only is the consent screen's default
- * (production audit, 2026-12-05).
+ * connection does not have (production audit, 2026-12-05).
  */
 function readOnlyInstructions(project: string, via: string, credential: 'oauth' | 'key' | undefined): string {
   const widen = credential === 'oauth'

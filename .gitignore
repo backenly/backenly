@@ -209,6 +209,7 @@ jest-integration.json
 /app/app/org/
 /app/app/organizations/
 /app/app/referral/
+/app/app/start/
 /app/auth/enterprise/
 /app/startups/
 /components/app/AmplitudeAnalytics.tsx

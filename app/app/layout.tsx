@@ -26,7 +26,7 @@ function AppLayoutContent({ children }: { children: React.ReactNode }) {
 
   // Org-shell pages provide their own chrome (OrgShell) — suppress the legacy
   // AppHeader/AppSidebar so it doesn't double up (§5). The organization pages
-  // (/app/org/*, /app/organizations, /app/new-organization) are Cloud's.
+  // (/app/org/*, /app/organizations, /app/new-organization, /app/start) are Cloud's.
   const isOrgShellPage = ORG_SHELL_PREFIXES.some((p) => pathname?.startsWith(p))
 
   const bare = isOverviewPage || isProjectPage || isSettingsPage || isOrgShellPage
@@ -53,7 +53,7 @@ function AppLayoutContent({ children }: { children: React.ReactNode }) {
 
 const ORG_SHELL_PREFIXES = [
   '/app/usage', '/app/billing', '/app/members', '/app/referral', '/app/support',
-  '/app/org/', '/app/organizations', '/app/new-organization', '/app/welcome',
+  '/app/org/', '/app/organizations', '/app/new-organization', '/app/start', '/app/welcome',
   // The console's component gallery (app/app/%5Fkit): development builds only.
   '/app/_kit',
 ]

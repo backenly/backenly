@@ -2,11 +2,11 @@
  * GET  /api/learning/patterns  — list CorrectionPatterns (filterable by status)
  * POST /api/learning/patterns  — trigger pattern mining from CorrectionEvents
  *
- * Access: platform-authenticated users only (operator use).
+ * Access: platform admins only (deployment-wide learning state).
  */
 
 import { type NextRequest, NextResponse } from 'next/server'
-import { authenticateRequest } from '@/lib/auth/middleware'
+import { requireAdmin } from '@/lib/auth/middleware'
 import { minePatterns, getPatternStatusCounts } from '@/lib/ai/pattern-miner'
 import { prisma } from '@/lib/db/prisma'
 import { MAX_SAFE_PAGE, parsePositiveIntParam } from '@/lib/validation/pagination'
@@ -16,10 +16,8 @@ export const dynamic = 'force-dynamic'
 // ── GET /api/learning/patterns ────────────────────────────────────────────────
 
 export async function GET(request: NextRequest) {
-  const auth = await authenticateRequest(request)
-  if (!auth.authenticated) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-  }
+  const adminError = await requireAdmin(request)
+  if (adminError) return adminError
 
   const { searchParams } = new URL(request.url)
   const status = searchParams.get('status') ?? 'PENDING_REVIEW'
@@ -47,10 +45,8 @@ export async function GET(request: NextRequest) {
 // ── POST /api/learning/patterns ───────────────────────────────────────────────
 
 export async function POST(request: NextRequest) {
-  const auth = await authenticateRequest(request)
-  if (!auth.authenticated) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
-  }
+  const adminError = await requireAdmin(request)
+  if (adminError) return adminError
 
   const result = await minePatterns()
 

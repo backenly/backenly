@@ -119,6 +119,14 @@ export type Plan = (typeof PLANS)[number]
 
 export const BILLING_PERIODS = ['monthly', 'annual'] as const
 
+/**
+ * The steps between signing up and a working backend, in order. `account` is
+ * the one screen that names the organization and the first project; `create`
+ * is the project alone, in an organization that exists.
+ */
+export const ONBOARDING_STEPS = ['account', 'create', 'approve_connection', 'connect', 'build', 'approve', 'live'] as const
+export type OnboardingStep = (typeof ONBOARDING_STEPS)[number]
+
 /** Where a visitor met a page's chrome: the context every page-level event carries. */
 const where = { surface: oneOf(SURFACES), section: slug, route } as const
 
@@ -155,6 +163,14 @@ export const EVENTS = {
   'Signed Out': {},
 
   // ── Getting to a working backend ──
+  /** A step of the first run was on screen. */
+  'Onboarding Step Viewed': { step: oneOf(ONBOARDING_STEPS), project_id: optional(id) },
+  /** The step was finished, and how long it was on screen. */
+  'Onboarding Step Completed': { step: oneOf(ONBOARDING_STEPS), seconds: count, project_id: optional(id) },
+  /** The page was left with the step unfinished: where people give up. */
+  'Onboarding Step Left': { step: oneOf(ONBOARDING_STEPS), seconds: count, project_id: optional(id) },
+  /** A first request was sent to the project's API from its page, and whether it was answered. Never what it returned. */
+  'Test Request Sent': { project_id: id, outcome: oneOf(['success', 'error'] as const) },
   'Project Create Started': { placement: slug },
   'Project Created': { project_id: id, region: optional(slug) },
   'Project Create Failed': { reason: oneOf(FAILURE_REASONS), code: optional(code) },

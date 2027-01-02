@@ -43,6 +43,10 @@
  *     a person would only delay the first step of every new project, since a
  *     sign-up makes the same table.
  *
+ * One exception, and a person has to make it: on an empty project they may let
+ * the agent's first migration, and its tables' first access rules, go to
+ * production without a merge (./first-build.ts). It is used once.
+ *
  * Backenly Cloud only. A self-hosted install has no branches, so protection
  * there would leave an agent no way to change the schema at all; it is never
  * reported as on, whatever the column says.
@@ -130,7 +134,10 @@ export function forgetProtection(projectId?: string): void {
 }
 
 /** The refusal an agent gets, naming the exact next call. */
-export function branchRequired(what: string): { code: typeof BRANCH_REQUIRED; error: string; hint: string } {
+export function branchRequired(
+  what: string,
+  opts: { firstBuildOffered?: boolean } = {},
+): { code: typeof BRANCH_REQUIRED; error: string; hint: string } {
   return {
     code: BRANCH_REQUIRED,
     error:
@@ -139,7 +146,11 @@ export function branchRequired(what: string): { code: typeof BRANCH_REQUIRED; er
     hint:
       'Create one with branch { "action": "create", "name": "<change>" }, apply the change with ' +
       'apply_migration { "sql": "…", "branchId": "<id>" }, test it against the branch\'s preview endpoint, ' +
-      'then branch { "action": "merge", "branchId": "<id>" } to request the merge.',
+      'then branch { "action": "merge", "branchId": "<id>" } to request the merge.' +
+      (opts.firstBuildOffered
+        ? ' This project is still empty: its owner can instead let this first build go live without a merge, on the ' +
+          'project\'s Overview in Backenly. Once they have, send the same migration again.'
+        : ''),
   }
 }
 
@@ -164,6 +175,11 @@ export async function liveChangeWaits(
   if (stepKindOf(name) && typeof args.branchId === 'string' && args.branchId.trim()) return false
   if (ctx.buildBranch && RLS_TOOLS.has(name)) return false
   if (!(await isProductionProtected(ctx.projectId))) return false
+  // The first rules of the tables an authorized first build just made are part of it.
+  if (name === 'set_rls') {
+    const { rulesRideFirstBuild } = await import('./first-build')
+    if (await rulesRideFirstBuild(ctx.projectId, args)) return false
+  }
   if (name === 'generate_api') {
     // A table production does not have is not this gate's: backend_chat saves
     // the call for after the merge that brings the table, and a typed call is

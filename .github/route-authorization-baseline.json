@@ -80,16 +80,6 @@
     "reason": "ACCEPTED: unauthenticated by design - this is what creates the account, so no session can exist yet. Authority is the six-digit code mailed to the address, stored as an HMAC, dead after five wrong guesses and single-use. Rate-limited per IP via AUTH_LIMITS, and assertSignupAllowed is re-checked before the account is created."
   },
   {
-    "route": "/api/auth/replit",
-    "status": "ACCEPTED",
-    "reason": "ACCEPTED: unauthenticated by design - starts the replit OAuth redirect before a session exists."
-  },
-  {
-    "route": "/api/auth/replit/callback",
-    "status": "ACCEPTED",
-    "reason": "ACCEPTED: unauthenticated by design - the provider calls it. CSRF is handled by OAuth state validation, which this route performs before creating a session."
-  },
-  {
     "route": "/api/auth/reset-password",
     "status": "ACCEPTED",
     "reason": "ACCEPTED: unauthenticated by design; authority comes from the six-digit code mailed to the address, not a session. The code is stored as an HMAC, dies after five wrong guesses and is single-use. Rate-limited via AUTH_LIMITS."

@@ -401,6 +401,13 @@ export interface ToolDispatchContext {
    */
   agentSurface?: boolean
   /**
+   * True only for the steps of a project's first build, once a person has let
+   * it go to production without a merge (lib/branches/first-build.ts). It
+   * answers the branch requirement below and nothing else: every other gate
+   * still reads `agentSurface`.
+   */
+  firstBuild?: boolean
+  /**
    * Whether a failed executor action may be replaced by one a model picks from
    * the error (minimal-executor's replanning). Off unless a caller opts in: a
    * typed call is a declared action, so a failure is reported to the caller,
@@ -2645,7 +2652,7 @@ export async function dispatchTool(
   // ── Protected production: an agent changes the schema on a branch ─────────
   if (ctx.agentSurface) {
     const { GATED_SCHEMA_TOOLS, isProductionProtected, branchRequired, liveChangeWaits } = await import('@/lib/branches/protection')
-    if (GATED_SCHEMA_TOOLS.has(name) && (await isProductionProtected(ctx.projectId))) {
+    if (GATED_SCHEMA_TOOLS.has(name) && !ctx.firstBuild && (await isProductionProtected(ctx.projectId))) {
       // backend_chat builds it on its turn's preview branch, for one merge a
       // person approves (lib/branches/build-branch.ts).
       if (ctx.buildBranch) return await buildOnBranch(name, args, ctx, title)
@@ -2788,7 +2795,7 @@ export async function dispatchTool(
         '',
         '## 2. Build',
         '- **Building an app?** Design its whole data model before writing any of it: every table its features need, with foreign keys, CHECKs and indexes. Send it as ONE `apply_migration`, parents first; it lands as one governed, verified, reversible change, with REST and row-level security on every table. Then `storage { action: "create_bucket" }` for each kind of upload, with `uploads: "signed_in"` where the app\'s users upload (profile photos, attachments), `auth { action: "enable" }`, and realtime on the tables that update live. A table at a time, or the app described to `backend_chat`, takes many more calls to reach the same backend.',
-        '- On a project whose production is protected, `apply_migration` without a `branchId` is refused with BRANCH_REQUIRED: build the schema on a branch (below) and merge it. `set_rls` and `functions { action: "deploy_code" }` take a `branchId` too, and ride the same merge; without one, they, `functions { action: "create" }` and `functions { action: "schedule" }` wait for a person (`status: "awaiting_approval"`) instead of changing production. `backend_chat` builds on a branch of its own.',
+        '- On a project whose production is protected, `apply_migration` without a `branchId` is refused with BRANCH_REQUIRED: build the schema on a branch (below) and merge it. The exception is the first build of an empty project, when its owner has let it go live: then send the whole data model as one `apply_migration` without a `branchId`, and the new tables\' rules with `set_rls`. `set_rls` and `functions { action: "deploy_code" }` take a `branchId` too, and ride the same merge; without one, they, `functions { action: "create" }` and `functions { action: "schedule" }` wait for a person (`status: "awaiting_approval"`) instead of changing production. `backend_chat` builds on a branch of its own.',
         '- `apply_migration { sql }` for schema. Ordinary PostgreSQL DDL: CREATE TABLE, ALTER TABLE ADD COLUMN / RENAME COLUMN / ADD CONSTRAINT, CREATE INDEX, and CREATE EXTENSION for an extension on Backenly\'s allowlist, such as pg_trgm for fast ILIKE and similarity search or citext (`read_backend_state { section: "schema" }` lists them). An extension is installed for the whole database, so every project on it can use it, and it is never removed. Multiple statements, semicolon-separated. Your DDL is applied AS WRITTEN — declared NOT NULL, DEFAULT and nullability are honoured exactly. Every table also gets `id`, `"createdAt"`, `"updatedAt"` (camelCase) and `"deleted_at"`; a declared `id`, `created_at` or `updated_at` is skipped in their favour and reported, so order by `"createdAt"`.',
         '- One tool per dashboard section, each with an `action`: `auth`, `storage`, `functions`, `realtime`, `integrations`, `monitoring`, `autonomy`, `webhooks`, `deploy`, `connect`. Each tool\'s description lists its actions and the arguments they need, e.g. `auth { action: "enable" }`, `storage { action: "create_bucket", bucketName }`, `integrations { action: "connect", integrationId, apiKey }`.',
         '- `set_rls` for row-level security as exact SQL; `generate_types` for TypeScript types after a schema change.',

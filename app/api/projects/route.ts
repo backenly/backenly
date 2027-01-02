@@ -11,6 +11,7 @@ import { assertAccountCanConsume } from '@/lib/platform-controls'
 import { getProjectLifecycle } from '@/lib/edition'
 import { ProjectCreationUnsupportedError } from '@/lib/projects/provision'
 import { checkRequestedRegion } from '@/lib/regions'
+import { authorizeFirstBuild } from '@/lib/branches/first-build'
 import type { ProjectListEntry } from '@/lib/edition/types'
 
 /**
@@ -47,6 +48,10 @@ const createProjectSchema = z.object({
   // The Backenly Cloud region it should run in (lib/regions.ts). Omitted: the
   // home region. Only an open region is accepted.
   region: z.string().max(32).optional().nullable(),
+  // The creator lets their agent's first build go live without a merge, while
+  // the project is empty (lib/branches/first-build.ts). Only ever sent because
+  // a person ticked it.
+  authorizeFirstBuild: z.boolean().optional(),
 })
 
 /** BigInt does not survive JSON.stringify, and every listing carries four. */
@@ -120,10 +125,16 @@ export const GET = withAuth(async (request: NextRequest, { user }) => {
  * 🔒 Protected: Requires authentication
  */
 export const POST = withAuth(async (request: NextRequest, { user }) => {
+  // A create that stops here leaves no project behind, so this is its only
+  // trace: why, in the response's own code, never what the person typed.
+  const stopped = (reason: string) =>
+    recordProductEvent({ type: 'project_create_failed', userId: user.userId, metadata: { reason } })
+
   try {
     // Founder kill switch: maintenance / read-only mode blocks new projects.
     const writeGuard = await assertWritable()
     if (!writeGuard.ok) {
+      stopped('READ_ONLY')
       return NextResponse.json({ error: writeGuard.reason }, { status: writeGuard.status })
     }
 
@@ -131,6 +142,7 @@ export const POST = withAuth(async (request: NextRequest, { user }) => {
     // until it verifies its mailbox. No-op for every normal user.
     const standing = await assertAccountCanConsume(user.userId)
     if (!standing.ok) {
+      stopped(standing.code ?? 'ACCOUNT_STANDING')
       return NextResponse.json(
         { success: false, error: standing.reason, code: standing.code },
         { status: standing.status },
@@ -147,6 +159,7 @@ export const POST = withAuth(async (request: NextRequest, { user }) => {
     // list that lets named users create in a region being qualified).
     const regionCheck = checkRequestedRegion(validatedData.region, process.env, user.userId)
     if (regionCheck.ok === false) {
+      stopped(regionCheck.code)
       return NextResponse.json(
         { success: false, error: regionCheck.message, code: regionCheck.code },
         { status: 400 },
@@ -162,6 +175,7 @@ export const POST = withAuth(async (request: NextRequest, { user }) => {
     if (verdict.allowed === false) {
       // This tsconfig does not narrow on a boolean discriminant.
       const { allowed: _allowed, status, ...refusal } = verdict as Extract<CreationVerdict, { allowed: false }>
+      stopped(refusal.code ?? 'PLAN_LIMIT_EXCEEDED')
       return NextResponse.json({ success: false, ...refusal }, { status })
     }
     const account = verdict as Extract<CreationVerdict, { allowed: true }>
@@ -177,6 +191,14 @@ export const POST = withAuth(async (request: NextRequest, { user }) => {
       organizationId: account.organizationId,
       region: regionCheck.region,
     })
+
+    // Said by the person creating it, who administers what they create. Not
+    // fatal: the project works without it, and its Overview offers it again.
+    if (validatedData.authorizeFirstBuild) {
+      await authorizeFirstBuild(project.id, user.userId).catch((err) =>
+        console.error(`[first-build] ${project.id}: not authorized at creation: ${err?.message}`),
+      )
+    }
 
     // Track project_created event (non-blocking)
     recordProductEvent({ type: 'project_created', userId: user.userId, projectId: project.id, metadata: { name: project.name } })
@@ -204,12 +226,14 @@ export const POST = withAuth(async (request: NextRequest, { user }) => {
     }
 
     if (error instanceof z.ZodError) {
+      stopped('VALIDATION')
       return NextResponse.json(
         { success: false, error: 'Validation error', details: error.errors },
         { status: 400 }
       )
     }
 
+    stopped('SERVER')
     console.error('Error creating project:', error)
     return NextResponse.json(
       { success: false, error: 'Failed to create project', message: sanitizeDiagnostic(error) },

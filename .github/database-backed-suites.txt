@@ -571,6 +571,11 @@ __tests__/auth/email-code-routes.test.ts
 # is still stopped.
 __tests__/auth/shared-address-room.test.ts
 
+# Platform sign-in counts wrong two-factor codes toward the account lockout,
+# checks at most five attempts however they arrive, and gives the password-only
+# first half of a two-factor sign-in its attempt back (#1134).
+tests/integration/platform-login-2fa-lockout.spec.ts
+
 # Signing out ends this browser's sessions from any state: live, access expired
 # with a live refresh cookie, cookie-only, Bearer and cookie drifted apart, or
 # already signed out. It ends only what the request presents, refuses
@@ -1414,6 +1419,7 @@ tests/integration/readiness-reads-reuse-verification.spec.ts
 # property, so it needs a real Postgres (production, 2026-12-01).
 tests/integration/readiness-checks-hold-one-connection.spec.ts
 tests/integration/security-scans-need-a-project.spec.ts
+tests/integration/security-attacks-and-stats-need-a-project.spec.ts
 # Connection health counts the last day in the database: bootstraps per
 # origin, key failures per origin, kind and key shape, probes without an
 # origin, the platform's own origins left out, nothing capped at 5,000. Real
@@ -1563,6 +1569,11 @@ tests/integration/branch-preview-endpoint.spec.ts
 # branch only (with production's RLS, no main metadata), the MCP merge parks for
 # approval and approving replays the log onto main; a conflict refuses the merge.
 tests/integration/branch-migrations.spec.ts
+
+# The one exception to the rule above: on an empty project a person may let the
+# first migration, and its tables' first owner-only rules, reach production
+# without a merge. Used once; everything after it is governed as before.
+tests/integration/first-build-goes-live.spec.ts
 
 # End-user auth on a preview branch: sign-up, sign-in, refresh and logout with a
 # preview key use the branch's own users table, issue tokens production cannot

@@ -10,7 +10,7 @@
 import { Router, Request, Response } from 'express'
 import { verifyToken } from '@/lib/auth/jwt'
 import { prisma } from '@/lib/db'
-import { listTriggers, createTrigger, deleteTrigger } from '@/lib/services/trigger-service'
+import { listTriggers, createTrigger, deleteTrigger, TriggerValidationError } from '@/lib/services/trigger-service'
 import { enforceTriggerCreation } from '@/lib/entitlements/policy'
 import { billingAccountOf } from '@/lib/usage/account'
 import { canAccessProject, canAdministerProject, canWriteProject } from '@/lib/edition/guard'
@@ -97,6 +97,10 @@ router.post('/:projectId/triggers', asyncRoute(async (req: Request, res: Respons
     })
     res.status(201).json({ trigger })
   } catch (err: any) {
+    if (err instanceof TriggerValidationError) {
+      res.status(400).json({ error: err.message })
+      return
+    }
     res.status(500).json({ error: err.message })
   }
 }))
@@ -126,6 +130,10 @@ router.delete('/:projectId/triggers', asyncRoute(async (req: Request, res: Respo
     }
     res.json({ success: true })
   } catch (err: any) {
+    if (err instanceof TriggerValidationError) {
+      res.status(400).json({ error: err.message })
+      return
+    }
     res.status(500).json({ error: err.message })
   }
 }))
