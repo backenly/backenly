@@ -6,6 +6,7 @@ import { sign } from 'jsonwebtoken'
 import { prisma } from '@/lib/db'
 import { logger } from '@/lib/logger'
 import { verifyOAuthState, validateStateProvider } from '@/lib/auth/oauth-state'
+import { isSafeRedirect } from '@/lib/auth/safe-redirect'
 import { assertSignupAllowed } from '@/lib/platform-controls'
 import { githubVerifiedEmail } from '@/lib/auth/oauth/verified-email'
 import { providerSignInRefusal } from '@/lib/auth/oauth/second-factor'
@@ -43,7 +44,8 @@ export async function GET(request: NextRequest) {
       return NextResponse.redirect(`${process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000'}/auth/login?error=provider_mismatch`)
     }
 
-    const { projectId, redirectTo } = state
+    const { projectId } = state
+    const redirectTo = isSafeRedirect(state.redirectTo) ? state.redirectTo : '/app'
 
     // ✅ SECURITY: Load project-specific OAuth config
     const oauthConfig = await prisma.workspaceOAuthConfig.findUnique({
