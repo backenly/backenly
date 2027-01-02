@@ -665,7 +665,9 @@ export async function createTrigger(
     assertAllowedUrl(params.webhookUrl, 'webhook')
   }
 
-  if (params.targetTable !== undefined) {
+  // A webhook writes to no table, and a caller may say so with null or an empty name.
+  const namesNoTable = params.actionType === 'webhook' && !params.targetTable
+  if (params.targetTable !== undefined && !namesNoTable) {
     assertSafeIdent(params.targetTable, 'targetTable')
   }
   if (params.fieldMappings) {

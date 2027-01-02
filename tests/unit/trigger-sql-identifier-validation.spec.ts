@@ -105,6 +105,32 @@ describe('trigger-service SQL identifier validation (#1159)', () => {
       expect(created).toEqual({ id: 'trig-1', name: 'valid-trigger' })
       expect(mockAppTriggerCreate).toHaveBeenCalledTimes(1)
     })
+
+    it.each([undefined, null, ''])('accepts a webhook trigger with targetTable %p, since it writes to no table', async (targetTable) => {
+      await createTrigger(PROJECT_ID, {
+        name: 'hook',
+        sourceTable: 'events',
+        event: 'insert',
+        actionType: 'webhook',
+        webhookUrl: 'https://example.com/hook',
+        targetTable: targetTable as any,
+      })
+      expect(mockAppTriggerCreate).toHaveBeenCalledTimes(1)
+    })
+
+    it.each([null, ''])('rejects a row action with targetTable %p', async (targetTable) => {
+      await expect(
+        createTrigger(PROJECT_ID, {
+          name: 'no-table',
+          sourceTable: 'events',
+          event: 'insert',
+          actionType: 'insert_row',
+          targetTable: targetTable as any,
+          staticFields: { title: 'hi' },
+        }),
+      ).rejects.toThrow(TriggerValidationError)
+      expect(mockAppTriggerCreate).not.toHaveBeenCalled()
+    })
   })
 
   describe('fireTriggers blocks pre-existing injected AppTrigger rows at execution time', () => {
