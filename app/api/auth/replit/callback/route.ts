@@ -2,8 +2,13 @@ import { NextRequest, NextResponse } from 'next/server'
 import { clientIpFromHeaders } from '@/lib/security/client-ip'
 import { cookies } from 'next/headers'
 import { prisma } from '@/lib/db'
-import { verifyToken } from '@/lib/auth/jwt'
+import { authenticateRequest } from '@/lib/auth/middleware'
+import { canWriteProject } from '@/lib/edition/guard'
 import crypto from 'crypto'
+
+function appBaseUrl(): string {
+  return (process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000').replace(/\/$/, '')
+}
 
 /**
  * PROMPT 6 — Replit OAuth Callback
@@ -15,7 +20,13 @@ import crypto from 'crypto'
  * User sees: "Your backend is now managed by Backenly"
  */
 export async function GET(request: NextRequest) {
+  const baseUrl = appBaseUrl()
   try {
+    const auth = await authenticateRequest(request)
+    if (!auth.authenticated || !auth.userId) {
+      return NextResponse.redirect(`${baseUrl}/app?error=unauthorized`)
+    }
+
     const { searchParams } = new URL(request.url)
     const code = searchParams.get('code')
     const state = searchParams.get('state')
@@ -24,13 +35,13 @@ export async function GET(request: NextRequest) {
     // Check if user denied access
     if (error === 'access_denied') {
       return NextResponse.redirect(
-        `${process.env.NEXT_PUBLIC_APP_URL}/app?error=connection_cancelled`
+        `${baseUrl}/app?error=connection_cancelled`
       )
     }
 
     if (!code || !state) {
       return NextResponse.redirect(
-        `${process.env.NEXT_PUBLIC_APP_URL}/app?error=connection_failed`
+        `${baseUrl}/app?error=connection_failed`
       )
     }
 
@@ -41,7 +52,7 @@ export async function GET(request: NextRequest) {
     if (!stateCookie) {
       console.error('[Replit OAuth] Missing state cookie')
       return NextResponse.redirect(
-        `${process.env.NEXT_PUBLIC_APP_URL}/app?error=session_expired`
+        `${baseUrl}/app?error=session_expired`
       )
     }
 
@@ -58,10 +69,13 @@ export async function GET(request: NextRequest) {
       if (age > 10 * 60 * 1000) {
         throw new Error('State expired')
       }
+      if (!stateData?.projectId || !stateData?.userId || stateData.userId !== auth.userId) {
+        throw new Error('State identity mismatch')
+      }
     } catch (err) {
       console.error('[Replit OAuth] State verification failed:', err)
       return NextResponse.redirect(
-        `${process.env.NEXT_PUBLIC_APP_URL}/app?error=security_check_failed`
+        `${baseUrl}/app?error=security_check_failed`
       )
     }
 
@@ -69,11 +83,16 @@ export async function GET(request: NextRequest) {
     cookieStore.delete('replit_oauth_state')
 
     const projectId = stateData.projectId
+    if (!(await canWriteProject(auth.userId, projectId))) {
+      return NextResponse.redirect(
+        `${baseUrl}/app?error=forbidden`
+      )
+    }
 
     // Exchange authorization code for access token
     const clientId = process.env.REPLIT_CLIENT_ID!
     const clientSecret = process.env.REPLIT_CLIENT_SECRET!
-    const redirectUri = `${process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000'}/api/auth/replit/callback`
+    const redirectUri = `${baseUrl}/api/auth/replit/callback`
 
     const tokenResponse = await fetch('https://replit.com/oauth/token', {
       method: 'POST',
@@ -93,7 +112,7 @@ export async function GET(request: NextRequest) {
       const errorText = await tokenResponse.text()
       console.error('[Replit OAuth] Token exchange failed:', errorText)
       return NextResponse.redirect(
-        `${process.env.NEXT_PUBLIC_APP_URL}/app?error=connection_failed`
+        `${baseUrl}/app?error=connection_failed`
       )
     }
 
@@ -111,7 +130,7 @@ export async function GET(request: NextRequest) {
     if (!userResponse.ok) {
       console.error('[Replit OAuth] Failed to fetch user info')
       return NextResponse.redirect(
-        `${process.env.NEXT_PUBLIC_APP_URL}/app?error=connection_failed`
+        `${baseUrl}/app?error=connection_failed`
       )
     }
 
@@ -198,13 +217,13 @@ export async function GET(request: NextRequest) {
 
     // Redirect back to project page with success
     return NextResponse.redirect(
-      `${process.env.NEXT_PUBLIC_APP_URL}/app/projects/${projectId}?connected=true`
+      `${baseUrl}/app/projects/${projectId}?connected=true`
     )
 
   } catch (error) {
     console.error('[Replit OAuth] Callback failed:', error)
     return NextResponse.redirect(
-      `${process.env.NEXT_PUBLIC_APP_URL}/app?error=connection_failed`
+      `${baseUrl}/app?error=connection_failed`
     )
   }
 }
