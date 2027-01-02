@@ -119,6 +119,15 @@ describe('GET /api/projects/[id]/timeline history depth (#1162)', () => {
     expect(mockGraphFindMany).not.toHaveBeenCalled()
   })
 
+  it('returns an empty timeline, not an error, when the account has no plan (null)', async () => {
+    mockGetAccountEntitlements.mockResolvedValueOnce(null)
+    const res = await GET(makeRequest(), { params: Promise.resolve({ id: 'proj-1' }) })
+
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ success: true, timeline: [], totalVersions: 0, currentVersion: 0 })
+    expect(mockGraphFindMany).not.toHaveBeenCalled()
+  })
+
   it('fetches newest N versions and reverses when maxDeploymentHistory is a positive number', async () => {
     mockGetAccountEntitlements.mockResolvedValue({ maxDeploymentHistory: 2 })
     // Returned descending as Prisma does for orderBy: desc, take: 2
