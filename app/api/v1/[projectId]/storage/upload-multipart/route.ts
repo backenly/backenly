@@ -556,8 +556,10 @@ async function handleUploadChunk(request: NextRequest, uploadId: string, partNum
     return createErrorResponse(ErrorCodes.BAD_REQUEST, `Chunk exceeds ${MAX_CHUNK_BYTES / (1024 * 1024)} MB limit`, 400)
   }
 
-  // S3: upload part via pre-signed URL (fileRecord already fetched above)
-  if (process.env.STORAGE_DRIVER === 's3' && isS3Configured()) {
+  // S3: upload part only when this upload session was initiated on S3 (local
+  // fallback sessions omit s3UploadId/s3Key and must write chunks locally).
+  const meta: any = fileRecord.metadata || {}
+  if (process.env.STORAGE_DRIVER === 's3' && isS3Configured() && meta.s3UploadId && meta.s3Key) {
     // S3 refuses to complete an upload with a part before the last under
     // 5 MiB: said at the part, not after every part is sent.
     if (partNumber < totalParts && chunkBuffer.length < MIN_S3_PART_BYTES) {
@@ -568,27 +570,24 @@ async function handleUploadChunk(request: NextRequest, uploadId: string, partNum
         { reason: 'PART_TOO_SMALL' },
       )
     }
-    if (fileRecord) {
-      const meta: any = fileRecord.metadata || {}
-      try {
-        const { UploadPartCommand } = await import('@aws-sdk/client-s3')
-        const s3 = getS3Client()
-        const { bucket: s3Bucket } = getS3Config()
-        const result = await s3.send(new UploadPartCommand({
-          Bucket: s3Bucket,
-          Key: meta.s3Key,
-          UploadId: meta.s3UploadId,
-          PartNumber: partNumber,
-          Body: chunkBuffer,
-        }))
-        return createSuccessResponse({ partNumber, etag: result.ETag, uploaded: chunkBuffer.length })
-      } catch (err: unknown) {
-        const refusal = partRefusal(err, partNumber)
-        console.warn(`[Multipart] S3 refused part ${partNumber} of upload ${uploadId}: ${refusal.reason}`, (err as { message?: string } | null)?.message)
-        // An upload S3 no longer has ends as an abort does: its tracking row and name gone.
-        if (refusal.over) await forgetUpload(projectId, fileRecord.id)
-        return createErrorResponse(refusal.code, refusal.message, refusal.status, { reason: refusal.reason })
-      }
+    try {
+      const { UploadPartCommand } = await import('@aws-sdk/client-s3')
+      const s3 = getS3Client()
+      const { bucket: s3Bucket } = getS3Config()
+      const result = await s3.send(new UploadPartCommand({
+        Bucket: s3Bucket,
+        Key: meta.s3Key,
+        UploadId: meta.s3UploadId,
+        PartNumber: partNumber,
+        Body: chunkBuffer,
+      }))
+      return createSuccessResponse({ partNumber, etag: result.ETag, uploaded: chunkBuffer.length })
+    } catch (err: unknown) {
+      const refusal = partRefusal(err, partNumber)
+      console.warn(`[Multipart] S3 refused part ${partNumber} of upload ${uploadId}: ${refusal.reason}`, (err as { message?: string } | null)?.message)
+      // An upload S3 no longer has ends as an abort does: its tracking row and name gone.
+      if (refusal.over) await forgetUpload(projectId, fileRecord.id)
+      return createErrorResponse(refusal.code, refusal.message, refusal.status, { reason: refusal.reason })
     }
   }
 
