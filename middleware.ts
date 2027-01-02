@@ -505,7 +505,8 @@ export async function middleware(request: NextRequest) {
       return NextResponse.rewrite(new URL('/_not-a-page', request.url))
     }
     const loginUrl = new URL('/auth/login', request.url)
-    loginUrl.searchParams.set('redirect', pathname)
+    // With its query: a link to ?intro=create has to still be that after signing in.
+    loginUrl.searchParams.set('redirect', `${pathname}${request.nextUrl.search}`)
     return NextResponse.redirect(loginUrl)
   }
 

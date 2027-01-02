@@ -9,8 +9,10 @@
  * access", and under it "Claude Code asked for write access — unchecking
  * grants it". A person who clicked Approve got an agent that could change
  * nothing, and did not know why (Hack Hour rehearsal, 2026-12-10). Read only
- * stays the default; Read and write is an option of its own beside it, and a
- * client that asked only to read is not offered write at all, since its token
+ * was then selected to start, with the same result for anyone who clicked
+ * through. Now neither is: Approve waits for an answer, so nobody gets an
+ * agent that cannot build without choosing it, or one that can write without
+ * choosing that. A client that asked only to read is not offered write at all, since its token
  * could not write whatever was picked.
  */
 
@@ -42,13 +44,14 @@ describe('a client that asked to read and write', () => {
     render(<ConsentForm confirm="c" projects={PROJECTS} clientName="Claude Code" wantsWrite />)
   })
 
-  it('shows both options under Access, with Read only selected', () => {
+  it('shows both options under Access, with neither selected', () => {
     expect(screen.getByRole('group', { name: 'Access' })).toBeInTheDocument()
     expect(screen.getAllByRole('radio')).toHaveLength(2)
-    expect(screen.getByRole('radio', { name: /^Read only/ })).toBeChecked()
+    expect(screen.getByRole('radio', { name: /^Read only/ })).not.toBeChecked()
     const write = screen.getByRole('radio', { name: /^Read and write/ })
     expect(write).not.toBeChecked()
     expect(write.closest('label')!.textContent).toContain('Claude Code asked for this.')
+    expect(write.closest('label')!.textContent).toContain('Needed to build.')
     expect(write.closest('label')!.textContent).toContain('can also change this project')
   })
 
@@ -57,7 +60,21 @@ describe('a client that asked to read and write', () => {
     expect(document.body.textContent).not.toMatch(/uncheck|untick|asked for write access/i)
   })
 
-  it('posts access=read when the person just approves', async () => {
+  it('asks for an answer when the person just approves, and posts nothing', async () => {
+    await approve()
+    expect(global.fetch).not.toHaveBeenCalled()
+    expect(screen.getByRole('alert')).toHaveTextContent('Choose what the agent may do, then approve.')
+  })
+
+  it('lets the person cancel without answering', async () => {
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    })
+    expect(posted().get('decision')).toBe('deny')
+  })
+
+  it('posts access=read when the person chooses Read only', async () => {
+    fireEvent.click(screen.getByRole('radio', { name: /^Read only/ }))
     await approve()
     expect(posted().get('access')).toBe('read')
     expect(posted().get('read_only')).toBeNull()

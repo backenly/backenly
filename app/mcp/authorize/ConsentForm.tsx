@@ -15,16 +15,17 @@
  *
  * Without JavaScript the same form still posts the ordinary way.
  *
- * Access is two options, both on screen, with Read only selected to start
- * (page.tsx says why). It used to be one ticked "Read-only access" box whose
- * line read "<client> asked for write access — unchecking grants it", so a
- * person who clicked Approve without parsing that got an agent that could
+ * Access is two options, both on screen, with neither selected to start
+ * (page.tsx says why): Approve asks for one first. It used to be one ticked
+ * "Read-only access" box, then two options with Read only selected, and both
+ * times a person who clicked Approve without reading got an agent that could
  * change nothing, and did not know why (Hack Hour rehearsal, 2026-12-10).
  * A client that asked only to read is shown Read only and nothing to choose:
  * its token could not write whatever was picked here.
  */
 
-import { useState, type FormEvent } from 'react'
+import { useRef, useState, type FormEvent } from 'react'
+import { useOnboardingStep } from '@/lib/hooks/useOnboardingStep'
 
 const label = { display: 'block', fontSize: '.8rem', color: '#9a9aa2', margin: '0 0 .4rem' } as const
 const field = {
@@ -42,20 +43,21 @@ const optionDetail = { display: 'block', fontSize: '.8rem', color: '#9a9aa2', ma
 
 /** What each access allows. */
 const READ_ONLY_ALLOWS = 'The agent can inspect the schema, run read queries and read logs. It cannot change anything.'
-const READ_WRITE_ALLOWS = 'The agent can also change this project: its tables, rows and settings.'
+const READ_WRITE_ALLOWS = 'Needed to build. The agent can also change this project: its tables, rows and settings.'
+const CHOOSE_ACCESS = 'Choose what the agent may do, then approve.'
 
 function AccessOption({
   value,
   title,
   detail,
-  defaultChecked = false,
   divided = false,
+  onChoose,
 }: {
   value: 'read' | 'write'
   title: string
   detail: string
-  defaultChecked?: boolean
   divided?: boolean
+  onChoose: () => void
 }) {
   return (
     <label
@@ -68,7 +70,7 @@ function AccessOption({
         borderTop: divided ? '1px solid #2e2f37' : 0,
       }}
     >
-      <input type="radio" name="access" value={value} defaultChecked={defaultChecked} style={{ marginTop: '.25rem', accentColor: '#8B5CF6' }} />
+      <input type="radio" name="access" value={value} required onChange={onChoose} style={{ marginTop: '.25rem', accentColor: '#8B5CF6' }} />
       <span>
         <span style={optionTitle}>{title}</span>
         <span style={optionDetail}>{detail}</span>
@@ -90,13 +92,24 @@ export default function ConsentForm({
 }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [answered, setAnswered] = useState(false)
+  // Which button was pressed: Enter in the form is Approve.
+  const pressed = useRef<'approve' | 'deny'>('approve')
+  useOnboardingStep('approve_connection', null, answered)
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (busy) return
-    const submitter = (event.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null
     const body = new FormData(event.currentTarget)
-    body.set('decision', submitter?.value === 'deny' ? 'deny' : 'approve')
+    const decision = pressed.current
+    pressed.current = 'approve'
+    // The form is not validated by the browser (Cancel needs no answer), so the question is asked here.
+    if (decision === 'approve' && !body.get('access')) {
+      setError(CHOOSE_ACCESS)
+      event.currentTarget.querySelector<HTMLInputElement>('input[name="access"]')?.focus()
+      return
+    }
+    body.set('decision', decision)
     setBusy(true)
     setError(null)
     try {
@@ -108,6 +121,7 @@ export default function ConsentForm({
       })
       const out = (await res.json().catch(() => null)) as { redirectTo?: string; error?: string; detail?: string } | null
       if (out?.redirectTo) {
+        setAnswered(true)
         window.location.assign(out.redirectTo)
         return
       }
@@ -119,7 +133,7 @@ export default function ConsentForm({
   }
 
   return (
-    <form method="POST" action="/api/mcp/oauth/authorize" onSubmit={onSubmit}>
+    <form method="POST" action="/api/mcp/oauth/authorize" noValidate onSubmit={onSubmit}>
       <input type="hidden" name="confirm" value={confirm} />
 
       <label style={label} htmlFor="project_id">Project</label>
@@ -133,8 +147,8 @@ export default function ConsentForm({
         <legend style={{ ...label, padding: 0 }}>Access</legend>
         {wantsWrite ? (
           <div style={box}>
-            <AccessOption value="read" title="Read only" detail={READ_ONLY_ALLOWS} defaultChecked />
-            <AccessOption value="write" title="Read and write" detail={`${clientName} asked for this. ${READ_WRITE_ALLOWS}`} divided />
+            <AccessOption value="write" title="Read and write" detail={`${clientName} asked for this. ${READ_WRITE_ALLOWS}`} onChoose={() => setError(null)} />
+            <AccessOption value="read" title="Read only" detail={READ_ONLY_ALLOWS} divided onChoose={() => setError(null)} />
           </div>
         ) : (
           <div style={{ ...box, padding: '.8rem .85rem' }}>
@@ -164,6 +178,9 @@ export default function ConsentForm({
           name="decision"
           value="deny"
           disabled={busy}
+          onClick={() => {
+            pressed.current = 'deny'
+          }}
           style={{ flex: 1, background: 'transparent', color: '#9a9aa2', border: '1px solid #2e2f37', borderRadius: 8, padding: '.65rem', font: 'inherit', cursor: busy ? 'default' : 'pointer' }}
         >
           Cancel

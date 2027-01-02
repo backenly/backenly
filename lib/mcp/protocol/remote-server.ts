@@ -34,6 +34,8 @@ export interface BackenlyCaller {
   /** An OAuth connection or an MCP key (lib/mcp/auth.ts). */
   via?: 'oauth' | 'key'
   projectLabel: string
+  /** The project is empty and a person let its first build go live (lib/branches/first-build.ts). */
+  firstBuild?: boolean
 }
 
 export function callerOf(authInfo: AuthInfo | undefined): BackenlyCaller | null {
@@ -101,7 +103,7 @@ export function buildRemoteServer({ authInfo, requestInfo }: { authInfo?: AuthIn
   const tools = mcpTools(caller.readOnly)
   const server = new Server(REMOTE_SERVER_INFO, {
     capabilities: { tools: { listChanged: false }, resources: {} },
-    instructions: buildMcpInstructions(caller.projectLabel, tools.length, { readOnly: caller.readOnly, via: caller.via }),
+    instructions: buildMcpInstructions(caller.projectLabel, tools.length, { readOnly: caller.readOnly, via: caller.via, firstBuild: caller.firstBuild }),
   })
 
   server.setRequestHandler('tools/list', async () => ({ tools }))

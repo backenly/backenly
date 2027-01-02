@@ -55,6 +55,13 @@ describe('on a self-hosted install (CLOUD_CONTROL_PLANE=false in the public tree
   })
 })
 
+it('sends a signed-out visit to sign in, and back with its query', async () => {
+  const res = await runMiddleware('/app?intro=create')
+  const location = new URL(res?.headers.get('location') ?? '', 'http://localhost:3000')
+  expect(location.pathname).toBe('/auth/login')
+  expect(location.searchParams.get('redirect')).toBe('/app?intro=create')
+})
+
 describe('the consent page lists projects the signed-in operator can actually use', () => {
   const page = readFileSync(join(process.cwd(), 'app/mcp/authorize/page.tsx'), 'utf8')
 

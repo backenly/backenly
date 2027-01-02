@@ -15,6 +15,7 @@ import {
   agentConnected,
   askedBranch,
   buildDelay,
+  buildModeOf,
   changesDelay,
   firstBuildStage,
   firstOf,
@@ -227,6 +228,24 @@ describe('which row is current', () => {
     expect(built.current).toBe('end')
     expect(built.rows).toEqual({ create: 'done', connect: 'done', build: 'done', approve: 'hidden' })
     expect(firstBuildStage(input({ mode: 'direct' })).current).toBe('connect')
+  })
+
+  it('a first build let through: Approve is hidden, and it ends when the build does, not at the first thing on production', () => {
+    const first = (over: Partial<StageInput>) => firstBuildStage(input({ mode: 'first', grant: 'authorized', ...over }))
+    expect(first({}).current).toBe('connect')
+    expect(first({ connected: true }).current).toBe('build')
+    expect(first({ connected: true }).rows.approve).toBe('hidden')
+    // The agent is at work before a status read says it is connected.
+    expect(first({ grant: 'building' }).rows).toMatchObject({ connect: 'done', build: 'current' })
+    // Sign-in turned on before the first table: not the end.
+    expect(first({ connected: true, hasContent: true }).current).toBe('build')
+    expect(first({ grant: 'done' }).current).toBe('end')
+  })
+
+  it('builds in that mode only while the yes stands, and never where production is not protected', () => {
+    expect((['authorized', 'building', 'done'] as const).map((g) => buildModeOf('branch', g))).toEqual(['first', 'first', 'first'])
+    expect(([null, 'offered', 'unavailable'] as const).map((g) => buildModeOf('branch', g))).toEqual(['branch', 'branch', 'branch'])
+    expect(buildModeOf('direct', 'authorized')).toBe('direct')
   })
 
   it('reads the branch a merge request names', () => {

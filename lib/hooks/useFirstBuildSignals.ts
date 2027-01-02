@@ -21,6 +21,8 @@
  *                      then every 30 s, joining the inbox count's own read.
  *   mcp/keys           once, for a key made on an earlier visit.
  *   branches/[id]      once, for the tables the merge adds.
+ *   first-build        once, then while a first build a person let through is
+ *                      being made: every 5 s, every 15 s after two minutes.
  *   protection         once, only if something lands on production before a
  *                      merge (auth on main mid-build, or protection off).
  *
@@ -43,6 +45,7 @@ import {
   healthDelay,
   agentConnected,
   buildDelay,
+  buildModeOf,
   changesDelay,
   firstBuildStage,
   firstOf,
@@ -53,6 +56,7 @@ import {
   toolCalls,
   type BranchLite,
   type BuildMode,
+  type FirstBuildGrantState,
   type StagePlan,
   type TestStamp,
   type UsageCall,
@@ -171,7 +175,11 @@ export interface FirstBuildSignals {
   latest: UsageCall[]
   /** Ten minutes of building with no branch. */
   noBranchHelp: boolean
-  /** The tables the agent's branch adds, read once when it asks for the merge. Null until read. */
+  /** Whether the first build may go live without a merge; null until read, and where production is not protected. */
+  grant: FirstBuildGrantState | null
+  /** Say yes to it, or take the yes back. Resolves to what went wrong, or null. */
+  allowFirstBuild: (allowed: boolean) => Promise<string | null>
+  /** The tables the agent's branch adds, read once when it asks for the merge, or its first build made. Null until read. */
   branchTables: string[] | null
   approvals: AgentApproval[]
   /** When the merge ran, from whichever signal said so first. */
@@ -206,7 +214,9 @@ export function useFirstBuildSignals(
   const [kick] = useState(() => new EventTarget())
 
   // Cloud protects production by default (FACTS §1); self-hosted has no branches.
-  const [mode, setMode] = useState<BuildMode>(CLOUD_CONTROL_PLANE ? 'branch' : 'direct')
+  const [mode, setMode] = useState<'branch' | 'direct'>(CLOUD_CONTROL_PLANE ? 'branch' : 'direct')
+  const [grant, setGrant] = useState<FirstBuildGrantState | null>(null)
+  const [grantRead, setGrantRead] = useState(!CLOUD_CONTROL_PLANE)
   const [protectionRead, setProtectionRead] = useState(false)
   const [requestsRead, setRequestsRead] = useState(false)
   const [keyLabel, setKeyLabel] = useState<string | null>(null)
@@ -235,7 +245,7 @@ export function useFirstBuildSignals(
   if (stamped !== test) setTest(stamped)
 
   const connected = agentConnected({ connected: agent.connected, lastSeenAt: agent.lastSeenAt }, firstCall, test)
-  const buildMode: BuildMode = mode
+  const buildMode: BuildMode = buildModeOf(mode, grant)
   const plan = useMemo(
     () =>
       firstBuildStage({
@@ -243,13 +253,72 @@ export function useFirstBuildSignals(
         mayConnect,
         connected,
         hasContent,
+        grant,
         branches,
         approvals,
         mergeRan: mergeRanAt !== null,
       }),
-    [buildMode, mayConnect, connected, hasContent, branches, approvals, mergeRanAt],
+    [buildMode, mayConnect, connected, hasContent, grant, branches, approvals, mergeRanAt],
   )
   const current = plan.current
+
+  // ── May the first build go live without a merge, and has it ────────────────
+  const readGrant = useCallback(
+    async (signal: AbortSignal) => {
+      await slot(starts.current, signal)
+      const r = await readJson<{ state?: FirstBuildGrantState; tables?: string[]; code?: string }>(`/api/projects/${projectId}/first-build`, signal)
+      if (signal.aborted) return
+      if (r.ok && r.data?.state) {
+        setGrant(r.data.state)
+        if (r.data.state === 'done') setBranchTables(Array.isArray(r.data.tables) ? r.data.tables : [])
+      }
+      setGrantRead(true)
+    },
+    [projectId],
+  )
+
+  useEffect(() => {
+    if (!CLOUD_CONTROL_PLANE || !roleKnown) return
+    const ac = new AbortController()
+    readGrant(ac.signal).catch(() => {
+      // Not read is not a no: the build is followed as a branch, which is right either way.
+      if (!ac.signal.aborted) setGrantRead(true)
+    })
+    return () => ac.abort()
+  }, [roleKnown, readGrant])
+
+  const followFirst = buildMode === 'first' && current === 'build'
+  useEffect(() => {
+    if (!followFirst) return
+    const ac = new AbortController()
+    ;(async () => {
+      const started = Date.now()
+      for (;;) {
+        await readGrant(ac.signal)
+        await pause(buildDelay(Date.now() - started), ac.signal, kick)
+      }
+    })().catch(() => {})
+    return () => ac.abort()
+  }, [followFirst, readGrant, kick])
+
+  const allowFirstBuild = useCallback(
+    async (allowed: boolean): Promise<string | null> => {
+      try {
+        const res = await fetch(`/api/projects/${projectId}/first-build`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify({ authorized: allowed }),
+        })
+        const body = (await res.json().catch(() => null)) as { state?: FirstBuildGrantState; error?: string } | null
+        if (body?.state) setGrant(body.state)
+        return res.ok ? null : body?.error ?? 'That could not be saved. Try again.'
+      } catch {
+        return 'Backenly could not be reached. Check your connection and try again.'
+      }
+    },
+    [projectId],
+  )
 
   // ── Once, and only if it matters: is production protected ──────────────────
   // Something is built on production before any merge. That is either auth
@@ -511,7 +580,7 @@ export function useFirstBuildSignals(
 
   return {
     // A project the agent is already building draws once its branch and requests are read.
-    ready: roleKnown && agent.status !== 'loading' && (!followBuild || requestsRead),
+    ready: roleKnown && grantRead && agent.status !== 'loading' && (!followBuild || requestsRead),
     mode: buildMode,
     plan,
     connected,
@@ -524,6 +593,8 @@ export function useFirstBuildSignals(
     firstCall,
     latest: latestCalls(calls, firstCall),
     noBranchHelp,
+    grant,
+    allowFirstBuild,
     branchTables,
     approvals: approvals ?? [],
     mergedAt,

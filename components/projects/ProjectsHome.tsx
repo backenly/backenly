@@ -21,7 +21,8 @@
  * admin of an organization with no projects, room on the plan and the first
  * run not yet answered gets the introduction, a full-viewport layer over this
  * page (components/onboarding/intro/IntroFlow): Welcome, Build, Approve,
- * Check, then Create, where the first project is created. `?intro=welcome|
+ * Check, then Create, where the first project is created. The first run opens
+ * on Create; the rest is a Back away (useIntro). `?intro=welcome|
  * build|approve|check|create` (and the older `project`, for Create) opens it
  * for anyone (Help > Introduction, ⌘K, the empty page's "Read the
  * introduction"); for people who already have a project its last Continue is
@@ -34,7 +35,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { AlertTriangle, Building2, Database, Plus, Search, X } from 'lucide-react'
-import { DeleteRefusedError, deleteProject, type Project, type Reauthentication } from '@/lib/api/projects'
+import {
+  CreateProjectError,
+  DeleteRefusedError,
+  deleteProject,
+  requestProject,
+  type Project,
+  type Reauthentication,
+} from '@/lib/api/projects'
+import { afterCreatePath } from '@/lib/onboarding/after-create'
 import { SignInAgain } from '@/components/console/SignInAgain'
 import { RecentlyDeleted } from './RecentlyDeleted'
 import { OrgShell } from '@/components/shell/OrgShell'
@@ -129,10 +138,13 @@ export function ProjectsHome({
   org = null,
   orgStatus = 'ready',
   onRetryOrg,
+  planNote = null,
 }: {
   org?: ProjectsHomeOrg | null
   orgStatus?: ProjectsHomeOrgStatus
   onRetryOrg?: () => void
+  /** The organization's plan in the page's own words (a startup pass and its date), for the first project. */
+  planNote?: string | null
 }) {
   const router = useRouter()
   const orgId = org?.id ?? null
@@ -141,7 +153,11 @@ export function ProjectsHome({
   const orgMeta: ProjectsHomeOrg | null = orgStatus === 'ready' ? org : orgId ? cachedOrgs.get(orgId) ?? null : null
   // Nothing is offered until the caller's role in the organization is known.
   const may = orgId && !orgMeta ? { create: false, rename: false, remove: false } : permissionsOf(orgMeta)
-  const loginRedirect = `/auth/login?redirect=${encodeURIComponent(orgId ? `/app/org/${orgId}` : '/app')}`
+  // Back to this page as it was asked for, its query included (?intro=create, and the sign-in it came from).
+  const signIn = useCallback(() => {
+    const here = `${orgId ? `/app/org/${orgId}` : '/app'}${window.location.search}`
+    router.push(`/auth/login?redirect=${encodeURIComponent(here)}`)
+  }, [router, orgId])
   const billingHref = orgId ? `/app/org/${orgId}/billing` : '/app/billing'
 
   const [projects, setProjects] = useState<Project[] | null>(() => cachedProjects.get(cacheKey) ?? null)
@@ -186,7 +202,7 @@ export function ProjectsHome({
     readCurrentUser().then(({ user: me, signedOut }) => {
       if (cancelled) return
       if (signedOut) {
-        router.push(loginRedirect)
+        signIn()
         return
       }
       if (me) {
@@ -197,7 +213,7 @@ export function ProjectsHome({
     return () => {
       cancelled = true
     }
-  }, [router, loginRedirect])
+  }, [signIn])
 
   // The list. Its access rule and organization scoping are the server's
   // (GET /api/projects); a failure is said, never shown as "no projects".
@@ -210,7 +226,7 @@ export function ProjectsHome({
           cache: 'no-store',
         })
         if (res.status === 401) {
-          router.push(loginRedirect)
+          signIn()
           return
         }
         const body = await res.json().catch(() => null)
@@ -227,7 +243,7 @@ export function ProjectsHome({
     return () => {
       cancelled = true
     }
-  }, [router, orgId, cacheKey, loginRedirect, attempt])
+  }, [signIn, orgId, cacheKey, attempt])
 
   useEffect(() => {
     if (!may.create) return
@@ -359,17 +375,18 @@ export function ProjectsHome({
     chosen: CloudRegionId | null,
     done: () => void,
     placement: 'first-run' | 'projects',
+    authorizeFirstBuild = false,
   ) => {
     setCreating(true)
     setCreateError(null)
     track('Project Create Started', { placement })
     try {
-      const id = await createProject(name, chosen)
+      const id = await createProject(name, chosen, authorizeFirstBuild)
       if (id) {
         track('Project Created', { project_id: id, ...(chosen ? { region: chosen } : {}) })
         cachedProjects.delete(cacheKey)
         done()
-        router.push(`/app/projects/${id}`)
+        router.push(afterCreatePath(id, window.location.search))
       }
     } catch (err) {
       track('Project Create Failed', failureOf(err))
@@ -417,57 +434,38 @@ export function ProjectsHome({
 
   // Creates the project, then opens it. Building happens through the person's
   // coding agent over MCP (Connect) once it is open.
-  const createProject = async (name: string, chosenRegion: CloudRegionId | null): Promise<string | null> => {
+  const createProject = async (
+    name: string,
+    chosenRegion: CloudRegionId | null,
+    authorizeFirstBuild: boolean,
+  ): Promise<string | null> => {
     const read = user ? { user, signedOut: false } : await readCurrentUser()
     if (read.signedOut) {
-      router.push(loginRedirect)
+      signIn()
       return null
     }
     const me = read.user
     if (!me) throw new Error('Failed to create project')
-    const response = await fetch('/api/projects', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'include',
-      body: JSON.stringify({
-        name,
-        userId: me.id,
-        ...(orgId ? { organizationId: orgId } : {}),
-        ...(chosenRegion ? { region: chosenRegion } : {}),
-      }),
-    })
-    if (response.status === 401) {
-      router.push(loginRedirect)
-      return null
-    }
-    if (response.status === 403) {
-      const refusal = await response.json().catch(() => ({}))
-      if (!refusal.code || refusal.code === 'PLAN_LIMIT_EXCEEDED') {
+    try {
+      return await requestProject({ name, userId: me.id, organizationId: orgId, region: chosenRegion, authorizeFirstBuild })
+    } catch (err) {
+      if (!(err instanceof CreateProjectError)) throw err
+      if (err.status === 401) {
+        signIn()
+        return null
+      }
+      if (err.limit) {
         // The plan filled up since the page asked: say so the same way.
         track('Project Create Failed', { reason: 'limit_reached', code: 'PLAN_LIMIT_EXCEEDED' })
-        setCreation({ allowed: false, code: 'PLAN_LIMIT_EXCEEDED', error: refusal.error, currentPlan: refusal.currentPlan })
+        setCreation({ allowed: false, code: 'PLAN_LIMIT_EXCEEDED', error: err.body.error, currentPlan: err.body.currentPlan })
         setCreationAsked((n) => n + 1)
         setShowNew(false)
         // In the introduction, Your project turns into the limit in place; elsewhere, the limit dialog.
         if (!intro.open) setShowLimit(true)
         return null
       }
-      // status and code ride along for analytics (lib/product-analytics/failure.ts); the message is unchanged.
-      throw Object.assign(new Error(refusal.error || 'You cannot create projects here.'), {
-        status: response.status,
-        code: refusal.code,
-      })
+      throw err
     }
-    if (!response.ok) {
-      // A region that is not open is refused with a sentence worth showing.
-      const failure = await response.json().catch(() => ({}))
-      throw Object.assign(
-        new Error(response.status === 400 && failure.code && failure.error ? failure.error : 'Failed to create project'),
-        { status: response.status, code: failure.code },
-      )
-    }
-    const data = await response.json()
-    return data.project?.id || data.data?.id || data.id || null
   }
 
   const confirmDelete = async () => {
@@ -793,7 +791,8 @@ export function ProjectsHome({
           limit: { title: limitTitle, sentence: limitSentence },
           upgrade: { label: onFree ? 'Upgrade to Pro' : 'Billing', href: billingHref },
           freeProjects: onFree ? freeProjects : null,
-          onCreate: ({ name, region: chosen }) =>
+          planNote,
+          onCreate: ({ name, region: chosen, authorizeFirstBuild }) =>
             void createAndOpen(
               name,
               chosen,
@@ -802,7 +801,8 @@ export function ProjectsHome({
                 setIntroCreated(true)
                 if (firstRun.ask) firstRun.answer()
               },
-              'first-run'
+              'first-run',
+              authorizeFirstBuild,
             ),
         }}
       />

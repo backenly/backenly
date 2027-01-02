@@ -1569,6 +1569,11 @@ tests/integration/branch-preview-endpoint.spec.ts
 # approval and approving replays the log onto main; a conflict refuses the merge.
 tests/integration/branch-migrations.spec.ts
 
+# The one exception to the rule above: on an empty project a person may let the
+# first migration, and its tables' first owner-only rules, reach production
+# without a merge. Used once; everything after it is governed as before.
+tests/integration/first-build-goes-live.spec.ts
+
 # End-user auth on a preview branch: sign-up, sign-in, refresh and logout with a
 # preview key use the branch's own users table, issue tokens production cannot
 # verify, skip production's side effects, and a key for an inactive branch or

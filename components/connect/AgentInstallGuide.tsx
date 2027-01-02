@@ -122,8 +122,8 @@ export function claudeSignInNext(projectName: string | null): ReactNode {
     <>
       Run it in a terminal, start a new Claude Code session, run <code>/mcp</code>, pick <code>backenly</code> and choose
       Authenticate. On Backenly, choose {projectName ? <strong className="font-medium text-zinc-200">{projectName}</strong> : 'this project'},
-      then Read and write so Claude Code can make changes (Read only is selected to start), and approve. No key goes in the
-      command or in Claude Code&apos;s config.
+      then Read and write so Claude Code can make changes, and approve. No key goes in the command or in Claude
+      Code&apos;s config.
     </>
   )
 }
