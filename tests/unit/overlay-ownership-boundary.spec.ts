@@ -395,6 +395,9 @@ describe('overlay-allowlist.json', () => {
         'app/app/org/**',
         'app/app/organizations/**',
         'app/app/referral/**',
+        // Starting: a first organization and its first project on one screen.
+        // The form it draws (components/onboarding) is public.
+        'app/app/start/**',
         // The Enterprise sign-in page, a directory of its own among the public
         // sign-in pages.
         'app/auth/enterprise/**',
