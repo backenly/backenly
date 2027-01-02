@@ -644,7 +644,7 @@ async function handleOAuthCallback(req: Request, res: Response) {
       projectId,
       '',
       true,
-      `SELECT id, email, name, COALESCE(oauth_id = $1 AND oauth_provider = $3, FALSE) AS same_identity,
+      `SELECT id, email, name${schema.hasRole ? ', role' : ''}, COALESCE(oauth_id = $1 AND oauth_provider = $3, FALSE) AS same_identity,
               COALESCE(LOWER(email) = ANY($2::text[]), FALSE) AS proven${schema.hasIsBlocked ? ', is_blocked' : ''}${schema.columns.has('email_verified') ? ', email_verified' : ''}
          FROM "${schemaName}"."users"
         WHERE (oauth_id = $1 AND oauth_provider = $3) OR LOWER(email) = ANY($2::text[])
@@ -672,11 +672,13 @@ async function handleOAuthCallback(req: Request, res: Response) {
     let userId: string
     let userEmail: string
     let userName: string
+    let userRole = 'user'
 
     if (row) {
       userId = String(row.id)
       userEmail = row.email
       userName = row.name
+      userRole = typeof row.role === 'string' && row.role ? row.role : 'user'
       const values: unknown[] = []
       const bind = (value: unknown) => `$${values.push(value)}`
       const setParts = [`avatar_url = COALESCE(avatar_url, ${bind(providerUser.avatarUrl || null)})`]
@@ -733,6 +735,7 @@ async function handleOAuthCallback(req: Request, res: Response) {
       userId = String(createdRows[0]?.id)
       userEmail = email
       userName = providerUser.name
+      userRole = typeof createdRows[0]?.role === 'string' && createdRows[0].role ? createdRows[0].role : 'user'
       // A first OAuth sign-in IS a sign-up. auth.user.created fired only from
       // the password routes, so webhook subscribers never heard of OAuth users.
       void emitEndUserCreated(projectId, {
@@ -758,7 +761,7 @@ async function handleOAuthCallback(req: Request, res: Response) {
       projectId,
       env: mainAuthEnvironment(projectId),
       projectSecret: resolveJwtSecret(project.jwtSecret),
-      user: { id: userId, email: userEmail, role: 'user' },
+      user: { id: userId, email: userEmail, role: userRole },
       method: 'oauth',
       extraClaims: { name: userName, provider },
       userAgent: req.get('user-agent') ?? null,

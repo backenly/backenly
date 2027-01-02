@@ -12,7 +12,7 @@ export const dynamic = 'force-dynamic'
 import { NextRequest, NextResponse } from 'next/server'
 import { verifyToken } from '@/lib/auth/jwt'
 import { prisma } from '@/lib/db'
-import { listTriggers, createTrigger, deleteTrigger } from '@/lib/services/trigger-service'
+import { listTriggers, createTrigger, deleteTrigger, TriggerValidationError } from '@/lib/services/trigger-service'
 import { enforceTriggerCreation } from '@/lib/entitlements/policy'
 import { billingAccountOf } from '@/lib/usage/account'
 import { canAccessProject, canAdministerProject, canWriteProject } from '@/lib/edition/guard'
@@ -79,11 +79,18 @@ async function handlePOST(req: NextRequest, props: { params: Promise<{ projectId
     )
   }
 
-  const trigger = await createTrigger(params.projectId, {
-    name, description, sourceTable, event, conditions,
-    actionType, targetTable, fieldMappings, staticFields, webhookUrl,
-  })
-  return NextResponse.json({ trigger }, { status: 201 })
+  try {
+    const trigger = await createTrigger(params.projectId, {
+      name, description, sourceTable, event, conditions,
+      actionType, targetTable, fieldMappings, staticFields, webhookUrl,
+    })
+    return NextResponse.json({ trigger }, { status: 201 })
+  } catch (err: any) {
+    if (err instanceof TriggerValidationError) {
+      return NextResponse.json({ error: err.message }, { status: 400 })
+    }
+    throw err
+  }
 }
 
 async function handleDELETE(req: NextRequest, props: { params: Promise<{ projectId: string }> }) {
