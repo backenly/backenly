@@ -15,6 +15,7 @@ import { withProjectValidation } from '@/lib/middleware/projectValidation'
 import { prisma } from '@/lib/db'
 import { deleteFunctionRuns, withRunBodies } from '@/lib/services/ai-functions/run-records'
 import { NOT_A_RUN } from '@/lib/services/ai-functions/record-kinds'
+import { parsePositiveIntParam } from '@/lib/validation/pagination'
 
 export async function GET(request: NextRequest, props: { params: Promise<{ id: string }> }) {
   const params = await props.params
@@ -22,7 +23,7 @@ export async function GET(request: NextRequest, props: { params: Promise<{ id: s
     const { projectId } = validated
     const { searchParams } = request.nextUrl
     const functionId = searchParams.get('functionId') || undefined
-    const limit = Math.min(parseInt(searchParams.get('limit') || '50'), 200)
+    const limit = parsePositiveIntParam(searchParams.get('limit'), 50, 200)
     // Anything but 'true' or 'false' leaves the outcome unfiltered.
     const outcome = searchParams.get('success')
     const success = outcome === 'false' ? false : outcome === 'true' ? true : undefined

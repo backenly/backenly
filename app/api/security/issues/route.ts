@@ -4,10 +4,11 @@ import { NextRequest, NextResponse } from 'next/server'
 import { createTenantPrisma } from '@/lib/tenant/prisma'
 import { withTenantIsolation, TenantIsolationError } from '@/lib/tenant/isolation'
 import { z } from 'zod'
+import { MAX_SAFE_PAGE, parsePositiveIntParam } from '@/lib/validation/pagination'
 
 const querySchema = z.object({
-  page: z.string().optional().transform((val) => (val ? parseInt(val, 10) : 1)),
-  limit: z.string().optional().transform((val) => (val ? parseInt(val, 10) : 50)),
+  page: z.string().optional().transform((val) => parsePositiveIntParam(val, 1, MAX_SAFE_PAGE)),
+  limit: z.string().optional().transform((val) => parsePositiveIntParam(val, 50, 100)),
   severity: z.enum(['high', 'medium', 'low', 'all']).optional(),
   category: z.string().optional(),
   fixed: z.string().optional().transform((val) => val === 'true'),

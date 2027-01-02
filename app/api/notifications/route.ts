@@ -3,6 +3,7 @@ export const dynamic = 'force-dynamic'
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db/prisma'
 import { authenticateRequest } from '@/lib/auth/middleware'
+import { parsePositiveIntParam } from '@/lib/validation/pagination'
 
 /**
  * GET /api/notifications
@@ -20,8 +21,7 @@ export async function GET(request: NextRequest) {
 
   const { searchParams } = new URL(request.url)
   const unreadOnly = searchParams.get('unread') === 'true'
-  const rawLimit = parseInt(searchParams.get('limit') ?? '50', 10)
-  const limit = Math.min(Math.max(1, rawLimit), 100)
+  const limit = parsePositiveIntParam(searchParams.get('limit'), 50, 100)
   const cursor = searchParams.get('cursor') ?? undefined
 
   const where = {

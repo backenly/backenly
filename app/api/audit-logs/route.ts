@@ -3,6 +3,7 @@ export const dynamic = 'force-dynamic'
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@/lib/db/postgres'
 import { requireAuth } from '@/lib/auth/middleware'
+import { MAX_SAFE_PAGE, parsePositiveIntParam } from '@/lib/validation/pagination'
 
 export async function GET(request: NextRequest) {
   try {
@@ -12,8 +13,8 @@ export async function GET(request: NextRequest) {
     const user = await requireAuth(request)
 
     const searchParams = request.nextUrl.searchParams
-    const page = parseInt(searchParams.get('page') || '1')
-    const limit = parseInt(searchParams.get('limit') || '50')
+    const page = parsePositiveIntParam(searchParams.get('page'), 1, MAX_SAFE_PAGE)
+    const limit = parsePositiveIntParam(searchParams.get('limit'), 50, 200)
     const type = searchParams.get('type') || undefined
     const skip = (page - 1) * limit
 
