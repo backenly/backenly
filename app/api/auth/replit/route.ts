@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { cookies } from 'next/headers'
 import crypto from 'crypto'
+import { authenticateRequest } from '@/lib/auth/middleware'
+import { canWriteProject } from '@/lib/edition/guard'
 
 /**
  * PROMPT 6 — Replit OAuth Initiation
@@ -12,6 +14,14 @@ import crypto from 'crypto'
  */
 export async function GET(request: NextRequest) {
   try {
+    const auth = await authenticateRequest(request)
+    if (!auth.authenticated || !auth.userId) {
+      return NextResponse.json(
+        { error: 'Authentication required' },
+        { status: 401 }
+      )
+    }
+
     const { searchParams } = new URL(request.url)
     const projectId = searchParams.get('projectId')
     
@@ -19,6 +29,13 @@ export async function GET(request: NextRequest) {
       return NextResponse.json(
         { error: 'Something didn\'t work. Please try again.' },
         { status: 400 }
+      )
+    }
+
+    if (!(await canWriteProject(auth.userId, projectId))) {
+      return NextResponse.json(
+        { error: 'Project not found or access denied' },
+        { status: 403 }
       )
     }
 
@@ -38,6 +55,7 @@ export async function GET(request: NextRequest) {
     const state = crypto.randomBytes(32).toString('hex')
     const stateData = {
       projectId,
+      userId: auth.userId,
       nonce: crypto.randomBytes(16).toString('hex'),
       timestamp: Date.now(),
     }
