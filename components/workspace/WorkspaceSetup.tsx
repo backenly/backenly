@@ -39,6 +39,10 @@
  *   End       the merge recorded: the first History row, Done
  * Self-hosted (or with protection off) there is no branch: Approve is hidden
  * and Build completes when something is built (/state hasContent).
+ * A person may also let this one build go live without a merge, when they
+ * create the project or in the Build row (lib/branches/first-build.ts): then
+ * Approve is hidden here too, and the build's own record ends it. Every later
+ * change goes through a branch and a merge.
  *
  * The Connect row never collapses while the pointer or focus is inside it (the
  * key is shown once); the other rows move on as the signals arrive, so the end
@@ -48,11 +52,11 @@
  * rows teach in place.
  */
 
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { GitBranch } from 'lucide-react'
 import { CopyButton, KitButton, Skeleton, StatusGlyph } from '@/components/inspector/kit'
 import { Section } from '@/components/autonomy/rows'
-import { EDGE, R_PANEL, T_SECTION, WELL } from '@/components/console/tokens'
+import { EDGE, FOCUS, R_PANEL, T_SECTION, WELL } from '@/components/console/tokens'
 import { IconWell } from '@/components/console/IconWell'
 import { Time } from '@/components/console/Time'
 import { AgentSetup } from '@/components/connect/AgentSetup'
@@ -60,8 +64,10 @@ import { signInWorksHere } from '@/components/connect/AgentInstallGuide'
 import { CLOUD_CONTROL_PLANE } from '@cloud/control-plane'
 import { regionLabel } from '@/lib/regions'
 import { useProjectRole } from '@/lib/hooks/useProjectRole'
+import { useOnboardingStep } from '@/lib/hooks/useOnboardingStep'
 import { useSettledReducedMotion } from '@/lib/hooks/useSettledReducedMotion'
 import { useFirstBuildSignals, type FirstBuildSignals } from '@/lib/hooks/useFirstBuildSignals'
+import { FIRST_BUILD_LABEL, FIRST_BUILD_NOTE } from '@/components/onboarding/intro/ProjectChapter'
 import type { AgentApproval } from '@/components/ReviewQueuePanel'
 import { BackendStrip } from './BackendStrip'
 import { openRow, type RowId, type RowState, type StageId } from './FirstBuildStage'
@@ -75,12 +81,19 @@ import type { HealthData } from './WorkspaceHome'
 export const FIRST_REQUEST =
   "Build the backend for a task tracker: projects, tasks with a status and a due date, and email sign-in. Only a task's owner can edit it."
 
+/**
+ * Said with the request when its build may go live: an agent reads Backenly's
+ * instructions when its session starts, which may be before the person said so.
+ */
+export const FIRST_REQUEST_LIVE = "I have let this project's first build go live, so apply the migration without a branch."
+
 /** The request to send, full width, one click to copy. Prose, so Geist. */
-function RequestBlock() {
+function RequestBlock({ live }: { live: boolean }) {
+  const request = live ? `${FIRST_REQUEST} ${FIRST_REQUEST_LIVE}` : FIRST_REQUEST
   return (
     <div className={`flex items-start gap-[12px] ${R_PANEL} border ${EDGE} ${WELL} py-[12px] pl-[16px] pr-[8px]`}>
-      <p className="min-w-0 flex-1 py-[3px] text-[13.5px] leading-[21px] text-zinc-100 [text-wrap:pretty]">{FIRST_REQUEST}</p>
-      <CopyButton value={FIRST_REQUEST} label="Copy" showLabel />
+      <p className="min-w-0 flex-1 py-[3px] text-[13.5px] leading-[21px] text-zinc-100 [text-wrap:pretty]">{request}</p>
+      <CopyButton value={request} label="Copy" showLabel />
     </div>
   )
 }
@@ -167,6 +180,7 @@ function FirstBuild({
   const reduce = useSettledReducedMotion()
   const plan = s.plan
   const target = openRow(plan.current)
+  useOnboardingStep(plan.current === 'end' ? 'live' : plan.current, projectId)
 
   // ── Which row is open: the current one, unless the one before still holds the pointer or focus ──
   const [shown, setShown] = useState<RowId | null>(target)
@@ -215,7 +229,7 @@ function FirstBuild({
   const seen = useRef<{ current: StageId; branch: string | null } | null>(null)
   const endSaid = useRef(false)
   const tables = endTables(s)
-  const endKnown = s.changeRead || (s.mode === 'branch' && s.branchTables !== null && s.branchTables.length > 0)
+  const endKnown = s.changeRead || (s.mode !== 'direct' && s.branchTables !== null && s.branchTables.length > 0)
   const tableCount = tables.length
   const branchName = plan.branch?.status === 'active' ? plan.branch.name : null
   const current = plan.current
@@ -307,7 +321,7 @@ function FirstBuild({
         rowState('build') === 'done' && plan.branch ? (
           <BranchDone name={plan.branch.name} tables={s.branchTables ?? (plan.current === 'end' && tables.length > 0 ? tables : null)} />
         ) : null,
-      body: <BuildBody s={s} reduce={reduce} arrivedLater={arrivedLater} />,
+      body: <BuildBody s={s} mayAllow={mayConnect} reduce={reduce} arrivedLater={arrivedLater} />,
     },
     approve: {
       title: 'Approve the merge',
@@ -505,17 +519,66 @@ function WaitLine({ s, whose }: { s: FirstBuildSignals; whose: string | null }) 
 
 // ── Ask it to build ───────────────────────────────────────────────────────────
 
-function BuildBody({ s, reduce, arrivedLater }: { s: FirstBuildSignals; reduce: boolean; arrivedLater: (iso: string | null | undefined) => boolean }) {
+/** The one yes that lets this build go live without a merge, here for a person who did not say it when they created the project. */
+function AllowFirstBuild({ s }: { s: FirstBuildSignals }) {
+  const id = useId()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const set = async (allowed: boolean) => {
+    setBusy(true)
+    setError(await s.allowFirstBuild(allowed))
+    setBusy(false)
+  }
+  return (
+    <div className="space-y-[6px]">
+      <label htmlFor={id} className="flex cursor-pointer items-start gap-[12px]">
+        <input
+          id={id}
+          type="checkbox"
+          checked={s.grant === 'authorized'}
+          disabled={busy}
+          onChange={(e) => void set(e.target.checked)}
+          className={`mt-[3px] h-[16px] w-[16px] flex-shrink-0 accent-white ${FOCUS}`}
+        />
+        <span className="min-w-0">
+          <span className="block text-[13.5px] leading-[21px] text-zinc-100">{FIRST_BUILD_LABEL}</span>
+          <span className={`block ${NOTE}`}>{FIRST_BUILD_NOTE}</span>
+        </span>
+      </label>
+      {error && (
+        <p role="alert" className="text-[12.5px] leading-[18px] text-red-300">
+          {error}
+        </p>
+      )}
+    </div>
+  )
+}
+
+function BuildBody({
+  s,
+  mayAllow,
+  reduce,
+  arrivedLater,
+}: {
+  s: FirstBuildSignals
+  mayAllow: boolean
+  reduce: boolean
+  arrivedLater: (iso: string | null | undefined) => boolean
+}) {
   const branch = s.plan.branch?.status === 'active' ? s.plan.branch : null
+  const offered = mayAllow && !branch && (s.grant === 'offered' || s.grant === 'authorized')
   return (
     <div className="space-y-[12px]">
       <p className={LEAD}>Send this to your agent, or ask for your own app.</p>
-      <RequestBlock />
+      <RequestBlock live={s.mode === 'first'} />
       <p className={NOTE}>
         {s.mode === 'branch'
           ? 'Your agent builds on a preview copy (a branch). Your live backend stays as it is until you approve.'
-          : 'Your agent builds straight onto this project.'}
+          : s.mode === 'first'
+            ? 'This build goes live as your agent makes it. The next change waits for your approval.'
+            : 'Your agent builds straight onto this project.'}
       </p>
+      {offered && <AllowFirstBuild s={s} />}
       {s.firstCall && (
         <Arrive reduce={reduce} quiet={!arrivedLater(s.firstCall.timestamp)} className="space-y-[2px]">
           <p className="text-[13px] leading-[20px] text-zinc-100 [&_code]:font-mono [&_code]:text-[12px] [&_code]:text-zinc-50">

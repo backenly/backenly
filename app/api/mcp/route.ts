@@ -40,6 +40,7 @@ import {
 import { authenticateMcp, wwwAuthenticate, type McpAuthResult } from '@/lib/mcp/auth'
 import { corsHeaders, optionsResponse } from '@/lib/mcp/cors'
 import { prisma } from '@/lib/db/prisma'
+import { firstBuildAuthorized } from '@/lib/branches/first-build'
 import { buildRemoteServer, type BackenlyCaller } from '@/lib/mcp/protocol/remote-server'
 
 /**
@@ -156,6 +157,8 @@ async function authInfoFor(auth: McpAuthResult): Promise<AuthInfo> {
     readOnly: auth.readOnly === true,
     ...(auth.via ? { via: auth.via } : {}),
     projectLabel: await projectLabel(auth.projectId!),
+    // Read each time: a person says yes, and the build uses it up, mid-session.
+    firstBuild: !auth.readOnly && (await firstBuildAuthorized(auth.projectId!).catch(() => false)),
   }
   return {
     token: '',

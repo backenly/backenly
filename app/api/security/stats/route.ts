@@ -14,17 +14,22 @@ export const GET = withAuth(async (request: NextRequest, { user }) => {
     const searchParams = request.nextUrl.searchParams
     const projectId = searchParams.get('projectId') || undefined
 
-    // If projectId provided, verify ownership
-    if (projectId) {
-      if (!(await canAccessProject(user.userId, projectId))) {
-        return NextResponse.json(
-          { error: 'Invalid project access' },
-          { status: 403 }
-        )
-      }
+    // Security stats belong to a project: always scope to one project the
+    // caller may access, never across every tenant on the deployment.
+    if (!projectId) {
+      return NextResponse.json(
+        { error: 'Say which project: add ?projectId= to read its security stats.', code: 'PROJECT_ID_REQUIRED' },
+        { status: 400 }
+      )
+    }
+    if (!(await canAccessProject(user.userId, projectId))) {
+      return NextResponse.json(
+        { error: 'Invalid project access' },
+        { status: 403 }
+      )
     }
 
-    const where = projectId ? { projectId } : {}
+    const where = { projectId }
 
     // Get security issues stats
     const [totalIssues, unfixedIssues, issuesBySeverity] = await Promise.all([

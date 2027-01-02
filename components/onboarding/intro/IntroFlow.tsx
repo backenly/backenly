@@ -60,6 +60,7 @@ import { X } from 'lucide-react'
 import { BUTTON_BASE, BUTTON_SIZES, BUTTON_VARIANTS, KitButton, KitButtonLink, Spinner } from '@/components/inspector/kit'
 import { FOCUS, R_CONTROL } from '@/components/console/tokens'
 import { BrandMark } from '@/components/site/BrandMark'
+import { useOnboardingStep } from '@/lib/hooks/useOnboardingStep'
 import { useSettledReducedMotion } from '@/lib/hooks/useSettledReducedMotion'
 import { CLOUD_CONTROL_PLANE } from '@cloud/control-plane'
 import { HOME_REGION, type CloudRegionId } from '@/lib/regions'
@@ -79,13 +80,15 @@ export interface IntroProject {
   /** Created, and the page is on its way to the project. */
   created: boolean
   error: string | null
-  onCreate: (input: { name: string; region: CloudRegionId | null }) => void
+  onCreate: (input: { name: string; region: CloudRegionId | null; authorizeFirstBuild: boolean }) => void
   importHref: string | null
   /** At the plan's limit: what the page says, and where upgrading starts. */
   limit: { title: string; sentence: string }
   upgrade: { label: string; href: string }
   /** On Free: how many projects it includes (said with the pause on Create). Null on other plans. */
   freeProjects: number | null
+  /** The plan in the page's own words, in place of the line about Free. */
+  planNote?: string | null
 }
 
 export interface IntroFlowProps {
@@ -98,6 +101,8 @@ export interface IntroFlowProps {
   withCreate: boolean
   onStep: (step: IntroStep) => void
   onClose: () => void
+  /** The last Continue's words, when there is no Create screen. */
+  doneLabel?: string
   project: IntroProject
 }
 
@@ -205,7 +210,7 @@ export function IntroFlow(props: IntroFlowProps) {
   return createPortal(<AnimatePresence>{props.open && <IntroLayer key="intro" {...props} />}</AnimatePresence>, document.body)
 }
 
-function IntroLayer({ step, mode, orgName, withCreate, onStep, onClose, project }: IntroFlowProps) {
+function IntroLayer({ step, mode, orgName, withCreate, onStep, onClose, doneLabel = 'Back to projects', project }: IntroFlowProps) {
   const reduced = useSettledReducedMotion()
   const narrow = useNarrow()
   const ids = useId()
@@ -229,6 +234,9 @@ function IntroLayer({ step, mode, orgName, withCreate, onStep, onClose, project 
   // The first project's name and region outlive Back and Continue.
   const [name, setName] = useState('')
   const [region, setRegion] = useState<CloudRegionId>(HOME_REGION)
+  const [firstBuild, setFirstBuild] = useState(false)
+  // The form itself, where there is one to fill in: not the screens before it, nor a plan with no room.
+  useOnboardingStep(step === 'create' && withCreate && project.variant === 'create' ? 'create' : null, null, project.created)
 
   const layerRef = useRef<HTMLDivElement>(null)
   const bodyRef = useRef<HTMLDivElement>(null)
@@ -334,7 +342,7 @@ function IntroLayer({ step, mode, orgName, withCreate, onStep, onClose, project 
   if (current !== 'create') {
     primary = (
       <KitButton variant="primary" size="lg" onClick={next}>
-        {last && !withCreate ? 'Back to projects' : 'Continue'}
+        {last && !withCreate ? doneLabel : 'Continue'}
       </KitButton>
     )
   } else if (project.variant === 'create') {
@@ -458,8 +466,14 @@ function IntroLayer({ step, mode, orgName, withCreate, onStep, onClose, project 
                     onSubmit={() => {
                       const trimmed = name.trim()
                       if (trimmed && !project.creating)
-                        project.onCreate({ name: trimmed, region: CLOUD_CONTROL_PLANE ? region : null })
+                        project.onCreate({
+                          name: trimmed,
+                          region: CLOUD_CONTROL_PLANE ? region : null,
+                          authorizeFirstBuild: CLOUD_CONTROL_PLANE && firstBuild,
+                        })
                     }}
+                    planNote={project.planNote}
+                    firstBuild={CLOUD_CONTROL_PLANE ? { allowed: firstBuild, onAllowed: setFirstBuild } : null}
                     importHref={project.importHref}
                     orgName={orgName}
                     limit={project.limit}

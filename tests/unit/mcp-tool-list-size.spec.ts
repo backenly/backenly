@@ -60,6 +60,10 @@
  * set_policy's enum and one sentence on set_uploads's argument (the storage docs
  * say the rest), 93 bytes on a read-write key's list and 93 handed to the model,
  * nothing on a read-only one (2026-12-17).
+ * Then apply_migration's one exception to BRANCH_REQUIRED, the first build a
+ * person let go live (the connection's brief says the rest when it applies):
+ * 43 bytes on a read-write key's list and 43 handed to the model, nothing on a
+ * read-only one (2027-01-02).
  */
 import { mcpTools } from '@/lib/mcp/protocol/remote-server'
 
@@ -73,16 +77,16 @@ const wire = (readOnly: boolean) => bytes({ tools: tools(readOnly) })
 const model = (readOnly: boolean) =>
   bytes({ tools: tools(readOnly).map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) })
 
-it('fits a read-write key’s tools/list in 31.77 KB', () => {
-  expect(wire(false)).toBeLessThanOrEqual(31_770)
+it('fits a read-write key’s tools/list in 31.81 KB', () => {
+  expect(wire(false)).toBeLessThanOrEqual(31_813)
 })
 
 it('fits a read-only key’s tools/list in 12.62 KB', () => {
   expect(wire(true)).toBeLessThanOrEqual(12_619)
 })
 
-it('hands the model at most 28.17 KB of tool definitions on a read-write key, and 10.22 KB on a read-only one', () => {
-  expect(model(false)).toBeLessThanOrEqual(28_170)
+it('hands the model at most 28.21 KB of tool definitions on a read-write key, and 10.22 KB on a read-only one', () => {
+  expect(model(false)).toBeLessThanOrEqual(28_213)
   expect(model(true)).toBeLessThanOrEqual(10_219)
 })
 
