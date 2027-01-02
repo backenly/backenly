@@ -61,7 +61,7 @@ export async function GET(request: NextRequest, props: { params: Promise<{ id: s
     if (!QUOTA_DISABLED) {
       // The plan of the account the project bills to, not the viewer's own
       const entitlements = await getAccountEntitlements(accountOf(project) ?? userId)
-      const maxHistory = entitlements?.maxDeploymentHistory ?? 0
+      const maxHistory = entitlements === undefined ? 0 : entitlements.maxDeploymentHistory
 
       if (maxHistory === 0) {
         // FREE / STARTER: no version history
