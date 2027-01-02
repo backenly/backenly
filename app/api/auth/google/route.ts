@@ -2,13 +2,15 @@ export const dynamic = 'force-dynamic'
 
 import { NextRequest, NextResponse } from 'next/server'
 import { generateOAuthState } from '@/lib/auth/oauth-state'
+import { isSafeRedirect } from '@/lib/auth/safe-redirect'
 import { prisma } from '@/lib/db'
 import { logger } from '@/lib/logger'
 
 export async function GET(request: NextRequest) {
   const searchParams = request.nextUrl.searchParams
   const projectId = searchParams.get('projectId')
-  const redirectTo = searchParams.get('redirect') || '/app'
+  const rawRedirect = searchParams.get('redirect')
+  const redirectTo = isSafeRedirect(rawRedirect) ? rawRedirect : '/app'
   
   // ✅ CRITICAL SECURITY: Require projectId for OAuth initiation
   if (!projectId) {
